@@ -279,6 +279,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
     // The shared roulette, slots and poker tables' asks (`super::casino_tables`).
     super::casino_tables::register(&mut a);
+    // The co-op matches' asks (`super::matches`).
+    super::matches::register(&mut a);
     a
 }
 

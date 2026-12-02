@@ -1512,6 +1512,11 @@ impl Plugin for PadPlugin {
             // The binding kinds (docs/design/controller.md §2a): after the switching filter,
             // before every reader (Update).
             .add_systems(PreUpdate, resolver::resolve.after(update_stick_buttons).after(device::automatic))
+            // A screen's hints name its controls as bound (`crate::bindings::mode_key`).
+            .add_systems(PreUpdate, crate::bindings::publish_mode_names.after(sync_labels))
+            .init_resource::<crate::bindings::AskHold>()
+            .init_resource::<crate::bindings::AskTake>()
+            .add_systems(PreUpdate, crate::bindings::settle_ask_hold.after(update_stick_buttons).after(device::automatic))
             // The pointer sleeps with the controller (#2310): before UI focus and picking read it.
             .add_systems(PreUpdate, pointer::follow.after(InputSystems).after(device::automatic).before(bevy::ui::UiSystems::Focus).before(bevy::picking::PickingSystems::ProcessInput))
             .add_systems(Update, (log_pads, load_pad_glyphs.before(crate::PlaySet::Ui)));
