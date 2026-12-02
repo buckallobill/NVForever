@@ -247,6 +247,22 @@ fn the_camera() {
     assert_eq!(g.ui.camera.rotate_override, [None, None, Some(90.0)]);
     q(&mut g, "SetCameraTranslate 0 0 0 0\nSetCameraRotate 0 3 0");
     assert_eq!((g.ui.camera.translate_override, g.ui.camera.rotate_override), (None, [None; 3]));
+    // Mode -1 captures the rotation the camera is drawn with (the fly camera's while it
+    // flies); `0 0 0` lets everything go.
+    g.ui.camera.fly_on = true;
+    g.ui.camera.tfc = fnv_game::functions::camera::TfcPose { pos: [0.0; 3], angle_x: 90.0, angle_z: 90.0 };
+    q(&mut g, "SetCameraRotate 1 -1 0
+SetCameraRotate 1 3 0");
+    assert_eq!(g.ui.camera.rotate_base, Some([90.0, 0.0, 90.0]));
+    assert_eq!(g.ui.camera.rotate_override, [None, None, Some(0.0)]);
+    g.ui.camera.fly_on = false;
+    q(&mut g, "SetCameraRotate 0 0 0");
+    assert_eq!((g.ui.camera.rotate_base, g.ui.camera.rotate_override), (None, [None; 3]));
+    // Off for the capture alone lets only the base go.
+    q(&mut g, "SetCameraRotate 1 3 45
+SetCameraRotate 1 -1 0
+SetCameraRotate 0 -1 0");
+    assert_eq!((g.ui.camera.rotate_base, g.ui.camera.rotate_override), (None, [None, None, Some(45.0)]));
 }
 
 #[test]

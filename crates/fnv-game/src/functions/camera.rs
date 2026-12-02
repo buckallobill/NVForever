@@ -39,14 +39,20 @@ pub struct CameraRequests {
     /// GetCameraTranslation, WorldToScreen, `crate::nvse_jg_nif`);
     /// `None` while no engine tells it.
     pub view: Option<CameraView>,
-    /// JohnnyGuitar's SetCameraTranslate: the third-person camera's place relative to
-    /// the player, in the player's frame (x right, y ahead, z up), while set.
+    /// JohnnyGuitar's SetCameraTranslate: the third-person camera's place in the
+    /// world (game space), while set [hypothesis: ext-jg-nif-camera.md §2].
     pub translate_override: Option<[f32; 3]>,
     /// JohnnyGuitar's SetCameraRotate: the third-person camera's angles in degrees about
     /// X (pitch, down positive), Y (roll) and Z (heading), each while set; and the
     /// reference it keeps looking at.
     pub rotate_override: [Option<f32>; 3],
     pub rotate_track: Option<fnv_sim::FormId>,
+    /// The rotation `SetCameraRotate 1 -1 x` captured (X down positive, Y, Z heading, in
+    /// degrees): while it stands, the axis angles are added to it and an axis with no
+    /// override holds it, instead of the player's own look
+    /// [hypothesis: the Darts and Pool Table minigames' Camera.txt, "Mode -1 captured the
+    /// rendered parent rotation. Zero Z rotation holds it."].
+    pub rotate_base: Option<[f32; 3]>,
 }
 
 /// The player's camera this frame: its place in game units, its heading (radians,
