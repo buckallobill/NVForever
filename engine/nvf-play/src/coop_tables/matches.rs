@@ -562,7 +562,7 @@ pub struct MatchViewsPlugin;
 
 impl Plugin for MatchViewsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Tables>().init_resource::<OpenTable>().add_systems(Update, (take_views, publish, watch_panel).chain().in_set(crate::PlaySet::Ui));
+        app.init_resource::<Tables>().init_resource::<OpenTable>().add_systems(Update, (take_views, presence, publish, watch_panel).chain().in_set(crate::PlaySet::Ui));
     }
 }
 
@@ -591,6 +591,51 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
         }
     }
     heard.retain(|(p, g)| tables.at_table(*p) == Some(*g));
+}
+
+/// Seconds a seated player's table may stay unheard before its owner counts it as left
+/// (its view comes every [`VIEW_EVERY`] and is dropped after [`VIEW_STALE`]) [design].
+pub const SEAT_ABSENT: f32 = 8.0;
+
+/// The seats of the match this player owns at its open table: the other players, if it is
+/// the owner of a darts or pool match that has them.
+fn seated_others(out: &(u32, u8, Vec<u8>), me: u8) -> Vec<u8> {
+    let (owner, players) = match out.1 {
+        game::DARTS => DartsView::decode(&out.2).map(|v| (v.owner, v.players)),
+        game::POOL => crate::pool::PoolView::decode(&out.2).map(|v| (v.owner, v.players)),
+        _ => None,
+    }
+    .unwrap_or((u8::MAX, Vec::new()));
+    if owner != me {
+        return Vec::new();
+    }
+    players.into_iter().filter(|p| *p != me && *p != DARTS_AI).collect()
+}
+
+/// A seated player whose game drops out (its table's view stops coming) leaves the match as
+/// if it had said so: the owner's own Leave handling forfeits its stake and tells the others.
+pub(crate) fn presence(mut tables: ResMut<Tables>, real: Res<Time<Real>>, mut missing: Local<std::collections::HashMap<u8, f32>>) {
+    let now = real.elapsed_secs();
+    let Some(out) = tables.out.clone().filter(|_| tables.on) else {
+        missing.clear();
+        return;
+    };
+    let others = seated_others(&out, tables.me.unwrap_or(0));
+    missing.retain(|p, _| others.contains(p));
+    for p in others {
+        let here = tables.view(p).is_some_and(|v| v.0 == out.0 && v.1 == out.1);
+        if here {
+            missing.remove(&p);
+            continue;
+        }
+        let since = *missing.entry(p).or_insert(now);
+        if now - since >= SEAT_ABSENT {
+            missing.remove(&p);
+            warn!("co-op matches: {} dropped out of the {} match: counted as left", tables.name(p), game::word(out.1));
+            let blob = if out.1 == game::DARTS { DartsAction::Leave.encode() } else { crate::pool::PoolAction::Leave.encode() };
+            tables.actions_in.push((p, out.0, out.1, blob));
+        }
+    }
 }
 
 /// What this player's table shows, for the others: whichever match table is open.
@@ -664,5 +709,54 @@ fn watch_panel(
             ));
         }
         Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(owner: u8, players: Vec<u8>) -> DartsView {
+        DartsView { owner, stake: 0, sides: vec![(owner, 301, Vec::new())], up: 0, turn_over: false, winner: None, aim: (0.0, 0.0), stuck: Vec::new(), open_seat: false, draw: 0, released: 0, flights: Vec::new(), foe: 0, players, teams: false, thrower: 0, lobby: None, bets: None }
+    }
+
+    fn step(t: &mut Tables, local: &mut std::collections::HashMap<u8, f32>, now: f32) {
+        let out = t.out.clone().unwrap();
+        let others = seated_others(&out, t.me.unwrap());
+        local.retain(|p, _| others.contains(p));
+        for p in others {
+            if t.view(p).is_some_and(|v| v.0 == out.0 && v.1 == out.1) {
+                local.remove(&p);
+                continue;
+            }
+            let since = *local.entry(p).or_insert(now);
+            if now - since >= SEAT_ABSENT {
+                local.remove(&p);
+                t.actions_in.push((p, out.0, out.1, DartsAction::Leave.encode()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_seated_player_whose_view_stops_is_counted_as_left_after_a_while() {
+        let mut t = Tables { on: true, me: Some(0), ..Tables::default() };
+        t.out = Some((7, game::DARTS, view(0, vec![0, 1]).encode()));
+        let mut gone = std::collections::HashMap::new();
+        t.seen.insert(1, (7, game::DARTS, Vec::new(), 0.0));
+        step(&mut t, &mut gone, 1.0);
+        assert!(t.actions_in.is_empty(), "heard: still there");
+        t.seen.clear();
+        step(&mut t, &mut gone, 2.0);
+        step(&mut t, &mut gone, 2.0 + SEAT_ABSENT - 1.0);
+        assert!(t.actions_in.is_empty(), "not yet");
+        step(&mut t, &mut gone, 2.0 + SEAT_ABSENT);
+        assert_eq!(t.actions_in, vec![(1, 7, game::DARTS, DartsAction::Leave.encode())]);
+    }
+
+    #[test]
+    fn only_the_owner_watches_its_seats() {
+        assert_eq!(seated_others(&(7, game::DARTS, view(0, vec![0, 1, 2]).encode()), 0), vec![1, 2]);
+        assert!(seated_others(&(7, game::DARTS, view(0, vec![0, 1]).encode()), 1).is_empty(), "a joined player does not");
+        assert!(seated_others(&(7, game::DARTS, view(0, vec![0, DARTS_AI]).encode()), 0).is_empty(), "the house's player is no seat");
     }
 }

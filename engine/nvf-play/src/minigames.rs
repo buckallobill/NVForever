@@ -865,8 +865,9 @@ fn darts_keys(
                 files.write(PlayFile(HAND.into()));
             } else if keys.just_pressed(Control::GameChoice3) {
                 if let Some(p) = d.asking.first().copied() {
-                    d.stake = 0;
-                    start_match(d, Foe::Player(p), now);
+                    // A match with the player who asked: seated, and the stake first (their moves
+                    // are taken only from a seat).
+                    start_players(d, &[p], false, now);
                     files.write(PlayFile(HAND.into()));
                 }
             }

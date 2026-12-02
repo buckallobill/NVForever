@@ -803,8 +803,8 @@ fn keys(
                 info!("pool: practice");
             } else if keys.just_pressed(Control::GameChoice3) {
                 if let Some(o) = p.asking.first().copied() {
-                    p.stake = 0;
-                    start_game(p, Foe::Player(o), &mut files);
+                    // A game with the player who asked: seated, and the stake first.
+                    start_players(p, &[o], pool::Mode::EightBall1v1, &mut files);
                     info!("pool: a game against player {o}");
                 }
             }
