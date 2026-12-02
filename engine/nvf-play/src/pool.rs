@@ -1974,7 +1974,7 @@ fn draw(
                     };
                     let who = |s: usize| if s == mine { tr("You").to_string() } else { foe_word.to_string() };
                     if let Some(w) = p.game.winner {
-                        let w = usize::from(w).min(1);
+                        let w = w.min(1);
                         let places = [w, 1 - w].map(|s| Place { name: who(s), detail: side(s) });
                         leaderboard(ui, faces, &who(w), &places);
                     } else {
