@@ -393,6 +393,9 @@ impl RouletteHost {
                     if t != table && w.seats.iter().any(|s| s.player == from) {
                         w.seats.retain(|s| s.player != from);
                         w.dirty = true;
+                        if !w.seats.iter().any(|s| s.done) {
+                            w.first_done = None;
+                        }
                     }
                 }
                 if !self.tables.contains_key(&table) {
@@ -492,6 +495,9 @@ impl RouletteHost {
             let before = w.seats.len();
             w.seats.retain(|s| present(s.player));
             w.dirty |= w.seats.len() != before;
+            if !w.seats.iter().any(|s| s.done) {
+                w.first_done = None;
+            }
         }
     }
 

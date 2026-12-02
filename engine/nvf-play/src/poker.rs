@@ -683,7 +683,9 @@ fn follow(net: Res<PokerNet>, mut screen: ResMut<PokerScreen>, time: AidTime, ta
         // A hand dealt while this game watches is dealt live; one already under way when
         // it walked up is rebuilt from its log, without its sounds.
         live = c.hand != 0 || v.log.is_empty();
-        let seat = start.seats.iter().position(|(p, _)| *p == Some(c.me));
+        // A player who walked up again while its old hand is on waits for the next deal: the
+        // told hand still names it in the old seat, which is not its own now.
+        let seat = start.seats.iter().position(|(p, _)| *p == Some(c.me)).filter(|_| !v.waiting.contains(&c.me));
         if seat.is_none() {
             // A hand this player is not in (it waits for the next deal, or it is out of
             // chips): its table stays as it was, its stack is its own.

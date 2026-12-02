@@ -31,9 +31,10 @@ pub const CHIPS_MAX: u32 = 1_000_000_000;
 pub const MAX_MACHINES: usize = 64;
 /// The most reel stops a reel may have [design: the casino records' reels are a few dozen].
 pub const STOPS_MAX: u16 = 255;
-/// The least time between two spins of a machine on the host [design: a spin's reels turn
-/// for more than four seconds; a guest asking faster is not at a machine's pace].
-pub const SPIN_GAP: f32 = 2.0;
+/// The least time between two spins of a machine on the host (seconds) [design: a spin's reels
+/// turn for 4.4 s; a guest asking faster is not at a machine's pace, and a second ask sent while
+/// the first is slow to come back is not rolled].
+pub const SPIN_GAP: f32 = 5.0;
 
 /// What a game asks of the host's machine. The player is the sender (the host stamps it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

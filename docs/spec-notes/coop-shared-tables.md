@@ -184,7 +184,7 @@ is the placed machine.
 - **Asks.** 1 sit (casino, least bet, most bet), 2 spin (bet, chips carried), 3 get up.
 - **Host checks.** Numbers in bounds (bet 1 to 1 000 000 within the machine's limits and the
   chips the player says it carries, which only misleads its own spin), a machine the guest sat
-  at, at most one spin every 2 s per machine, 64 machines, a burst of 8 and 3 a second.
+  at, at most one spin every 5 s per machine, 64 machines, a burst of 8 and 3 a second.
 
 ## 11. Poker (shared table)
 
