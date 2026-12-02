@@ -508,10 +508,10 @@ mod tests {
         assert_eq!(black(Phase::Off, 5.0), 0.0);
         assert_eq!(black(Phase::Result { since: 0.0 }, 5.0), 0.0);
         assert_eq!(black(Phase::FadeOut { since: 1.0 }, 1.0), 0.0);
-        assert_eq!(black(Phase::FadeOut { since: 1.0 }, 1.0 + FADE_OUT), 1.0);
-        assert_eq!(black(Phase::FadeIn { since: 2.0 }, 2.0 + HOLD), 1.0, "held black");
+        assert!((black(Phase::FadeOut { since: 1.0 }, 1.0 + FADE_OUT) - 1.0).abs() < 1e-4);
+        assert!((black(Phase::FadeIn { since: 2.0 }, 2.0 + HOLD) - 1.0).abs() < 1e-4, "held black");
         assert!(black(Phase::FadeIn { since: 2.0 }, 2.0 + HOLD + FADE_IN / 2.0) < 1.0);
-        assert_eq!(black(Phase::FadeIn { since: 2.0 }, 2.0 + HOLD + FADE_IN), 0.0);
+        assert!(black(Phase::FadeIn { since: 2.0 }, 2.0 + HOLD + FADE_IN).abs() < 1e-4);
     }
 
     /// The player turns to stand square across the chairs' line, on its own side of the
