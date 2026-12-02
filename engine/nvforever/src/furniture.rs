@@ -845,6 +845,9 @@ pub struct BodyClip {
     /// The furniture is a bed: the body lies down, and the first-person view lies down
     /// with it (`player_body.rs`).
     pub lying: bool,
+    /// A clip played once over it, above its priority (the fillet table's stabs,
+    /// `fillet_stage.rs`); a new serial starts it again.
+    pub over: Option<(Arc<Clip>, u32)>,
     /// A clip under it for the bones it does not key (an emote over the standing idle,
     /// `emote_play.rs`): the clip then takes every bone it keys outright.
     pub under: Option<Arc<Clip>>,
@@ -976,10 +979,11 @@ pub fn drive_player(
             pos: root_at(&frames.clip, &u.plan.get_on, u.usage.t),
             heading: frames.clip.heading,
             lying,
+            over: None,
             under: None,
         }),
         Phase::On => Some(match &u.plan.stay {
-            Some(stay) => BodyClip { clip: stay.clone(), looped: true, serial: st.serial, pos: frames.on.pos, heading: frames.on.heading, lying, under: None },
+            Some(stay) => BodyClip { clip: stay.clone(), looped: true, serial: st.serial, pos: frames.on.pos, heading: frames.on.heading, lying, over: None, under: None },
             None => BodyClip {
                 clip: u.plan.get_on.clone(),
                 looped: false,
@@ -987,7 +991,8 @@ pub fn drive_player(
                 pos: root_at(&frames.clip, &u.plan.get_on, f32::MAX),
                 heading: frames.clip.heading,
                 lying,
-                under: None,
+                over: None,
+            under: None,
             },
         }),
         Phase::GettingOff if ev != Some(UseEvent::GotOff) => u.get_off.as_ref().map(|(c, _)| BodyClip {
@@ -997,6 +1002,7 @@ pub fn drive_player(
             pos: root_at(&frames.clip, c, u.usage.t),
             heading: frames.clip.heading,
             lying,
+            over: None,
             under: None,
         }),
         Phase::GettingOff => None,

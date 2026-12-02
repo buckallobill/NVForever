@@ -267,6 +267,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     super::tables::register(&mut a);
     // The shared roulette, slots and poker tables' asks (`super::casino_tables`).
     super::casino_tables::register(&mut a);
+    // The co-op matches' asks (`super::matches`).
+    super::matches::register(&mut a);
     a
 }
 

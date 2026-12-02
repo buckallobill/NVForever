@@ -38871,4 +38871,19 @@ forbid = [
   { text = "does not play on this copy", label = "every choice of the host's log plays on this copy" },
   { text = "does not deal on this copy", label = "every hand of the host deals on this copy" },
   { text = "panicked", label = "no panic" },
+name = "coop-darts-board-hosted"
+source = "co-op matches [design, 2026-12-01]: with the host's Extra Co-op Games on, a darts board in a co-op session opens NVForever's own co-op darts (engine/nvf-play/src/minigames.rs, coop_tables/matches.rs) instead of the mod's script; with no guest the host is alone at the board (the Challenge page offers the modes greyed until enough players are near, Practice plays alone)"
+areas = ["coop", "menus"]
+paths = ["engine/nvf-play/src/minigames.rs", "engine/nvf-play/src/match_lobby.rs", "engine/nvf-play/src/darts_foes.rs", "engine/nvf-play/src/coop_tables/matches.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvforever/src/coop/matches.rs", "engine/nvforever/src/darts_world.rs", "crates/fnv-game/src/darts.rs"]
+note = "Written 2026-12-01 beside the code, first run still to do (the build was only compiled and unit tested when it was written). Needs the Darts Minigame plugin in the load order; the host's Extra Co-op Games row turned on by the lobby aid before the board is used at 30 s."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27993", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:extra-games,16:back", NVF_PLAY_TEST_NEAR = "0A000DBB", NVF_PLAY_TEST_ACTIVATE = "30", NVF_PLAY_TEST_KEYS = "50:tab" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "Darts Minigame.esp"]
+run_seconds = 60
+order = [[
+  "co-op: hosting on UDP port 27993",
+  "co-op: extra games on",
+  "darts: open at 0x0A000DBB",
+]]
+forbid = [
+  { text = "camera projection failed", label = "the mod's own script did not run at the board (the native game took the activation)" },
 ]

@@ -140,6 +140,28 @@ follows these rules and that you have the right to submit it, and each commit is
 off under the [Developer Certificate of Origin](https://developercertificate.org/)
 ([CONTRIBUTING.md](CONTRIBUTING.md#licence)).
 
+## Mods we reimplement, with permission
+
+NVForever plays three minigames from other authors' mods, all by
+[Luke2172](https://www.nexusmods.com/newvegas/users/523258) ([Ko-fi](https://ko-fi.com/luke2172)):
+
+| Mod | Version | Nexus Mods page |
+|---|---|---|
+| Pool Tables Of The Mojave | 4 | <https://www.nexusmods.com/newvegas/mods/100097> |
+| Dart Boards Of The Mojave | 3 | <https://www.nexusmods.com/newvegas/mods/100118> |
+| Five Finger Fillet | 2 | <https://www.nexusmods.com/newvegas/mods/100243> |
+
+**Permission.** Each mod's Nexus description says "Everything in this mod is free to use"
+(read 2026-11-24). Luke2172 also wrote to the contributor on 2026-11-24: "Please use my
+resources however you want just give credit as appropriate."
+
+**How.** Our code for each game is a clean-room reimplementation written from the mod's
+public files (its scripts, menus, plugin and meshes), described first in plain language in
+`docs/spec-notes/pool.md`, `darts.md` and `fillet.md`. No script text is copied, and no file
+of the mods is shipped: the player installs the mods from Nexus Mods, and the game plays
+with their records, models and sounds. The credit is in those notes and on the launcher's
+Co-op page.
+
 ## Licence
 
 NVForever is free software, licensed under the **GNU General Public License, version 3 or

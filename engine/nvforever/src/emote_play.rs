@@ -514,7 +514,7 @@ fn drive(
     let looped = loops_alone(r.emote, r.phase);
     // `lying`: the third-person camera's pivot goes up as far as the pelvis has tipped
     // over (lying down, push-ups), so the camera stays out of the ground (`player_body.rs`).
-    body.0 = Some(BodyClip { clip: r.clip.clone(), looped, serial: st.serial, pos: r.frame.pos, heading: r.frame.heading, lying: true, under: r.stand.clone() });
+    body.0 = Some(BodyClip { clip: r.clip.clone(), looped, serial: st.serial, pos: r.frame.pos, heading: r.frame.heading, lying: true, over: None, under: r.stand.clone() });
     seat.hold = Some(r.frame.pos);
     let t = if looped && length > 1e-3 { r.t % length } else { r.t.min(length) };
     local.state = EmoteState { id: nvf_play::emotes::Emote::id(r.emote), variant: r.variant, phase: r.phase, step: r.step, t };

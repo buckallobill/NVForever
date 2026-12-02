@@ -832,6 +832,59 @@ pub struct ControlsCaller {
     pub reference: Option<FormId>,
 }
 
+impl PlayerState {
+    /// Gives back the controls a script on `reference` took with DisablePlayerControls and
+    /// nothing ended: a table's activator whose screen never opened, or closed by a way its
+    /// own script does not see (a lobby called off, a decline, a lost connection). Only when
+    /// that reference is the last caller that still holds a group, and never a group the
+    /// story holds (`story_locked`). Returns whether any group was given back [design].
+    pub fn release_controls_of(&mut self, reference: FormId, story_locked: &[bool; 7]) -> bool {
+        if self.controls_disabled_by.as_ref().and_then(|c| c.reference) != Some(reference) {
+            return false;
+        }
+        let mut freed = false;
+        for (d, s) in self.controls_disabled.iter_mut().zip(story_locked) {
+            if *d && !*s {
+                *d = false;
+                freed = true;
+            }
+        }
+        if !self.controls_disabled.iter().any(|d| *d) {
+            self.controls_disabled_by = None;
+        }
+        freed
+    }
+}
+
+#[cfg(test)]
+mod table_release_tests {
+    use super::*;
+
+    fn held(r: u32) -> PlayerState {
+        PlayerState { controls_disabled: [true, true, true, true, false, false, false], controls_disabled_by: Some(ControlsCaller { unit: "table".into(), quest: None, reference: Some(FormId(r)) }), ..PlayerState::default() }
+    }
+
+    #[test]
+    fn a_tables_hold_is_given_back_and_only_its_own() {
+        let mut p = held(0x10);
+        assert!(!p.release_controls_of(FormId(0x11), &[false; 7]), "another reference's hold stays");
+        assert!(p.controls_disabled[0]);
+        assert!(p.release_controls_of(FormId(0x10), &[false; 7]));
+        assert_eq!(p.controls_disabled, [false; 7]);
+        assert!(p.controls_disabled_by.is_none());
+        assert!(!p.release_controls_of(FormId(0x10), &[false; 7]), "nothing left to give");
+    }
+
+    #[test]
+    fn the_stories_hold_is_kept() {
+        let mut p = held(0x10);
+        let story = [true, false, false, false, false, false, false];
+        assert!(p.release_controls_of(FormId(0x10), &story));
+        assert_eq!(p.controls_disabled, [true, false, false, false, false, false, false]);
+        assert!(p.controls_disabled_by.is_some(), "a group is still held");
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlayerState {
     pub xp: f64,
