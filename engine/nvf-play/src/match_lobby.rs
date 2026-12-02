@@ -474,8 +474,22 @@ fn release_table_hold(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     time: crate::pause::AidTime,
     (mut held, mut stuck): (Local<Option<HeldTable>>, Local<Option<f32>>),
+    (tables, extra): (Option<Res<Tables>>, Option<Res<crate::extra_games::ExtraGames>>),
 ) {
     let now = time.elapsed_secs();
+    // Outside a co-op session with the extra games on the mods' own scripts hold and give back
+    // their controls; this is not theirs to touch. A native screen left open when the session or
+    // the host's row ended is closed.
+    if !crate::coop_tables::native_on(tables.as_deref(), extra.as_deref()) {
+        activated.clear();
+        if screens.0 .0.is_some() || screens.1 .0.is_some() || screens.2 .0.is_some() {
+            info!("match lobby: the co-op session or the extra games ended: the table screen is closed");
+            (screens.0 .0, screens.1 .0, screens.2 .0) = (None, None, None);
+        }
+        *held = None;
+        waiting.0 = None;
+        return;
+    }
     let table = activated.read().map(|a| a.reference).filter(|r| crate::table_spots::kind_of(&sim, *r).is_some()).last();
     let mut open = screens.0 .0.is_some() || screens.1 .0.is_some() || screens.2 .0.is_some();
     // A screen the game has left behind (the state is back to play): closed, or the player
