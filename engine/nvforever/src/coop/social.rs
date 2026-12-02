@@ -277,6 +277,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: the count of taps goes every 0.08 s while tapping and again every few seconds; a
     // seat, a leave and a call for the opponent are a few a minute.]
     a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
+    // The shared roulette, slots and poker tables' asks (`super::casino_tables`).
+    super::casino_tables::register(&mut a);
     a
 }
 

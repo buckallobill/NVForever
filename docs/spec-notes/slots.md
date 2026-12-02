@@ -258,3 +258,9 @@ observed: the five casinos]:
 - The words of the buttons, the info rows and the status line (a screenshot of the
   slot menu, one of a win and one of the payout list would settle them).
 - Whether Bet Max also spins.
+
+## Co-op
+
+[design: NVForever's own co-op addition.] In a co-op session one player sits at a machine, the host
+rolls every spin's stops and tells them, and the others see the reels turn on the machine in the world.
+See [coop-shared-tables](coop-shared-tables.md) §10.

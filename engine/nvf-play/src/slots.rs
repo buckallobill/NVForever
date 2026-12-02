@@ -47,6 +47,8 @@ pub mod machines;
 pub mod screen;
 pub mod seat;
 
+use crate::coop_tables::slots::{Intent, SlotsNet, Why};
+use crate::coop_tables::Tables;
 use crate::lockpick::Help;
 use crate::pause::{AidTime, Paused};
 use crate::script::ScriptState;
@@ -233,6 +235,20 @@ pub struct Session {
     forced: Option<[u8; REELS]>,
     increases: usize,
     rng: ChaCha8Rng,
+    /// At a machine the host rolls for (co-op, docs/spec-notes/coop-shared-tables.md §10).
+    pub coop: Option<Coop>,
+}
+
+/// What a menu at a machine of a co-op session keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coop {
+    /// The machine's name in the session.
+    pub id: u32,
+    /// The spins of the host's state played so far; `None` until the host has told this
+    /// player is at the machine.
+    pub seen: Option<u32>,
+    /// When the spin was asked for (menu seconds), while it is waited for.
+    pub asked: Option<f32>,
 }
 
 impl Session {
@@ -384,6 +400,7 @@ impl Plugin for SlotsPlugin {
             .init_resource::<SlotsSeat>()
             .init_resource::<SlotsReels3d>()
             .init_resource::<machines::SlotMachines>()
+            .init_resource::<SlotsNet>()
             // The input before the frame's state change: Exit closes the menu on the frame
             // it is pressed, so that frame already draws the world, not the menu
             // [observed: test run, play-64s: the Exit frame drew the
@@ -394,7 +411,7 @@ impl Plugin for SlotsPlugin {
             )
             .add_systems(
                 Update,
-                (open, step.run_if(in_state(PlayState::Menu)), machines::track, screen::draw)
+                (crate::coop_tables::slots::pump, open, follow.run_if(in_state(PlayState::Menu)), step.run_if(in_state(PlayState::Menu)), machines::track, screen::draw)
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -517,6 +534,7 @@ fn open(
     play: Option<Res<crate::PlayWorld>>,
     mut waiting: Local<Option<(rules::SlotsRequest, f32)>>,
     mut place: Place,
+    (tables, mut net): (Option<Res<Tables>>, ResMut<SlotsNet>),
 ) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     let now = time.elapsed_secs();
@@ -556,6 +574,17 @@ fn open(
     // At the machine first: on its stool, or standing in front of it.
     // The placed machine: the reference whose script asked, else the nearest (test aid).
     let machine = machine_near(&sim, play.as_deref(), asked.machine);
+    // In a co-op session one player is at a machine: another's is not sat at.
+    let shared_with = Tables::in_session(tables.as_deref());
+    let table_id = machine.map_or(asked.casino.0, |m| m.0);
+    if shared_with && net.busy(table_id, tables.as_deref().and_then(|t| t.me).unwrap_or(0)) {
+        stats.refused += 1;
+        info!("slots: machine {table_id:08X} refused: another player is at it");
+        if let Some(c) = corner.as_deref_mut() {
+            c.push(tr("Someone else is using that machine.").into());
+        }
+        return;
+    }
     let stance = machine.and_then(|m| seat::stance_for(&sim, m.0));
     if let (Some(m), Some((frame, st))) = (machine.map(|m| m.0), stance) {
         match st {
@@ -628,6 +657,11 @@ fn open(
     let mut rng = ChaCha8Rng::seed_from_u64(seed(&aid, asked.casino, now));
     let n = reel.len().max(1);
     let stops = std::array::from_fn(|_| (rand_core::RngCore::next_u32(&mut rng) as usize) % n);
+    let coop = shared_with.then(|| {
+        net.arrive(table_id, asked.casino.0, limits.min_bet, limits.max_bet);
+        info!("slots: at the shared machine {table_id:08X}: the host rolls the spins");
+        Coop { id: table_id, seen: None, asked: None }
+    });
     screen.0 = Some(Session {
         casino: asked.casino,
         machine,
@@ -653,6 +687,7 @@ fn open(
         forced: None,
         increases: 0,
         rng,
+        coop,
     });
     next.set(PlayState::Menu);
 }
@@ -745,6 +780,7 @@ fn apply(
     mut stats: ResMut<SlotsStats>,
     mut next: ResMut<NextState<PlayState>>,
     (mut sounds, mut spin_out): (MessageWriter<PlaySound>, MessageWriter<SlotsSpin>),
+    mut net: ResMut<SlotsNet>,
 ) {
     let now = time.elapsed_secs();
     let mut play = |sound| {
@@ -759,7 +795,10 @@ fn apply(
                 }
             }
             _ if s.help.is_some() => {}
-            SlotsInput::Line(l) => s.forced = Some(l),
+            SlotsInput::Line(l) => {
+                s.forced = Some(l);
+                net.force = Some(s.stops_of(l).map(|x| x as u16));
+            }
             // Exit also while a result shows, a win's sequence too: closing ends it (the
             // camera, the seat and the celebration go with the menu).
             SlotsInput::Exit => {
@@ -801,6 +840,20 @@ fn apply(
                     s.status = Some(tr("You do not have enough chips.").into());
                     continue;
                 }
+                // At a shared machine the host rolls the reels; the bet is taken when its
+                // stops are told (`follow`).
+                if let Some(c) = s.coop.as_mut() {
+                    if c.seen.is_none() {
+                        // The host has not told the machine yet: the next press is the one.
+                        continue;
+                    }
+                    if c.asked.is_none_or(|t| now - t > ASK_AGAIN) {
+                        c.asked = Some(now);
+                        net.ask(Intent::Spin { bet, chips: s.chips });
+                        info!("slots: spin asked of the host (bet {bet})");
+                    }
+                    continue;
+                }
                 if let Err(e) = sim.world.remove_item(FormId::PLAYER_REF, s.chip, bet as i32) {
                     warn!("slots: the bet of {bet} chips not taken: {e:?}");
                     continue;
@@ -821,6 +874,78 @@ fn apply(
             }
         }
     }
+}
+
+/// How long a spin asked for is waited on before it is asked again (seconds) [design].
+const ASK_AGAIN: f32 = 2.0;
+
+/// At a shared machine: what the host tells. The spin it rolled for this player is played
+/// here with this player's bet; a machine the host turns this player away from closes the
+/// menu (another is at it) or leaves it playing alone (the host has no such casino).
+#[allow(clippy::too_many_arguments)]
+fn follow(
+    net: Res<SlotsNet>,
+    mut screen: ResMut<SlotsScreen>,
+    mut sim: ResMut<SimState>,
+    time: AidTime,
+    mut stats: ResMut<SlotsStats>,
+    (mut sounds, mut spin_out): (MessageWriter<PlaySound>, MessageWriter<SlotsSpin>),
+    mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
+    tables: Option<Res<Tables>>,
+    mut next: ResMut<NextState<PlayState>>,
+) {
+    let Some(s) = screen.0.as_mut() else { return };
+    if s.coop.is_none() {
+        return;
+    }
+    if !Tables::in_session(tables.as_deref()) {
+        s.coop = None;
+        return;
+    }
+    if let Some(why) = net.refused {
+        info!("slots: turned away from the shared machine ({why:?})");
+        match why {
+            Why::Closed => s.coop = None,
+            Why::Full | Why::Busy => {
+                if let Some(c) = corner.as_deref_mut() {
+                    c.push(if why == Why::Busy { tr("Someone else is using that machine.") } else { tr("The table is full.") }.into());
+                }
+                next.set(PlayState::Playing);
+            }
+        }
+        return;
+    }
+    let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
+    let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
+    if v.player != Some(me) {
+        return;
+    }
+    let Some(seen) = c.seen else {
+        c.seen = Some(v.spins);
+        return;
+    };
+    if v.spins <= seen || s.phase != Phase::Betting {
+        return;
+    }
+    c.seen = Some(v.spins);
+    c.asked = None;
+    let (bet, to) = (v.bet, v.stops.map(|x| x as usize));
+    let now = time.elapsed_secs();
+    if bet == 0 || bet > s.chips || to.iter().any(|&t| t >= s.reel.len().max(1)) {
+        info!("slots: the host's spin (bet {bet}) is not played: {} chips, {} stops a reel", s.chips, s.reel.len());
+        return;
+    }
+    if let Err(e) = sim.world.remove_item(FormId::PLAYER_REF, s.chip, bet as i32) {
+        warn!("slots: the bet of {bet} chips not taken: {e:?}");
+        return;
+    }
+    s.chips = s.chips.saturating_sub(bet);
+    s.bet = bet;
+    spin_out.write(s.begin(to, now));
+    stats.spins += 1;
+    let names = s.line().map(|x| rules::NAMES[x as usize]);
+    info!("slots: the host rolled: bet {bet}, {} chips left; the reels will stop on {} {} {}", s.chips, names[0], names[1], names[2]);
+    sounds.write(PlaySound { sound: sounds::PULL, at: None });
 }
 
 /// The spin's end: the line paid, the earnings counted; the result shown, then the next
@@ -947,8 +1072,12 @@ fn close(
     seat: Res<crate::furniture::PlayerSeat>,
     mut events: MessageWriter<SlotsSpin>,
     time: AidTime,
+    mut net: ResMut<SlotsNet>,
 ) {
     let Some(s) = screen.0.take() else { return };
+    if s.coop.is_some() {
+        net.leave();
+    }
     events.write(SlotsSpin { machine: s.machine, phase: SpinPhase::Closed });
     // Seated: a moment on the stool, then the getting-off clip (nvforever `slots_seat.rs`
     // gets the player up); standing, free at once.
@@ -1023,6 +1152,7 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
         forced: None,
         increases: step,
         rng: ChaCha8Rng::seed_from_u64(step as u64),
+        coop: None,
         machine: None,
         stance: None,
         celebrating: None,

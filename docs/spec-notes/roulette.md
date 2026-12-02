@@ -171,3 +171,9 @@ As blackjack.md §2, and [observed: all five casinos]:
 - The payouts, the per-spot or per-table limit, and whether the chips are taken as bets go
   down or as the wheel turns.
 - Where the winnings levels 1–3 lie (shared with blackjack).
+
+## Co-op
+
+[design: NVForever's own co-op addition.] In a co-op session players at the same wheel bet their own chips on
+the one felt, Finish Bet waits for everyone with bets down, and the host throws the ball for the spin everyone
+plays. See [coop-shared-tables](coop-shared-tables.md) §9.

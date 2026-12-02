@@ -15,12 +15,22 @@ use bevy::prelude::*;
 use std::collections::HashMap;
 
 pub mod blackjack;
+pub mod poker;
+pub mod roulette;
+pub mod slots;
 
 /// The layouts of the actions, by their `game` byte (never 0).
 pub mod game {
     /// A blackjack table shared by the players at it (`crate::coop_tables::blackjack`;
     /// the table is the one in the world, its reference).
     pub const BLACKJACK: u8 = 1;
+    /// A roulette wheel shared by the players at it (`crate::coop_tables::roulette`).
+    pub const ROULETTE: u8 = 2;
+    /// The slot machines in use by the players (`crate::coop_tables::slots`; the table the
+    /// machine in the world).
+    pub const SLOTS: u8 = 3;
+    /// A poker table shared by the players at it (`crate::coop_tables::poker`).
+    pub const POKER: u8 = 6;
     /// The interaction wheel's messages between two players (`crate::coop_social::wire`;
     /// their table the player they are for).
     pub const SOCIAL: u8 = 7;

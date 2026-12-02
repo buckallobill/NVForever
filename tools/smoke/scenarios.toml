@@ -38866,6 +38866,100 @@ order = [[
 ]]
 
 [[scenario]]
+name = "coop-lobby-page"
+source = "the pause menu's Lobby page between Co-op and Photo Mode [design, 2026-11-30]: the emote loadout, the progression options and who may kill NPCs in conversation, moved here from Settings (engine/nvf-play/src/lobby.rs, pause.rs, coop_talk.rs)"
+areas = ["coop", "menus"]
+paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs"]
+note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the Lobby page opened as the pause menu's entry opens it (aid: options), the Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the page, and the host's rule \"Players can kill NPCs in conversation\" turned off (the row is not on the Settings page any more). The page is shot at the end."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:emotes,15:slot=3,16:equip=wave,18:back,20:kill-talk,21:extra-games,23:shot=lobby_page.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 26
+expect = [
+  { re = 'co-op: hosting on UDP port 27981 \(encrypted', label = "the lobby opens: a co-op session" },
+  { text = "lobby: Options screen", label = "the Lobby page opens" },
+  { text = "lobby: Emotes", label = "its Emotes menu opens" },
+  { re = 'emotes: slot 3 is now wave', label = "slot 3 is given the wave" },
+  { text = "lobby: KillTalk", label = "the host's rule is taken" },
+  { text = "co-op talk: players cannot kill NPCs in conversation", label = "the rule turned off, kept in the settings" },
+  { text = "lobby: ExtraGames", label = "the host's Extra Co-op Games row is taken" },
+  { text = "co-op: extra games on", label = "off by default, turned on by the host, kept in the settings" },
+]
+
+[[scenario]]
+name = "roulette-coop-wheel-hosted"
+source = "docs/spec-notes/coop-shared-tables.md section 9: in a co-op session the roulette menu is at a wheel the host's game keeps; with no guest the host is the only player, so the whole path runs in one game: walk up, a bet placed and told, the spin asked of the host, the host's ball played here, the bet paid, then the player leaves"
+areas = ["coop", "roulette", "menus"]
+paths = ["engine/nvf-play/src/roulette.rs", "engine/nvf-play/src/roulette/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/coop_tables/roulette.rs", "engine/nvforever/src/coop/casino_tables.rs"]
+note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the wheel; a guest at the wheel needs two games and is not covered here. The pocket is the host's test aid (pocket:17)."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28011", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_ROULETTE = "12:chips:500,14:open,17:help,18:bet:25,18.2:at:D12,18.4:place,19:pocket:17,19.2:spin,36:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 44
+order = [[
+  "co-op: hosting on UDP port 28011",
+  "roulette: at the shared wheel 00144C3F",
+  "roulette: spin asked of the host (1 bets down)",
+  "roulette: the host throws the ball (0 other players in): it will stop in 17",
+  "roulette: the ball stops in 17",
+  "roulette: closed (the player left",
+]]
+expect = [
+  { re = 'roulette summary: 1 asked, 1 opened \(0 refused\); 1 bets placed, 0 refused; 1 spins', label = "the summary: one spin at the shared wheel" },
+]
+forbid = [
+  { text = "turned away from the shared wheel", label = "the wheel did not turn this player away" },
+  { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
+name = "slots-coop-machine-hosted"
+source = "docs/spec-notes/coop-shared-tables.md section 10: in a co-op session the slot machine menu sits at a machine the host's game keeps and the host rolls the spin; with no guest the host is the only player: sit down, a spin asked, the host's stops played here with the bet taken, then leave"
+areas = ["coop", "slots", "menus"]
+paths = ["engine/nvf-play/src/slots.rs", "engine/nvf-play/src/slots/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/coop_tables/slots.rs", "engine/nvforever/src/coop/casino_tables.rs"]
+note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the machine; a second player needs two games. The line is the host's test aid (reels:7-1-2)."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28012", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SLOTS = "12:chips:200,14:open,17:help,18:bet:5,19:reels:7-1-2,19.5:spin,30:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 40
+order = [[
+  "co-op: hosting on UDP port 28012",
+  "slots: at the shared machine 00144C3F: the host rolls the spins",
+  "slots: spin asked of the host (bet 5)",
+  "slots: the host rolled: bet 5",
+  "slots: closed (the player left",
+]]
+expect = [
+  { re = 'slots summary: 1 asked, 1 opened \(0 refused\); 1 spins', label = "the summary: one spin at the shared machine" },
+]
+forbid = [
+  { text = "turned away from the shared machine", label = "the machine did not turn this player away" },
+  { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
+name = "poker-coop-table-hosted"
+source = "docs/spec-notes/coop-shared-tables.md section 11: in a co-op session the poker menu is at a table the host's game keeps; with no guest the host is the only player: walk up, the host deals a hand, this game plays it on its copy (its seat on auto asks the host for its choices), then the player leaves"
+areas = ["coop", "poker", "menus"]
+paths = ["engine/nvf-play/src/poker.rs", "engine/nvf-play/src/poker/**", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/coop_tables/poker.rs", "engine/nvforever/src/coop/casino_tables.rs"]
+note = "Written 2026-12-01 beside the code; its first run is the check of its expectations. One game, the host alone at the table with the table's opponents. Poker is shared only with the host's Extra Co-op Games on, so the lobby aid turns it on first."
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28013", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOBBY = "8:options,10:extra-games,12:back", NVF_PLAY_TEST_POKER = "2:seed:7,2:caps:500,16:open:t,18:auto,70:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 80
+order = [[
+  "co-op: hosting on UDP port 28013",
+  "poker: at the shared table CA510000: the host deals",
+  "poker: hand 1 at the shared table (seated): dealt",
+  "poker: hand 1 over",
+  "poker: closed",
+]]
+expect = [
+  { re = 'poker: hand 2 at the shared table \(seated\): dealt', label = "the next hand is dealt by the host" },
+]
+forbid = [
+  { text = "does not play on this copy", label = "every choice of the host's log plays on this copy" },
+  { text = "does not deal on this copy", label = "every hand of the host deals on this copy" },
+  { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
 name = "benchmark-upload-reports-off"
 source = "[design, #5090] docs/design/player-reports.md section 3.4; the maintainer's answer 1 on #5219: an upload needs reports on. Without them the run completes, says so in one line, writes nothing to the reports folder and sends nothing (engine/nvforever/src/reports/bench_upload.rs)"
 note = "A fresh NVFOREVER_HOME has no answer in [Reports], so reports are off. NVF_REPORTS_ENDPOINT names port 9 on this machine, which refuses connections: even a wrong decision reaches no server"
@@ -38902,26 +38996,6 @@ forbid = [
   { text = "benchmark upload: not sent: ", label = "the upload refused before it was tried" },
   { text = "(the server could not be reached)", label = "the loopback server's config not read" },
   { text = "the result waits in", label = "a test server's result kept for a later start" },
-]
-
-[[scenario]]
-name = "coop-lobby-page"
-source = "the pause menu's Lobby page between Co-op and Photo Mode [design, 2026-11-30]: the emote loadout, the progression options and who may kill NPCs in conversation, moved here from Settings (engine/nvf-play/src/lobby.rs, pause.rs, coop_talk.rs)"
-areas = ["coop", "menus"]
-paths = ["engine/nvf-play/src/lobby.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/coop_talk.rs", "engine/nvf-play/src/extra_games.rs", "engine/nvf-play/src/emotes.rs"]
-note = "A hosted co-op session (UDP port 27981, the matchmaking service in the game, no guest): the Lobby page opened as the pause menu's entry opens it (aid: options), the Emotes menu (aid: emotes), slot 3 chosen and given the wave, back to the page, and the host's rule \"Players can kill NPCs in conversation\" turned off (the row is not on the Settings page any more). The page is shot at the end."
-env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27981", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,14:emotes,15:slot=3,16:equip=wave,18:back,20:kill-talk,21:extra-games,23:shot=lobby_page.png" }
-args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
-run_seconds = 26
-expect = [
-  { re = 'co-op: hosting on UDP port 27981 \(encrypted', label = "the lobby opens: a co-op session" },
-  { text = "lobby: Options screen", label = "the Lobby page opens" },
-  { text = "lobby: Emotes", label = "its Emotes menu opens" },
-  { re = 'emotes: slot 3 is now wave', label = "slot 3 is given the wave" },
-  { text = "lobby: KillTalk", label = "the host's rule is taken" },
-  { text = "co-op talk: players cannot kill NPCs in conversation", label = "the rule turned off, kept in the settings" },
-  { text = "lobby: ExtraGames", label = "the host's Extra Co-op Games row is taken" },
-  { text = "co-op: extra games on", label = "off by default, turned on by the host, kept in the settings" },
 ]
 
 [[scenario]]

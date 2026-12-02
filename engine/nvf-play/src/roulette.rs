@@ -33,6 +33,8 @@
 
 pub mod screen;
 
+use crate::coop_tables::roulette::{self as shared, Intent, RouletteNet, Why};
+use crate::coop_tables::Tables;
 use crate::lockpick::Help;
 use crate::pause::{AidTime, Paused};
 use crate::script::ScriptState;
@@ -139,6 +141,38 @@ pub struct Session {
     /// camera stand where it does, the room around it the backdrop (nvforever
     /// `roulette_view.rs`).
     pub table_ref: Option<FormId>,
+    /// At a wheel the players of a co-op session share (docs/spec-notes/
+    /// coop-shared-tables.md §9): the host throws the ball, this game pays its own bets.
+    pub coop: Option<Coop>,
+}
+
+/// What a menu at a shared wheel keeps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coop {
+    /// The wheel's name in the session.
+    pub id: u32,
+    /// The round of the host's state followed up to now; `None` before the first state
+    /// (the spin under way when a player walks up is watched by nobody, not played).
+    pub seen: Option<u32>,
+    /// Finish Bet pressed: waiting for the others' bets and the host's ball (until the
+    /// bets change or the spin comes).
+    pub asked: Option<f32>,
+    /// The round of betting whose bets were last checked against the host's.
+    pub synced: Option<u32>,
+    /// The others at the wheel: id, name, bets (bet points) and whether they have finished.
+    pub others: Vec<OtherBets>,
+    /// "Waiting for other bets... (names)" while this player has finished and others
+    /// with bets have not.
+    pub wait_line: Option<String>,
+}
+
+/// Another player's bets at this wheel, as the host tells them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtherBets {
+    pub player: u8,
+    pub name: String,
+    pub bets: Vec<(String, u32)>,
+    pub done: bool,
 }
 
 impl Session {
@@ -155,6 +189,22 @@ impl Session {
         } else {
             self.chips
         }
+    }
+
+    /// At a shared wheel: it, and what the others have on it.
+    pub fn table_line(&self) -> Option<String> {
+        let c = self.coop.as_ref()?;
+        let mut parts = vec![tr("Shared wheel").to_string()];
+        for o in &c.others {
+            let total: u32 = o.bets.iter().map(|b| b.1).sum();
+            parts.push(if total > 0 { trf("{name} has {total} on the table", &[("name", &o.name), ("total", &total)]) } else { trf("{name} has no bets", &[("name", &o.name)]) });
+        }
+        Some(parts.join(", "))
+    }
+
+    /// Whether Finish Bet may be pressed: bets down, and not finished already at a shared wheel.
+    pub fn can_finish(&self) -> bool {
+        !self.table.bets.is_empty() && self.coop.as_ref().is_none_or(|c| c.asked.is_none())
     }
 
     /// The "Bet:" and "Payout:" lines for the bet point under the marker.
@@ -265,11 +315,12 @@ impl Plugin for RoulettePlugin {
         app.init_resource::<RouletteScreen>()
             .init_resource::<RouletteStats>()
             .init_resource::<RoulettePointer>()
+            .init_resource::<RouletteNet>()
             .insert_resource(RouletteAid { steps, seed: None })
             .add_message::<RouletteInput>()
             .add_systems(
                 Update,
-                (run_aid, open, (keys, buttons, pointer, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw)
+                (crate::coop_tables::roulette::pump, run_aid, open, (keys, buttons, pointer, follow, resync, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw)
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -339,7 +390,7 @@ fn seed(aid: &RouletteAid, casino: FormId, now: f32) -> u64 {
 }
 
 /// Roulette's stats, corner messages, key bindings and the play world.
-type RouletteExtras<'w> = (ResMut<'w, RouletteStats>, Option<ResMut<'w, crate::corner_messages::CornerMessages>>, Res<'w, crate::bindings::Bindings>, Option<Res<'w, crate::PlayWorld>>);
+type RouletteExtras<'w> = (ResMut<'w, RouletteStats>, Option<ResMut<'w, crate::corner_messages::CornerMessages>>, Res<'w, crate::bindings::Bindings>, Option<Res<'w, crate::PlayWorld>>, Option<Res<'w, Tables>>, ResMut<'w, RouletteNet>);
 
 #[allow(clippy::too_many_arguments)]
 fn open(
@@ -351,7 +402,7 @@ fn open(
     script: Option<ResMut<ScriptState>>,
     aid: Res<RouletteAid>,
     time: AidTime,
-    (mut stats, mut corner, bindings, play): RouletteExtras,
+    (mut stats, mut corner, bindings, play, tables, mut net): RouletteExtras,
     mut waiting: Local<Option<(rules::RouletteRequest, f32)>>,
 ) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
@@ -409,6 +460,13 @@ fn open(
         Some(t) => info!("roulette: at the table {t} in the world (asked by {:?})", asked.table),
         None => info!("roulette: no table of {} near in the world; the menu draws its table alone", def.roulette_model.as_deref().unwrap_or("(no model)")),
     }
+    // In a co-op session the wheel is shared with the others at it (module notes).
+    let coop = Tables::in_session(tables.as_deref()).then(|| {
+        let id = asked.table.map_or(asked.casino.0, |t| t.0);
+        net.arrive(id, asked.casino.0, table.min_bet.min(shared::BET_MAX), table.max_bet.clamp(table.min_bet.min(shared::BET_MAX), shared::BET_MAX));
+        info!("roulette: at the shared wheel {id:08X}");
+        Coop { id, seen: None, asked: None, synced: None, others: Vec::new(), wait_line: None }
+    });
     screen.0 = Some(Session {
         casino: asked.casino,
         casino_name: def.name.clone(),
@@ -428,6 +486,7 @@ fn open(
         forced: None,
         rng: ChaCha8Rng::seed_from_u64(seed(&aid, asked.casino, now)),
         table_ref,
+        coop,
     });
     next.set(PlayState::Menu);
 }
@@ -615,7 +674,7 @@ fn refusal_line(r: Refusal) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScreen>, mut sim: ResMut<SimState>, time: AidTime, mut stats: ResMut<RouletteStats>, mut next: ResMut<NextState<PlayState>>, mut sounds: MessageWriter<PlaySound>) {
+fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScreen>, mut sim: ResMut<SimState>, time: AidTime, mut stats: ResMut<RouletteStats>, mut next: ResMut<NextState<PlayState>>, mut sounds: MessageWriter<PlaySound>, mut net: ResMut<RouletteNet>) {
     let now = time.elapsed_secs();
     let mut play = |sound| {
         sounds.write(PlaySound { sound, at: None });
@@ -635,7 +694,10 @@ fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScr
                     next.set(PlayState::Playing);
                 }
             }
-            RouletteInput::Pocket(p) => s.forced = Some(p),
+            RouletteInput::Pocket(p) => {
+                s.forced = Some(p);
+                net.force = Some(p);
+            }
             _ if s.phase != Phase::Betting => {}
             RouletteInput::At(p) => {
                 if rules::spot(&p).is_some() && s.cursor != p {
@@ -660,6 +722,7 @@ fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScr
                 Ok(on) => {
                     stats.placed += 1;
                     info!("roulette: {} on {} ({}): {on} there, {} on the table", s.bet, s.cursor, rules::spot(&s.cursor).map(|x| x.label()).unwrap_or_default(), s.table.total());
+                    tell_bets(s, &mut net);
                     play(sounds::VALID);
                 }
                 Err(r) => {
@@ -672,6 +735,7 @@ fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScr
             RouletteInput::Remove => match s.table.remove(&s.cursor.clone()) {
                 Ok(back) => {
                     info!("roulette: the bet on {} taken back ({back}), {} on the table", s.cursor, s.table.total());
+                    tell_bets(s, &mut net);
                     play(sounds::DECREASE);
                 }
                 Err(_) => play(sounds::INVALID),
@@ -682,22 +746,151 @@ fn apply(mut input: MessageReader<RouletteInput>, mut screen: ResMut<RouletteScr
                     play(sounds::INVALID);
                     continue;
                 }
-                // The chips staked leave the inventory as the wheel turns.
-                let staked = s.table.total();
-                if let Err(e) = sim.world.remove_item(FormId::PLAYER_REF, s.chip, staked as i32) {
-                    warn!("roulette: the stake of {staked} chips not taken: {e:?}");
+                // At a shared wheel the host throws the ball for everyone with bets down;
+                // this game plays the spin when it is told (`follow`).
+                if let Some(c) = s.coop.as_mut() {
+                    if c.seen.is_none() {
+                        // The host has not told the wheel yet: the next press is the one.
+                        continue;
+                    }
+                    if c.asked.is_none() {
+                        c.asked = Some(now);
+                        net.ask(Intent::Spin);
+                        info!("roulette: spin asked of the host ({} bets down)", s.table.bets.len());
+                    }
                     continue;
                 }
                 let pocket = s.forced.take().unwrap_or_else(|| rules::spin(&mut s.rng));
                 let clip = (rand_core::RngCore::next_u32(&mut s.rng) % 3 + 1) as u8;
-                s.chips = s.chips.saturating_sub(staked);
-                s.status = None;
-                s.phase = Phase::Spinning { since: now, clip, pocket };
-                stats.spins += 1;
-                info!("roulette: spin (Spin_{clip}): {staked} chips on {} bets; the ball will stop in {}", s.table.bets.len(), rules::pocket_name(pocket));
-                play(sounds::SPIN);
+                if begin_spin(s, &mut sim, now, pocket, clip, &mut stats) {
+                    play(sounds::SPIN);
+                }
             }
         }
+    }
+}
+
+/// Tell the host the bets this player has down (only at a shared wheel).
+fn tell_bets(s: &mut Session, net: &mut RouletteNet) {
+    let bets = wire_bets(s);
+    if let Some(c) = s.coop.as_mut() {
+        // New bets take Finish Bet back (the host does the same).
+        c.asked = None;
+        net.ask(Intent::Bets(bets));
+    }
+}
+
+/// The ball is thrown: the chips staked leave the inventory as the wheel turns, the wheel
+/// plays its sequence and the ball stops in `pocket`. False when the stake could not be
+/// taken (nothing starts).
+fn begin_spin(s: &mut Session, sim: &mut SimState, now: f32, pocket: u8, clip: u8, stats: &mut RouletteStats) -> bool {
+    let staked = s.table.total();
+    if staked > 0 {
+        if let Err(e) = sim.world.remove_item(FormId::PLAYER_REF, s.chip, staked as i32) {
+            warn!("roulette: the stake of {staked} chips not taken: {e:?}");
+            return false;
+        }
+    }
+    s.chips = s.chips.saturating_sub(staked);
+    s.status = None;
+    s.phase = Phase::Spinning { since: now, clip, pocket };
+    stats.spins += 1;
+    info!("roulette: spin (Spin_{clip}): {staked} chips on {} bets; the ball will stop in {}", s.table.bets.len(), rules::pocket_name(pocket));
+    true
+}
+
+/// At a shared wheel: what the host tells. A spin thrown by anyone is played here, with
+/// this player's own bets (none: it watches); a wheel that turns this player away leaves
+/// the menu playing alone as in single player.
+#[allow(clippy::too_many_arguments)]
+fn follow(net: Res<RouletteNet>, mut screen: ResMut<RouletteScreen>, mut sim: ResMut<SimState>, time: AidTime, mut stats: ResMut<RouletteStats>, mut sounds: MessageWriter<PlaySound>, mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>, tables: Option<Res<Tables>>) {
+    let Some(s) = screen.0.as_mut() else { return };
+    if s.coop.is_none() {
+        return;
+    }
+    if !Tables::in_session(tables.as_deref()) {
+        // The session ended under the menu: the wheel is the player's own again.
+        s.coop = None;
+        return;
+    }
+    if let Some(why) = net.refused {
+        info!("roulette: turned away from the shared wheel ({why:?}): playing alone");
+        if let Some(c) = corner.as_deref_mut() {
+            c.push(
+                match why {
+                    Why::Full => tr("The table is full."),
+                    Why::Closed => tr("That table is closed."),
+                }
+                .into(),
+            );
+        }
+        s.coop = None;
+        return;
+    }
+    let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
+    let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
+    let others: Vec<OtherBets> = v
+        .seats
+        .iter()
+        .filter(|x| x.player != me)
+        .map(|x| OtherBets { player: x.player, name: tables.as_deref().map(|t| t.name(x.player)).unwrap_or_default(), bets: x.bets.iter().filter_map(|&(i, a)| shared::point_of(i).map(|p| (p, a))).collect(), done: x.done })
+        .collect();
+    if c.others != others {
+        c.others = others;
+    }
+    let waiting: Vec<&str> = c.others.iter().filter(|o| !o.bets.is_empty() && !o.done).map(|o| o.name.as_str()).collect();
+    let line = (c.asked.is_some() && !waiting.is_empty() && v.phase == shared::Phase::Betting).then(|| trf("Waiting for other bets... ({names})", &[("names", &waiting.join(", "))]));
+    if c.wait_line != line {
+        c.wait_line = line;
+    }
+    let Some(seen) = c.seen else {
+        c.seen = Some(v.round);
+        return;
+    };
+    if v.round <= seen {
+        return;
+    }
+    match v.phase {
+        shared::Phase::Spinning if s.phase == Phase::Betting => {
+            c.seen = Some(v.round);
+            c.asked = None;
+            c.wait_line = None;
+            let (pocket, clip) = (v.pocket, v.clip);
+            let others = v.seats.iter().filter(|x| x.player != me && x.in_spin).count();
+            let now = time.elapsed_secs();
+            info!("roulette: the host throws the ball ({others} other players in): it will stop in {}", rules::pocket_name(pocket));
+            if !begin_spin(s, &mut sim, now, pocket, clip, &mut stats) {
+                s.table.bets.clear();
+                begin_spin(s, &mut sim, now, pocket, clip, &mut stats);
+            }
+            sounds.write(PlaySound { sound: sounds::SPIN, at: None });
+        }
+        shared::Phase::Betting => c.seen = Some(v.round),
+        // A spin told while the last one is still being paid waits for the wheel.
+        shared::Phase::Spinning => {}
+    }
+}
+
+/// The bets as the host takes them (a bet point's index, its stake): at most
+/// [`shared::MAX_BETS`].
+fn wire_bets(s: &Session) -> Vec<shared::Bet> {
+    s.table.bets.iter().filter_map(|(sp, a)| shared::point_index(&sp.point).map(|i| (i, (*a).min(shared::BET_MAX)))).take(shared::MAX_BETS).collect()
+}
+
+/// The host drops bets told while it spins (or over its limits): at each new round of
+/// betting, when its seat for this player does not hold what this menu holds, they are told
+/// again (and Finish Bet is back for the player to press).
+fn resync(mut net: ResMut<RouletteNet>, mut screen: ResMut<RouletteScreen>, tables: Option<Res<Tables>>) {
+    let Some(s) = screen.0.as_mut() else { return };
+    let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
+    let mine = wire_bets(s);
+    let Some(c) = s.coop.as_mut() else { return };
+    let Some(v) = net.view.as_ref().filter(|v| v.phase == shared::Phase::Betting && c.seen.is_some() && c.synced != Some(v.round)) else { return };
+    c.synced = Some(v.round);
+    let held = v.seats.iter().find(|x| x.player == me).map(|x| x.bets.clone());
+    if held.is_some_and(|h| h != mine) {
+        c.asked = None;
+        net.ask(Intent::Bets(mine));
     }
 }
 
@@ -724,7 +917,7 @@ fn step(time: AidTime, mut screen: ResMut<RouletteScreen>, mut next: ResMut<Next
             } else {
                 stats.lost += (-net) as u64;
             }
-            if let Some(rt) = script.and_then(|x| x.into_inner().rt.as_mut()) {
+            if let Some(rt) = script.and_then(|x| x.into_inner().rt.as_mut()).filter(|_| staked > 0) {
                 s.earnings = casino::add_earnings(&mut rt.game, s.casino, net, s.max_winnings);
                 rt.game.count_stat(fnv_game::misc_stats::ROULETTE_GAMES_PLAYED, 1.0);
                 if casino::winnings_level(s.earnings, s.max_winnings) >= 4 {
@@ -734,6 +927,7 @@ fn step(time: AidTime, mut screen: ResMut<RouletteScreen>, mut next: ResMut<Next
             }
             let name = format!("{} {}", rules::pocket_name(pocket), rules::colour(pocket).name());
             let result = match net {
+                _ if staked == 0 => String::new(),
                 n if n > 0 => trf("You win {n} chips.", &[("n", &n)]),
                 0 if back > 0 => tr("You break even.").to_string(),
                 n => trf("You lose {n} chips.", &[("n", &-n)]),
@@ -770,9 +964,10 @@ fn step(time: AidTime, mut screen: ResMut<RouletteScreen>, mut next: ResMut<Next
     }
 }
 
-fn close(mut screen: ResMut<RouletteScreen>, script: Option<ResMut<ScriptState>>) {
-    if screen.0.take().is_none() {
-        return;
+fn close(mut screen: ResMut<RouletteScreen>, script: Option<ResMut<ScriptState>>, mut net: ResMut<RouletteNet>) {
+    let Some(s) = screen.0.take() else { return };
+    if s.coop.is_some() {
+        net.leave();
     }
     if let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) {
         if rt.game.menu == Some(MENU_ROULETTE) {
@@ -819,6 +1014,7 @@ pub fn report_progress_fixture(step: usize) -> RouletteScreen {
         forced: None,
         rng: ChaCha8Rng::seed_from_u64(step as u64),
         table_ref: None,
+        coop: None,
     }))
 }
 

@@ -62,16 +62,17 @@ pub struct RouletteButton(pub RouletteInput);
 
 fn view_key(s: &Session, has_view: bool, view_w: f32) -> String {
     format!(
-        "{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{has_view}:{view_w:.0}:{:?}",
+        "{}:{}:{}:{}:{}:{}:{:?}:{:?}:{}:{}:{has_view}:{view_w:.0}:{:?}",
+        s.table_line().unwrap_or_default(),
         s.bet,
         s.table.total(),
         s.chips,
         s.earnings,
         s.cursor,
-        s.status,
+        (&s.status, s.coop.as_ref().map(|c| &c.wait_line)),
         std::mem::discriminant(&s.phase),
         s.help.is_some(),
-        s.can_place(),
+        s.can_place() && s.can_finish(),
         crate::pad::labels(),
     )
 }
@@ -132,7 +133,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
     // The menu at the UI scale, in the middle of the view (`crate::interface::menu_frame`, #1631).
     root.with_children(|r| crate::interface::in_menu_frame(r, crate::interface::MIDDLE, |r| {
         // The status lines.
-        let lines = s.status.clone().unwrap_or_else(|| if s.phase == Phase::Betting { s.bet_lines() } else { [String::new(), String::new()] });
+        // The round's own lines, else whom the shared wheel waits on, else the bet.
+        let lines = s.status.clone().or_else(|| s.coop.as_ref().and_then(|c| c.wait_line.clone()).map(|l| [l, String::new()])).unwrap_or_else(|| if s.phase == Phase::Betting { s.bet_lines() } else { [String::new(), String::new()] });
         let status = Node { position_type: PositionType::Absolute, left: u(STATUS.x), top: u(STATUS.y), width: u(800.0), height: u(2.0 * STATUS_STEP), ..default() };
         r.spawn(status).with_children(|b| {
             let w = lines.iter().map(|l| c.text_width(FontKind::Menu, l)).fold(0.0, f32::max);
@@ -143,6 +145,13 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
                 c.text_in(b, FontKind::Menu, l, 0.0, i as f32 * STATUS_STEP, false, bright);
             }
         });
+        // In co-op: whose wheel it is and the others' bets, under the status [design].
+        if let Some(line) = s.table_line() {
+            let node = Node { position_type: PositionType::Absolute, left: u(STATUS.x), top: u(STATUS.y + 2.0 * STATUS_STEP), width: u(1200.0), height: u(STATUS_STEP), ..default() };
+            r.spawn(node).with_children(|b| {
+                c.text_in(b, FontKind::Menu, &line, 0.0, 0.0, false, bright);
+            });
+        }
         let main = Node { position_type: PositionType::Absolute, left: u(EDGE), right: u(EDGE), top: u(EDGE), bottom: u(EDGE), ..default() };
         r.spawn(main).with_children(|m| {
             // The information box.
@@ -173,7 +182,7 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
             let buttons = [
                 (tr("Place Bet"), h(KeyCode::KeyW), RouletteInput::Place, betting && s.can_place()),
                 (tr("Remove Bet"), h(KeyCode::KeyF), RouletteInput::Remove, betting && any),
-                (tr("Finish Bet"), h(KeyCode::KeyS), RouletteInput::Spin, betting && any),
+                (tr("Finish Bet"), h(KeyCode::KeyS), RouletteInput::Spin, betting && s.can_finish()),
                 (tr("Decrease Bet"), h(KeyCode::KeyQ), RouletteInput::Decrease, betting && s.bet > s.table.min_bet),
                 (tr("Increase Bet"), h(KeyCode::KeyE), RouletteInput::Increase, betting && s.bet < s.table.max_bet),
                 (tr("Exit"), h(KeyCode::KeyR), RouletteInput::Exit, betting),
