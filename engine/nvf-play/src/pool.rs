@@ -1820,9 +1820,11 @@ pub fn summary(tables: &Tables, name: &str, blob: &[u8]) -> Vec<String> {
                 _ => tr("open table").to_string(),
             };
             let who = |s: usize| if s == 0 { name.to_string() } else { f.clone() };
+            // Cutthroat and 2v2 have more seats than the two this line names: a watcher shows the first two.
+            let turn = usize::from(v.turn).min(1);
             match v.winner {
-                Some(w) => out.push(trf("  {who} won", &[("who", &who(usize::from(w)))])),
-                None => out.push(trf("  {who} ({n}) to shoot; {who2} ({n2})", &[("who", &who(usize::from(v.turn))), ("n", &side(usize::from(v.turn))), ("who2", &(who(1 - usize::from(v.turn)))), ("n2", &(side(1 - usize::from(v.turn))))])),
+                Some(w) => out.push(trf("  {who} won", &[("who", &who(usize::from(w).min(1)))])),
+                None => out.push(trf("  {who} ({n}) to shoot; {who2} ({n2})", &[("who", &who(turn)), ("n", &side(turn)), ("who2", &(who(1 - turn))), ("n2", &(side(1 - turn)))])),
             }
         }
     }

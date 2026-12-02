@@ -111,7 +111,8 @@ impl GameRule for Fillet {
             return OFF;
         }
         let Some(FilletAction::Match { bet, .. }) = FilletAction::decode(blob) else { return Verdict::Drop(Reason::Rule("fillet: unreadable")) };
-        if (fnv_game::fillet::BET_MIN..=fnv_game::fillet::BET_MAX).contains(&bet) {
+        // A race at 0 is for nothing (the stake starts there).
+        if bet == 0 || (fnv_game::fillet::BET_MIN..=fnv_game::fillet::BET_MAX).contains(&bet) {
             Verdict::Accept
         } else {
             Verdict::Drop(Reason::Bounds)

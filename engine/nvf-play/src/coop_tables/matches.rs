@@ -98,11 +98,21 @@ pub fn read_view(blob: &[u8]) -> Option<Option<(u8, &[u8])>> {
     }
 }
 
+/// The most caps a view may name (a stake, an offer, what a seat carries) [design].
+pub const VIEW_CAPS_MAX: u32 = 10_000_000;
+
+fn stake_in_bounds(s: &StakeView) -> bool {
+    s.agreed.is_none_or(|a| a <= VIEW_CAPS_MAX) && s.seats.iter().all(|(_, funds, offer)| *funds <= VIEW_CAPS_MAX && offer.is_none_or(|o| o <= VIEW_CAPS_MAX))
+}
+
 /// Whether `blob` reads as a view of game `g` (the host's check of a guest's view, and
-/// [`take_views`]'s).
+/// [`take_views`]'s) and keeps to the bounds the game's own screens keep: whose turn it is
+/// names a side there is, and the caps are of a size a player can carry.
 pub fn view_reads(g: u8, blob: &[u8]) -> bool {
     match g {
-        game::DARTS => DartsView::decode(blob).is_some(),
+        game::DARTS => DartsView::decode(blob).is_some_and(|v| {
+            !v.sides.is_empty() && usize::from(v.up) < v.sides.len() && v.winner.is_none_or(|w| usize::from(w) < v.sides.len()) && v.stake <= VIEW_CAPS_MAX && v.bets.as_ref().is_none_or(stake_in_bounds)
+        }),
         game::FILLET => FilletView::decode(blob).is_some(),
         game::POOL => crate::pool::PoolView::decode(blob).is_some(),
         _ => false,
@@ -534,7 +544,7 @@ pub fn summary(tables: &Tables, name: &str, game: u8, blob: &[u8]) -> Vec<String
             };
             if let Some((d, foe)) = v.duel.and_then(|d| d.foe.map(|f| (d, f))) {
                 let foe = if tables.me == Some(foe) { tr("you").to_string() } else { tables.name(foe) };
-                out.push(trf("{name} races {foe} at five finger fillet for {n} caps: {state}, {s:.1} s", &[("name", &name), ("foe", &foe), ("n", &d.bet), ("state", &state), ("s", &d.seconds)]));
+                out.push(trf("{name} races {foe} at five finger fillet for {n} caps: {state}, {s} s", &[("name", &name), ("foe", &foe), ("n", &d.bet), ("state", &state), ("s", &format!("{:.1}", d.seconds))]));
                 return out;
             }
             out.push(trf("{name} at five finger fillet: {state}", &[("name", &name), ("state", &state)]));
@@ -558,8 +568,13 @@ impl Plugin for MatchViewsPlugin {
 
 /// The others' views, from their [`game::VIEW`] actions: a view that does not read as its
 /// game's is ignored, an empty one drops the player's.
-pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, mut heard: Local<Vec<(u8, u8)>>) {
+pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open: Res<OpenTable>, mut heard: Local<Vec<(u8, u8)>>) {
     let now = time.elapsed_secs();
+    // The matches' own actions are read only by an open table; with none open they are not
+    // kept (the backlog would grow all session, and an old Join would replay at a later table).
+    if open.0.is_none() && tables.actions_in.iter().any(|a| matches!(a.2, game::DARTS | game::POOL | game::FILLET)) {
+        tables.actions_in.retain(|a| !matches!(a.2, game::DARTS | game::POOL | game::FILLET));
+    }
     for (from, table, blob) in tables.take_actions(game::VIEW) {
         match read_view(&blob) {
             Some(None) => {
