@@ -26,6 +26,12 @@ pub mod game {
     pub const SOCIAL: u8 = 7;
     /// A ping (`crate::world_marks`; table [`EVERYONE`]).
     pub const PING: u8 = 10;
+    /// An arm wrestling match's messages (`crate::armwrestle_coop::ArmAction`; their table
+    /// `crate::armwrestle_coop::TABLE_KEY`).
+    pub const ARMWRESTLE: u8 = 15;
+    /// A drinking contest's messages (`crate::drink_coop::Msg`; table the player they are
+    /// for, or [`EVERYONE`]).
+    pub const DRINK: u8 = 16;
     /// The actor a player is in a conversation with, 0 for none (`crate::coop_talk`;
     /// table 0).
     pub const TALK: u8 = 40;

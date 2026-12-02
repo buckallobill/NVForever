@@ -175,6 +175,12 @@ mod caravan_pot;
 mod caravan_view;
 mod card_shape;
 mod slots_seat;
+mod armwrestle_arm;
+mod armwrestle_end;
+mod armwrestle_free_arm;
+mod armwrestle_view;
+// The drinking contest's win shot: one camera on the dancing winner, lit (drink_stage.rs).
+mod drink_stage;
 mod lod;
 mod locomotion;
 mod combat_face;
@@ -2704,6 +2710,18 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // A slot machine played in the world: the body's idles and win celebration
             // (slots_seat.rs).
             app.add_plugins(slots_seat::SlotsSeatPlugin);
+            // The drinking contest's win shot: the stage camera and its fill light (drink_stage.rs).
+            app.add_plugins(drink_stage::DrinkStagePlugin);
+            // Arm wrestling: the wrestlers' right arms posed from the bout (armwrestle_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_arm::arms.before(bevy::transform::TransformSystems::Propagate));
+            // Seated at the arm-wrestling table: forearms rested on the top, under the match's
+            // pose (armwrestle_free_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_free_arm::rest.before(armwrestle_arm::arms));
+            // The match's camera, close over the shoulder onto the clasp (armwrestle_view.rs).
+            app.add_systems(PostUpdate, armwrestle_view::camera.before(bevy::transform::TransformSystems::Propagate));
+            // The end of a bout: the winner cheers, the loser looks beaten, the camera in front of the
+            // pair, then a fade back (armwrestle_end.rs).
+            app.add_plugins(armwrestle_end::ArmEndPlugin);
             // Creatures fight with their body weapons and switch between them (body_weapons.rs).
             app.add_plugins(body_weapons::BodyWeaponsPlugin);
             // Scripted weapon use: UseWeapon, Use Weapon packages (use_weapon.rs).

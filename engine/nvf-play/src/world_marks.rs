@@ -473,13 +473,13 @@ fn on_screen(cam: &Camera, t: &GlobalTransform, size: Vec2, p: [f32; 3]) -> Opti
     Some((s, in_front))
 }
 
-/// The name tags' switches: on, and the hidden ones.
-type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>);
+/// The name tags' switches: on, the hidden ones, and the drinking contest's screen and stage.
+type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>, Option<Res<'w, crate::drink_contest::DrinkScreen>>, Option<Res<'w, crate::drink_world::DrinkWorld>>);
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    (tags, hidden): TagParams,
+    (tags, hidden, drink, stage): TagParams,
     pings: Res<Pings>,
     mates: Res<SocialMates>,
     heads: Res<crate::emotes::MateHeads>,
@@ -511,7 +511,10 @@ fn draw(
             let d = Vec2::new((s.x - 0.5) * size.x / size.y.max(1.0), s.y - 0.5);
             d.length_squared() <= FOCUS_RADIUS * FOCUS_RADIUS
         };
-        if tags.on {
+        // Not over the drinking contest's screen (its roster names the drinkers; a tag lay over
+        // its result banner), nor under its win shot, which outlasts the loser's screen a moment.
+        let contest = drink.as_deref().is_some_and(|d| d.0.is_some()) || stage.as_deref().is_some_and(|w| w.stage.is_some());
+        if tags.on && !contest {
             for m in mates.mates.iter().filter(|m| m.here && !m.lost && !hidden.0.contains(&m.reference)) {
                 // Over its drawn head (seated on furniture too); its feet
                 // until its puppet is drawn.

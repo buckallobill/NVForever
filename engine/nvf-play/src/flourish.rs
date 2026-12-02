@@ -35,6 +35,8 @@ use std::f32::consts::PI;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Highlight {
     HandWon,
+    ArmWrestle,
+    DrinkContest,
 }
 
 impl Highlight {
@@ -42,6 +44,8 @@ impl Highlight {
     pub fn sounds(self) -> &'static [&'static str] {
         match self {
             Highlight::HandWon => &["AMBCasinoChipsOS"],
+            Highlight::ArmWrestle => &["AMBPittCrowdCheer01", "AMBPittCrowdCheer02", "AMBPittCrowdCheer03"],
+            Highlight::DrinkContest => &["AMBPittCrowdCheer01", "AMBPittCrowdCheer02", "AMBPittCrowdCheer03"],
         }
     }
 
@@ -49,6 +53,10 @@ impl Highlight {
     pub fn pictures(self) -> [&'static str; 2] {
         match self {
             Highlight::HandWon => [r"interface\icons\nvforever\highlight_hand_won.dds", r"interface\icons\pipboyimages\perks\perk_probability_calculator.dds"],
+            // The Strength picture [observed: Fallout - Textures.bsa].
+            Highlight::ArmWrestle => [r"interface\icons\nvforever\highlight_armwrestle.dds", r"interface\icons\pipboyimages\s.p.e.c.i.a.l\special_strength.dds"],
+            // The Endurance picture [observed: Fallout - Textures.bsa].
+            Highlight::DrinkContest => [r"interface\icons\nvforever\highlight_drink.dds", r"interface\icons\pipboyimages\s.p.e.c.i.a.l\special_endurance.dds"],
         }
     }
 
@@ -56,12 +64,16 @@ impl Highlight {
     fn rings(self) -> &'static [f32] {
         match self {
             Highlight::HandWon => &[0.0],
+            Highlight::ArmWrestle => &[IN],
+            Highlight::DrinkContest => &[IN],
         }
     }
 
     fn parse(s: &str) -> Option<Highlight> {
         match s.trim().to_ascii_lowercase().as_str() {
             "handwon" => Some(Highlight::HandWon),
+            "armwrestle" => Some(Highlight::ArmWrestle),
+            "drinkcontest" => Some(Highlight::DrinkContest),
             _ => None,
         }
     }
@@ -69,6 +81,8 @@ impl Highlight {
     fn words(self) -> &'static str {
         match self {
             Highlight::HandWon => tr("YOU WIN THE HAND"),
+            Highlight::ArmWrestle => tr("YOU WIN"),
+            Highlight::DrinkContest => tr("LAST ONE STANDING"),
         }
     }
 }
@@ -84,6 +98,8 @@ const FALLBACK: &str = "UIPopUpExperienceUp";
 /// How long a stamp stays, seconds: it comes in, holds, then rises and fades [design].
 const IN: f32 = 0.35;
 const HOLD: f32 = 1.6;
+/// How long the drinking contest's stamp sways after it is in (`pose`).
+const SWAY: f32 = 1.2;
 const OUT: f32 = 0.5;
 pub const LIFE: f32 = IN + HOLD + OUT;
 /// How long a ring takes to burst out and fade.
@@ -127,8 +143,30 @@ fn ease_out(x: f32) -> f32 {
 pub fn pose(kind: Highlight, age: f32) -> Pose {
     let after = age - IN;
     let mut scale = overshoot(age / IN);
-    let (mut turn, dx, mut dy) = (0.0, 0.0, 0.0);
+    let (mut turn, mut dx, mut dy) = (0.0, 0.0, 0.0);
     match kind {
+        // Slams down as an arm is forced to the table: in from above, a jolt on landing.
+        Highlight::ArmWrestle => {
+            let r = ease_out(age / IN);
+            scale = 1.0;
+            dy = -120.0 * (1.0 - r);
+            turn = -18.0 * (1.0 - r);
+            if (0.0..0.5).contains(&after) {
+                let k = (-after * 8.0).exp() * (after * 36.0).sin();
+                dy += 10.0 * k;
+                turn += 3.0 * k;
+            }
+        }
+        // Sways side to side as a drunk does, wider then steadier, a little dip at each lean.
+        Highlight::DrinkContest => {
+            if (0.0..SWAY).contains(&after) {
+                let fall = 1.0 - after / SWAY;
+                let w = (after / 0.6 * 2.0 * PI).sin();
+                turn = 12.0 * w * fall;
+                dx = 22.0 * w * fall;
+                dy = 8.0 * w.abs() * fall;
+            }
+        }
         Highlight::HandWon => {
             if (0.0..0.7).contains(&after) {
                 let fall = 1.0 - after / 0.7;
@@ -387,6 +425,27 @@ mod tests {
         // Its ring bursts as it comes.
         assert!(pose(kind, 0.1).ring.is_some());
         assert!(pose(kind, RING + 0.01).ring.is_none());
+    }
+
+    #[test]
+    fn the_drinking_contest_stamp_sways_then_steadies() {
+        let kind = Highlight::DrinkContest;
+        assert_eq!(pose(kind, 0.0).alpha, 0.0);
+        let held = pose(kind, IN + SWAY);
+        assert_eq!((held.alpha, held.scale, held.turn, held.dx, held.rule), (1.0, 1.0, 0.0, 0.0, 1.0));
+        assert!(pose(kind, IN + 0.15).dx.abs() > 1.0, "it leans while it sways");
+        assert_eq!(Highlight::parse("DrinkContest"), Some(kind));
+        assert!(pose(kind, LIFE).alpha <= 0.0);
+    }
+
+    #[test]
+    fn the_arm_wrestle_stamp_slams_in_and_settles() {
+        let kind = Highlight::ArmWrestle;
+        assert!(pose(kind, 0.0).dy < -100.0, "it starts above its place");
+        let held = pose(kind, IN + 1.0);
+        assert_eq!((held.dy, held.turn, held.scale), (0.0, 0.0, 1.0));
+        assert_eq!(Highlight::parse("ArmWrestle"), Some(kind));
+        assert!(pose(kind, LIFE).alpha <= 0.0);
     }
 
     #[test]

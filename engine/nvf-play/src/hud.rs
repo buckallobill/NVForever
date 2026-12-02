@@ -563,6 +563,7 @@ fn gather(
     driven: Option<Res<crate::player::ViewDriven>>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    arm: Option<Res<crate::armwrestle_coop::ArmSeat>>,
 ) {
     // [documented: GECK wiki DisablePlayerControls, the movement flag: "HUD is partially
     // disabled: Action Points, Health, Crosshair".]
@@ -581,6 +582,10 @@ fn gather(
     let playback = vats.as_ref().is_some_and(|v| v.playing_back());
     let camera = kill_cam.is_some_and(|k| k.active());
     let killcam = camera || playback;
+    // Nor over an arm-wrestling bout and its result, which the table's own HUD draws
+    // (`ArmSeat::hud`): play runs under the match, and Health, AP and the compass sat under
+    // the meter [design].
+    let wrestling = arm.is_some_and(|a| a.hud);
     if killcam != view.kill_cam {
         let why = if camera { "the kill camera has the view" } else { "the VATS attacks play" };
         info!("hud: {}", if killcam { format!("hidden: {why}") } else { "back after the kill camera".to_string() });
@@ -597,6 +602,8 @@ fn gather(
         Some("the weapon wheel is open")
     } else if killcam {
         Some("a kill camera or VATS playback has the view")
+    } else if wrestling {
+        Some("an arm-wrestling bout's own HUD is up")
     } else {
         None
     };

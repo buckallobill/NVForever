@@ -65,6 +65,12 @@ impl Open {
         self.1.load(Ordering::Relaxed)
     }
 
+    /// The host's "Extra Co-op Games" row as [`pump`] last told it (for the other games'
+    /// rules, `arm.rs`).
+    pub(super) fn extra_on(&self) -> bool {
+        self.extra()
+    }
+
     fn lock(&self) -> MutexGuard<'_, OpenInner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -258,13 +264,19 @@ pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
     // [design: a wheel's exchange is a few messages a second; a trade's stock pages come
     // in a burst.]
-    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open)));
+    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open.clone())));
     // [design: a ping a second is plenty; a few at once to place one and clear it.]
     a.register(game::PING, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Ping));
     // [design: told on a change and again every few seconds.]
     a.register(game::TALK, Rate { burst: 4.0, per_sec: 2.0 }, Box::new(Talk));
     // The shared blackjack table's asks (`super::tables`).
     super::tables::register(&mut a);
+    // [design: a drinking contest's steering goes 12 times a second; answers, a leave and the rest are a
+    // few a minute.]
+    a.register(game::DRINK, Rate { burst: 30.0, per_sec: 20.0 }, Box::new(super::drink::Drink::new(open.clone())));
+    // [design: the count of taps goes every 0.08 s while tapping and again every few seconds; a
+    // seat, a leave and a call for the opponent are a few a minute.]
+    a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
     a
 }
 

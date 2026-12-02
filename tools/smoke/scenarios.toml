@@ -38923,3 +38923,148 @@ expect = [
   { text = "lobby: ExtraGames", label = "the host's Extra Co-op Games row is taken" },
   { text = "co-op: extra games on", label = "off by default, turned on by the host, kept in the settings" },
 ]
+
+[[scenario]]
+name = "armwrestle-solo"
+source = "Arm wrestling at the Prospector Saloon's table [design], an Extra Co-op Game (engine/nvf-play/src/extra_games.rs): a hosted session of one (the matchmaking service in the game, no guest) with the host's Extra Co-op Games row turned on from the Lobby page (aid), which makes the table and its two chairs in the back hall (fnv-game armwrestle_table); the player sits on the west chair, the card waits for the Goodsprings Settler to walk over and sit, the host's game calls him into the match when the player asks for it (the test aid starts the bout 2 s after he sits and taps 9 a second against his about 6), the bout is won, the Strength highlight shows, the player gets up and the end view plays (engine/nvforever/src/armwrestle_end.rs)"
+areas = ["minigames", "furniture", "coop"]
+paths = ["crates/fnv-game/src/armwrestle.rs", "crates/fnv-game/src/armwrestle_table.rs", "crates/fnv-ai/src/goal.rs", "engine/nvf-play/src/armwrestle.rs", "engine/nvf-play/src/armwrestle_coop.rs", "engine/nvforever/src/armwrestle_arm.rs", "engine/nvforever/src/armwrestle_end.rs", "engine/nvforever/src/armwrestle_view.rs", "engine/nvforever/src/coop/arm.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27983", NVF_COOP_SIGNAL = "local", NVF_PLAY_TEST_LOBBY = "12:options,13:extra-games,14:back", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:350:190:3457,15:315:260:3457", NVF_PLAY_TEST_LOOK = "16:0:-20,17.5:0:-45", NVF_PLAY_TEST_ACTIVATE = "19", NVF_PLAY_TEST_ARMWRESTLE = "9:2", NVF_PLAY_TEST_SHOTS = "22:armwrestle_card.png,40:armwrestle_bout.png,55:armwrestle_result.png,62:armwrestle_end.png" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 90
+manual = "armwrestle_card.png: the card says the Settler is coming over or is ready; armwrestle_bout.png: third person over the shoulder, elbows on the table, hands clasped, the TAP prompt over the meter, the score panel with taps and STR; armwrestle_result.png: the leaderboard and the Strength highlight; armwrestle_end.png: the end view with the whole player cheering and the Settler beaten"
+expect = [
+  { text = "arm wrestle: the extra co-op games are off; the table is not made", count = 1, label = "off at the start: the table is not made" },
+  { text = "arm wrestle: the extra co-op games are on; the table is made in the saloon", count = 1, label = "the host's row on: the table is made" },
+  { re = 'armwrestle: made NVGrinderWorkbench ', label = "the table is made once the games are on" },
+  { re = 'arm wrestle: the table found: table Some', label = "the screen finds the table the game made" },
+  { text = "arm wrestle: seated on chair 0", label = "the player sits on the west chair" },
+  { re = 'armwrestle: GSSettlerCM is called to seat 1', label = "the settler is called to the other chair" },
+  { re = 'arm wrestle: opponent .* \([0-9A-F]{8}\) Seated', label = "the card sees the settler on the other chair" },
+  { re = 'arm wrestling: the opponent [0-9A-F]{8} \(Strength [0-9.]+\) joins the match', label = "the host's game seats him in the match" },
+  { re = 'arm wrestle arm: posing the arms at', label = "the wrestlers' arms are posed from the bout" },
+  { re = 'arm wrestle: won after (?P<s>[\d.]+)s', range = [3, 30], label = "the bout is won by tapping 9 a second (3-30 s)" },
+  { text = "flourish: ArmWrestle", label = "the Strength highlight shows for the win" },
+  { text = "arm wrestle: up; closed", label = "the player is up and the screen closed" },
+  { re = 'arm end: the bout at [0-9A-F]{8} ended, this player won', label = "the end view is asked for" },
+  { text = "arm end: this player plays", label = "the player's own body cheers" },
+  { text = "arm end: black; back to the player's view", label = "the screen fades through black back to the player" },
+]
+forbid = [
+  { text = "arm wrestling: the extra co-op games are off; the matches are dropped", label = "no match is dropped while the games are on" },
+]
+note = "Written 2026-12-01 (port of the fork's armwrestle-solo onto the Extra Co-op Games gate); not run: the lead builds. The guest side is covered by the host rule's unit tests (engine/nvforever/src/coop/arm.rs); NVF_COOP_TEST_GUEST has no window to sit at a chair."
+
+[[scenario]]
+name = "armwrestle-gate-off"
+source = "Arm wrestling is an Extra Co-op Game (engine/nvf-play/src/extra_games.rs), off by default: in the Prospector Saloon with the row never turned on no table or chairs are made, nothing is found or offered, and the player cannot sit where they would be"
+areas = ["minigames", "furniture", "coop"]
+paths = ["crates/fnv-game/src/armwrestle_table.rs", "engine/nvf-play/src/armwrestle.rs", "engine/nvf-play/src/extra_games.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:350:190:3457,3:315:260:3457", NVF_PLAY_TEST_LOOK = "4:0:-20,5.5:0:-45", NVF_PLAY_TEST_ACTIVATE = "8", NVF_PLAY_TEST_ARMWRESTLE = "9:2" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 25
+expect = [
+  { text = "arm wrestle: the extra co-op games are off; the table is not made", count = 1, label = "off: said once" },
+]
+forbid = [
+  { re = 'armwrestle: made ', label = "no table or chair is made while the games are off" },
+  { text = "arm wrestle: the table found", label = "no table is found" },
+  { text = "arm wrestle: seated on chair", label = "no chair to sit on" },
+  { text = "armwrestle: GSSettlerCM is called", label = "the settler is not called to a table" },
+]
+note = "Written 2026-12-01; not run: the lead builds."
+
+[[scenario]]
+name = "drink-contest-solo"
+source = "[design] docs/spec-notes/drinking-contest.md, docs/design/drink.md: the drinking contest, an Extra Co-op Game. The host's row turned on (aid) makes the whiskey bottle and the bill on the Prospector Saloon's bar counter; E on the bottle opens the stake page (aid), Enter starts a contest against the two nearest people; the aid steers the player out of the target so it passes out; the NPC wins; the row turned off again disables the prop"
+areas = ["minigames"]
+paths = ["crates/fnv-game/src/drink_contest.rs", "crates/fnv-game/src/drink_table.rs", "engine/nvf-play/src/drink_contest.rs", "engine/nvf-play/src/drink_world.rs", "engine/nvf-play/src/drink_coop.rs", "engine/nvf-play/src/activate.rs", "engine/nvf-play/src/phys.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:215:-600:3457", NVF_PLAY_TEST_EXTRA_GAMES = "4:on,76:off", NVF_PLAY_TEST_DRINK_STAKE = "10:0", NVF_PLAY_TEST_DRINK = "9999:1:2:drift" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 90
+order = [[
+  { re = 'drink world: the extra co-op games are on: 2 piece\(s\) made', label = "turned on, the bill and the bottle are made" },
+  { re = 'drink coop: test aid presses E on the bottle', label = "E on the bottle" },
+  { re = 'drink coop: the stake page opens at the bottle FF7FA102: \d+ caps, [12] NPC\(s\) to drink with', label = "the stake page opens, with people to drink with" },
+  { re = 'drink coop: test aid presses Enter at 0 caps', label = "the stake starts at nothing" },
+  { re = 'drink coop: a lone contest at FF7FA102 against [12] NPC\(s\), stake 0 caps', label = "a contest against the NPCs" },
+  { re = 'drink world: goodsprings: this player drinks in slot 0 of [23], at mark \(-125, -620, 345\d\) facing 24 deg', label = "the player steps onto its mark, facing the counter" },
+  { re = 'drink contest: starts at FF7FA102, seed \d+, stake 0, pot 0', label = "the contest's screen opens" },
+  { re = 'drink contest: You passes out', label = "the drifting player passes out" },
+  { re = 'drink world: goodsprings: this player passes out \(\w+\): laid down and held', label = "its body is laid down and held" },
+  { text = "drink contest: closed", label = "the screen closes" },
+  { re = 'drink coop: the contest ends \(lost\): 0 caps staked, 0 paid', label = "the contest ends, nothing staked" },
+  { re = 'drink world: goodsprings: this player stands again', label = "the player is up and the view is back" },
+  { text = "drink world: test aid turns the extra co-op games off", label = "the host's row turned off" },
+  { re = 'drink table: goodsprings: .+ disabled, the extra co-op games are off', label = "the prop is disabled with the row" },
+]]
+forbid = [
+  { re = 'drink table: goodsprings: made Table01', label = "no table of its own: the counter is used" },
+  { text = "a contest is already on", label = "a second contest at once" },
+]
+manual = "the whiskey bottle upright on the flat $100 NCR bill on the bar counter's end by the side wall, a hand's width in from the wall; the stake page over the world with W, S, Enter and Esc rows; the player in third person on its mark facing across the counter, then laid down backwards where it passed out"
+note = "Written 2026-12-01; not run: the lead builds."
+
+[[scenario]]
+name = "drink-contest-win"
+source = "[design] docs/design/drink.md (the win stage): at the Prospector Saloon's bottle the test aid starts a contest of the player, steered well, against the two nearest people; the player wins, steps onto the stage, tap-dances in the one lit win shot, and the view comes back at the contest's end"
+areas = ["minigames"]
+paths = ["engine/nvf-play/src/drink_world.rs", "engine/nvf-play/src/emotes.rs", "engine/nvforever/src/drink_stage.rs", "crates/fnv-game/src/drink_table.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:215:-600:3457", NVF_PLAY_TEST_EXTRA_GAMES = "2:on", NVF_PLAY_TEST_DRINK_TABLE = "6:42:3:2", NVF_PLAY_TEST_DRINK_SHOTS = "drink-win-shots" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 120
+manual = "in target/smoke/drink-win-shots: drink_win.png and drink_board.png the player on the stage south-east of the marks, seen from the front and above, lit, tap-dancing, nobody in anybody, the camera in no wall"
+order = [[
+  { re = 'drink world: test aid starts a contest at bottle FF7FA102 \(seed 42, skill Some\(3\.0\), 2 NPC\(s\)\)', label = "a contest at the saloon's bottle against two NPCs" },
+  { re = 'drink contest: slot 0 \(You\) wins', label = "the player wins" },
+  { re = 'drink world: goodsprings: player slot 0 wins: the win camera at \(-\d+, -\d+, \d+\) looks at the stage \(-60, -700, 3556\)', label = "the win camera on the stage" },
+  { re = 'drink world: goodsprings: the winner steps onto the stage \(-60, -700\) facing 200 deg', label = "the winner steps onto the stage, facing the camera" },
+  { re = 'drink world: goodsprings: this player wins: the drink ends, the tap-dance until the contest', label = "the winner starts the tap dance" },
+  { re = 'drink stage: the fill light comes up at', label = "the fill light fades up on the winner" },
+  { text = "drink contest: closed", label = "the contest's screen closes" },
+  { re = 'drink world: goodsprings: the contest is over: the win camera lets go', label = "the win camera lets go" },
+  { re = 'drink world: goodsprings: the contest is over: the dance ends, back to standing', label = "the dance ends at the contest's end" },
+  { re = 'drink world: goodsprings: this player stands again', label = "the view is back" },
+  { re = 'drink stage: the fill light is down', label = "the fill light fades down after the dance" },
+]]
+note = "Written 2026-12-01; not run: the lead builds. Ported from the fork's drink-table-win."
+
+[[scenario]]
+name = "drink-contest-gate-off"
+source = "[design] docs/spec-notes/drinking-contest.md: with the Extra Co-op Games off (the default) the drinking contest does not exist: no bill or bottle is made, E on the bottle's place opens nothing, no contest starts"
+areas = ["minigames"]
+paths = ["crates/fnv-game/src/drink_table.rs", "engine/nvf-play/src/drink_world.rs", "engine/nvf-play/src/drink_coop.rs", "engine/nvf-play/src/drink_contest.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:215:-600:3457", NVF_PLAY_TEST_DRINK_STAKE = "8:0", NVF_PLAY_TEST_DRINK = "10:1:2:bot" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  { text = "drink world: the extra co-op games are off: 0 piece(s) made", label = "off: nothing is made" },
+  { re = 'drink coop: the bottle FF7FA102 is used with the extra co-op games off: nothing opens', label = "E on the bottle's place opens nothing" },
+  { re = 'drink contest: the extra co-op games are off; the start at 00000000 is not taken', label = "the other aid's contest is not taken either" },
+]
+forbid = [
+  { re = 'drink table: goodsprings: made', label = "no bill or bottle made" },
+  { text = "drink coop: the stake page opens", label = "no stake page" },
+  { re = 'drink contest: starts at', label = "no contest" },
+  { text = "drink world: bottle", label = "the bottle used" },
+]
+note = "Written 2026-12-01; not run: the lead builds."
+
+[[scenario]]
+name = "drink-contest-coop-invite"
+source = "[design] docs/spec-notes/drinking-contest.md (the stake and the invitation): in a hosted session with a guest (a test guest with no game of its own) the host's bottle opens the stake page, Enter sends the invitation to the guest, nobody answers, and the contest is the host's against the NPCs. The host's checks on a guest's messages are unit-tested (nvf-play drink_coop, nvforever coop/drink.rs)"
+areas = ["coop", "minigames"]
+paths = ["engine/nvf-play/src/drink_coop.rs", "engine/nvforever/src/coop/drink.rs", "engine/nvforever/src/coop/social.rs", "engine/nvf-play/src/coop_tables.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27985", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_COOP_PUBLIC = "1", NVF_COOP_TITLE = "Smoke lobby", NVF_COOP_PASSWORD = "smoke", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit,19:admit,22:admit,25:admit,28:admit", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:215:-600:3457", NVF_PLAY_TEST_EXTRA_GAMES = "4:on", NVF_PLAY_TEST_DRINK_STAKE = "40:0", NVF_PLAY_TEST_DRINK = "9999:1:2:drift" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 100
+order = [[
+  { re = 'co-op test guest: SmokeGuest welcomed as player \d+', label = "the guest is in the session" },
+  { re = 'drink coop: the stake page opens at the bottle FF7FA102: \d+ caps, 1 other player\(s\) in the session', label = "the stake page invites the others" },
+  { re = 'drink coop: invitation 0001 sent to 1 player\(s\): stake 0 caps', label = "the invitation goes to the guest" },
+  { re = 'drink coop: nobody joined invitation 0001: the contest is against the NPCs', label = "nobody answered: the lone contest" },
+  { re = 'drink contest: starts at FF7FA102, seed \d+, stake 0, pot 0', label = "the contest's screen opens" },
+  { text = "drink contest: closed", label = "the screen closes" },
+]]
+forbid = [{ re = 'drink coop: contest [0-9A-F]{4} starts', label = "no contest of players starts without an answer" }]
+note = "Written 2026-12-01; not run: the lead builds. The guest has no game, so only the host's half of an invitation is exercised here."
