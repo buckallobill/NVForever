@@ -247,6 +247,34 @@ fn the_camera() {
     assert_eq!(g.ui.camera.rotate_override, [None, None, Some(90.0)]);
     q(&mut g, "SetCameraTranslate 0 0 0 0\nSetCameraRotate 0 3 0");
     assert_eq!((g.ui.camera.translate_override, g.ui.camera.rotate_override), (None, [None; 3]));
+    // Mode -1 captures the rotation the camera is drawn with (the fly camera's while it
+    // flies); `0 0 0` lets everything go.
+    g.ui.camera.fly_on = true;
+    g.ui.camera.tfc = fnv_game::functions::camera::TfcPose { pos: [0.0; 3], angle_x: 90.0, angle_z: 90.0 };
+    q(&mut g, "SetCameraRotate 1 -1 0
+SetCameraRotate 1 3 0");
+    assert_eq!(g.ui.camera.rotate_base, Some([90.0, 0.0, 90.0]));
+    assert_eq!(g.ui.camera.rotate_override, [None, None, Some(0.0)]);
+    g.ui.camera.fly_on = false;
+    q(&mut g, "SetCameraRotate 0 0 0");
+    assert_eq!((g.ui.camera.rotate_base, g.ui.camera.rotate_override), (None, [None; 3]));
+    // Off for the capture alone lets only the base go.
+    q(&mut g, "SetCameraRotate 1 3 45
+SetCameraRotate 1 -1 0
+SetCameraRotate 0 -1 0");
+    assert_eq!((g.ui.camera.rotate_base, g.ui.camera.rotate_override), (None, [None, None, Some(45.0)]));
+    // A capture takes the rotation the engine gave before the script's own angles, so an
+    // axis set in an earlier frame is not counted twice, and none without an engine.
+    g.ui.camera.natural_rotation = Some([10.0, 0.0, 20.0]);
+    g.ui.camera.view = Some(CameraView { pos: [at[0], at[1] - 100.0, at[2]], heading: 45.0_f32.to_radians(), pitch: 0.0, roll: 0.0, fov_y: std::f32::consts::FRAC_PI_2, aspect: 1.0, first_person: false });
+    q(&mut g, "SetCameraRotate 1 3 45\nSetCameraRotate 1 -1 0");
+    assert_eq!(g.ui.camera.rotate_base, Some([10.0, 0.0, 20.0]), "the drawn 45 is not in it");
+    q(&mut g, "SetCameraRotate 0 0 0");
+    g.ui.camera.natural_rotation = None;
+    g.ui.camera.tfc = fnv_game::functions::camera::TfcPose { pos: [0.0; 3], angle_x: 70.0, angle_z: 80.0 };
+    q(&mut g, "SetCameraRotate 1 -1 0");
+    assert_eq!(g.ui.camera.rotate_base, Some([0.0; 3]), "no engine view: not the stale free-camera angles");
+    q(&mut g, "SetCameraRotate 0 0 0");
 }
 
 #[test]

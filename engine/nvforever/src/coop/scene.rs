@@ -423,7 +423,7 @@ fn hidden_because(locks: [bool; 7], slideshow: bool, idle_drives_view: bool, scr
 
 /// Whether a script has placed or turned the camera (`CameraRequests`).
 fn script_camera(c: &fnv_game::functions::camera::CameraRequests) -> bool {
-    c.translate_override.is_some() || c.rotate_override.iter().any(Option::is_some) || c.rotate_track.is_some()
+    c.translate_override.is_some() || c.rotate_override.iter().any(Option::is_some) || c.rotate_track.is_some() || c.rotate_base.is_some()
 }
 
 /// Hides the other players' bodies on this screen while [`hidden_because`] says so (a
