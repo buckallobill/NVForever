@@ -534,7 +534,7 @@ mod tests {
         let open: Vec<&str> = DARTS_MODES.iter().filter(|m| available(**m, at_hand)).map(|m| m.label).collect();
         assert_eq!(open, ["1v1", "1v1v1"]);
         assert!(POOL_MODES.iter().all(|m| available(*m, 4)));
-        assert!(modes(game::CARAVAN).is_empty());
+        assert!(modes(game::BLACKJACK).is_empty());
     }
 
     #[test]
