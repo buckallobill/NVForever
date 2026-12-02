@@ -212,7 +212,7 @@ pub struct Darts {
     pub stake: u32,
     /// A players' match's stake being agreed, then held ([`crate::stake`]; the owner's
     /// game leads it, the others follow its view): `None` for any other match.
-    pub bets: Option<crate::stake::Stake>,
+    pub bets: Option<crate::match_stake::Stake>,
     /// This game's caps are in the stake (a guest has sent them to the owner).
     pub funds_in: bool,
     /// The agreed stake was taken from this player (`held` caps, 0 for none).
@@ -629,7 +629,7 @@ fn start_players(d: &mut Darts, others: &[u8], teams: bool, now: f32) {
     info!("darts: a players' match: seats {:?}{}; the stake first, from 0", d.players, if d.teams { ", two teams" } else { "" });
     // Every players' match is staked first, from 0 [design: all bets for all player games start at 0]; Accept at 0 plays for nothing.
     d.foe = Foe::Player(first);
-    d.bets = Some(crate::stake::Stake::new(true, 0, others.iter().copied()));
+    d.bets = Some(crate::match_stake::Stake::new(true, 0, others.iter().copied()));
     (d.funds_in, d.bets_taken, d.held, d.bets_done) = (false, false, 0, false);
     d.bets_gone.clear();
     d.page = Page::Stake;
@@ -704,7 +704,7 @@ fn guest_bets(d: &mut Darts, b: &crate::coop_tables::StakeView, owner: u8, me: u
         if !in_it || b.agreed.is_some() {
             return;
         }
-        d.bets = Some(crate::stake::Stake::new(false, 0, d.players.iter().copied().filter(|p| *p != me)));
+        d.bets = Some(crate::match_stake::Stake::new(false, 0, d.players.iter().copied().filter(|p| *p != me)));
         (d.funds_in, d.bets_taken, d.held, d.bets_done) = (false, false, 0, false);
         d.bets_gone.clear();
         info!("darts: stake: {owner}'s players' match, seats {:?}", d.players);
@@ -743,7 +743,7 @@ fn guest_bets(d: &mut Darts, b: &crate::coop_tables::StakeView, owner: u8, me: u
 }
 
 /// The stake page's card: whose offer is what, and the keys (each lit when it may be pressed).
-pub(crate) fn stake_card(st: &crate::stake::Stake, name: &dyn Fn(u8) -> String) -> (String, String, Vec<crate::match_lobby::MenuRow>) {
+pub(crate) fn stake_card(st: &crate::match_stake::Stake, name: &dyn Fn(u8) -> String) -> (String, String, Vec<crate::match_lobby::MenuRow>) {
     use crate::bindings::Control;
     use crate::match_lobby::key_row;
     let title = match st.agreed {

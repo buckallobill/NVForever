@@ -172,7 +172,7 @@ pub enum Page {
 /// winners' games paid the pot, and a player who leaves losing its own to the others.
 #[derive(Debug, Clone, Default)]
 pub struct TableStake {
-    pub bets: Option<crate::stake::Stake>,
+    pub bets: Option<crate::match_stake::Stake>,
     /// This game's caps are in (a guest's sent to the owner).
     pub funds_in: bool,
     /// The agreed stake was taken from this player (`held` caps, 0 for none).
@@ -185,7 +185,7 @@ pub struct TableStake {
 
 impl TableStake {
     fn fresh(leads: bool, others: impl IntoIterator<Item = u8>) -> TableStake {
-        TableStake { bets: Some(crate::stake::Stake::new(leads, 0, others)), ..TableStake::default() }
+        TableStake { bets: Some(crate::match_stake::Stake::new(leads, 0, others)), ..TableStake::default() }
     }
 
     /// The owner's view of it: every seat's caps and offer, its own first.

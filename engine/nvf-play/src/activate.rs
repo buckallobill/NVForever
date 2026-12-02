@@ -847,8 +847,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used, mut bottles): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, Option<MessageWriter<crate::drink_world::BottleUsed>>),
-    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>)),
+    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra), mut bottles): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>), Option<MessageWriter<crate::drink_world::BottleUsed>>),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -1030,6 +1029,8 @@ pub(crate) fn activate(
         if let Some(b) = bottles.as_mut() {
             b.write(crate::drink_world::BottleUsed { bottle: t.form_id });
         }
+        return;
+    }
     // A darts board, a Five Finger Fillet knife or a pool table in a co-op session with the
     // extra games on: the co-op match opens on the activation (`crate::minigames`,
     // `crate::pool`), the mod's own script is left alone. Single player never gets here.

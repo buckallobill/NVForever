@@ -129,7 +129,7 @@ pub mod roulette;
 pub mod slots;
 pub mod smooth_terrain;
 pub mod softlock;
-pub mod stake;
+pub mod match_stake;
 pub mod blackjack;
 pub mod borders;
 pub mod companion_wheel;

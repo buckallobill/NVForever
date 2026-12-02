@@ -39142,6 +39142,8 @@ order = [[
 ]]
 forbid = [{ re = 'drink coop: contest [0-9A-F]{4} starts', label = "no contest of players starts without an answer" }]
 note = "Written 2026-12-01; not run: the lead builds. The guest has no game, so only the host's half of an invitation is exercised here."
+
+[[scenario]]
 name = "coop-darts-board-hosted"
 source = "co-op matches [design, 2026-12-01]: with the host's Extra Co-op Games on, a darts board in a co-op session opens NVForever's own co-op darts (engine/nvf-play/src/minigames.rs, coop_tables/matches.rs) instead of the mod's script; with no guest the host is alone at the board (the Challenge page offers the modes greyed until enough players are near, Practice plays alone)"
 areas = ["coop", "menus"]
