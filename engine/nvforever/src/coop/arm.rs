@@ -90,7 +90,7 @@ impl GameRule for ArmWrestle {
 mod tests {
     use super::*;
     use nvf_coop::action::{Action, Actions, ANYONE};
-    use nvf_coop::guard::{Rate, Subject};
+    use nvf_coop::guard::{Rate, Rule, Subject};
     use nvf_play::armwrestle_coop::{ArmPhase, ArmSide, ArmView, Wrestler};
     use nvf_play::coop_tables::game;
 
