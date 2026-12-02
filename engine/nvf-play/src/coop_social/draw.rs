@@ -8,7 +8,7 @@ use super::duel::{Phase, Stance};
 use super::wire::Kind;
 use super::{Social, SocialMates};
 use crate::interface::{amber, at, face, plain_font, set_line, Face, Pictures};
-use super::wheel::{SLICES, SPAN};
+use super::wheel::{span, SLICES};
 use crate::weapon_wheel::draw::{slice_uniform, text, SliceMaterial, FONT_1, FONT_3, HUB, INNER, LINE, MATTE, OUTER, RAISE, RIM, SIZE};
 use crate::PlaySet;
 use bevy::image::CompressedImageFormatSupport;
@@ -27,6 +27,8 @@ pub fn build(app: &mut App) {
 #[derive(Debug, Clone, PartialEq)]
 struct Shown {
     picked: usize,
+    /// The slices on the wheel (fewer while the Extra Co-op Games are off).
+    n: usize,
     name: String,
     refusals: [Option<String>; SLICES],
     width: i32,
@@ -57,6 +59,7 @@ fn icon_of(kind: Kind) -> &'static str {
     match kind {
         Kind::Duel => r"Interface\Icons\PipboyImages\Perks\perk_cowboy.dds",
         Kind::Trade => r"Interface\Icons\PipboyImages\Perks\perk_scrounger.dds",
+        Kind::Caravan => r"Interface\Icons\PipboyImages\Items\item_caravan_deck.dds",
     }
 }
 
@@ -81,7 +84,7 @@ fn draw_wheel(
     // Asking is the Activate control and backing out Menu Mode (`coop_social::input`):
     // named as they are bound on the device in use, as the crosshair's prompts name them.
     let key = footer(bindings.as_deref());
-    let now = social.wheel.as_ref().map(|w| Shown { picked: w.picked, name: w.name.clone(), refusals: w.refusals.clone(), width: width.round() as i32, key: key.clone() });
+    let now = social.wheel.as_ref().map(|w| Shown { picked: w.picked, n: w.n, name: w.name.clone(), refusals: w.refusals.clone(), width: width.round() as i32, key: key.clone() });
     if now == *last {
         return;
     }
@@ -110,9 +113,9 @@ fn draw_wheel(
             if let Some((image, rect)) = matte {
                 m.spawn((at(0.0, 0.0, SIZE, SIZE), ImageNode { rect, color: Color::BLACK.with_alpha(0.88), image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }));
             }
-            for i in 0..SLICES {
-                let mid = super::wheel::angle_of(i);
-                let (from, to) = (mid - SPAN / 2.0, mid + SPAN / 2.0);
+            for i in 0..s.n {
+                let mid = super::wheel::angle_of(i, s.n);
+                let (from, to) = (mid - span(s.n) / 2.0, mid + span(s.n) / 2.0);
                 let lit = i == s.picked;
                 let refused = s.refusals[i].is_some();
                 let (fill, edge) = if lit { (bright.with_alpha(if refused { 0.08 } else { 0.15 }), bright.with_alpha(0.9)) } else { (dark.with_alpha(0.6), bright.with_alpha(0.35)) };
@@ -122,12 +125,12 @@ fn draw_wheel(
                 }
             }
             m.spawn((at(0.0, 0.0, SIZE, SIZE), MaterialNode(materials.add(SliceMaterial { u: slice_uniform(0.0, 360.0, 0.0, HUB, dark.with_alpha(0.92), bright.with_alpha(0.63), LINE) }))));
-            for (i, kind) in Kind::ALL.iter().enumerate() {
+            for (i, kind) in Kind::ALL.iter().enumerate().take(s.n) {
                 let lit = i == s.picked;
                 let refused = s.refusals[i].is_some();
                 // Midway across the slice.
                 let r = (INNER + OUTER) / 2.0;
-                let p = crate::weapon_wheel::point(super::wheel::angle_of(i), r) + Vec2::splat(c);
+                let p = crate::weapon_wheel::point(super::wheel::angle_of(i, s.n), r) + Vec2::splat(c);
                 let strength = if lit { 1.0 } else { DIM } * if refused { 0.5 } else { 1.0 };
                 let tint = bright.with_alpha(strength);
                 // The game's Vault Boy picture, white on clear, tinted the HUD's colour as

@@ -11,15 +11,17 @@ use crate::coop_tables::{R, W};
 pub enum Kind {
     Duel,
     Trade,
+    Caravan,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 2] = [Kind::Duel, Kind::Trade];
+    pub const ALL: [Kind; 3] = [Kind::Duel, Kind::Trade, Kind::Caravan];
 
     pub fn code(self) -> u8 {
         match self {
             Kind::Duel => 1,
             Kind::Trade => 2,
+            Kind::Caravan => 3,
         }
     }
 
@@ -32,9 +34,66 @@ impl Kind {
         match self {
             Kind::Duel => tr("Duel"),
             Kind::Trade => tr("Trade"),
+            Kind::Caravan => tr("Play Caravan"),
         }
     }
 }
+
+/// A Caravan move on the wire, in the sender's own frame: its side is 0 and the other
+/// player's is 1. The receiver turns the sides round ([`CaravanMove::flipped`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaravanMove {
+    Play { card: u8, side: u8, track: u8, on: Option<u8> },
+    Discard { card: u8 },
+    DiscardTrack { track: u8 },
+}
+
+impl CaravanMove {
+    /// The sender's own move, as its game has it. `None` when a number does not fit a byte.
+    pub fn of(m: fnv_game::caravan::Move) -> Option<CaravanMove> {
+        use fnv_game::caravan::Move;
+        let b = |n: usize| u8::try_from(n).ok();
+        Some(match m {
+            Move::Play { card, side, track, on } => CaravanMove::Play { card: b(card)?, side: b(side)?, track: b(track)?, on: match on {
+                Some(i) => Some(b(i)?),
+                None => None,
+            } },
+            Move::Discard { card } => CaravanMove::Discard { card: b(card)? },
+            Move::DiscardTrack { track } => CaravanMove::DiscardTrack { track: b(track)? },
+        })
+    }
+
+    /// The move's numbers lie within the board: a card of the hand, one of the two sides,
+    /// one of the tracks [design: the host's check of a guest's message,
+    /// `nvforever::coop::social`]. The place on a caravan (`on`) has no bound of its own:
+    /// the rules set no longest caravan (a caravan holds cards until the deck runs out,
+    /// and a deck is every card a player owns, in pages), so the host never drops a legal
+    /// move for it; a place that does not exist is refused by the receiving game's rules
+    /// (`fnv_game::caravan::Game::apply`).
+    pub fn in_bounds(&self) -> bool {
+        use fnv_game::caravan::{HAND, TRACKS};
+        match *self {
+            CaravanMove::Play { card, side, track, .. } => usize::from(card) < HAND && side <= 1 && usize::from(track) < TRACKS,
+            CaravanMove::Discard { card } => usize::from(card) < HAND,
+            CaravanMove::DiscardTrack { track } => usize::from(track) < TRACKS,
+        }
+    }
+
+    /// The move as the receiving game has it: the sides swapped, so what the sender called
+    /// its own caravans are the receiver's opponent's.
+    pub fn flipped(self) -> fnv_game::caravan::Move {
+        use fnv_game::caravan::Move;
+        match self {
+            CaravanMove::Play { card, side, track, on } => Move::Play { card: card as usize, side: fnv_game::caravan::Game::other(side as usize), track: track as usize, on: on.map(usize::from) },
+            CaravanMove::Discard { card } => Move::Discard { card: card as usize },
+            CaravanMove::DiscardTrack { track } => Move::DiscardTrack { track: track as usize },
+        }
+    }
+}
+
+/// The most cards one deck message carries (4 bytes each, under the table blob's limit);
+/// a longer deck goes in several pages ([`deck_pages`], [`DeckPages`]).
+pub const DECK_PAGE: usize = 200;
 
 /// The most stock items one message carries (6 bytes each, under the table blob's limit).
 pub const STOCK_PAGE: usize = 120;
@@ -72,6 +131,13 @@ pub enum Msg {
     TradeSold { nonce: u16, item: u32, count: u16, each: u32 },
     /// Trade: the owner could not sell (it no longer has them, the price changed).
     TradeRefused { nonce: u16, item: u32, count: u16, each: u32 },
+    /// Caravan: page `page` of `pages` of the sender's deck (card forms).
+    CaravanDeck { nonce: u16, page: u8, pages: u8, cards: Vec<u32> },
+    /// Caravan: the sender's move.
+    CaravanMove { nonce: u16, mv: CaravanMove },
+    /// Caravan: the sender's caps, and the stake it offers, if it has made an offer;
+    /// `agreed`: the inviter announces that `offer` is the stake (`crate::stake`).
+    CaravanBet { nonce: u16, funds: u32, offer: Option<u32>, agreed: bool },
 }
 
 impl Msg {
@@ -91,7 +157,10 @@ impl Msg {
             | Msg::TradePrice { nonce, .. }
             | Msg::TradeBuy { nonce, .. }
             | Msg::TradeSold { nonce, .. }
-            | Msg::TradeRefused { nonce, .. } => *nonce,
+            | Msg::TradeRefused { nonce, .. }
+            | Msg::CaravanDeck { nonce, .. }
+            | Msg::CaravanMove { nonce, .. }
+            | Msg::CaravanBet { nonce, .. } => *nonce,
         }
     }
 
@@ -119,6 +188,19 @@ impl Msg {
             Msg::TradeBuy { nonce, item, count, each } => w.u8(24).u16(*nonce).u32(*item).u16(*count).u32(*each),
             Msg::TradeSold { nonce, item, count, each } => w.u8(25).u16(*nonce).u32(*item).u16(*count).u32(*each),
             Msg::TradeRefused { nonce, item, count, each } => w.u8(26).u16(*nonce).u32(*item).u16(*count).u32(*each),
+            Msg::CaravanDeck { nonce, page, pages, cards } => {
+                w.u8(30).u16(*nonce).u8(*page).u8(*pages).u8(cards.len().min(DECK_PAGE) as u8);
+                for c in cards.iter().take(DECK_PAGE) {
+                    w.u32(*c);
+                }
+                &mut w
+            }
+            Msg::CaravanMove { nonce, mv } => match *mv {
+                CaravanMove::Play { card, side, track, on } => w.u8(31).u16(*nonce).u8(0).u8(card).u8(side).u8(track).u8(on.map_or(0, |_| 1)).u8(on.unwrap_or(0)),
+                CaravanMove::Discard { card } => w.u8(31).u16(*nonce).u8(1).u8(card),
+                CaravanMove::DiscardTrack { track } => w.u8(31).u16(*nonce).u8(2).u8(track),
+            },
+            Msg::CaravanBet { nonce, funds, offer, agreed } => w.u8(32).u16(*nonce).u32(*funds).u32(offer.unwrap_or(0)).u8(offer.is_some() as u8 | (*agreed as u8) << 1),
         };
         w.0
     }
@@ -153,9 +235,73 @@ impl Msg {
             24 => Msg::TradeBuy { nonce, item: r.u32()?, count: r.u16()?, each: r.u32()? },
             25 => Msg::TradeSold { nonce, item: r.u32()?, count: r.u16()?, each: r.u32()? },
             26 => Msg::TradeRefused { nonce, item: r.u32()?, count: r.u16()?, each: r.u32()? },
+            30 => {
+                let (page, pages, n) = (r.u8()?, r.u8()?, r.u8()? as usize);
+                if n > DECK_PAGE || page >= pages {
+                    return None;
+                }
+                let mut cards = Vec::with_capacity(n);
+                for _ in 0..n {
+                    cards.push(r.u32()?);
+                }
+                Msg::CaravanDeck { nonce, page, pages, cards }
+            }
+            31 => {
+                let mv = match r.u8()? {
+                    0 => {
+                        let (card, side, track, has, on) = (r.u8()?, r.u8()?, r.u8()?, r.u8()?, r.u8()?);
+                        if side > 1 || has > 1 {
+                            return None;
+                        }
+                        CaravanMove::Play { card, side, track, on: (has == 1).then_some(on) }
+                    }
+                    1 => CaravanMove::Discard { card: r.u8()? },
+                    2 => CaravanMove::DiscardTrack { track: r.u8()? },
+                    _ => return None,
+                };
+                Msg::CaravanMove { nonce, mv }
+            }
+            32 => {
+                let (funds, offer, flags) = (r.u32()?, r.u32()?, r.u8()?);
+                if flags > 3 {
+                    return None;
+                }
+                Msg::CaravanBet { nonce, funds, offer: (flags & 1 == 1).then_some(offer), agreed: flags & 2 == 2 }
+            }
             _ => return None,
         };
         r.done().then_some(m)
+    }
+}
+
+/// A deck as the messages that carry it, a page of [`DECK_PAGE`] cards each (one page,
+/// empty, for no cards). More than 255 pages are not made: nobody owns that many cards.
+pub fn deck_pages(nonce: u16, cards: &[u32]) -> Vec<Msg> {
+    let chunks: Vec<&[u32]> = if cards.is_empty() { vec![&[]] } else { cards.chunks(DECK_PAGE).take(255).collect() };
+    let pages = chunks.len() as u8;
+    chunks.into_iter().enumerate().map(|(i, c)| Msg::CaravanDeck { nonce, page: i as u8, pages, cards: c.to_vec() }).collect()
+}
+
+/// The pages of the other player's deck as they come, in whatever order, until all are in.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DeckPages {
+    of: u8,
+    got: std::collections::BTreeMap<u8, Vec<u32>>,
+}
+
+impl DeckPages {
+    /// A page heard; the whole deck once every page is in (and the pages start over).
+    pub fn push(&mut self, page: u8, pages: u8, cards: Vec<u32>) -> Option<Vec<u32>> {
+        if pages != self.of {
+            *self = DeckPages { of: pages, ..Default::default() };
+        }
+        self.got.insert(page, cards);
+        if self.got.len() < pages as usize {
+            return None;
+        }
+        let deck = std::mem::take(&mut self.got).into_values().flatten().collect();
+        self.of = 0;
+        Some(deck)
     }
 }
 
@@ -197,6 +343,16 @@ mod tests {
             Msg::TradeBuy { nonce: 2, item: 0x0001_5169, count: 2, each: 45 },
             Msg::TradeSold { nonce: 2, item: 0x0001_5169, count: 2, each: 45 },
             Msg::TradeRefused { nonce: 2, item: 0x0001_5169, count: 2, each: 45 },
+            Msg::Invite { kind: Kind::Caravan, nonce: 9 },
+            Msg::CaravanDeck { nonce: 3, page: 0, pages: 1, cards: vec![0x0015_D7A2, 0x0010_0000, 7] },
+            Msg::CaravanDeck { nonce: 3, page: 1, pages: 2, cards: Vec::new() },
+            Msg::CaravanMove { nonce: 3, mv: CaravanMove::Play { card: 7, side: 1, track: 2, on: Some(4) } },
+            Msg::CaravanMove { nonce: 3, mv: CaravanMove::Play { card: 0, side: 0, track: 0, on: None } },
+            Msg::CaravanMove { nonce: 3, mv: CaravanMove::Discard { card: 5 } },
+            Msg::CaravanMove { nonce: 3, mv: CaravanMove::DiscardTrack { track: 2 } },
+            Msg::CaravanBet { nonce: 3, funds: 1_234, offer: None, agreed: false },
+            Msg::CaravanBet { nonce: 3, funds: u32::MAX, offer: Some(0), agreed: false },
+            Msg::CaravanBet { nonce: 3, funds: 50, offer: Some(u32::MAX), agreed: true },
         ];
         for m in all {
             let b = m.encode();
@@ -206,6 +362,9 @@ mod tests {
         }
         assert_eq!(Msg::decode(&[99, 0, 0]), None);
         assert_eq!(Msg::decode(&[1, 0, 0, 9]), None, "an unknown kind of invitation");
+        assert_eq!(Msg::decode(&[31, 0, 0, 3, 0]), None, "an unknown kind of move");
+        assert_eq!(Msg::decode(&[31, 0, 0, 0, 1, 2, 0, 0, 0]), None, "a play on a third side");
+        assert_eq!(Msg::decode(&[32, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 4]), None, "an unknown flag");
     }
 
     /// The co-op wire's limit for an action's blob (`nvf_coop::action::BLOB_MAX`).
@@ -220,6 +379,68 @@ mod tests {
     }
 
     #[test]
+    fn a_full_deck_page_fits_the_wire() {
+        let deck = Msg::CaravanDeck { nonce: 1, page: 0, pages: 1, cards: vec![u32::MAX; DECK_PAGE] };
+        assert!(deck.encode().len() <= nvf_coop_blob_limit());
+        assert_eq!(Msg::decode(&deck.encode()), Some(deck));
+    }
+
+    #[test]
+    fn a_deck_of_any_size_is_paged_and_comes_back_whole() {
+        for len in [0usize, 30, 54, DECK_PAGE, DECK_PAGE + 1, 3 * DECK_PAGE + 7] {
+            let deck: Vec<u32> = (0..len as u32).map(|i| 0x0010_0000 + i * 3).collect();
+            let pages = deck_pages(9, &deck);
+            assert_eq!(pages.len(), len.div_ceil(DECK_PAGE).max(1), "{len} cards");
+            let mut asm = DeckPages::default();
+            let mut done = None;
+            // The last page first: the order does not matter.
+            for m in pages.iter().rev() {
+                let b = m.encode();
+                assert!(b.len() <= nvf_coop_blob_limit(), "a page of {len} cards is too long");
+                let Some(Msg::CaravanDeck { page, pages, cards, .. }) = Msg::decode(&b) else { panic!("{m:?}") };
+                assert!(done.is_none(), "complete before the last page");
+                done = asm.push(page, pages, cards);
+            }
+            assert_eq!(done, Some(deck), "{len} cards");
+        }
+    }
+
+    #[test]
+    fn a_page_heard_twice_or_a_new_deck_starts_over() {
+        let mut asm = DeckPages::default();
+        assert_eq!(asm.push(0, 2, vec![1]), None);
+        assert_eq!(asm.push(0, 2, vec![1]), None, "the same page again is no more");
+        // Another deck begins (a different page count): the old pages are dropped.
+        assert_eq!(asm.push(0, 3, vec![5]), None);
+        assert_eq!(asm.push(2, 3, vec![7]), None);
+        assert_eq!(asm.push(1, 3, vec![6]), Some(vec![5, 6, 7]));
+    }
+
+    #[test]
+    fn a_long_caravan_still_takes_a_move() {
+        // A caravan can be longer than 16 cards (low cards, a deck of every card owned).
+        for on in [0u8, 15, 16, 17, 40, 200, 255] {
+            assert!(CaravanMove::Play { card: 7, side: 1, track: 2, on: Some(on) }.in_bounds(), "a place {on} deep");
+        }
+        assert!(!CaravanMove::Play { card: 8, side: 0, track: 0, on: None }.in_bounds(), "a ninth card of the hand");
+        assert!(!CaravanMove::Play { card: 0, side: 2, track: 0, on: None }.in_bounds(), "a third side");
+        assert!(!CaravanMove::DiscardTrack { track: 3 }.in_bounds(), "a fourth track");
+    }
+
+    #[test]
+    fn a_move_is_turned_round_for_the_other_game() {
+        use fnv_game::caravan::Move;
+        let mine = Move::Play { card: 3, side: 1, track: 2, on: Some(1) };
+        let wire = CaravanMove::of(mine).unwrap();
+        assert_eq!(wire.flipped(), Move::Play { card: 3, side: 0, track: 2, on: Some(1) }, "the sender's opponent's caravan is the receiver's own");
+        let own = Move::Play { card: 0, side: 0, track: 1, on: None };
+        assert_eq!(CaravanMove::of(own).unwrap().flipped(), Move::Play { card: 0, side: 1, track: 1, on: None });
+        assert_eq!(CaravanMove::of(Move::Discard { card: 4 }).unwrap().flipped(), Move::Discard { card: 4 });
+        assert_eq!(CaravanMove::of(Move::DiscardTrack { track: 1 }).unwrap().flipped(), Move::DiscardTrack { track: 1 });
+        assert_eq!(CaravanMove::of(Move::Discard { card: 300 }), None, "a number past a byte is not sent");
+    }
+
+    #[test]
     fn an_oversized_or_misnumbered_stock_page_is_refused() {
         let mut b = Msg::TradeStock { nonce: 1, page: 0, pages: 1, items: vec![(1, 1)] }.encode();
         // The count byte (after kind, nonce, page and pages) says more than a page holds.
@@ -228,5 +449,11 @@ mod tests {
         assert_eq!(Msg::decode(&b), None, "more items than a page");
         let past = Msg::TradeStock { nonce: 1, page: 2, pages: 2, items: Vec::new() }.encode();
         assert_eq!(Msg::decode(&past), None, "a page past the last");
+        let mut b = Msg::CaravanDeck { nonce: 1, page: 0, pages: 1, cards: vec![1] }.encode();
+        b[5] = (DECK_PAGE + 1) as u8;
+        b.extend(std::iter::repeat_n(0, 4 * DECK_PAGE));
+        assert_eq!(Msg::decode(&b), None, "more cards than a page");
+        let past = Msg::CaravanDeck { nonce: 1, page: 2, pages: 2, cards: Vec::new() }.encode();
+        assert_eq!(Msg::decode(&past), None, "a deck page past the last");
     }
 }
