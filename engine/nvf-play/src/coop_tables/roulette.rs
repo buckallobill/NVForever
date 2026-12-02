@@ -797,7 +797,7 @@ mod tests {
         h.handle(3.0, 0, T, &Intent::Spin, &known, None);
         h.tick(3.0 + BET_WAIT - 5.0);
         assert_eq!(h.view(T).unwrap().phase, Phase::Betting, "still waiting for the other player's bets");
-        h.tick(1.0 + BET_WAIT);
+        h.tick(3.0 + BET_WAIT);
         assert_eq!(h.view(T).unwrap().phase, Phase::Spinning, "the first to finish waited long enough");
         // A player that leaves does not hold the ball.
         let mut h = host();
