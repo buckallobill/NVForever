@@ -254,8 +254,11 @@ pub fn wanted_action(extra_games: bool) -> Wanted {
     }
 }
 
-/// The pieces of a bar: (number, base, position, heading).
-fn pieces(g: &Game, bar: &Bar) -> Option<[(FormId, FormId, [f32; 3], f32); 2]> {
+/// One piece of a bar: (number, base, position, heading).
+type PlacedPiece = (FormId, FormId, [f32; 3], f32);
+
+/// The pieces of a bar.
+fn pieces(g: &Game, bar: &Bar) -> Option<[PlacedPiece; 2]> {
     let (bill, bottle) = (g.data.by_edid(BILL_EDID)?, g.data.by_edid(BOTTLE_EDID)?);
     Some([(bar.refs[0], bill, bar.bill_pos(), bar.heading), (bar.refs[1], bottle, bar.bottle_pos(), bar.heading)])
 }

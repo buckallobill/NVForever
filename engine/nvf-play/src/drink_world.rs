@@ -539,7 +539,7 @@ fn test_aid(time: crate::pause::AidTime, mut done: Local<bool>, mut script: Opti
         return;
     }
     let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
-    let Some(bottle) = dt::BARS.first().map(|b| b.refs[2]) else { return };
+    let Some(bottle) = dt::BARS.first().map(|b| b.bottle()) else { return };
     if sim.world.peek(bottle).is_none() {
         return;
     }

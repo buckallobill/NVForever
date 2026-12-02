@@ -857,7 +857,9 @@ fn who_name(t: &Tables, w: Wrestler) -> String {
 /// joins the match on that side; once his player is up he leaves it (the game lets him go).
 fn arm_npc(time: crate::pause::AidTime, tables: Option<Res<Tables>>, extra: Option<Res<ExtraGames>>, mut decider: ResMut<Decider>, bodies: Res<ArmBodies>, mut script: Option<ResMut<crate::script::ScriptState>>, mut sim: ResMut<crate::sim::SimState>) {
     use fnv_game::armwrestle_table as at;
-    let Some(tables) = tables.filter(|t| t.on && t.host) else { return };
+    if !tables.is_some_and(|t| t.on && t.host) {
+        return;
+    }
     if !extra_games::enabled(extra.as_deref()) {
         return;
     }

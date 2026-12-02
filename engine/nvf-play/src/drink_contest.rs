@@ -593,7 +593,7 @@ fn draw(mut commands: Commands, screen: Res<DrinkScreen>, time: AidTime, casino:
                 let warn = me.out.is_none() && c.tick >= dc::COUNTDOWN && (me.drink_in(c.tick) as f32 * dc::DT) < WARN;
                 let flash = d.drank_at.is_some_and(|t| now - t < 0.4);
                 circles(p, f, me, warn, flash, &prompt, now);
-                crate::casino_hud::help_line(p, f, &tr("Mouse, left stick or WASD: steer    Tab: give up"));
+                crate::casino_hud::help_line(p, f, tr("Mouse, left stick or WASD: steer    Tab: give up"));
             }
             Page::Result => {
                 let won = d.won() == Some(true);
