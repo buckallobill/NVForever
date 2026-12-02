@@ -39160,3 +39160,4 @@ order = [[
 forbid = [
   { text = "camera projection failed", label = "the mod's own script did not run at the board (the native game took the activation)" },
 ]
+
