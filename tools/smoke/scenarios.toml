@@ -38871,6 +38871,9 @@ forbid = [
   { text = "does not play on this copy", label = "every choice of the host's log plays on this copy" },
   { text = "does not deal on this copy", label = "every hand of the host deals on this copy" },
   { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
 name = "coop-darts-board-hosted"
 source = "co-op matches [design, 2026-12-01]: with the host's Extra Co-op Games on, a darts board in a co-op session opens NVForever's own co-op darts (engine/nvf-play/src/minigames.rs, coop_tables/matches.rs) instead of the mod's script; with no guest the host is alone at the board (the Challenge page offers the modes greyed until enough players are near, Practice plays alone)"
 areas = ["coop", "menus"]
@@ -38887,6 +38890,8 @@ order = [[
 forbid = [
   { text = "camera projection failed", label = "the mod's own script did not run at the board (the native game took the activation)" },
 ]
+
+[[scenario]]
 name = "armwrestle-solo"
 source = "Arm wrestling at the Prospector Saloon's table [design], an Extra Co-op Game (engine/nvf-play/src/extra_games.rs): a hosted session of one (the matchmaking service in the game, no guest) with the host's Extra Co-op Games row turned on from the Lobby page (aid), which makes the table and its two chairs in the back hall (fnv-game armwrestle_table); the player sits on the west chair, the card waits for the Goodsprings Settler to walk over and sit, the host's game calls him into the match when the player asks for it (the test aid starts the bout 2 s after he sits and taps 9 a second against his about 6), the bout is won, the Strength highlight shows, the player gets up and the end view plays (engine/nvforever/src/armwrestle_end.rs)"
 areas = ["minigames", "furniture", "coop"]
