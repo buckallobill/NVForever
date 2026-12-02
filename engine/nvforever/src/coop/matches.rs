@@ -21,7 +21,7 @@ use bevy::prelude::*;
 use nvf_coop::action::{Actions, GameRule};
 use nvf_coop::guard::{Ctx, Rate, Reason, Verdict};
 use nvf_play::coop_mates::SocialMates;
-use nvf_play::coop_tables::{game, read_view, view_reads, DartsAction, FilletAction, Tables, WATCH_RANGE};
+use nvf_play::coop_tables::{game, is_beat_game, read_view, view_reads, DartsAction, FilletAction, Tables, WATCH_RANGE};
 use nvf_play::extra_games::ExtraGames;
 use nvf_play::pool::PoolAction;
 use nvf_play::PlayState;
@@ -129,7 +129,7 @@ impl GameRule for View {
         }
         match read_view(blob) {
             Some(None) => Verdict::Accept,
-            Some(Some((g, v))) if view_reads(g, v) => Verdict::Accept,
+            Some(Some((g, v))) if view_reads(g, v) || (v.is_empty() && is_beat_game(g)) => Verdict::Accept,
             _ => Verdict::Drop(Reason::Rule("table view: not a view of a match game")),
         }
     }
@@ -232,6 +232,8 @@ mod tests {
         let bad = Verdict::Drop(Reason::Rule("table view: not a view of a match game"));
         assert_eq!(check(&a, 1, game::VIEW, 7, view_blob(game::BLACKJACK, &[1, 2, 3])), bad, "blackjack rides its own messages");
         assert_eq!(check(&a, 1, game::VIEW, 7, vec![0, 1]), bad);
+        assert_eq!(check(&a, 1, game::VIEW, 7, view_blob(game::DARTS, &[])), Verdict::Accept, "a joined player's heartbeat");
+        assert_eq!(check(&a, 1, game::VIEW, 7, view_blob(game::FILLET, &[])), bad, "only darts and pool send one");
         assert_eq!(check(&a, 1, game::FILLET, 7, vec![9]), Verdict::Drop(Reason::Rule("fillet: unreadable")));
     }
 }

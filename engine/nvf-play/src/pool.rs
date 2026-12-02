@@ -1362,7 +1362,7 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
             multi_notice(m, p.seat, shooter, &|s| names.get(s).cloned().unwrap_or_default())
         };
     } else if p.page == Page::Play && p.game.winner.is_none() {
-        let shooter = if matches!(p.game.notice, Notice::OwnPotted | Notice::OneLeft) { p.game.turn } else { 1 - p.game.turn };
+        let shooter = if matches!(p.game.notice, Notice::OwnPotted | Notice::OneLeft) { p.game.turn } else { 1usize.saturating_sub(p.game.turn) };
         p.status = notice(&p.game, 1, shooter);
     } else if let Some(w) = p.game.winner {
         p.status = if w == 1 { tr("You win the game.").into() } else { trf("{who} wins the game.", &[("who", &(tables.map(|t| t.name(owner)).unwrap_or_default()))]) };
@@ -1953,14 +1953,15 @@ fn draw(
                         score_panel(ui, faces, &rows, foot.as_deref());
                     }
                 } else {
-                    let mine = p.mine();
-                    let side = |s: usize| match p.game.groups[s] {
+                    let mine = p.mine().min(1);
+                    let side = |s: usize| match p.game.groups.get(s).copied().unwrap_or(0) {
                         1 => trf("solids, {n} left", &[("n", &p.table.left_of(1))]),
                         2 => trf("stripes, {n} left", &[("n", &p.table.left_of(2))]),
                         _ => tr("open table").to_string(),
                     };
                     let who = |s: usize| if s == mine { tr("You").to_string() } else { foe_word.to_string() };
                     if let Some(w) = p.game.winner {
+                        let w = usize::from(w).min(1);
                         let places = [w, 1 - w].map(|s| Place { name: who(s), detail: side(s) });
                         leaderboard(ui, faces, &who(w), &places);
                     } else {

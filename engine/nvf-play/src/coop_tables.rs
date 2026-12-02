@@ -91,6 +91,8 @@ pub struct Tables {
     pub out: Option<TableView>,
     /// The others' views: table, game, blob, when heard (real seconds).
     pub seen: HashMap<u8, (u32, u8, Vec<u8>, f32)>,
+    /// Joined players' bare heartbeats: table, game, when (real seconds); the match owner's proof they are still there.
+    pub here: HashMap<u8, (u32, u8, f32)>,
     /// The view last sent and when (real seconds).
     pub(crate) sent: Option<(f32, Option<TableView>)>,
 }

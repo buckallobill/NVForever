@@ -114,7 +114,7 @@ pub fn view_reads(g: u8, blob: &[u8]) -> bool {
             !v.sides.is_empty() && usize::from(v.up) < v.sides.len() && v.winner.is_none_or(|w| usize::from(w) < v.sides.len()) && v.stake <= VIEW_CAPS_MAX && v.bets.as_ref().is_none_or(stake_in_bounds)
         }),
         game::FILLET => FilletView::decode(blob).is_some(),
-        game::POOL => crate::pool::PoolView::decode(blob).is_some(),
+        game::POOL => crate::pool::PoolView::decode(blob).is_some_and(|v| v.multi.is_some() || v.turn <= 1 && v.winner.is_none_or(|w| w <= 1)),
         _ => false,
     }
 }
@@ -240,13 +240,13 @@ impl DartsView {
                 hit_code(&mut w, *h);
             }
         }
-        w.u8(self.stuck.len() as u8);
-        for (x, z) in &self.stuck {
+        w.u8(self.stuck.len().min(3) as u8);
+        for (x, z) in self.stuck.iter().take(3) {
             w.f32(*x).f32(*z);
         }
         w.u8(self.draw).u8(self.released);
-        w.u8(self.flights.len() as u8);
-        for (age, x, z) in &self.flights {
+        w.u8(self.flights.len().min(6) as u8);
+        for (age, x, z) in self.flights.iter().take(6) {
             w.u8(*age).f32(*x).f32(*z);
         }
         w.u32(self.foe);
@@ -578,7 +578,12 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
     for (from, table, blob) in tables.take_actions(game::VIEW) {
         match read_view(&blob) {
             Some(None) => {
+                tables.here.remove(&from);
                 tables.seen.remove(&from);
+            }
+            Some(Some((g, v))) if v.is_empty() && is_beat_game(g) => {
+                tables.seen.remove(&from);
+                tables.here.insert(from, (table, g, now));
             }
             Some(Some((g, v))) if view_reads(g, v) => {
                 if !heard.contains(&(from, g)) {
@@ -591,6 +596,11 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
         }
     }
     heard.retain(|(p, g)| tables.at_table(*p) == Some(*g));
+}
+
+/// The games whose joined players send a bare heartbeat view (the game byte alone: here, nothing to show).
+pub fn is_beat_game(g: u8) -> bool {
+    matches!(g, game::DARTS | game::POOL)
 }
 
 /// Seconds a seated player's table may stay unheard before its owner counts it as left
@@ -623,7 +633,8 @@ pub(crate) fn presence(mut tables: ResMut<Tables>, real: Res<Time<Real>>, mut mi
     let others = seated_others(&out, tables.me.unwrap_or(0));
     missing.retain(|p, _| others.contains(p));
     for p in others {
-        let here = tables.view(p).is_some_and(|v| v.0 == out.0 && v.1 == out.1);
+        let beat = tables.here.get(&p).is_some_and(|(t, g, at)| *t == out.0 && *g == out.1 && now - at < VIEW_STALE);
+        let here = beat || tables.view(p).is_some_and(|v| v.0 == out.0 && v.1 == out.1);
         if here {
             missing.remove(&p);
             continue;
@@ -655,6 +666,9 @@ pub(crate) fn publish(
         at = Some((game::DARTS, d.board));
         let foe = foe.as_deref().and_then(|o| o.0.as_ref()).filter(|o| o.board == d.board && !o.gone).map(|o| o.actor.0);
         out = crate::minigames::darts_view(d, me, now, foe).map(|v| (d.board, game::DARTS, v.encode()));
+        if d.joined.is_some() {
+            out = Some((d.board, game::DARTS, Vec::new()));
+        }
     }
     if let Some(f) = fillet.as_deref().and_then(|f| f.0.as_ref()) {
         at = Some((game::FILLET, f.knife));
@@ -663,6 +677,9 @@ pub(crate) fn publish(
     if let Some(p) = pool.as_deref().and_then(|p| p.0.as_ref()) {
         at = Some((game::POOL, p.table_ref));
         out = crate::pool::pool_view(p, me, now).map(|v| (p.table_ref, game::POOL, v.encode()));
+        if p.joined.is_some() {
+            out = Some((p.table_ref, game::POOL, Vec::new()));
+        }
     }
     open.set_if_neq(OpenTable(at));
     if tables.out != out {
@@ -681,6 +698,7 @@ fn watch_panel(
 ) {
     let now = time.elapsed_secs();
     tables.seen.retain(|_, v| now - v.3 < VIEW_STALE);
+    tables.here.retain(|_, v| now - v.2 < VIEW_STALE);
     let mut lines = Vec::new();
     if tables.on {
         for p in tables.near.clone() {
@@ -751,6 +769,14 @@ mod tests {
         assert!(t.actions_in.is_empty(), "not yet");
         step(&mut t, &mut gone, 2.0 + SEAT_ABSENT);
         assert_eq!(t.actions_in, vec![(1, 7, game::DARTS, DartsAction::Leave.encode())]);
+    }
+
+    #[test]
+    fn a_joined_player_says_it_is_there_with_the_game_byte_alone() {
+        let blob = view_blob(game::DARTS, &[]);
+        assert_eq!(read_view(&blob), Some(Some((game::DARTS, &[][..]))));
+        assert!(is_beat_game(game::DARTS) && is_beat_game(game::POOL) && !is_beat_game(game::FILLET));
+        assert!(!view_reads(game::DARTS, &[]), "it is no view of a board");
     }
 
     #[test]

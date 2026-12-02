@@ -209,8 +209,10 @@ impl Gather {
     /// `p` left (or walked away from the table): its seat is a no.
     pub fn leave(&mut self, p: u8) {
         if let Some(s) = self.seats.iter_mut().find(|s| s.0 == p) {
+            if matches!(s.1, Seat::Yes | Seat::Here) {
+                self.filled = None;
+            }
             s.1 = Seat::No;
-            self.filled = None;
         }
     }
 

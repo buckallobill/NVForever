@@ -1351,7 +1351,7 @@ fn darts_step(
                         d.page = Page::Main;
                     }
                 }
-                DartsAction::Throw(x, z) if throws_now && !d.m.turn_over => d.flights.push((now, (x, z), d.m.up + REMOTE)),
+                DartsAction::Throw(x, z) if throws_now && !d.m.turn_over && d.m.sides.get(d.m.up).map_or(0, |s| s.darts.len()) + d.flights.iter().filter(|f| f.2 % REMOTE == d.m.up).count() < 3 => d.flights.push((now, (x, z), d.m.up + REMOTE)),
                 DartsAction::Next if throws_now && d.m.turn_over && d.m.next_turn() => {
                     d.stuck.clear();
                     d.turn_since = now;
