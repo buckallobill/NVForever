@@ -613,6 +613,12 @@ fn guest_stake(p: &mut Pool, b: &crate::coop_tables::StakeView, owner: u8, me: u
         st.heard(*x, *funds, *offer, false);
     }
     if let (Some(v), true) = (b.agreed, st.open()) {
+        if st.sent != Some(v) || v > st.funds {
+            warn!("pool: stake: {owner} announced {v} caps, which this player did not offer ({:?}, {} caps): leaving, nothing taken", st.sent, st.funds);
+            p.stakes = TableStake::default();
+            p.leave = true;
+            return;
+        }
         let funds = b.seats.iter().find(|s| s.0 == owner).map_or(v, |s| s.1);
         st.heard(owner, funds, Some(v), true);
     }
@@ -1069,12 +1075,14 @@ fn step(
                         st.left(from);
                     }
                     info!("pool: {} left before the stake was agreed", t.name(from));
-                    if p.players.len() < 2 {
+                    // The game was made for every seat: with one gone it is off, nothing taken.
+                    {
                         p.stakes = TableStake::default();
                         p.page = Page::Main;
                         p.status = trf("{who} left: no game.", &[("who", &t.name(from))]);
                     }
                 }
+                PoolAction::Join if !t.near.contains(&from) => {}
                 PoolAction::Join => {
                     if !p.asking.contains(&from) {
                         p.asking.push(from);
@@ -1283,8 +1291,13 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
     let Some(r) = watch.0.get(&owner).filter(|r| r.table_ref == p.table_ref) else {
         if now - p.joined_heard > OWNER_GONE {
             p.status = tr("They have left the table.").into();
-            if p.stakes.taken && p.stakes.held > 0 && p.game.winner.is_none() {
-                stake_left(p, 1, rt.take(), sim);
+            if p.stakes.taken && p.stakes.held > 0 && !p.stakes.done && p.game.winner.is_none() {
+                // Its own stake back and no more (as darts).
+                p.stakes.done = true;
+                if let Some(rt) = rt.take() {
+                    give_caps(rt, sim, p.stakes.held as i64);
+                }
+                info!("pool: the owner went silent in a staked game: this player's {} caps back", p.stakes.held);
             }
             p.leave = true;
         }

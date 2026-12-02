@@ -572,8 +572,9 @@ pub(crate) fn take_views(time: Res<Time<Real>>, mut tables: ResMut<Tables>, open
     let now = time.elapsed_secs();
     // The matches' own actions are read only by an open table; with none open they are not
     // kept (the backlog would grow all session, and an old Join would replay at a later table).
-    if open.0.is_none() && tables.actions_in.iter().any(|a| matches!(a.2, game::DARTS | game::POOL | game::FILLET)) {
-        tables.actions_in.retain(|a| !matches!(a.2, game::DARTS | game::POOL | game::FILLET));
+    let mine = open.0.map(|o| o.0);
+    if tables.actions_in.iter().any(|a| matches!(a.2, game::DARTS | game::POOL | game::FILLET) && Some(a.2) != mine) {
+        tables.actions_in.retain(|a| !matches!(a.2, game::DARTS | game::POOL | game::FILLET) || Some(a.2) == mine);
     }
     for (from, table, blob) in tables.take_actions(game::VIEW) {
         match read_view(&blob) {

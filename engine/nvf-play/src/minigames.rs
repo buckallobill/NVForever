@@ -723,6 +723,12 @@ fn guest_bets(d: &mut Darts, b: &crate::coop_tables::StakeView, owner: u8, me: u
         st.heard(*p, *funds, *offer, false);
     }
     if let (Some(v), true) = (b.agreed, st.open()) {
+        if st.sent != Some(v) || v > st.funds {
+            warn!("darts: stake: {owner} announced {v} caps, which this player did not offer ({:?}, {} caps): leaving, nothing taken", st.sent, st.funds);
+            d.bets = None;
+            d.leave = true;
+            return;
+        }
         let funds = b.seats.iter().find(|s| s.0 == owner).map_or(v, |s| s.1);
         st.heard(owner, funds, Some(v), true);
     }
@@ -1193,7 +1199,9 @@ fn darts_step(
                 let seat = me.and_then(|me| v.players.iter().position(|p| *p == me));
                 let in_it = seat.is_some() || v.players.is_empty() && v.sides.get(1).is_some_and(|s| Some(s.0) == me);
                 d.lobby = v.lobby.clone();
-                d.players = v.players.clone();
+                if !(v.players.is_empty() && d.bets_taken && !d.bets_done) {
+                    d.players = v.players.clone();
+                }
                 d.teams = v.teams;
                 d.remote_thrower = v.thrower;
                 if let Some(s) = seat {
@@ -1276,7 +1284,13 @@ fn darts_step(
             None if now - d.joined_heard > OWNER_GONE => {
                 d.status = tr("They have left the board.").into();
                 if d.bets_taken && d.held > 0 && !d.bets_done && d.m.winner.is_none() {
-                    bets_left(d, 1, script.as_mut().and_then(|s| s.rt.as_mut()), &mut sim);
+                    // Its own stake back and no more: the owner may only have stalled, and
+                    // then counts this player as gone and takes the pot itself.
+                    d.bets_done = true;
+                    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+                        give_caps(rt, &mut sim, d.held as i64);
+                    }
+                    info!("darts: the owner went silent in a staked match: this player's {} caps back", d.held);
                 }
                 d.leave = true;
             }
@@ -1296,6 +1310,7 @@ fn darts_step(
                         info!("darts: {} {} the players' match", t.name(from), if yes { "joins" } else { "declines" });
                     }
                 }
+                DartsAction::Join if !t.near.contains(&from) => {}
                 DartsAction::Join if d.gather.is_some() => {
                     if let Some(g) = d.gather.as_mut() {
                         g.arrive(from);
@@ -1328,7 +1343,9 @@ fn darts_step(
                         st.left(from);
                     }
                     info!("darts: {} left before the stake was agreed", t.name(from));
-                    if d.players.len() < 2 {
+                    // The sides and the turns were made for every seat: with one gone the
+                    // match is off, and nothing was taken.
+                    {
                         d.bets = None;
                         d.page = Page::Main;
                         d.status = trf("{who} left: no match.", &[("who", &t.name(from))]);
