@@ -658,7 +658,7 @@ fn draw(
         Query<(&Cross, &mut Visibility, &mut Node, Option<&mut ImageNode>), Without<Root>>,
         Query<(&Bar, &mut Visibility, &mut Node, &mut ImageNode), (Without<Root>, Without<Cross>)>,
     ),
-    (texts, (roots, mut rebuild), glance): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>),
+    (texts, (roots, mut rebuild), glance, arm, arm_seat): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild), Option<Res<crate::pipboy::glance::Glance>>, Option<Res<crate::armwrestle::ArmScreen>>, Option<Res<crate::armwrestle_coop::ArmSeat>>),
 ) {
     // Record only what this drawing pass shows, including early hidden returns
     // [design: #2528, test_aid/activation_sweep.rs].
@@ -740,7 +740,13 @@ fn draw(
         logged.7 = Some(pip_up);
     }
     let mut locks = locks.as_deref().copied().unwrap_or_default();
-    locks.movement |= pip_up;
+    // Nor over an arm-wrestling match: its card holds the keys (in co-op it stays up while
+    // playing). Nor is the crosshair itself over the bout and its result, drawn by the
+    // table's own HUD (`ArmSeat::hud`): it sat on the clasped hands [design].
+    let wrestling = arm.is_some_and(|a| a.0.is_some());
+    let bout = arm_seat.is_some_and(|a| a.hud);
+    locks.movement |= pip_up || bout;
+    locks.rollover |= wrestling;
     let aimed = target.0.as_ref().is_some_and(Targeted::prompted);
     let foe = hostile.is_some_and(|h| h.0);
     let colour = if foe || target.0.as_ref().is_some_and(|t| t.crime) { crime_colour() } else { amber(255.0) };

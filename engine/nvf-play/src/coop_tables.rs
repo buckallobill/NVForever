@@ -47,6 +47,12 @@ pub mod game {
     /// A table's view (`matches::Tables::send_view`): its table the table, its blob the
     /// game's byte then the game's view; an empty blob: the player left its table.
     pub const VIEW: u8 = 23;
+    /// An arm wrestling match's messages (`crate::armwrestle_coop::ArmAction`; their table
+    /// `crate::armwrestle_coop::TABLE_KEY`).
+    pub const ARMWRESTLE: u8 = 15;
+    /// A drinking contest's messages (`crate::drink_coop::Msg`; table the player they are
+    /// for, or [`EVERYONE`]).
+    pub const DRINK: u8 = 16;
     /// The actor a player is in a conversation with, 0 for none (`crate::coop_talk`;
     /// table 0).
     pub const TALK: u8 = 40;
