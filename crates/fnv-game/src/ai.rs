@@ -595,7 +595,7 @@ impl<'a> Game<'a> {
     /// Finish a discontinuous move after placement succeeded (MoveTo, a follower
     /// brought along, or a scripted door activation) [design: functions/refs.rs,
     /// followers.rs, game.rs]. Ordinary walking uses `set_actor_place` instead.
-    pub(crate) fn note_relocated(&mut self, reference: FormId, cell: Option<FormId>, pos: [f32; 3]) {
+    pub fn note_relocated(&mut self, reference: FormId, cell: Option<FormId>, pos: [f32; 3]) {
         if self.ref_script(reference).is_some() {
             self.moved.insert(reference);
         }

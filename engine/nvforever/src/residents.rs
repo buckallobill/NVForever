@@ -2207,9 +2207,12 @@ impl Core {
     /// leveled actor list, `fnv_game::Game::created_actors`): residents from where they
     /// were put, so they are drawn, walk, sense and fight as placed actors do [until
     /// 2026-10-16 they were drawn as a static model and never fought: owner's playtest].
+    /// Not another player's stand-in in a co-op game: `crate::coop::draw` is the only
+    /// one to draw it, and a resident of the same reference would draw a second body
+    /// (and take up the puppet's) [design].
     fn take_created(&mut self, game: &Game) {
         for id in game.created_actors() {
-            if self.known.contains(&id.0) {
+            if self.known.contains(&id.0) || game.is_coop_actor(id) {
                 continue;
             }
             let Some(s) = game.world.peek(id) else { continue };
@@ -2229,7 +2232,7 @@ impl Core {
     /// they were put, not inside the object that made them or each other
     /// (`nvf_play::created_spots`; playtest list 7 item 4).
     fn spread_created(&mut self, game: &mut Game, phys: &mut nvf_play::phys::PhysState) {
-        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0)).collect();
+        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0) && !game.is_coop_actor(*id)).collect();
         let refs = game.world.placed;
         for (id, how) in nvf_play::created_spots::place(&mut game.world, refs, phys, &new) {
             match how {
@@ -2411,6 +2414,12 @@ impl Core {
             // player in about half the runs, whenever its character already existed
             // [observed: smoke `radscorpions-spacing-cadence`, 21 probe runs, #3366].
             if !ours && !is_actor(refs, id) {
+                continue;
+            }
+            // Another player's stand-in is drawn and placed by co-op alone, from that
+            // player's own states each frame: a script's MoveTo of it changes nothing
+            // here (`crate::coop::draw`) [design, #co-op stand-in drawn twice].
+            if game.is_coop_actor(id) {
                 continue;
             }
             if let Some(run) = self.knocks.get_mut(&id.0) {
@@ -4865,6 +4874,37 @@ pub(crate) mod tests {
         let mut residents = Residents::build(world, &[], Clock { hour: 12.0, days_passed: 1.0, rate: 0.0 }, 100.0, true).unwrap();
         residents.core.ai.add(game, actor).unwrap();
         residents
+    }
+
+    /// A co-op game's stand-in for another player is an actor of the world (made by
+    /// `World::place`, as PlaceAtMe makes one) that only `crate::coop::draw` draws: the
+    /// residents never take it up, made or moved by a script (MoveTo), so no second body
+    /// of its reference is drawn and none takes up the puppet's.
+    #[test]
+    fn a_co_op_stand_in_is_never_a_resident() {
+        use fnv_sim::FormId;
+        let world = crate::outfits::tests::empty_world_data();
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(FormId::PLAYER_BASE, *b"NPC_");
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        let mut game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, Default::default()));
+        let mut residents = super::Residents::build(&world, &[], super::Clock { hour: 12.0, days_passed: 1.0, rate: 0.0 }, 100.0, true).unwrap();
+        // A script's own creation (PlaceAtMe) is a resident, so the stand-in's would be.
+        let made = game.world.place(FormId::PLAYER_BASE, None, [10.0, 20.0, 30.0], [0.0; 3], 1).unwrap();
+        let guest = game.world.place(FormId::PLAYER_BASE, None, [50.0, 60.0, 30.0], [0.0; 3], 1).unwrap();
+        game.coop_actors.insert(guest, "guest".into());
+        let nav = fnv_nav::NavGraph::default();
+        for _ in 0..4 {
+            residents.core.take_created(&game);
+            // A MoveTo of the stand-in goes by as well.
+            game.note_relocated(guest, None, [500.0, 0.0, 30.0]);
+            residents.core.take_moved(&mut game, true, &nav, None);
+        }
+        let actors: Vec<FormId> = residents.core.list.iter().map(|r| r.actor).collect();
+        assert_eq!(actors, vec![made], "the script's actor is a resident, the stand-in is not");
+        assert!(!residents.core.known.contains(&guest.0));
+        assert!(!residents.core.ai.agents.contains_key(&guest));
     }
 
     use super::{carries_cell, drawn_twice, level_for, newly_loaded, package_cells, recently_loaded, RunEnd, StopRun, RECENTLY_LOADED_HOURS};
