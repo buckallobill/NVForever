@@ -8,6 +8,7 @@ pub const IMPORT_LINE: &str = "import bevy_render::maths::{E, powsafe};\n";
 pub const IMPORT_LINE_HOOKED: &str = "import bevy_render::maths::{E, powsafe};
 // NVForever RTGI volume (nvforever rtgi_volume.rs).
 @if(NVF_RTGI_VOLUME) import nvforever::rtgi_volume::{nvf_rtgi_light, nvf_rtgi_view};
+@if(NVF_RTGI_VOLUME && NVF_RT_CONTACT_AO) import nvforever::rt_shadows::{nvf_contact_albedo, nvf_contact_material_ao};
 ";
 
 /// The diffuse light of the display-value sum (lights/display_shader.rs `DISPLAY_EDITS`).
@@ -30,6 +31,10 @@ pub const DIFFUSE_LINE_HOOKED: &str = "        @if(!NVF_RTGI_VOLUME)
         let nvf_rtgi_occlusion = diffuse_occlusion;
         @if(NVF_RTGI_VOLUME && NVF_AMBIENT_OCCLUSION)
         let nvf_rtgi_occlusion = diffuse_occlusion * nvf_ao_multibounce_linear(nvf_ao_ambient, diffuse_color);
+        @if(NVF_RTGI_VOLUME && NVF_RT_CONTACT_AO) {
+            nvf_contact_albedo = diffuse_color;
+            nvf_contact_material_ao = diffuse_occlusion;
+        }
         @if(NVF_RTGI_VOLUME)
         direct_light += nvf_display_to_linear(min(nvf_linear_to_display(diffuse_color) * pow(max(nvf_rtgi_light(nvf_weights.x * nvf_ambient, nvf_sum, nvf_rtgi_occlusion, in.world_position.xyz, in.N, in.V), vec3(0.0)), vec3(1.0 / 2.2)), vec3(1.0))) / view_bindings::view.exposure;
 ";

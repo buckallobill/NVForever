@@ -780,6 +780,18 @@ pub struct SkyState {
     pub display_lights: DisplayLights,
     /// Active Code Mods 0.2 `weather-sky` folded override (`None` = empty-layer fast path).
     pub codemod_override: Option<Box<crate::codemod_weather::CodemodSkyOverride>>,
+    /// Saved game clock while a live tool (the Visual Preset Editor) previews another time
+    /// of day (`set_preview_hour` / `clear_preview_hour`) [design, #7524]. Never written back
+    /// to the game simulation (`sky_follows_game`) or saves.
+    preview_clock: Option<PreviewClock>,
+}
+
+/// Saved clock state during a live tool's temporary time-of-day preview [design, #7524].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewClock {
+    hour: f32,
+    sun_hour: Option<f32>,
+    clock_running: bool,
 }
 
 /// An overriding weather region of the worldspace and its weathers.
@@ -1008,6 +1020,7 @@ impl SkyState {
             cloud_upgrade: None,
             display_lights: DisplayLights::default(),
             codemod_override: None,
+            preview_clock: None,
         })
     }
 
@@ -1018,7 +1031,7 @@ impl SkyState {
     /// including an unfinished fade, without importing the old climate's roll lists.
     pub(crate) fn carry_weather_from(&mut self, from: &SkyState) {
         // The clock goes on in the same step: what it has read of it, and given the fade.
-        if self.hour == from.hour {
+        if self.hour == from.real_hour() {
             (self.clock_ahead, self.fade_given) = (from.clock_ahead, from.fade_given);
         }
         // A script's weather not held is the weather system's to change: into a worldspace
@@ -1100,7 +1113,8 @@ impl SkyState {
         self.placed = true;
         // Said here, not in `new`, which runs before the log is set up.
         if first {
-            info!("weather: the sky starts on day {:.0} at {:02}:{:02}", self.days_passed, self.hour as u32 % 24, (self.hour.fract() * 60.0) as u32);
+            let real_hour = self.real_hour();
+            info!("weather: the sky starts on day {:.0} at {:02}:{:02}", self.days_passed, real_hour as u32 % 24, (real_hour.fract() * 60.0) as u32);
         }
         if first && !self.regions.is_empty() {
             let names: Vec<String> = self
@@ -1191,7 +1205,7 @@ impl SkyState {
     /// The entries of the list followed that a roll draws from now.
     fn eligible_now(&self) -> Vec<WeatherChoice> {
         let (list, _) = self.list();
-        let h = self.hour;
+        let h = self.real_hour();
         let entries: Vec<WeatherChoice> = list.iter().map(Choice::entry).collect();
         eligible(&entries, |g| {
             let gate = list.iter().find_map(|c| c.global.as_ref().filter(|x| x.id == g))?;
@@ -1207,6 +1221,7 @@ impl SkyState {
         if self.pinned || !self.placed {
             return;
         }
+        let real_hour = self.real_hour();
         let src = self.source.map(|i| self.regions[i].region.form_id);
         let el = self.eligible_now();
         let key = (src, el.iter().map(|w| w.weather).collect::<Vec<u32>>());
@@ -1216,7 +1231,7 @@ impl SkyState {
         if self.keep_once && self.clock_seen {
             self.keep_once = false;
             self.rolled_for = Some(key);
-            self.hour_index = Some((self.days_passed as f64 * 24.0 + self.hour as f64).floor() as i64);
+            self.hour_index = Some((self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64);
             self.pick = self.weather.form_id;
             info!("weather: kept through a short fast travel (tweak)");
             return;
@@ -1236,7 +1251,7 @@ impl SkyState {
                 info!("weather: {} kept from the saved game ({})", self.name_of(p), self.list().1);
             }
         }
-        let idx = (self.days_passed as f64 * 24.0 + self.hour as f64).floor() as i64;
+        let idx = (self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64;
         if why.is_none() && self.climate.volatility > 0 {
             if let Some(prev) = self.hour_index.filter(|&p| idx > p) {
                 for _ in prev..idx.min(prev + 24) {
@@ -1260,8 +1275,8 @@ impl SkyState {
                     self.name_of(p),
                     el.len(),
                     self.list().1,
-                    self.hour as u32 % 24,
-                    (self.hour.fract() * 60.0) as u32
+                    real_hour as u32 % 24,
+                    (real_hour.fract() * 60.0) as u32
                 );
             }
             self.rolled_for = Some(key);
@@ -1303,7 +1318,7 @@ impl SkyState {
     /// turns round where it stands; to a third one, it fades from whichever of the two
     /// shows more (crossing a region's edge and back mid-fade jumped the whole way).
     fn switch_to(&mut self, w: Weather, instant: bool) {
-        let h = self.hour;
+        let h = self.real_hour();
         self.fade_to(w, instant);
         info!("weather: {} at {:02}:{:02}", self.weather.edid.as_deref().unwrap_or("?"), h as u32, (h.fract() * 60.0) as u32);
         self.changed = true;
@@ -1394,6 +1409,61 @@ impl SkyState {
         (self.clock_ahead, self.fade_given) = (0.0, 0.0);
         self.follow_climate(instant);
         self.changed = true;
+    }
+
+    /// Whether a temporary live-tool time-of-day preview override is active [design, #7524].
+    pub fn is_previewing_hour(&self) -> bool {
+        self.preview_clock.is_some()
+    }
+
+    /// The original outdoor hour saved when the active temporary preview began, if any.
+    pub fn preview_saved_hour(&self) -> Option<f32> {
+        self.preview_clock.map(|c| c.hour)
+    }
+
+    /// The real (non-preview) game hour: the saved clock hour while a live tool previews
+    /// another time of day, or [`Self::hour`] otherwise [design, #7524]. Non-visual
+    /// observers (Code Mods weather ticks, cloud atmosphere jump tracking, worldspace
+    /// rebuilds) read this so preview scrubbing never perturbs simulation state.
+    pub fn real_hour(&self) -> f32 {
+        self.preview_clock.map_or(self.hour, |c| c.hour)
+    }
+
+    /// Carry the real (non-preview) clock state from `from` onto a rebuilt [`SkyState`]
+    /// (`worldspace.rs::carry_sky`) [design, #7524].
+    pub(crate) fn carry_clock_from(&mut self, from: &SkyState) {
+        self.clock_running = from.preview_clock.map_or(from.clock_running, |c| c.clock_running);
+        if self.hour == from.real_hour() {
+            self.sun_hour = from.preview_clock.map_or(from.sun_hour, |c| c.sun_hour);
+        }
+    }
+
+    /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
+    /// or mutating the game simulation clock (`sky_follows_game` skips syncing while active)
+    /// [design, #7524]. Returns `false` indoors or on non-finite input.
+    pub fn set_preview_hour(&mut self, hour: f32) -> bool {
+        if self.interior.is_some() || !hour.is_finite() {
+            return false;
+        }
+        if self.preview_clock.is_none() {
+            self.preview_clock = Some(PreviewClock { hour: self.hour, sun_hour: self.sun_hour, clock_running: self.clock_running });
+            self.clock_running = false;
+        }
+        self.hour = hour.rem_euclid(24.0);
+        self.sun_hour = None;
+        self.changed = true;
+        true
+    }
+
+    /// End any temporary time-of-day preview and restore the saved `(hour, sun_hour,
+    /// clock_running)` [design, #7524]. Returns the restored hour if a preview was active.
+    pub fn clear_preview_hour(&mut self) -> Option<f32> {
+        let saved = self.preview_clock.take()?;
+        self.hour = saved.hour;
+        self.sun_hour = saved.sun_hour;
+        self.clock_running = saved.clock_running;
+        self.changed = true;
+        Some(saved.hour)
     }
 
     /// Keep the weather through the next change the sky would make (the Improved Weather
@@ -1530,9 +1600,12 @@ impl SkyState {
 
     /// A colour type now as stored (0..255 per channel, blended on the bytes;
     /// `fnv_world::sky::Weather::color_bytes`), blended across a weather fade, with any
-    /// live session `SetWeatherRGBColor` overrides applied.
+    /// live session `SetWeatherRGBColor` overrides applied. Reads [`Self::real_hour`] so
+    /// gameplay stealth detection and script `GetCurrentSkyColor` queries stay isolated from
+    /// a live tool's temporary time-of-day preview [design, #7524].
     pub fn color_bytes(&self, ty: ColorType) -> [f32; 3] {
-        let of = |w: &Weather| w.color_bytes_with(&self.climate, ty, self.hour, self.weather_visual_overrides.colors.get(&w.form_id));
+        let hour = self.real_hour();
+        let of = |w: &Weather| w.color_bytes_with(&self.climate, ty, hour, self.weather_visual_overrides.colors.get(&w.form_id));
         let cur = of(&self.weather);
         match &self.prev {
             Some(p) => {
@@ -1686,6 +1759,9 @@ impl SkyState {
 
     /// Switch between interior lighting (`Some`) and the worldspace's sky (`None`).
     pub fn set_interior(&mut self, lighting: Option<fnv_world::lighting::CellLighting>) {
+        if lighting.is_some() {
+            self.clear_preview_hour();
+        }
         self.interior = lighting;
         // Every Travel calls this, including same-cell exterior moves [design, #2531;
         // world.rs::travel]. Recheck the destination without repeating startup logs.
@@ -1944,6 +2020,16 @@ impl SkyState {
             return dir;
         }
         sun_direction(&self.climate, self.hour, SUN_SOUTH)
+    }
+
+    /// Direction towards the sun at [`Self::real_hour`], in game axes, so non-visual
+    /// gameplay checks (`detection.rs`) stay isolated from a live tool's temporary
+    /// time-of-day preview [design, #7524].
+    pub fn real_sun_dir_game(&self) -> [f32; 3] {
+        if let Some(dir) = self.codemod_override.as_deref().and_then(|o| o.sun_direction_game) {
+            return dir;
+        }
+        sun_direction(&self.climate, self.real_hour(), SUN_SOUTH)
     }
 
     /// Compass heading of the sun in degrees (0 north, 90 east).
@@ -2232,10 +2318,24 @@ impl CloudLayer {
         self.layer
     }
 
+    /// The texture this shape shows now: set 0 the current weather's layer, set 1 the layer of
+    /// the weather fading out, as [`update_clouds`] picks them (volumetric_clouds.rs keeps a
+    /// backdrop the volume's cover left out on the main view by it).
+    pub(crate) fn texture<'a>(&self, sky: &'a SkyState) -> Option<&'a str> {
+        let w = if self.set == 0 { Some(&sky.weather) } else { sky.prev.as_ref() }?;
+        w.cloud_textures.get(self.layer)?.as_deref()
+    }
+
     /// A layer of set 0 showing nothing yet, for other modules' tests.
     #[cfg(test)]
     pub(crate) fn for_test(layer: usize) -> Self {
         CloudLayer { layer, set: 0, shows: None }
+    }
+
+    /// A layer of the given set showing nothing yet, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_in(layer: usize, set: usize) -> Self {
+        CloudLayer { layer, set, shows: None }
     }
 }
 
@@ -2599,6 +2699,84 @@ pub fn reach_toward_sun(mut suns: Query<&mut bevy::light::Cascades, With<Sun>>) 
     }
 }
 
+/// Project a caster's local AABB onto the sun's light-space `(lx, ly)` axes, returning its
+/// projected 2D centre and base half-extents (before adding any cascade-specific filter margin).
+#[inline]
+fn project_caster_bounds(
+    aabb: &bevy::camera::primitives::Aabb,
+    at: &GlobalTransform,
+    lx: Vec3,
+    ly: Vec3,
+) -> (Vec2, Vec2) {
+    let place = at.affine();
+    let world_c = Vec3::from(place.transform_point3a(aabb.center));
+    let centre = Vec2::new(lx.dot(world_c), ly.dot(world_c));
+    let c0 = Vec3::from(place.matrix3.x_axis);
+    let c1 = Vec3::from(place.matrix3.y_axis);
+    let c2 = Vec3::from(place.matrix3.z_axis);
+    let half = Vec3::from(aabb.half_extents);
+    let base_reach = Vec2::new(
+        Vec3::new(lx.dot(c0), lx.dot(c1), lx.dot(c2)).abs().dot(half),
+        Vec3::new(ly.dot(c0), ly.dot(c1), ly.dot(c2)).abs().dot(half),
+    );
+    (centre, base_reach)
+}
+
+/// Precompute each active sun cascade's 2D light-space frustum-slice convex hull before
+/// `SimulationLightSystems::CheckLightVisibility` so `check_dir_light_mesh_visibility`
+/// rejects out-of-slice casters *before* marking them `ViewVisibility::VISIBLE` (preventing
+/// ~5,500 trimmed meshes from flip-flopping visibility between drawn and held cascade
+/// frames and churning GPU mesh instance buffers) [design].
+#[allow(clippy::type_complexity)]
+pub fn prepare_sun_slice_hulls(
+    suns: Query<(Entity, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
+    views: Query<(&GlobalTransform, &Projection)>,
+    share: Option<Res<crate::shadow_rate::MirrorShadowShare>>,
+    hold: Option<Res<bevy::pbr::HoldDirectionalShadowMaps>>,
+    skip: Option<Res<bevy::light::NvfSkipDirLightShadowView>>,
+    slice_hulls: Option<ResMut<bevy::light::NvfDirLightSliceHulls>>,
+) {
+    let Some(mut slice_hulls) = slice_hulls else { return };
+    slice_hulls.entries.clear();
+    let shared_mirror = share.as_ref().and_then(|s| s.0).map(|(_, mirror)| mirror);
+    let held_mask = skip.as_ref().map_or(0, |s| s.held_mask) | hold.as_ref().map_or(0, |h| h.0);
+    for (light_entity, cascades, config, light) in &suns {
+        let light_from_world = Mat3::from_quat(light.rotation()).transpose();
+        let lx = bevy::math::Vec3A::from(light_from_world.row(0));
+        let ly = bevy::math::Vec3A::from(light_from_world.row(1));
+        let lx3 = light_from_world.row(0);
+        let ly3 = light_from_world.row(1);
+        let near_bounds = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| b * (1.0 - config.overlap_proportion)));
+        let bounds: Vec<(f32, f32)> = near_bounds.zip(config.bounds.iter().copied()).collect();
+        for (view, cs) in &cascades.cascades {
+            if shared_mirror == Some(*view) || skip.as_ref().is_some_and(|s| s.skips(*view)) {
+                continue;
+            }
+            let Ok((at, projection)) = views.get(*view) else { continue };
+            let world_from_view = at.affine();
+            let mut per_cascade = Vec::with_capacity(cs.len());
+            for (cascade_idx, (c, &(near, far))) in cs.iter().zip(&bounds).enumerate() {
+                if cascade_idx < 32 && (held_mask & (1u32 << cascade_idx)) != 0 {
+                    per_cascade.push(None);
+                    continue;
+                }
+                let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
+                    let wp = Vec3::from(world_from_view.transform_point3a(p));
+                    Vec2::new(lx3.dot(wp), ly3.dot(wp))
+                }));
+                let edges = outline_edges(&outline);
+                per_cascade.push(Some(bevy::light::NvfDirLightSliceHull {
+                    lx,
+                    ly,
+                    margin: SLICE_MARGIN_TEXELS * c.texel_size,
+                    edges,
+                }));
+            }
+            slice_hulls.entries.push((light_entity, *view, per_cascade));
+        }
+    }
+}
+
 /// Drop the sun's casters that cannot shade anything a cascade covers. Seen from the sun,
 /// a caster shades a receiver only if it covers it, and a cascade's receivers all lie in
 /// the slice of the camera's view it was fitted to; Bevy draws everything in the square
@@ -2607,31 +2785,88 @@ pub fn reach_toward_sun(mut suns: Query<&mut bevy::light::Cascades, With<Sun>>) 
 /// outline, for the shadow filter's reach.
 #[allow(clippy::type_complexity)]
 pub fn sun_casters_over_slice(
-    mut suns: Query<(&mut bevy::camera::visibility::CascadesVisibleEntities, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
+    mut suns: Query<(Entity, &mut bevy::camera::visibility::CascadesVisibleEntities, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
     views: Query<(&GlobalTransform, &Projection)>,
     casters: Query<(&bevy::camera::primitives::Aabb, &GlobalTransform, Has<crate::grass::GrassChunk>)>,
     share: Option<Res<crate::shadow_rate::MirrorShadowShare>>,
     hold: Option<Res<bevy::pbr::HoldDirectionalShadowMaps>>,
+    slice_hulls: Option<Res<bevy::light::NvfDirLightSliceHulls>>,
+    mut projected_cache: Local<bevy::ecs::entity::EntityHashMap<Option<(Vec2, Vec2, bool)>>>,
 ) {
     let shared_mirror = share.as_ref().and_then(|s| s.0).map(|(_, mirror)| mirror);
     let held_mask = hold.as_ref().map_or(0, |h| h.0);
-    for (mut visible, cascades, config, light) in &mut suns {
+    let slice_hulls = slice_hulls.as_deref();
+    for (light_entity, mut visible, cascades, config, light) in &mut suns {
         let light_from_world = Mat3::from_quat(light.rotation()).transpose();
         let lx = light_from_world.row(0);
         let ly = light_from_world.row(1);
         let near_bounds = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| b * (1.0 - config.overlap_proportion)));
         let bounds: Vec<(f32, f32)> = near_bounds.zip(config.bounds.iter().copied()).collect();
+        // Count active (non-shared, non-held, not already inline-culled) cascades so a
+        // zero/single-cascade frame avoids hash table insertion overhead while multi-cascade
+        // fallback frames reuse each caster's projected bounds across cascades [design].
+        let active_cascades: usize = visible
+            .entities
+            .iter()
+            .filter(|(view, _)| shared_mirror != Some(**view) && views.contains(**view))
+            .filter_map(|(view, lists)| cascades.cascades.get(view).map(|cs| (view, lists, cs)))
+            .map(|(view, lists, cs)| {
+                let pre_culled = slice_hulls.and_then(|h| {
+                    h.entries.iter().find(|(l, v, _)| *l == light_entity && *v == *view).map(|(_, _, list)| list.as_slice())
+                });
+                lists
+                    .iter()
+                    .zip(cs)
+                    .zip(&bounds)
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        !(*idx < 32 && (held_mask & (1u32 << *idx)) != 0)
+                            && !pre_culled.and_then(|p| p.get(*idx)).is_some_and(Option::is_some)
+                    })
+                    .count()
+            })
+            .sum();
+        let has_pre_culled_far = visible.entities.iter().any(|(view, lists)| {
+            shared_mirror != Some(*view)
+                && slice_hulls
+                    .and_then(|h| h.entries.iter().find(|(l, v, _)| *l == light_entity && *v == *view))
+                    .is_some_and(|(_, _, pre)| {
+                        lists.iter().enumerate().skip(1).any(|(idx, list)| {
+                            !list.entities.is_empty()
+                                && !(idx < 32 && (held_mask & (1u32 << idx)) != 0)
+                                && pre.get(idx).is_some_and(Option::is_some)
+                        })
+                    })
+        });
+        if active_cascades == 0 && !has_pre_culled_far {
+            continue;
+        }
+        let use_cache = active_cascades > 1;
+        if use_cache {
+            projected_cache.clear();
+        }
         for (view, lists) in visible.entities.iter_mut() {
             // `shadow_rate::share_mirror_casters` runs right after this system and replaces
             // the shared mirror's caster lists with the main camera's lists [design].
             if shared_mirror == Some(*view) {
                 continue;
             }
+            let pre_culled = slice_hulls.and_then(|h| {
+                h.entries.iter().find(|(l, v, _)| *l == light_entity && *v == *view).map(|(_, _, list)| list.as_slice())
+            });
             let (Ok((at, projection)), Some(cs)) = (views.get(*view), cascades.cascades.get(view)) else { continue };
             let world_from_view = at.affine();
             for (cascade_idx, ((list, c), (near, far))) in lists.iter_mut().zip(cs).zip(&bounds).enumerate() {
                 // Held cascades are not redrawn this frame (`HoldDirectionalShadowMaps`) [design].
                 if cascade_idx < 32 && (held_mask & (1u32 << cascade_idx)) != 0 {
+                    continue;
+                }
+                // Already slice-culled inline during `check_dir_light_mesh_visibility` [design].
+                // Still strip grass chunks from Cascade 1+ so foreground grass only casts in Cascade 0.
+                if pre_culled.and_then(|p| p.get(cascade_idx)).is_some_and(Option::is_some) {
+                    if cascade_idx > 0 {
+                        list.entities.retain(|e| !casters.get(*e).is_ok_and(|(_, _, is_grass)| is_grass));
+                    }
                     continue;
                 }
                 let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
@@ -2640,26 +2875,34 @@ pub fn sun_casters_over_slice(
                 }));
                 let edges = outline_edges(&outline);
                 let margin = SLICE_MARGIN_TEXELS * c.texel_size;
-                list.entities.retain(|e| {
-                    let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
-                    // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
-                    // crisp foreground tuft grounding under Physical lighting) [design, #6075].
-                    if is_grass && cascade_idx > 0 {
-                        return false;
-                    }
-                    let place = at.affine();
-                    let world_c = Vec3::from(place.transform_point3a(aabb.center));
-                    let centre = Vec2::new(lx.dot(world_c), ly.dot(world_c));
-                    let c0 = Vec3::from(place.matrix3.x_axis);
-                    let c1 = Vec3::from(place.matrix3.y_axis);
-                    let c2 = Vec3::from(place.matrix3.z_axis);
-                    let half = Vec3::from(aabb.half_extents);
-                    let reach = Vec2::new(
-                        Vec3::new(lx.dot(c0), lx.dot(c1), lx.dot(c2)).abs().dot(half) + margin,
-                        Vec3::new(ly.dot(c0), ly.dot(c1), ly.dot(c2)).abs().dot(half) + margin,
-                    );
-                    overlaps_edges(&edges, centre, reach)
-                });
+                if use_cache {
+                    list.entities.retain(|e| {
+                        let projected = *projected_cache.entry(*e).or_insert_with(|| {
+                            casters.get(*e).ok().map(|(aabb, at, is_grass)| {
+                                let (centre, base_reach) = project_caster_bounds(aabb, at, lx, ly);
+                                (centre, base_reach, is_grass)
+                            })
+                        });
+                        let Some((centre, base_reach, is_grass)) = projected else { return true };
+                        // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
+                        // crisp foreground tuft grounding under Physical lighting) [design, #6075].
+                        if is_grass && cascade_idx > 0 {
+                            return false;
+                        }
+                        overlaps_edges(&edges, centre, base_reach + Vec2::splat(margin))
+                    });
+                } else {
+                    list.entities.retain(|e| {
+                        let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
+                        // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
+                        // crisp foreground tuft grounding under Physical lighting) [design, #6075].
+                        if is_grass && cascade_idx > 0 {
+                            return false;
+                        }
+                        let (centre, base_reach) = project_caster_bounds(aabb, at, lx, ly);
+                        overlaps_edges(&edges, centre, base_reach + Vec2::splat(margin))
+                    });
+                }
             }
         }
     }
@@ -3310,7 +3553,7 @@ pub fn update_sky(
         Option<Res<nvf_play::creator::CreatorMenu>>,
         Option<Res<nvf_play::photo_mode::PhotoMode>>,
     ),
-    mut last_fair_sun: Local<([f32; 2], Option<[f32; 5]>)>,
+    mut last_fair_sun: Local<([f32; 2], Option<[f32; 6]>)>,
 ) {
     let mut cam = cam;
     // What the image space modifiers on the screen do to the Sunlight Dimmer and the
@@ -3321,7 +3564,7 @@ pub fn update_sky(
     let cam_pos = cam_t.translation;
     let to_bevy = game_to_bevy();
     let unit = light_unit();
-    if sky.time_scale > 0.0 && sky.clock_running && sky.interior.is_none() {
+    if sky.time_scale > 0.0 && sky.clock_running && sky.interior.is_none() && !sky.is_previewing_hour() {
         sky.clock_seen = true;
         let dt = time.delta_secs() * sky.time_scale;
         let h = sky.hour + dt;
@@ -3346,13 +3589,11 @@ pub fn update_sky(
     let preset_vals = volume.2.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let preset_light = preset_vals.lighting.resolve(sky.interior.is_some(), sky.sun_elevation());
     let preset_atmo = preset_vals.atmosphere;
-    // What the refresh below applies from the preset. Outdoors the sun's multiplier is not in
-    // it: the exterior sun light is set every frame before the refresh's early return. Indoors
-    // the directional light is set only in the refresh, so there it is. (The blend follows
-    // `sun_elevation`, from the sky's hour: under --play that moves in the half-minute steps
-    // that set `sky.changed` anyway.)
-    let key_sun = if sky.interior.is_some() { preset_light.sun } else { 1.0 };
-    let preset_key = [key_sun, preset_light.sky, preset_light.ambient, preset_atmo.fog_density, preset_atmo.sky_saturation];
+    let active_curve = crate::lights::active_tone_curve(volume.2.as_deref(), in_studio);
+    // What the refresh below applies from the preset: sun (scales the exterior sun disc/glare
+    // and the interior directional light), sky, ambient, fog_density, sky_saturation, and the
+    // active tonemapping curve code (which selects the sky's inverse curve in `tone_input.wesl`).
+    let preset_key = [preset_light.sun, preset_light.sky, preset_light.ambient, preset_atmo.fog_density, preset_atmo.sky_saturation, active_curve.code()];
     let preset_changed = last_fair_sun.1.is_none_or(|prev| {
         prev.iter().zip(preset_key.iter()).any(|(a, b)| (a - b).abs() > 1e-4 || (*a == 1.0) != (*b == 1.0))
     });
@@ -3452,8 +3693,15 @@ pub fn update_sky(
 
     // Daylight on every sky part that takes it (see SkyLight).
     let mut light = sky.light(fair_sun, fair_disc);
+    light.glow.w = active_curve.code();
     let flash = Vec3::from_array(sky.flash);
     light.glow += flash.extend(0.0);
+    // Align the sky dome's sun disc and sun glare with `[lighting] sun` (bit-identical at 1.0)
+    // [design, #7524].
+    if preset_light.sun != 1.0 {
+        light.sun = (light.sun.truncate() * preset_light.sun).extend(light.sun.w);
+        light.glare = (light.glare.truncate() * preset_light.sun).extend(light.glare.w);
+    }
     // Physical lighting night lunar scatter strength (0 by day, on new/absent moon, or outside
     // Physical lighting), packed into `twilight.w` so SkyLight keeps its 11-vec4 std140 layout.
     let phys_moon = if nvf_assets::authored::physical_pbr() && !crate::lights::display_clip() && sky.climate.has_moon() {
@@ -3477,9 +3725,10 @@ pub fn update_sky(
         let old = m.extension.light;
         // The night sky detail's fields are night_sky.rs's own: kept as they are.
         let new = SkyLight { params: light.params.with_y(old.params.y).with_z(old.params.z).with_w(old.params.w), moon: old.moon, night: old.night, ..light };
-        let same = |a: Vec4, b: Vec4| if ended { a == b } else { a.abs_diff_eq(b, 1e-3) };
+        let exact = ended || preset_changed;
+        let same = |a: Vec4, b: Vec4| if exact { a == b } else { a.abs_diff_eq(b, 1e-3) };
         let same_preset = |a: Vec4, b: Vec4| {
-            if ended || (a.x == 1.0) != (b.x == 1.0) || (a.y == 1.0) != (b.y == 1.0) {
+            if exact || (a.x == 1.0) != (b.x == 1.0) || (a.y == 1.0) != (b.y == 1.0) {
                 a == b
             } else {
                 a.abs_diff_eq(b, 1e-3)
@@ -3861,6 +4110,7 @@ mod tests {
             cloud_upgrade: None,
             display_lights: DisplayLights::default(),
             codemod_override: None,
+            preview_clock: None,
         };
         sky.place(Some(None), false);
         assert_eq!((sky.rolls, sky.pick), (0, SAVED), "the first look keeps the saved weather");
@@ -3939,6 +4189,7 @@ mod tests {
             cloud_upgrade: None,
             display_lights: DisplayLights::default(),
             codemod_override: None,
+            preview_clock: None,
         }
     }
 
@@ -5089,7 +5340,7 @@ mod tests {
         let branch = &body[no_blocker..];
         let branch = &branch[..branch.find('}').expect("the branch's end")];
         assert!(
-            branch.contains("return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size);"),
+            branch.contains("return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size, false);"),
             "the no-blocker branch filters: {branch}"
         );
         assert!(!branch.contains("return 1.0"), "never lit at once: {branch}");
@@ -5159,26 +5410,64 @@ mod tests {
         }
         // A Rust copy of the maths of `calculate_uv_offset_scale_jimenez_fourteen` in
         // engine/vendor/bevy_pbr/src/render/shadow_sampling.wesl (#6216), with `blur_size` 1
-        // and the result in texels (not divided by the map's side). The shader itself is not
-        // read, compiled or run here, so this test does not notice a change to the WGSL: a
-        // change to that function (or to `SPOT_SHADOW_TEXEL_SIZE` there, copied above) must
-        // be repeated in this closure by hand.
-        let temporal_texels = |texel_size: f32, world_view: bool| {
-            let is_world_dir = world_view && (texel_size - SPOT_SHADOW_TEXEL_SIZE).abs() > 1e-6;
+        // and the result in texels (not divided by the map's side). The maths is not compiled
+        // or run from the shader here, so a change to that function must be repeated in this
+        // closure by hand; `the_temporal_filter_takes_the_light_kind_from_its_caller` below
+        // reads the shader's source for the flag. Since #7061 the caller passes `is_spot`.
+        let temporal_texels = |texel_size: f32, world_view: bool, is_spot: bool| {
+            let is_world_dir = world_view && !is_spot;
             let texel_m = if is_world_dir { (texel_size / crate::flashlight::UNITS_PER_METRE).max(0.00390625) } else { texel_size };
             let f = 0.015 + (texel_m - 0.00390625) / (0.022949219 - 0.00390625) * (0.035 - 0.015);
             f / texel_m
         };
         // Cascade 0 @ 2048 (~0.7 u/texel): restores Bevy's ~2.1 texel radius instead of ~1.05.
-        let c0 = temporal_texels(0.7, true);
+        let c0 = temporal_texels(0.7, true, false);
         assert!(c0 > 1.8 && c0 < 2.5, "C0 temporal radius: {c0}");
         // Fine cascades (ArmsShade @ 4096 ~0.11 u/texel, zoomed ~0.05 u/texel) stay capped at ~3.84 texels.
         for fine in [0.22, 0.11, 0.05] {
-            let r = temporal_texels(fine, true);
+            let r = temporal_texels(fine, true, false);
             assert!((r - 3.84).abs() < 0.01, "fine cascade {fine} capped at Bevy max: {r}");
         }
-        // Spot light (`SPOT_SHADOW_TEXEL_SIZE`) and non-world views stay unchanged.
-        assert!((temporal_texels(SPOT_SHADOW_TEXEL_SIZE, true) - temporal_texels(SPOT_SHADOW_TEXEL_SIZE, false)).abs() < 1e-6);
+        // Spot light and non-world views stay unchanged.
+        assert!(
+            (temporal_texels(SPOT_SHADOW_TEXEL_SIZE, true, true) - temporal_texels(SPOT_SHADOW_TEXEL_SIZE, false, true)).abs()
+                < 1e-6
+        );
+        // #7061: a cascade 55 units across on a 4096 map has the spot constant's texel size
+        // bit for bit [checked by arithmetic: 55/4096 = 0.013427734375]; it is filtered as a
+        // directional cascade (metres, clamped: ~3.84 texels), not as a spot light (~1.9).
+        let cascade_55 = 55.0_f32 / 4096.0;
+        assert_eq!(cascade_55, SPOT_SHADOW_TEXEL_SIZE);
+        let as_cascade = temporal_texels(cascade_55, true, false);
+        let as_spot = temporal_texels(cascade_55, true, true);
+        assert!((as_cascade - 3.84).abs() < 0.01, "55-unit cascade filtered as a cascade: {as_cascade}");
+        assert!(as_spot < 2.0, "the spot light's radius stays Bevy's: {as_spot}");
+    }
+
+    /// #7061: `calculate_uv_offset_scale_jimenez_fourteen` takes the light's kind from its
+    /// caller (`is_spot`), never from comparing `texel_size` with `SPOT_SHADOW_TEXEL_SIZE`,
+    /// and every spot call site passes `true`, every cascade call site `false`.
+    #[test]
+    fn the_temporal_filter_takes_the_light_kind_from_its_caller() {
+        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl");
+        let start = sampling.find("fn calculate_uv_offset_scale_jimenez_fourteen(").expect("the function");
+        let body = &sampling[start..];
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        assert!(body.contains("is_spot: bool"), "{body}");
+        assert!(body.contains("&& !is_spot;"), "{body}");
+        assert!(!body.contains("abs(texel_size - SPOT_SHADOW_TEXEL_SIZE)"), "{body}");
+
+        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl");
+        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl");
+        let nif = include_str!("../../nvf-assets/src/nif_material.wesl");
+        // Spot lights: both of `shadows.wesl`'s spot calls and the volumetric fog's.
+        assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n            (*light).soft_shadow_size,\n            true,").count(), 1);
+        assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);
+        assert_eq!(fog.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);
+        // Directional cascades.
+        assert_eq!(shadows.matches("        texel_size,\n        false,\n    );").count(), 1);
+        assert_eq!(nif.matches("(*cascade).texel_size, false);").count(), 1);
+        assert_eq!(sampling.matches("frag_coord_xy, texel_size, false);").count(), 2);
     }
 
     #[test]
@@ -5334,5 +5623,104 @@ mod tests {
         assert!(line.starts_with("twilight glow x0.00 (gate 0.") && line.ends_with(", dawn hold 0.00, sunrise begins 06:00)"), "{line}");
         let dusk = mojave_dawn_sky(20.17).twilight_line();
         assert!(dusk.contains(", dawn hold 1.00, sunrise begins 06:00)") && !dusk.contains("(gate 0.00"), "{dusk}");
+    }
+
+    #[test]
+    fn preview_hour_saves_and_restores_without_rolling_weather() {
+        let mut sky = SkyState {
+            climate: Climate { volatility: 255, ..Default::default() },
+            hour: 12.25,
+            sun_hour: Some(12.26),
+            clock_running: true,
+            days_passed: 7.0,
+            rng: DEFAULT_WEATHER_SEED,
+            ..Default::default()
+        };
+        assert!(!sky.is_previewing_hour());
+        assert_eq!(sky.clear_preview_hour(), None);
+
+        // Non-finite input is rejected without entering preview mode.
+        assert!(!sky.set_preview_hour(f32::NAN));
+        assert!(!sky.is_previewing_hour());
+
+        // Outdoors preview scrubs live without rolling weather or mutating days_passed/rng.
+        assert!(sky.set_preview_hour(18.5));
+        assert!(sky.is_previewing_hour());
+        assert_eq!(sky.preview_saved_hour(), Some(12.25));
+        assert_eq!(sky.hour, 18.5);
+        assert_eq!(sky.sun_light_hour(), 18.5);
+        assert!(!sky.clock_running);
+        assert_eq!((sky.days_passed, sky.rolls, sky.rng), (7.0, 0, DEFAULT_WEATHER_SEED));
+
+        // Second scrub updates hour while preserving the original saved hour.
+        assert!(sky.set_preview_hour(23.25));
+        assert_eq!(sky.preview_saved_hour(), Some(12.25));
+        assert_eq!(sky.hour, 23.25);
+
+        // Clearing restores exact saved (hour, sun_hour, clock_running).
+        assert_eq!(sky.clear_preview_hour(), Some(12.25));
+        assert!(!sky.is_previewing_hour());
+        assert_eq!((sky.hour, sky.sun_hour, sky.clock_running), (12.25, Some(12.26), true));
+
+        // Rebuilding a sky mid-preview (`worldspace.rs::carry_sky`) keeps the real clock,
+        // sub-step `sun_hour`, and `(clock_ahead, fade_given)` intact.
+        sky.clock_ahead = 0.004;
+        sky.fade_given = 0.002;
+        assert!(sky.set_preview_hour(19.0));
+        assert_eq!(sky.real_hour(), 12.25);
+        let mut rebuilt = SkyState { hour: sky.real_hour(), ..Default::default() };
+        rebuilt.carry_weather_from(&sky);
+        rebuilt.carry_clock_from(&sky);
+        assert_eq!((rebuilt.clock_running, rebuilt.sun_hour, rebuilt.clock_ahead, rebuilt.fade_given), (true, Some(12.26), 0.004, 0.002));
+        assert!(rebuilt.set_preview_hour(sky.hour));
+        assert_eq!(rebuilt.clear_preview_hour(), Some(12.25));
+        assert_eq!((rebuilt.hour, rebuilt.sun_hour, rebuilt.clock_running), (12.25, Some(12.26), true));
+
+        // Entering an interior clears any active preview and refuses new ones.
+        assert!(sky.set_preview_hour(6.5));
+        sky.set_interior(Some(fnv_world::lighting::CellLighting::default()));
+        assert!(!sky.is_previewing_hour());
+        assert_eq!(sky.hour, 12.25);
+        assert!(!sky.set_preview_hour(20.0));
+        assert_eq!(sky.hour, 12.25);
+
+        // `follow_climate` / `eligible_now` read `real_hour()` during preview, so scrubbing
+        // daytime -> night never flips `VNight`-gated weathers or triggers volatility rolls.
+        let mut gated = SkyState {
+            climate: Climate { volatility: 255, ..Default::default() },
+            weather: Weather { form_id: 1, ..Default::default() },
+            hour: 12.25,
+            days_passed: 7.0,
+            choices: vec![
+                Choice { weather: Weather { form_id: 1, ..Default::default() }, chance: 100, global: None },
+                Choice {
+                    weather: Weather { form_id: 2, ..Default::default() },
+                    chance: 100,
+                    global: Some(Gate { id: 99, edid: Some("VNight".into()), stored: Some(0.0) }),
+                },
+            ],
+            pick: 1,
+            rng: DEFAULT_WEATHER_SEED,
+            ..Default::default()
+        };
+        gated.place(Some(None), true);
+        let (rolls_before, rng_before, idx_before) = (gated.rolls, gated.rng, gated.hour_index);
+        assert!(gated.set_preview_hour(23.0));
+        gated.set_live_global(100, 1.0);
+        gated.release_script_weather();
+        assert_eq!(
+            (gated.rolls, gated.rng, gated.hour_index, gated.pick),
+            (rolls_before, rng_before, idx_before, 1),
+            "previewing night must not flip VNight gates or advance volatility hour_index"
+        );
+
+        // Gameplay stealth detection & `GetCurrentSkyColor` read `real_hour()` during preview.
+        let mut lit = mojave_dawn_sky(12.25);
+        let day_sun_dir = lit.real_sun_dir_game();
+        let day_fog = lit.color_bytes(ColorType::Fog);
+        assert!(lit.set_preview_hour(23.0));
+        assert_eq!(lit.real_sun_dir_game(), day_sun_dir, "real_sun_dir_game stays at real hour");
+        assert_ne!(lit.sun_dir_game(), day_sun_dir, "visual sun_dir_game moves to preview hour");
+        assert_eq!(lit.color_bytes(ColorType::Fog), day_fog, "color_bytes stays at real hour");
     }
 }

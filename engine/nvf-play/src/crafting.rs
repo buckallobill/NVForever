@@ -339,6 +339,8 @@ pub(crate) struct View {
     quantity: Option<(i32, i32)>,
     /// The names the hints use (`crate::pad::labels`).
     labels: crate::pad::Labels,
+    /// The WASD-as-arrow-keys tweak: the Accept hint names Space (`crate::pad::accept_keys`).
+    wasd: bool,
 }
 
 impl View {
@@ -502,7 +504,7 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
         let first = if open.pointer_pick {open.first.min(rows.len().saturating_sub(1))}
             else {keep_in_view(open.first, selected, rows.len(), ROWS)};
         let filtered = known - rows.len();
-        View { title, rows, filters: subs.len(), subcategory, filtered, selected, first, made_at, skill, skill_record, ingredients, ingredient_ysi, weight, value, icon, effects: None, quantity: open.quantity, labels: crate::pad::labels() }
+        View { title, rows, filters: subs.len(), subcategory, filtered, selected, first, made_at, skill, skill_record, ingredients, ingredient_ysi, weight, value, icon, effects: None, quantity: open.quantity, labels: crate::pad::labels(), wasd: rt.game.tweaks.wasd_as_arrow_keys }
     })
 }
 
@@ -1172,7 +1174,7 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
             // Accept and Exit [observed: "Accept  A)", "Exit  X)"].
             let ready = v.rows.get(v.selected).is_some_and(|r| r.ready);
             let hint_at = crate::pad::at_menu(fnv_game::crafting::RECIPE_MENU);
-            let accept = format!("Accept  {}", crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels));
+            let accept = format!("Accept  {}", crate::pad::hint_as(crate::pad::accept_keys(v.wasd), hint_at, v.labels));
             let exit = format!("Exit  {}", crate::pad::hint_as(&[KeyCode::KeyX, KeyCode::Escape], hint_at, v.labels));
             for (k, (label, b, on)) in [(accept.as_str(), RecipeButton::Accept, ready), (exit.as_str(), RecipeButton::Exit, true)].into_iter().enumerate() {
                 let w = crate::pad::hint_width(&look.row, label, glyphs)*look.row.scale;
@@ -1416,6 +1418,7 @@ pub fn report_progress_fixture(step: usize) -> RecipeMenu {
         effects: None,
         quantity: o.quantity,
         labels: Default::default(),
+        wasd: false,
     });
     o.pointer_pick = step >= 7;
     RecipeMenu(Some(o))
@@ -2114,5 +2117,89 @@ End
         assert_eq!(reopen_filtered.selected, 0);
         assert_eq!(v_filtered.rows.len(), 1);
         assert_eq!(v_filtered.rows[0].recipe, FormId(RCPE_B));
+    }
+
+    /// #6522: with WASD as arrow keys the controller's X (which presses the key
+    /// `crate::pad::menu_key_at_with` names) and Space accept, while W/S still step the rows
+    /// and A/D the filter; the Accept hint names Space, a controller's X.
+    #[test]
+    fn wasd_as_arrow_keys_accepts_from_x_and_space_and_still_navigates() {
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            [&sig[..], &(data.len() as u16).to_le_bytes(), data].concat()
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body = subs.concat();
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &id.to_le_bytes(), &[0u8; 8], &body].concat()
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), sig, &[0u8; 12], body].concat()
+        }
+        const CAT: u32 = 0x900;
+        const SUB_FOOD: u32 = 0x901;
+        const OUT: u32 = 0x902;
+        let data_plain = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let data_sub = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), SUB_FOOD.to_le_bytes()].concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(b"MISC", &rec(b"MISC", OUT, &[sub(b"EDID", b"OutItem\0"), sub(b"FULL", b"Out\0"), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])])),
+            top(b"RCCT", &[
+                rec(b"RCCT", CAT, &[sub(b"EDID", b"CampfireCat\0"), sub(b"FULL", b"Campfire\0")]),
+                rec(b"RCCT", SUB_FOOD, &[sub(b"EDID", b"FoodSub\0"), sub(b"FULL", b"Food\0")]),
+            ].concat()),
+            top(b"RCPE", &[
+                rec(b"RCPE", 0x910, &[sub(b"EDID", b"AlphaR\0"), sub(b"FULL", b"Alpha Roast\0"), sub(b"DATA", &data_plain), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())]),
+                rec(b"RCPE", 0x911, &[sub(b"EDID", b"BetaR\0"), sub(b"FULL", b"Beta Stew\0"), sub(b"DATA", &data_sub), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())]),
+            ].concat()),
+        ].concat();
+        let recipe_at = crate::pad::at_menu(fnv_game::crafting::RECIPE_MENU);
+        let pad_x = |wasd: bool| crate::pad::menu_key_at_with(GamepadButton::West, recipe_at, wasd).unwrap();
+        assert_eq!(pad_x(true), KeyCode::Space);
+        assert_eq!(pad_x(false), KeyCode::KeyA);
+        // One frame of `keys` with `key` down on a freshly opened menu: (quantity prompt, selected, filter).
+        let run = |wasd: bool, key: KeyCode| {
+            let plugin = fnv_esm::Plugin::parse(&bytes, "WasdTest.esm".into()).unwrap();
+            let mut script = ScriptState::over_plugins(&[plugin]);
+            let rt = script.rt.as_mut().unwrap();
+            rt.game.tweaks.wasd_as_arrow_keys = wasd;
+            let sim = SimState { forms: rt.game.world.forms, refs: rt.game.world.placed, world: fnv_sim::World::new(rt.game.world.forms, rt.game.world.placed, fnv_sim::SimConfig::default()) };
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .add_plugins(bevy::state::app::StatesPlugin)
+                .insert_state(PlayState::Menu)
+                .insert_resource(script)
+                .insert_resource(sim)
+                .init_resource::<ButtonInput<KeyCode>>()
+                .insert_resource(RecipeMenu(Some(Open { category: FormId(CAT), station: None, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 })))
+                .init_resource::<ImprovedRecipeMemory>()
+                .init_resource::<RecipeAid>()
+                .init_resource::<crate::pause::PlayClock>()
+                .init_resource::<crate::menu::ActiveMenu>()
+                .add_message::<UiSound>()
+                .add_message::<bevy::window::CursorMoved>()
+                .add_message::<RecipeInput>()
+                .add_systems(Update, keys);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            let open = app.world().resource::<RecipeMenu>().0.as_ref().unwrap();
+            (open.quantity.is_some(), open.selected, open.filter)
+        };
+        // On: X (Space) and Space accept (the "How many?" prompt, one can be made); A and D
+        // step the filter, S the rows, and none of them accepts.
+        assert_eq!(run(true, pad_x(true)), (true, 0, 0));
+        assert_eq!(run(true, KeyCode::Space), (true, 0, 0));
+        assert_eq!(run(true, KeyCode::Enter), (true, 0, 0));
+        assert_eq!(run(true, KeyCode::KeyS), (false, 1, 0));
+        assert_eq!(run(true, KeyCode::KeyD), (false, 0, 1));
+        assert!(!run(true, KeyCode::KeyA).0);
+        assert_ne!(run(true, KeyCode::KeyA).2, 0, "A steps the filter left");
+        // Off: X is A, which accepts; Space does not.
+        assert_eq!(run(false, pad_x(false)), (true, 0, 0));
+        assert!(!run(false, KeyCode::Space).0);
+        assert_eq!(run(false, KeyCode::KeyD), (false, 0, 0));
+        // The hint names the key that accepts: Space on the keyboard, X on a controller.
+        assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(true), recipe_at, crate::pad::Labels::Keys), "[Space]");
+        assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(true), recipe_at, crate::pad::Labels::Xbox), crate::pad::hint_as(&[KeyCode::KeyA], recipe_at, crate::pad::Labels::Xbox));
+        assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(false), recipe_at, crate::pad::Labels::Keys), "[A]");
     }
 }

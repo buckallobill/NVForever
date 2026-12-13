@@ -168,6 +168,8 @@ pub struct SceneMirror {
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
     player_view: ModelView,
     watched: HashSet<FormId>,
+    /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
+    watched_stamp: u64,
     /// Whether the load order's scripts call a NIF block function
     /// ([`crate::data::GameData::scripts_use_nif_blocks`], or a unit compiled while the
     /// game runs did): the engine then tells the player's tree and those of created
@@ -255,7 +257,22 @@ impl SceneMirror {
         self.attachment_changes.push(AttachmentChange {
             reference: r, view: self.resolve_view(r, view), target: target.into(), model: model.into(), mode, captured,
         });
-        self.watched.insert(r);
+        self.note_watched(r);
+    }
+
+    fn note_watched(&mut self, r: FormId) {
+        if self.watched.insert(r) {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            self.watched_stamp = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A number that differs whenever the watched references differ: 0 with none, else
+    /// one no other mirror or earlier state of this one has had, so the engine can keep
+    /// what it worked out from them between frames (a load order's scripts may watch
+    /// thousands of references that are not drawn) [design].
+    pub fn watched_stamp(&self) -> u64 {
+        self.watched_stamp
     }
 
     /// The references whose trees the engine should tell.
@@ -389,7 +406,7 @@ impl SceneMirror {
     /// Have the engine tell `r`'s trees from now on, before any script asks (the player:
     /// a new game's first script question would otherwise find no tree and read 0).
     pub fn watch(&mut self, r: FormId) {
-        self.watched.insert(r);
+        self.note_watched(r);
     }
 
     /// Whether the engine has told `r`'s tree for `view` (the player's first-person one
@@ -560,7 +577,7 @@ impl SceneMirror {
     }
 
     fn tree_for(&mut self, r: FormId, view: ModelView) -> Option<&mut Vec<SceneNode>> {
-        self.watched.insert(r);
+        self.note_watched(r);
         let view = self.resolve_view(r, view);
         self.trees.get_mut(&(r, view))
     }
@@ -613,7 +630,7 @@ impl SceneMirror {
     /// the node: `Game::insert_runtime_nodes` calls this each frame
     /// for every drawn form with runtime nodes [design].
     pub(crate) fn insert_node(&mut self, r: FormId, target: &str, name: &str, as_parent: bool) -> bool {
-        self.watched.insert(r);
+        self.note_watched(r);
         let mut any = false;
         for view in [ModelView::Reference, ModelView::ThirdPerson, ModelView::FirstPerson] {
             let Some(t) = self.trees.get_mut(&(r, view)) else { continue };

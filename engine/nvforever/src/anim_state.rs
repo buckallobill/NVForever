@@ -168,6 +168,10 @@ fn sequence_info_of(clip: &nvf_assets::anim_play::Clip) -> SequenceInfo {
     }
 }
 
+/// [`tell`]'s per-frame set and list, kept across frames so their memory is reused: the
+/// actors told this frame and the states to hand the game.
+type TellScratch = (HashSet<u32>, Vec<(FormId, AnimState)>);
+
 #[allow(clippy::too_many_arguments)]
 fn tell(
     time: Res<Time>,
@@ -185,12 +189,16 @@ fn tell(
     mut told: Local<HashSet<u32>>,
     mut throw_began: Local<Option<(f32, bool)>>,
     mut told_info: Local<HashSet<String>>,
+    mut scratch: Local<TellScratch>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let dt = time.delta_secs().min(0.1);
     let clock = time.elapsed_secs();
-    let mut now = HashSet::new();
-    let mut updates: Vec<(FormId, AnimState)> = Vec::new();
+    // Scratch kept across frames: `now` is swapped with `told` at the
+    // end, `updates` drained into the game; both start each frame empty.
+    let (now, updates) = &mut *scratch;
+    now.clear();
+    updates.clear();
     let mut new_info: Vec<(String, SequenceInfo)> = Vec::new();
     for (rig, vis, lo, hold, pose, idle, flinch, dying) in &actors {
         if rig.reference == FormId::PLAYER_REF.0 || !vis.get() || dying {
@@ -290,7 +298,7 @@ fn tell(
     let st = AnimState { action: weapon_action.or(idle_action).or(landing), moving, group: Some(group(moving, !walk)), iron_sights, throwing, mine, forced_hit: false, at: 0.0, clip: player_clip };
     stats.note(FormId::PLAYER_REF.0, &st);
     updates.push((FormId::PLAYER_REF, st));
-    let gone_list: Vec<u32> = told.difference(&now).copied().collect();
+    let gone_list: Vec<u32> = told.difference(now).copied().collect();
     for &gone in &gone_list {
         stats.forgotten += 1;
         if stats.forgotten <= LOGGED_CHANGES {
@@ -302,7 +310,7 @@ fn tell(
         for (path, info) in new_info {
             g.set_sequence_info(&path, info);
         }
-        for (actor, st) in updates {
+        for (actor, st) in updates.drain(..) {
             g.set_anim_state(actor, st);
         }
         for gone in gone_list {
@@ -314,7 +322,7 @@ fn tell(
     } else {
         apply(&mut rt.game);
     }
-    *told = now;
+    std::mem::swap(&mut *told, now);
 }
 
 #[cfg(test)]

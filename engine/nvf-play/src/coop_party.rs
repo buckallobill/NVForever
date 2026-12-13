@@ -320,6 +320,7 @@ fn talks(
     mut tables: Option<ResMut<Tables>>,
     lobby: Option<Res<LobbySettings>>,
     mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
+    phys: Option<Res<crate::phys::PhysState>>,
     mut held: Local<Held>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -330,6 +331,14 @@ fn talks(
         return;
     };
     if tables.host {
+        // Where each actor with a physics character is drawn, for the reach checks: only while
+        // a guest's request waits. Keyed by reference, so an actor's parts (which carry its
+        // `RefVisual` with their own local transforms) never stand in for it; an actor with no
+        // character falls back to its place in the world's state.
+        g.party.drawn.clear();
+        if let Some(phys) = phys.as_deref().filter(|_| tables.actions_in.iter().any(|a| a.2 == game::PARTY)) {
+            g.party.drawn = phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))).collect();
+        }
         host_talks(g, tables, party_on(lobby.as_deref()), &mut held);
     } else {
         guest_talks(g, tables, party_on(lobby.as_deref()), &mut held, &mut corner);

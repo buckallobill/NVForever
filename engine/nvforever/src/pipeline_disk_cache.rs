@@ -147,7 +147,7 @@ const MAX_DRIVER_BYTES: usize = 128 << 20;
 const TRAILER_MAGIC: &[u8; 8] = b"NVFPCH01";
 const TRAILER_LEN: usize = TRAILER_MAGIC.len() + 8;
 /// Pipelines made through the driver cache outside Bevy's pipeline cache (the bounce light's
-/// kernels, `rtgi_volume/entry/device.rs`): counted with Bevy's asked
+/// kernels, `rtgi_volume/entry/device.rs`, `rtgi_window/render.rs`): counted with Bevy's asked
 /// pipelines, so that a save comes after them too ([`outside_pipelines_made`]).
 static OUTSIDE: AtomicU32 = AtomicU32::new(0);
 

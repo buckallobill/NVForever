@@ -987,6 +987,69 @@ fn a_look_turning_the_body_faces_the_target_until_stop_look() {
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::LookOver { .. })));
 }
 
+/// #7056: a Look whose target is in another interior or worldspace does not turn the body
+/// to it: the target's coordinates are that other space's. The game's frame is left out
+/// here (only `Ai::social`), so the AI's own check is what holds the body.
+#[test]
+fn a_look_does_not_turn_the_body_to_a_target_in_another_space() {
+    use fnv_game::functions::senses::Look;
+    const OTHER_ROOM: u32 = 0x861;
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, CORNER);
+    s.run(0.5);
+    let before = s.agent(R_GREET).walker.heading;
+    let want = fnv_nav::follow::heading_of([CORNER[0] - GREETER[0], CORNER[1] - GREETER[1]]);
+    assert!(fnv_nav::follow::heading_delta(before, want).abs() > 1.0, "it starts facing away: {before} against {want}");
+
+    // The target at the room's corner coordinates, but in another interior.
+    s.game.set_actor_place(FormId(R_COME), Some(FormId(OTHER_ROOM)), CORNER, 0.0).unwrap();
+    s.game.senses.looks.insert(FormId(R_GREET), Look { target: FormId(R_COME), rotate_body: true });
+    for _ in 0..20 {
+        s.ai.social(&mut s.game, &s.nav, 0.25);
+    }
+    assert_eq!(s.agent(R_GREET).walker.heading, before, "not turned to another space's coordinates");
+    assert!(!s.events().iter().any(|e| matches!(e, AiEvent::LookTurn { .. } | AiEvent::LookFaced { .. })));
+
+    // The same coordinates in its own room: it turns to them.
+    s.game.set_actor_place(FormId(R_COME), Some(FormId(CELL)), CORNER, 0.0).unwrap();
+    for _ in 0..20 {
+        s.ai.social(&mut s.game, &s.nav, 0.25);
+    }
+    let heading = s.agent(R_GREET).walker.heading;
+    assert!(fnv_nav::follow::heading_delta(heading, want).abs() < 0.05, "{heading} against {want}");
+}
+
+/// #7056 follow-up: who says a SayTo line does not turn its body to a listener in another
+/// interior or worldspace (`Ai::face_listeners`), as a script's Look does not; the same
+/// coordinates in its own room it turns to. Only `Ai::social` runs, so the line goes on.
+#[test]
+fn a_speaker_does_not_turn_to_a_listener_in_another_space() {
+    const OTHER_ROOM: u32 = 0x861;
+    let f = fixture();
+    let mut s = sim(&f, R_SAY, [300.0, 100.0, 0.0]);
+    s.run(1.0);
+    assert!(s.game.is_talking(FormId(R_SAY)));
+    assert!(s.game.facings().iter().any(|x| x.who == FormId(R_SAY) && x.to == FormId(PLAYER) && x.body));
+    let before = s.agent(R_SAY).walker.heading;
+    let feet = s.agent(R_SAY).walker.feet;
+    // The player behind it, in another interior.
+    let back = fnv_nav::follow::dir_of(before);
+    let behind = [feet[0] - 300.0 * back[0], feet[1] - 300.0 * back[1], feet[2]];
+    s.game.set_actor_place(FormId(PLAYER), Some(FormId(OTHER_ROOM)), behind, 0.0).unwrap();
+    for _ in 0..8 {
+        s.ai.social(&mut s.game, &s.nav, 0.25);
+    }
+    assert_eq!(s.agent(R_SAY).walker.heading, before, "not turned to another space's coordinates");
+
+    // The same coordinates in its own room: it turns to them.
+    s.player_to(behind);
+    for _ in 0..8 {
+        s.ai.social(&mut s.game, &s.nav, 0.25);
+    }
+    let heading = s.agent(R_SAY).walker.heading;
+    assert!(fnv_nav::follow::heading_delta(before, heading).abs() > 0.1, "{heading} against {before}");
+}
+
 /// A rooted actor that never turns (`Ai::fix_heading`: Mr. House's screen, Immobile with
 /// a Turning Speed of 0) keeps its heading through a conversation, after it ends, and
 /// when a script's Look asks for its whole body (issue #2150).

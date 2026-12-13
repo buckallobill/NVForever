@@ -391,5 +391,5 @@ fn the_readback_shader_composes() {
     let laid: BTreeSet<_> = layouts.iter().enumerate().flat_map(|(g, l)| l.entries.iter().map(move |e| (g as u32, e.binding))).collect();
     assert_eq!(laid, declared);
     assert!(layouts.iter().flat_map(|l| &l.entries).all(|e| e.visibility == wgpu::ShaderStages::COMPUTE));
-    assert_eq!(RtgiVolumeUniform::min_size().get(), 112);
+    assert_eq!(RtgiVolumeUniform::min_size().get(), 128);
 }

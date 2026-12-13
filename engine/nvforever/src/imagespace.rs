@@ -107,6 +107,11 @@ pub struct ImageSpaceGrade {
     /// Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     /// y night-vision grade intensity (0..1), z/w reserved (all 0 when inactive).
     pub codemod: Vec4,
+    /// The part of the scene depth's width and height the main passes drew into (x, y):
+    /// 1 without an upscaler, the render size over the picture's with one, where the depth
+    /// texture has the picture's size and only its top-left part is drawn. Set in the render
+    /// world ([`depth_part`]); the blur passes read the depth through it.
+    pub depth_part: Vec4,
 }
 
 /// VATS mode's grade for the interface's colour `rgb` (the settings page's HUD colour):
@@ -148,6 +153,7 @@ impl Default for ImageSpaceGrade {
             photo: Vec4::ZERO,
             bokeh: Vec4::ZERO,
             codemod: Vec4::ZERO,
+            depth_part: Vec4::ONE,
         }
     }
 }
@@ -343,6 +349,7 @@ impl Plugin for ImageSpacePlugin {
         render_app
             .add_systems(RenderStartup, init_blur)
             .add_systems(Render, prepare_blur.in_set(RenderSystems::Prepare))
+            .add_systems(Render, depth_part.in_set(RenderSystems::PrepareViews))
             .add_systems(Core3d, blur_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).after(bevy::anti_alias::fxaa::fxaa).after(bevy::anti_alias::smaa::smaa).before(fullscreen_material_system::<ImageSpaceGrade>));
     }
 }
@@ -865,6 +872,7 @@ pub(crate) fn update_grade(
         ),
         bokeh,
         codemod: Vec4::ZERO,
+        depth_part: Vec4::ONE,
     };
     let g = if let Some(p) = codemod_vfx.as_deref().and_then(|v| v.resolved_post) {
         let mut g = g;
@@ -1033,6 +1041,29 @@ fn init_blur(mut commands: Commands, device: Res<RenderDevice>, assets: Res<Asse
     commands.insert_resource(BlurPipelines { layouts: [single, multi], sampler, base, by_format: HashMap::default() });
 }
 
+/// The share of the picture the main passes draw ([`ImageSpaceGrade::depth_part`]): the
+/// upscaler's render size over the picture's size, each way; 1 where either is unknown.
+fn depth_share(render: Option<UVec2>, picture: Option<UVec2>) -> Vec2 {
+    match (render, picture) {
+        (Some(r), Some(p)) if p.x > 0 && p.y > 0 => (r.as_vec2() / p.as_vec2()).clamp(Vec2::splat(1.0 / 64.0), Vec2::ONE),
+        _ => Vec2::ONE,
+    }
+}
+
+/// Tells each graded view's blur passes which part of the scene depth is drawn. With an
+/// upscaler the main passes draw at the render size into the top-left of a depth texture
+/// that has the picture's size, and the blur runs on the upscaled picture: reading the depth
+/// across the whole texture kept sharp only what lay in that part of the screen, so the
+/// Pip-Boy's screen was blurred outside a rectangle from the top-left corner
+/// [observed: FSR Quality, the sharp rectangle two thirds of the screen each way]. Before
+/// the uniforms are written.
+fn depth_part(mut views: Query<(&mut ImageSpaceGrade, &bevy::render::camera::ExtractedCamera, Option<&bevy::camera::MainPassResolutionOverride>)>) {
+    for (mut grade, camera, render) in &mut views {
+        let share = depth_share(render.map(|r| r.0), camera.physical_target_size);
+        grade.depth_part = Vec4::new(share.x, share.y, 0.0, 0.0);
+    }
+}
+
 fn prepare_blur(
     mut commands: Commands,
     cache: Res<PipelineCache>,
@@ -1100,17 +1131,19 @@ fn readable_scene_depth(mut cams: Query<&mut Camera3d, With<ImageSpaceGrade>>) {
 /// Smear the picture by its motion while a motion blur is on, draw photo mode's lens blur
 /// while its Blur is up, then blur it across and down while a modifier blurs or a depth of
 /// field is on (a view without a depth prepass is not blurred).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn blur_pass(
-    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<ImageSpaceGrade>, &ImageSpaceGrade, &BlurPipelineIds, &ViewPrepassTextures, Option<&ViewDepthStencilTexture>)>,
+    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<ImageSpaceGrade>, &ImageSpaceGrade, &BlurPipelineIds, &ViewPrepassTextures, Option<&ViewDepthStencilTexture>, Option<&crate::upscaler::prep::PreparedUpscale>)>,
     pipelines: Res<BlurPipelines>,
+    upscale: Res<crate::upscaler::prep::UpscaleRenderer>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<ImageSpaceGrade>>,
     device: Res<RenderDevice>,
     mut depth_shown: Local<Option<bool>>,
+    mut expansion_shown: Local<bool>,
     mut ctx: RenderContext,
 ) {
-    let (target, index, grade, ids, prepass, main_depth) = view.into_inner();
+    let (target, index, grade, ids, prepass, main_depth, upscaled) = view.into_inner();
     let (smear, bokeh, blur) = (grade.motion.x > 0.0, grade.bokeh.x > 0.0, grade.blur > 0.0 || grade.dof.x != 0.0);
     if !(smear || bokeh || blur) || crate::ssao::depth_multisampled(prepass) != Some(ids.1) || !crate::ssao::format_matches(target, ids.2) {
         return;
@@ -1123,7 +1156,29 @@ pub(crate) fn blur_pass(
         info!("image space blur depth: {}", if main_depth.is_some() { "the main passes' (blended shapes that write depth included)" } else { "the depth prepass's" });
         *depth_shown = Some(main_depth.is_some());
     }
-    let Some(depth) = main_depth.or_else(|| prepass.depth_only_view()) else { return };
+    // Under an upscaler the main passes drew at the render size, into the top left of the
+    // display-size depth; the blur passes run after the upscaler, at the display size, so
+    // that depth is expanded to it first, as the prepass's already was (`upscaler::prep`
+    // `expand_depth`). Read as it was, the blur's sharp test and depth of field saw the whole
+    // picture's depth squeezed into the top-left render_size/output_size of the screen: with
+    // the Pip-Boy up, only that rectangle stayed sharp [observed in NVForever: MetalFX
+    // Balanced and Performance and FSR 3.1.4 Performance on macOS; the expansion is shared
+    // by every upscaler].
+    let expanded = match (main_depth, upscaled, upscale.0.as_ref()) {
+        (Some(main), Some(prepared), Some(common)) => common.expand_main_depth(device.wgpu_device(), ctx.command_encoder(), prepared, main),
+        _ => None,
+    };
+    if expanded.is_some() && !*expansion_shown {
+        info!("image space blur depth: the main passes', expanded to the display size");
+        *expansion_shown = true;
+    }
+    let main_depth = match (&expanded, upscaled) {
+        (Some(view), _) => Some(view),
+        // Upscaled but not expanded (no shared pipelines yet): the prepass's, which is.
+        (None, Some(prepared)) if prepared.render_size != prepared.output_size => None,
+        (None, _) => main_depth.map(|d| &**d),
+    };
+    let Some(depth) = main_depth.or_else(|| prepass.depth_only_view().map(|d| &**d)) else { return };
     let wanted = [smear, bokeh, bokeh, bokeh, blur, blur];
     let mut passes = Vec::with_capacity(wanted.len());
     for (id, on) in ids.0.iter().zip(wanted) {
@@ -1159,6 +1214,21 @@ pub(crate) fn blur_pass(
 mod tests {
     use super::{black_over, black_text, bokeh_text, dof_text, effective_grade_base, engine_dof, motion_blur, motion_frames, tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE, TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR};
     use bevy::prelude::*;
+
+    /// The blur passes read the depth from the part the main passes drew: all of it without an
+    /// upscaler, the render size's share of the picture with one (FSR Quality: two thirds).
+    #[test]
+    fn the_scene_depth_is_read_from_the_part_the_upscaler_draws() {
+        use super::depth_share;
+        assert_eq!(depth_share(None, Some(UVec2::new(2560, 1440))), Vec2::ONE);
+        assert_eq!(depth_share(Some(UVec2::new(1280, 720)), None), Vec2::ONE);
+        assert_eq!(depth_share(Some(UVec2::new(1280, 720)), Some(UVec2::ZERO)), Vec2::ONE);
+        let quality = depth_share(Some(UVec2::new(1707, 960)), Some(UVec2::new(2560, 1440)));
+        assert!((quality.x - 1707.0 / 2560.0).abs() < 1e-6 && (quality.y - 2.0 / 3.0).abs() < 1e-6, "{quality}");
+        // Never more than the whole texture.
+        assert_eq!(depth_share(Some(UVec2::new(4000, 3000)), Some(UVec2::new(2560, 1440))), Vec2::ONE);
+        assert_eq!(ImageSpaceGrade::default().depth_part, Vec4::ONE);
+    }
 
     /// What `update_grade` writes this frame: the screen's own blur and what stays sharp.
     /// (`update_grade` itself needs a `SkyState`, which only `WorldData` builds; the smoke

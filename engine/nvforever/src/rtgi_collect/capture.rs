@@ -22,8 +22,9 @@ use crate::solid_cores::SolidCore;
 use crate::world::CellEntity;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::Exposure;
+use bevy::ecs::query::ROQueryItem;
 use bevy::ecs::system::SystemParam;
-use bevy::math::Affine3A;
+use bevy::math::{Affine3A, Vec3A};
 use bevy::mesh::skinning::SkinnedMesh;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
@@ -32,7 +33,7 @@ use nvf_assets::{ModelCache, NifMaterial, TextureCache};
 use nvf_play::photo_lights::PhotoLightSource;
 use nvf_play::{DrawOnly, RefVisual};
 use nvf_rtgi::{Cull, Directional, Material, Room, V3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::PI;
 
 /// [design] The most that one pass reads, looked at before the work it bounds.
@@ -72,6 +73,101 @@ pub(crate) struct Census {
     pub live_bytes: usize,
     /// Lights that follow the player or live a moment: the Pip-Boy's, a shot's, the arms' shade.
     pub transient: usize,
+    /// A window's alone ([`Capture::take_box`]): shapes whose box does not meet its box, or that
+    /// have no box; and those that meet it but are smaller than its smallest.
+    pub outside: usize,
+    pub clutter: usize,
+}
+
+/// A box of Bevy's world space (game units, y up), its faces in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Bounds {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Bounds {
+    /// Grown by `by` on every side.
+    pub(crate) fn grown(&self, by: f32) -> Bounds {
+        Bounds { min: self.min - Vec3::splat(by), max: self.max + Vec3::splat(by) }
+    }
+
+    /// Whether the two share a point (a face or a corner is enough); never where one is no number.
+    pub(crate) fn meets(&self, other: &Bounds) -> bool {
+        self.min.cmple(other.max).all() && other.min.cmple(self.max).all()
+    }
+
+    /// The box in the world of a box `lo`..`hi` of a shape's own space placed by `place`: its
+    /// centre carried, its half extents through the matrix's absolute values (the least box that
+    /// holds the eight corners carried).
+    pub(crate) fn placed(lo: Vec3, hi: Vec3, place: Affine3A) -> Bounds {
+        let (centre, half) = (Vec3A::from((lo + hi) * 0.5), Vec3A::from((hi - lo) * 0.5));
+        let m = place.matrix3;
+        let abs = bevy::math::Mat3A::from_cols(m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs());
+        let (c, h) = (Vec3::from(place.transform_point3a(centre)), Vec3::from(abs * half));
+        Bounds { min: c - h, max: c + h }
+    }
+}
+
+/// Which shapes a window takes ([`Capture::take_box`]) [design]: those under one of `cells` (the
+/// loaded exterior cells' entities) whose box in the world meets `bounds`, of a box diagonal of at
+/// least `smallest` units.
+#[derive(Clone, Debug)]
+pub(crate) struct WindowScope {
+    pub cells: HashSet<Entity>,
+    pub bounds: Bounds,
+    pub smallest: f32,
+}
+
+/// What a window makes of one shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Judged {
+    In,
+    /// Its box does not meet the window's, or it has none.
+    Out,
+    /// Its box meets the window's, but its diagonal is shorter than the smallest kept (or no number).
+    Small,
+}
+
+impl WindowScope {
+    /// A shape whose own box is `local` (least and greatest corner; none: no box), placed by
+    /// `place`. Its size is the length of its own box's diagonal carried into the world, which a
+    /// turn does not change and a scale does.
+    pub(crate) fn judge(&self, local: Option<(Vec3, Vec3)>, place: Affine3A) -> Judged {
+        let Some((lo, hi)) = local else { return Judged::Out };
+        if !self.bounds.meets(&Bounds::placed(lo, hi, place)) {
+            return Judged::Out;
+        }
+        let diagonal = (place.matrix3 * Vec3A::from(hi - lo)).length();
+        // A diagonal that is no number is small.
+        if diagonal.is_nan() || diagonal < self.smallest {
+            return Judged::Small;
+        }
+        Judged::In
+    }
+}
+
+/// A placed blend as drawn in this frame. Its mesh and image IDs resolve the source-only pack.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TranslucentWatch {
+    pub entity: Entity,
+    pub reference: u32,
+    pub scale: f32,
+    pub active: bool,
+    pub clip: Option<usize>,
+    pub mesh: AssetId<Mesh>,
+    pub transform: [[f32; 4]; 3],
+    pub material: Material,
+    pub images: [Option<AssetId<Image>>; 2],
+}
+
+pub(crate) const MAX_WATCHED_BLENDS: usize = 1024;
+
+/// Which shapes a pass takes: an interior's, or a window's.
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    Interior(Entity),
+    Window(&'a WindowScope),
 }
 
 type ShapeParts<'a> = (
@@ -86,9 +182,9 @@ type ShapeParts<'a> = (
 type UpParts<'a> = (Option<&'a ChildOf>, Option<&'a RefVisual>, Has<ActorRig>, Has<DrawOnly>, Has<CellEntity>);
 /// The rigs whose nodes are posed while the game runs: a door that opens in place, then the others
 /// (an activator's sequences, a swing trap, a wreck's loose parts, a group a script plays, an idle).
-/// The rigs' query, read only for the RT effects' parts.
+/// Used for RT effects parts and for the active sequence of a watched emissive blend.
 type Rigs<'w, 's> = Query<'w, 's, RigParts>;
-type RigParts = (Has<crate::doors::DoorRig>, Has<crate::activators::ActivatorRig>, Has<crate::swing_traps::TrapRig>, Has<crate::wrecks::WreckRig>, Has<crate::object_anims::GroupRig>, Has<nvf_assets::anim_play::Playing>);
+type RigParts = (Has<crate::doors::DoorRig>, Has<crate::activators::ActivatorRig>, Has<crate::swing_traps::TrapRig>, Has<crate::wrecks::WreckRig>, Option<&'static crate::object_anims::GroupRig>, Has<nvf_assets::anim_play::Playing>);
 type LampParts<'a> = (
     Entity,
     &'a GlobalTransform,
@@ -106,6 +202,7 @@ type SunParts<'a> = (&'a DirectionalLight, &'a GlobalTransform, &'a InheritedVis
 #[derive(SystemParam)]
 pub(crate) struct Capture<'w, 's> {
     shapes: Query<'w, 's, ShapeParts<'static>>,
+    children: Query<'w, 's, &'static Children>,
     light: Lighting<'w, 's>,
     rooms: Option<Res<'w, Rooms>>,
     meshes: Res<'w, Assets<Mesh>>,
@@ -117,6 +214,8 @@ pub(crate) struct Capture<'w, 's> {
     /// they are asked for, `CaptureLimits::parts`).
     phys: Option<Res<'w, nvf_play::phys::PhysState>>,
     rigs: Rigs<'w, 's>,
+    /// A shape's box where its mesh has none of its own yet (a window's box test alone).
+    bounds: Query<'w, 's, &'static bevy::camera::primitives::Aabb>,
 }
 
 /// The light of a frame as a room has it (docs/design/rtgi-live.md "The light"): what the capture
@@ -180,6 +279,8 @@ struct Up {
     cell: Option<Entity>,
     /// A rig above it (or it) whose nodes are posed while the game runs: a door's, or another's.
     moves: Moves,
+    /// The nearest scripted rig's currently selected sequence, when rigs are queried.
+    clip: Option<usize>,
     /// How many entities are above it.
     depth: usize,
 }
@@ -341,9 +442,12 @@ impl Lighting<'_, '_> {
             }
             // The nearest rig wins, as the nearest reference does.
             if let Some(Ok((door, activator, trap, wreck, group, playing))) = rigs.map(|q| q.get(x)) {
+                if let Some(rig) = group {
+                    found.clip = rig.selected_clip();
+                }
                 if door {
                     found.moves = Moves::Door;
-                } else if activator || trap || wreck || group || playing {
+                } else if activator || trap || wreck || group.is_some() || playing {
                     found.moves = Moves::Rig;
                 }
             }
@@ -366,6 +470,46 @@ impl Lighting<'_, '_> {
     /// display sum's mark, a lamp too deep below its root, and the limit. A lamp under another cell
     /// than the interior (one left from the cell before, for a frame) is none of it.
     pub(crate) fn seen(&self, interior: Entity, most: usize) -> Result<LightSeen, String> {
+        self.seen_where(|cell| cell.is_none_or(|c| c == interior), |_| true, most, usize::MAX)
+    }
+
+    /// The light of a window of the exterior (#3009, the exterior window's sun) [design], as it
+    /// shines in this frame, at most `most` lamps and directionals: the ambient and the directionals
+    /// as [`Lighting::seen`] reads them, and the lamps under the window's loaded exterior cells
+    /// (those of no cell, a script's, are not: as the window's shapes) whose sphere meets the
+    /// scope's box. Refused as `seen` refuses, or if the scan visits more than `candidates` lamps.
+    pub(crate) fn seen_window(&self, scope: &WindowScope, most: usize, candidates: usize) -> Result<LightSeen, String> {
+        let b = scope.bounds;
+        let meets = |l: &LampSeen| {
+            let p = Vec3::from(l.position);
+            let d = p.clamp(b.min, b.max) - p;
+            d.length_squared() <= l.range * l.range
+        };
+        self.seen_where(|cell| cell.is_some_and(|c| scope.cells.contains(&c)), meets, most, candidates)
+    }
+
+    /// The ambient and the directionals alone, as [`Lighting::seen`] reads them, in this frame: what
+    /// the exterior window's light takes again as the sun moves and the weather changes (#3009)
+    /// [design], a few reads a frame. Refused as `seen` refuses, for the light's other parts.
+    pub(crate) fn sky(&self, most: usize) -> Result<LightSeen, String> {
+        let (e, cam_layers, mut out) = self.base()?;
+        self.suns(&cam_layers, e, most, &mut out)?;
+        Ok(out)
+    }
+
+    /// The world camera's exposure and layers, and the ambient light as a display value.
+    fn base(&self) -> Result<(f32, RenderLayers, LightSeen), String> {
+        let (exposure, layers) = self.camera.single().map_err(|e| format!("the world camera: {e}"))?;
+        let e = exposure.copied().unwrap_or_default().exposure();
+        let cam_layers = layers.cloned().unwrap_or_default();
+        if self.ambient.color.to_linear().alpha >= 0.0 {
+            return Err("the ambient light does not carry the display sum's mark".into());
+        }
+        Ok((e, cam_layers, LightSeen { ambient: rgb(self.ambient.color, self.ambient.brightness * e), ..default() }))
+    }
+
+    /// [`Lighting::seen`] of the lamps whose cell `under` takes and that `near` takes.
+    fn seen_where(&self, under: impl Fn(Option<Entity>) -> bool, near: impl Fn(&LampSeen) -> bool, most: usize, candidates: usize) -> Result<LightSeen, String> {
         let mut known = HashMap::new();
         let (e, cam_layers, mut out) = self.base()?;
         let world = RenderLayers::layer(0);
@@ -378,12 +522,15 @@ impl Lighting<'_, '_> {
         // mode's (photo_lights.rs), and a script's attached to an actor or the player
         // (nif_mirror.rs).
         // Fixtures that flicker or pulse are, at their mean.
-        for (lamp, at, shown, point, spot, moving, layers, (pip_boy, photo, on_actor, source, emittance)) in &self.lamps {
+        for (index, (lamp, at, shown, point, spot, moving, layers, (pip_boy, photo, on_actor, source, emittance))) in self.lamps.iter().enumerate() {
+            if index >= candidates {
+                return Err(format!("more than {candidates} candidate lamps"));
+            }
             if !shown.get() || !layers.unwrap_or(&world).intersects(&cam_layers) {
                 continue;
             }
             let up = self.up(lamp, &mut known, None)?;
-            if up.cell.is_some_and(|c| c != interior) {
+            if !under(up.cell) {
                 continue;
             }
             // A light a script hangs on an actor or the player goes with them (marked when it is
@@ -404,24 +551,17 @@ impl Lighting<'_, '_> {
             let weather = |em: &LightEmittance| self.emittance.as_deref().and_then(|state| state.weather_factor(em.source));
             let emitted = emittance.and_then(|em| Some(Emitted { plain: rgb(Color::LinearRgba(em.color), scale), factor: weather(em)? }));
             let cone = spot.filter(|_| point.is_none()).map(|s| (Vec3::from(at.forward()).to_array(), s.inner_angle, s.outer_angle));
-            out.lamps.push(LampRow { entity: lamp, lamp: LampSeen { position: at.translation().to_array(), display, range, cone }, emitted });
+            let seen = LampSeen { position: at.translation().to_array(), display, range, cone };
+            if !near(&seen) {
+                continue;
+            }
+            out.lamps.push(LampRow { entity: lamp, lamp: seen, emitted });
             if out.lamps.len() > most {
                 return Err(format!("more than {most} lamps and directionals"));
             }
         }
         self.suns(&cam_layers, e, most, &mut out)?;
         Ok(out)
-    }
-
-    /// The world camera's exposure and layers, and the ambient light as a display value.
-    fn base(&self) -> Result<(f32, RenderLayers, LightSeen), String> {
-        let (exposure, layers) = self.camera.single().map_err(|e| format!("the world camera: {e}"))?;
-        let e = exposure.copied().unwrap_or_default().exposure();
-        let cam_layers = layers.cloned().unwrap_or_default();
-        if self.ambient.color.to_linear().alpha >= 0.0 {
-            return Err("the ambient light does not carry the display sum's mark".into());
-        }
-        Ok((e, cam_layers, LightSeen { ambient: rgb(self.ambient.color, self.ambient.brightness * e), ..default() }))
     }
 
     /// The directionals of the world's layers into `out`, as display values: a terminal's or a
@@ -492,7 +632,7 @@ impl Capture<'_, '_> {
         let light = self.light.seen(interior, limits.lamps)?;
         let mut out = Observed { ambient: light.ambient, directionals: light.directionals, lamps: light.lamps.iter().map(|l| l.lamp).collect(), ..default() };
         let mut census = Census { transient: light.transient, ..default() };
-        self.shapes(interior, limits, &mut out, &mut census)?;
+        self.shapes(Scope::Interior(interior), true, limits, &mut out, &mut census)?;
 
         if let Some(rooms) = self.rooms.as_deref().filter(|r| r.cell == Some(cell)) {
             if rooms.rooms.len() > limits.rooms {
@@ -505,8 +645,131 @@ impl Capture<'_, '_> {
         Ok((out, census))
     }
 
+    /// The shapes of a window of the exterior as drawn in this frame (#3009, the exterior bounce
+    /// light) [design]: those of the loaded exterior cells that `scope` names, not drawn only (the
+    /// full-detail ring) and of no other cell (an interior's, distant objects'), whose box in the
+    /// world meets the scope's box, small clutter left out; shared meshes once, each placement an
+    /// instance, as [`Capture::take`] has them. Its light ([`Lighting::seen_window`]): the ambient
+    /// and the directionals of this frame (the window's driver takes them again as they change) and
+    /// the lamps of those cells whose sphere meets the box. No rooms. Refused as `take` refuses.
+    pub(crate) fn take_box(&self, scope: &WindowScope, limits: &CaptureLimits, include_sources: bool) -> Result<(Observed, Census), String> {
+        let light = self.light.seen_window(scope, limits.lamps, usize::MAX)?;
+        let mut out = Observed { ambient: light.ambient, directionals: light.directionals, lamps: light.lamps.iter().map(|l| l.lamp).collect(), ..Observed::default() };
+        let mut census = Census { transient: light.transient, ..Census::default() };
+        self.shapes(Scope::Window(scope), include_sources, limits, &mut out, &mut census)?;
+        Ok((out, census))
+    }
+
+    fn shape_box(&self, entity: Entity, mesh: &Mesh3d) -> Option<(Vec3, Vec3)> {
+        self.meshes.get(&mesh.0).and_then(|m| m.final_aabb)
+            .map(|b| (Vec3::from(b.min), Vec3::from(b.max)))
+            .or_else(|| self.bounds.get(entity).ok().map(|b| (Vec3::from(b.center - b.half_extents), Vec3::from(b.center + b.half_extents))))
+    }
+
+    /// Read the current state of a bounded set of blends without copying any geometry or images.
+    /// Passing no entity list also discovers new or streamed-in blends. A hidden or dark blend is
+    /// kept as an inactive row so switching on in place can relight the installed scene.
+    pub(crate) fn translucent_watch(&self, scope: &WindowScope, entities: Option<&[Entity]>, candidates: usize) -> Result<Vec<TranslucentWatch>, String> {
+        let mut known = HashMap::new();
+        let mut kept = BTreeMap::new();
+        let mut static_sources = Vec::new();
+        let world = RenderLayers::layer(0);
+        let mut inspect = |(entity, mesh, mat, at, shown, layers, (skinned, room_hidden, overlay, core, _)): ROQueryItem<'_, '_, ShapeParts<'static>>| -> Result<(), String> {
+            if skinned || overlay || core { return Ok(()); }
+            let Some(m) = self.materials.get(&mat.0).filter(|m| !m.extension.first_person && source_over_material(m)) else { return Ok(()); };
+            let place = at.affine();
+            if !place.is_finite() || matches!(scope.judge(self.shape_box(entity, mesh), place), Judged::Out) { return Ok(()); }
+            let up = self.light.up(entity, &mut known, Some(&self.rigs))?;
+            if up.draw_only || up.actor || !up.cell.is_some_and(|cell| scope.cells.contains(&cell)) { return Ok(()); }
+            let Some(reference) = up.reference else { return Ok(()); };
+            let scale = place.matrix3.x_axis.length().max(place.matrix3.y_axis.length()).max(place.matrix3.z_axis.length());
+            if !scale.is_finite() { return Ok(()); }
+            let visible = shown.get() && (room_hidden || layers.is_none_or(|l| l.intersects(&world)));
+            let active = visible && scale > 0.0 && positive_emission(m);
+            kept.insert(entity.to_bits(), TranslucentWatch { entity, reference, scale, active, clip: up.clip, mesh: mesh.0.id(), transform: rows(place),
+                material: material_numbers(m), images: [m.base.base_color_texture.as_ref().map(Handle::id), m.base.emissive_texture.as_ref().map(Handle::id)] });
+            if kept.len() > MAX_WATCHED_BLENDS {
+                if let Some((_, row)) = kept.pop_last().filter(|(_, row)| row.active) {
+                    static_sources.push(row);
+                }
+            }
+            Ok(())
+        };
+        if let Some(entities) = entities {
+            if entities.len() > candidates { return Err(format!("more than {candidates} translucent watch candidates")); }
+            for shape in entities.iter().filter_map(|entity| self.shapes.get(*entity).ok()) { inspect(shape)?; }
+        } else {
+            for (index, shape) in self.shapes.iter().enumerate() {
+                if index >= candidates { return Err(format!("more than {candidates} translucent watch candidates")); }
+                inspect(shape)?;
+            }
+        }
+        // The first rows are polled. Extra emitting shapes still participate in the ordinary
+        // scene-wide source allocation and retain their captured light between scene takes.
+        Ok(kept.into_values().chain(static_sources).collect())
+    }
+
+    /// Advance a depth-first walk of loaded cell descendants. Each step follows one child or
+    /// pops one finished node, even for a cell with thousands of direct children.
+    pub(crate) fn discovery_page(&self, stack: &mut Vec<(Entity, usize)>, steps: usize) -> Vec<Entity> {
+        let mut page = Vec::new();
+        for _ in 0..steps {
+            let Some((parent, index)) = stack.last_mut() else { break };
+            if let Some(child) = self.children.get(*parent).ok().and_then(|kids| kids.get(*index)).copied() {
+                *index += 1;
+                page.push(child);
+                stack.push((child, 0));
+            } else {
+                stack.pop();
+            }
+        }
+        page
+    }
+
+    /// Resolve only the meshes and images used by the chosen source phases. The source pass
+    /// on the worker applies the dwell weights to radiance after texture sampling and clamping.
+    pub(crate) fn window_sources(&self, poses: &[(TranslucentWatch, f32)], out: &mut Observed) {
+        let mut averaged = HashMap::new();
+        let mut meshes = HashMap::new();
+        let mut images = HashMap::new();
+        let mut wanted_meshes = Vec::new();
+        let mut wanted_images = Vec::new();
+        let mut live_bytes = 0;
+        let mesh_start = out.meshes.len();
+        let image_start = out.textures.len();
+        for &(row, weight) in poses {
+            let mesh = *meshes.entry(row.mesh).or_insert_with(|| {
+                wanted_meshes.push(row.mesh);
+                let arrays = self.meshes.get(row.mesh).filter(|m| stays(m)).and_then(|m| {
+                    let bytes = live_size(m)?;
+                    if bytes > (2 << 20) - live_bytes { return None; }
+                    let arrays = live(m)?.ok()?;
+                    live_bytes += bytes;
+                    Some(arrays)
+                });
+                out.meshes.push(arrays.map_or(MeshSeen::Lost, MeshSeen::Live));
+                out.meshes.len() - 1
+            });
+            let [texture, glow] = row.images.map(|image| image.map(|id| *images.entry(id).or_insert_with(|| {
+                wanted_images.push(id);
+                out.textures.push(TextureSeen::Lost(String::new()));
+                out.textures.len() - 1
+            })));
+            let material = out.materials.len();
+            out.materials.push(Material { texture, glow, ..row.material });
+            if weight != 1.0 {
+                let pose = (row.entity, mesh, row.transform.map(|r| r.map(f32::to_bits)), row.material.cull as u8, row.material.double_sided);
+                let first = *averaged.entry(pose).or_insert(material);
+                out.source_phases.entry(first).or_default().push((material, weight));
+                if first != material { continue; }
+            }
+            out.emissive_blends.push(Seen { reference: row.reference, mesh, material, world_from_local: row.transform, part: PartSeen::default() });
+        }
+        self.resolve_assets(&wanted_meshes, &mut out.meshes[mesh_start..], &wanted_images, &mut out.textures[image_start..]);
+    }
+
     /// The shapes of one pass, with their meshes', materials' and textures' sources, into `out`.
-    fn shapes(&self, interior: Entity, limits: &CaptureLimits, out: &mut Observed, census: &mut Census) -> Result<(), String> {
+    fn shapes(&self, scope: Scope<'_>, include_sources: bool, limits: &CaptureLimits, out: &mut Observed, census: &mut Census) -> Result<(), String> {
         let mut known = HashMap::new();
         let (mut mesh_ids, mut material_ids, mut image_ids) = (HashMap::new(), HashMap::new(), HashMap::new());
         let (mut wanted_meshes, mut wanted_images) = (Vec::new(), Vec::new());
@@ -538,8 +801,14 @@ impl Capture<'_, '_> {
                 census.unseen += 1;
                 continue;
             };
-            // References under no cell are made by scripts, and in.
-            if up.draw_only || up.cell.is_some_and(|c| c != interior) {
+            // An interior's: references under no cell are made by scripts, and in. A window's: only
+            // those under a loaded exterior cell (a dropped item is drawn under its cell's entity).
+            let elsewhere = up.draw_only
+                || match scope {
+                    Scope::Interior(interior) => up.cell.is_some_and(|c| c != interior),
+                    Scope::Window(w) => !up.cell.is_some_and(|c| w.cells.contains(&c)),
+                };
+            if elsewhere {
                 census.elsewhere += 1;
                 continue;
             }
@@ -547,6 +816,7 @@ impl Capture<'_, '_> {
                 (numbers, false)
             } else {
                 census.see_through += 1;
+                if !include_sources { continue; }
                 let Some(numbers) = translucent_material(m) else { continue };
                 (numbers, true)
             };
@@ -554,6 +824,22 @@ impl Capture<'_, '_> {
             if !place.is_finite() {
                 if sample_only { continue; }
                 return Err(format!("reference {reference:#010x}: a transform that is no number"));
+            }
+            // A window's box and clutter, before anything of the shape is kept: its mesh's own box
+            // (kept once it is gone to the GPU), else the entity's.
+            if let Scope::Window(w) = scope {
+                match w.judge(self.shape_box(entity, mesh), place) {
+                    Judged::In => {}
+                    Judged::Small if sample_only => {}
+                    Judged::Out => {
+                        census.outside += 1;
+                        continue;
+                    }
+                    Judged::Small => {
+                        census.clutter += 1;
+                        continue;
+                    }
+                }
             }
             let mesh_id = mesh.0.id();
             let new_mesh = !mesh_ids.contains_key(&mesh_id);
@@ -623,21 +909,26 @@ impl Capture<'_, '_> {
         }
         census.taken = out.instances.len();
 
+        self.resolve_assets(&wanted_meshes, &mut out.meshes, &wanted_images, &mut out.textures);
+        Ok(())
+    }
+
+    fn resolve_assets(&self, wanted_meshes: &[AssetId<Mesh>], meshes: &mut [MeshSeen], wanted_images: &[AssetId<Image>], textures: &mut [TextureSeen]) {
         // Where the meshes and textures came from: one pass over each cache.
         let wanted: HashSet<AssetId<Mesh>> = wanted_meshes.iter().copied().collect();
         let sources = self.models.sources(&wanted);
         for (i, id) in wanted_meshes.iter().enumerate() {
-            if !matches!(out.meshes[i], MeshSeen::Lost) {
+            if !matches!(meshes[i], MeshSeen::Lost) {
                 continue;
             }
             if let (Some(Some(source)), Some(drawn)) = (sources.get(id), self.meshes.get(*id).filter(|m| !stays(m))) {
-                out.meshes[i] = MeshSeen::Block { source: source.clone(), drawn: drawn.final_aabb };
+                meshes[i] = MeshSeen::Block { source: source.clone(), drawn: drawn.final_aabb };
             }
         }
         let wanted: HashSet<AssetId<Image>> = wanted_images.iter().copied().collect();
         let sources = self.textures.sources(&wanted);
         for (i, id) in wanted_images.iter().enumerate() {
-            out.textures[i] = match (sources.get(id), self.images.get(*id)) {
+            textures[i] = match (sources.get(id), self.images.get(*id)) {
                 (Some(Some(source)), Some(image)) => match Drawn::of(image) {
                     Ok(drawn) => TextureSeen::File(source.clone(), drawn),
                     Err(why) => TextureSeen::Lost(format!("{}: {why:?}", source.path)),
@@ -646,7 +937,6 @@ impl Capture<'_, '_> {
                 _ => TextureSeen::Lost("not in the texture caches".into()),
             };
         }
-        Ok(())
     }
 }
 

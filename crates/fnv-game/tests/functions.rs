@@ -2150,6 +2150,37 @@ fn the_player_sees_a_body_in_the_cameras_view() {
     assert_eq!(call(&mut g, get_los, Some(PLAYER), &[r(ADULT_REF)]), 0.0);
 }
 
+/// #7056: a script's Look holds "until StopLook or the target leaves the loaded area"
+/// [documented: GECK wiki Look]. A target moved to another loaded cell keeps it; once its
+/// cell is no longer loaded the next frame lets the Look go. A Look on the player holds
+/// wherever the player goes.
+#[test]
+fn a_look_ends_when_its_target_leaves_the_loaded_cells() {
+    use fnv_game::functions::senses::Look;
+    let f = fixture();
+    let mut g = game(&f);
+    let (adult, child, player) = (FormId(ADULT_REF), FormId(CHILD_REF), FormId(PLAYER));
+    call(&mut g, 0x105C, Some(ADULT_REF), &[r(CHILD_REF), n(1.0)]);
+    call(&mut g, 0x105C, Some(CHILD_REF), &[r(PLAYER)]);
+    g.tick();
+    assert_eq!(g.script_look(adult), Some(Look { target: child, rotate_body: true }), "the target is in the loaded cell");
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+    // Moved from one loaded cell to another: the Look holds.
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    g.set_actor_place(child, Some(FormId(EXT_CELL)), [100.0, 100.0, 0.0], 0.0).unwrap();
+    g.tick();
+    assert_eq!(g.script_look(adult).map(|l| l.target), Some(child), "moved between loaded cells");
+    // Its cell unloaded: the Look ends at the next frame.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    g.tick();
+    assert_eq!(g.script_look(adult), None, "the target left the loaded area");
+    assert!(g.body_looks().is_empty());
+    // The player as the target is always in the loaded area, whichever cells are loaded.
+    g.player_entered(Some(FormId(EXT_CELL)));
+    g.tick();
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+}
+
 #[test]
 fn show_repair_menu_opens_the_vendors_repair_services() {
     use fnv_game::repair::{RepairRequest, REPAIR_SERVICES_MENU};

@@ -49,5 +49,7 @@ fn half_contact(p: vec3<f32>, n: vec3<f32>, tune: u32) -> f32 {
         }
         blocked /= f32(1u + 2u * pairs);
     }
-    return blocked;
+    // A traced miss must be distinguishable from an untraced horizontal surface (0)
+    // and a direct-only depth texture (its missing G also reads as 0).
+    return select(blocked, 2.0, blocked == 0.0);
 }

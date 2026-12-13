@@ -70,6 +70,22 @@ pub(super) struct Shared {
     pub(super) shown: Option<RoomShown>,
 }
 
+impl Shared {
+    /// A failure to make the kernels, latched as the device's answer: from then on no visit warms
+    /// or takes its room (visit.rs), where it would otherwise capture and prepare it and only then
+    /// fail at [`Link::wait_for_kernels`] (#7337). The reason the first time, for the one line and
+    /// the settings page; none before the kernels' answer, when they were made, or once latched.
+    pub(super) fn latch_kernels(&mut self) -> Option<String> {
+        let Some(Err(why)) = &self.kernels else { return None };
+        if matches!(self.capability, Some(Err(_))) {
+            return None;
+        }
+        let why = format!("the kernels: {why}");
+        (self.capability, self.gpu) = (Some(Err(why.clone())), None);
+        Some(why)
+    }
+}
+
 #[derive(Resource, Clone, Default)]
 pub(crate) struct Link(pub(super) Arc<Mutex<Shared>>);
 
@@ -175,6 +191,15 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>, mut told: L
                 Err(why) => info!("rtgi entry: the device: refused, {why}; stock light in every interior, nothing taken"),
             }
             s.capability = Some(answer);
+        }
+    }
+    // The kernels' answer comes on their own thread, before or after stage one's: a failure is the
+    // device's refusal, said once ([`Shared::latch_kernels`]). Made only where the device has ray
+    // queries, so the page says the short kind.
+    if let Some(why) = s.latch_kernels() {
+        info!("rtgi entry: the device: refused, {why}; stock light in every interior, nothing taken");
+        if hook_state() != HookState::Failed {
+            crate::rt_settings::heard(crate::rt_settings::Feature::Bounce, crate::rt_settings::Answer::Short);
         }
     }
     let Some(state) = state else { return };

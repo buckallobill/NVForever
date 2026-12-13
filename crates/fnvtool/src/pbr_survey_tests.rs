@@ -448,8 +448,10 @@ fn a_fixture_pack_reports_every_group() {
     // The text report names each group, and shows a stray newline escaped.
     let text = s.text();
     assert!(text.contains(r"rock_p.dds\n"), "{text}");
-    // A ground height found: the report says anti-tiling keeps it from loading (#5135).
-    assert!(text.contains("with terrain anti-tiling on, these heights are not loaded"), "{text}");
+    // A ground height found: since #7343 anti-tiling no longer keeps it from loading, so the
+    // report has no such caveat (#5135 had one).
+    assert!(text.contains("alpha read as terrain height (Terrain parallax and Authored materials on): 1"), "{text}");
+    assert!(!text.contains("these heights are not loaded"), "{text}");
     for group in ["1. Textures", "2. Game height maps", "3. Ground packs", "4. Authored sets", "5. Files nothing reads"] {
         assert!(text.contains(group), "{group}\n{text}");
     }

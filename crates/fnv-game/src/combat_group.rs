@@ -291,6 +291,9 @@ pub struct Tactics {
     pub started: BTreeMap<FormId, f64>,
     pub notes: Vec<GroupNote>,
     pub settings: Option<GroupSettings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game
+    /// setting changed since (SetNumericGameSetting, `setgs`) reads them again (#7365).
+    pub settings_generation: u64,
 }
 
 impl Tactics {
@@ -356,6 +359,11 @@ pub struct FleeCheck {
 
 impl Game<'_> {
     pub fn group_settings(&mut self) -> GroupSettings {
+        let generation = self.world.settings_generation();
+        if self.awareness.tactics.settings_generation != generation {
+            self.awareness.tactics.settings_generation = generation;
+            self.awareness.tactics.settings = None;
+        }
         match self.awareness.tactics.settings {
             Some(s) => s,
             None => {

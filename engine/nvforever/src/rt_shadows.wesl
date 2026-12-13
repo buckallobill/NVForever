@@ -6,6 +6,8 @@
 // nif_material.rs `rt_defs`) in a view whose mesh view bind group holds bindings 58-61 (bevy_pbr
 // mesh_view_bindings.rs `NvfRtEffectsBindings`).
 
+@if(NVF_RT_CONTACT_AO) import nvforever::ssao_lighting::nvf_ao_multibounce_linear;
+
 // Binding 58, the view's top level structure, is declared here only (one number, one file:
 // nvf-shader-tests slot_table). The pipeline-cache spike (nvf_assets nif_material.wesl, under
 // NVF_RT_SPIKE) imports it from this module.
@@ -30,19 +32,38 @@
 // The direct lamp loop resolves the four visibility slots before the diffuse bounce reads
 // its contact. The half path takes the matching depth texture's G from those same taps.
 @if(NVF_RT_HALF_CONTACT) var<private> nvf_half_blocked: f32;
+@if(NVF_RT_CONTACT_AO) var<private> nvf_half_coverage: f32;
+@if(NVF_RT_CONTACT_AO) var<private> nvf_contact_albedo: vec3<f32>;
+@if(NVF_RT_CONTACT_AO) var<private> nvf_contact_material_ao: vec3<f32>;
 
-@if(NVF_RT_BOUNCE_CONTACT) fn nvf_overhead_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
-    let tune = nvf_rt_slots.counts.w;
-    let strength = f32(tune & 255u) / 255.0;
+@if(NVF_RT_BOUNCE_CONTACT) fn nvf_contact_strength(n: vec3<f32>) -> f32 {
     // The volume supplies the unit normal of the visible side of the triangle.
     // A degenerate triangle can also have no usable fallback normal.
-    if strength == 0.0 || dot(n, n) < 1e-8 { return 1.0; }
-    let side_weight = 1.0 - smoothstep(0.45, 0.90, abs(n.y));
-    if side_weight <= 0.0 {
-        return 1.0;
-    }
-    @if(NVF_RT_HALF_CONTACT) return 1.0 - strength * side_weight * nvf_half_blocked;
-    @if(!NVF_RT_HALF_CONTACT) return nvf_forward_visibility(p, n, tune, strength * side_weight);
+    if dot(n, n) < 1e-8 { return 0.0; }
+    // Hermite fade between the two limiting slopes (1 - smoothstep).
+    let tilt = clamp((abs(n.y) - 0.45) / (0.90 - 0.45), 0.0, 1.0);
+    let side = 1.0 - tilt * tilt * (3.0 - 2.0 * tilt);
+    return (f32(nvf_rt_slots.counts.w & 255u) / 255.0) * side;
+}
+
+@if(NVF_RT_BOUNCE_CONTACT) fn nvf_overhead_visibility(p: vec3<f32>, n: vec3<f32>) -> f32 {
+    let strength = nvf_contact_strength(n);
+    if strength <= 0.0 { return 1.0; }
+    @if(NVF_RT_HALF_CONTACT) return 1.0 - strength * nvf_half_blocked;
+    @if(!NVF_RT_HALF_CONTACT) return nvf_forward_visibility(p, n, nvf_rt_slots.counts.w, strength);
+}
+
+// screen includes material AO. Keep that factor on the contact estimate too.
+@if(NVF_RT_CONTACT_AO) fn nvf_contact_occlusion(screen: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    let strength = nvf_contact_strength(n);
+    if strength <= 0.0 || nvf_half_coverage <= 0.0 { return screen; }
+    let tune = f32(nvf_rt_slots.counts.w & 255u) / 255.0;
+    let weight = nvf_half_coverage * (strength / tune);
+    let visibility = 1.0 - strength * nvf_half_blocked;
+    let contact = nvf_contact_material_ao * nvf_ao_multibounce_linear(visibility, nvf_contact_albedo);
+    @if(NVF_RT_CONTACT_DARKER) let estimate = min(screen, contact);
+    @if(!NVF_RT_CONTACT_DARKER) let estimate = contact;
+    return screen + weight * (estimate - screen);
 }
 
 @if(NVF_RT_BOUNCE_CONTACT && !NVF_RT_HALF_CONTACT) fn nvf_forward_visibility(p: vec3<f32>, n: vec3<f32>, tune: u32, weight: f32) -> f32 {
@@ -115,6 +136,7 @@ fn nvf_rt_slot_of(light_id: u32) -> u32 {
 // pass ran at this size, or where no texel agrees (an edge, a shape the pass did not see).
 fn nvf_rt_visibility(frag: vec2<f32>, dist: f32) -> vec4<f32> {
     @if(NVF_RT_HALF_CONTACT) nvf_half_blocked = 0.0;
+    @if(NVF_RT_CONTACT_AO) nvf_half_coverage = 0.0;
     let size = vec2<i32>(nvf_rt_slots.size.xy);
     if size.x <= 0 || size.y <= 0 || any(vec2<i32>(textureDimensions(nvf_rt_visibility_texture)) != size)
         || any(vec2<i32>(textureDimensions(nvf_rt_depth_texture)) != size) {
@@ -139,10 +161,14 @@ fn nvf_rt_visibility(frag: vec2<f32>, dist: f32) -> vec4<f32> {
             @if(NVF_RT_HALF_CONTACT) let bilinear = select(1.0 - part.x, part.x, i == 1) * select(1.0 - part.y, part.y, j == 1);
             // A tighter gate on contact prevents the bar lip's distance from blending into
             // its facade. A negative G is an unreliable reconstructed normal: omit that tap.
-            @if(NVF_RT_HALF_CONTACT) let supports_contact = bilinear > 1e-6 && d > 0.0 && depth_contact.y >= 0.0 && abs(d - dist) <= max(0.75, 0.002 * dist);
+            // The legacy contact resolve counted skipped horizontal taps (0) as open.
+            @if(NVF_RT_HALF_CONTACT && NVF_RT_CONTACT_AO) let valid_contact = depth_contact.y > 0.0;
+            @if(NVF_RT_HALF_CONTACT && !NVF_RT_CONTACT_AO) let valid_contact = depth_contact.y >= 0.0;
+            @if(NVF_RT_HALF_CONTACT) let supports_contact = bilinear > 1e-6 && d > 0.0 && valid_contact && abs(d - dist) <= max(0.75, 0.002 * dist);
             @if(NVF_RT_HALF_CONTACT) if supports_contact {
-                nvf_half_blocked += bilinear * depth_contact.y;
                 contact_weight += bilinear;
+                let blocked = select(depth_contact.y, 0.0, depth_contact.y == 2.0);
+                nvf_half_blocked += bilinear * blocked;
             }
             if d > 0.0 && abs(d - dist) <= tolerance {
                 sum += w * textureLoad(nvf_rt_visibility_texture, t, 0);
@@ -153,6 +179,7 @@ fn nvf_rt_visibility(frag: vec2<f32>, dist: f32) -> vec4<f32> {
     @if(NVF_RT_HALF_CONTACT) if contact_weight > 0.0 {
         nvf_half_blocked /= contact_weight;
     }
+    @if(NVF_RT_CONTACT_AO) nvf_half_coverage = min(contact_weight, 1.0);
     if weight <= 0.0 {
         return vec4<f32>(1.0);
     }

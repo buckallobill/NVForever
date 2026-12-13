@@ -63,6 +63,9 @@ png = "0.18"
 # Photo mode names its pictures by the local date and time (photo_mode.rs); the version
 # fnv-game already builds (docs/design/dependencies.md), no second copy.
 jiff = "1"
+# The tool kit for live in-game tools (src/tool_kit/): the egui version nvforever
+# already builds its tool panel with (docs/design/dependencies.md), no second copy.
+bevy_egui.workspace = true
 # Co-op proximity voice chat (coop_voice/, #5224): the Opus codec as libopus 1.3.1 translated
 # to Rust, so no C toolchain or system library (BSD-3-Clause; docs/design/dependencies.md).
 unsafe-libopus = "0.2"

@@ -176,7 +176,8 @@ The aid's arm `NVF_PLAY_DEBUG_RT_SHADOWS=hard` (with the bounce light's kept roo
   for lamps without a shadow, `nvf_ao_shadowed` and `nvf_ao_spec_shadowed` for shadowed ones,
   mixed by the ALC shadow's fade since upstream's rewrite of 2026-11-24) treat a slotted lamp on a
   receiver as a shadowed lamp whose shadow has faded in fully, in the diffuse line and the
-  highlight's.
+  highlight's. [design] On the indoor Softer and Pronounced bounce, the default blends screen-space AO
+  toward the darker estimate by contact coverage and receiver side weight. Flat ambient keeps its AO.
 - **ALC**: a lamp in the view's slots draws no ALC map while the pass is available (it dispatched in
   the last 30 frames, F6 not off, its pipeline not failed; `RtActive`), decided before ALC chooses
   its lamps; a pass that stops or fails gives them back (they fade in as any light newly chosen);
@@ -476,6 +477,22 @@ is set (`rt_shadows.rs` `arm`), so every scenario with it runs as before. Withou
   pass is not available to the slots (`available`), so ALC keeps every lamp. What it costs over
   the faithful look is the structure's build and upkeep and the contact pass; the patched lamp
   loop's visibility read stays.
+- [design] For indoor probe bounce, `NVF_PLAY_DEBUG_RTGI_CONTACT_AO` defaults to `darker`.
+  G is screen-space visibility and C is contact visibility. Both take the same per-channel
+  multibounce fit with the receiver's diffuse colour when enabled. Material occlusion multiplies
+  both. The weight w is the sum of matching, traced bilinear tap weights times the receiver's
+  side weight (contact strength divided by the configured strength). The default blends G
+  toward min(G, C) by w. An open overhead ray therefore preserves screen-space creases.
+  `replace` blends G toward C by w. An untraced tap, a depth mismatch or a horizontal receiver
+  supplies zero weight. `stack` keeps the previous product of G and raw contact visibility.
+  With screen-space occlusion off, contact alone attenuates the material-occluded bounce.
+- [documented: `rt_settings.rs` LOOKS, `ssao.rs` LIGHTING_STRENGTH, `ssao_lighting.wesl`
+  nvf_ao_multibounce_linear] At full coverage, full side weight and full blockage, the packed contact
+  visibilities are 94/255 (Pronounced) and 122/255 (Softer). Relative to stack, darker can
+  increase the probe term by at most 255/94 (2.71×) or 255/122 (2.09×), since it never exceeds
+  G. At raw G = 0.45, a white channel with multibounce gives G = 0.865. Pronounced then
+  goes from 0.319 to 0.791 and Softer from 0.414 to 0.865. For a black channel the corresponding
+  pairs are 0.166 to 0.369 and 0.215 to 0.450. These are linear bounce multipliers before other light.
 - Both: the hard arm in mode hard, with the contact rays.
 - F6 (and F7, F8, the debug line) exist only in a build with the aids.
 

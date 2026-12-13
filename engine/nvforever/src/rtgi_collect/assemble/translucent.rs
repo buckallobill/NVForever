@@ -2,7 +2,7 @@
 //! geometry that rays can hit. Material values and transforms are those captured in this frame.
 
 use super::{
-    Files, MeshSeen, Observed, Seen, Stop, Tally, TextureSeen, mesh_bytes, same_box, texture_bytes,
+    Files, MeshSeen, Observed, SamplerBudget, Seen, Stop, Tally, TextureSeen, mesh_bytes, same_box, texture_bytes,
 };
 use bevy::math::{Mat3, Vec3};
 use nvf_rtgi::{
@@ -30,22 +30,35 @@ pub(super) struct Shared<'a, F> {
     remaining: usize,
 }
 
+impl<F> Default for Shared<'_, F> {
+    fn default() -> Self {
+        Self { wanted: BTreeSet::new(), files: BTreeMap::new(), remaining: MAX_MESH_BYTES + MAX_TEXTURE_BYTES }
+    }
+}
+
+/// Cycling exterior cards may use a different base or glow texture in each phase.
+fn source_materials(seen: &Observed, material: usize) -> impl Iterator<Item = &Material> {
+    std::iter::once(material)
+        .chain(seen.source_phases.get(&material).into_iter().flatten().map(|&(m, _)| m))
+        .filter_map(|m| seen.materials.get(m))
+}
+
 impl<'a, F: AsRef<[u8]>> Shared<'a, F> {
     pub(super) fn new(seen: &'a Observed) -> Self {
-        let mut wanted = BTreeSet::new();
+        let mut shared = Self::default();
         for s in &seen.emissive_blends {
             if let Some(MeshSeen::Block { source, .. }) = seen.meshes.get(s.mesh) {
-                wanted.insert(source.path.as_str());
+                shared.wanted.insert(source.path.as_str());
             }
-            if let Some(m) = seen.materials.get(s.material) {
+            for m in source_materials(seen, s.material) {
                 for id in m.texture.into_iter().chain(m.glow) {
                     if let Some(TextureSeen::File(source, _)) = seen.textures.get(id) {
-                        wanted.insert(source.path.as_str());
+                        shared.wanted.insert(source.path.as_str());
                     }
                 }
             }
         }
-        Self { wanted, files: BTreeMap::new(), remaining: MAX_MESH_BYTES + MAX_TEXTURE_BYTES }
+        shared
     }
 
     pub(super) fn keep(&mut self, path: &'a str, file: Option<F>) {
@@ -116,15 +129,22 @@ fn same_mesh(a: &MeshSeen, b: &MeshSeen) -> bool {
 }
 
 fn same_source(a: &Seen, b: &Seen, seen: &Observed) -> bool {
-    let mut material_a = seen.materials[a.material];
-    let mut material_b = seen.materials[b.material];
-    let texture = |id: Option<usize>| id.and_then(|i| seen.textures.get(i));
+    let same_material = |a: usize, b: usize| {
+        let (mut a, mut b) = (seen.materials[a], seen.materials[b]);
+        let texture = |id: Option<usize>| id.and_then(|i| seen.textures.get(i));
+        texture(a.texture.take()) == texture(b.texture.take())
+            && texture(a.glow.take()) == texture(b.glow.take())
+            && a == b
+    };
     a.reference == b.reference
         && a.world_from_local == b.world_from_local
         && (a.mesh == b.mesh || same_mesh(&seen.meshes[a.mesh], &seen.meshes[b.mesh]))
-        && texture(material_a.texture.take()) == texture(material_b.texture.take())
-        && texture(material_a.glow.take()) == texture(material_b.glow.take())
-        && material_a == material_b
+        && same_material(a.material, b.material)
+        && match (seen.source_phases.get(&a.material), seen.source_phases.get(&b.material)) {
+            (None, None) => true,
+            (Some(a), Some(b)) => a.len() == b.len() && a.iter().zip(b).all(|(&(ma, wa), &(mb, wb))| wa == wb && same_material(ma, mb)),
+            _ => false,
+        }
 }
 
 /// Stable tie break for two live meshes at the same transform. File-backed meshes already have
@@ -297,8 +317,7 @@ fn source_textures<D: Files>(
 ) -> Result<BTreeMap<usize, Rc<Sampler>>, Stop> {
     let mut by_file = BTreeMap::<_, Vec<_>>::new();
     let mut ids = BTreeSet::new();
-    for s in shapes {
-        let m = &seen.materials[s.material];
+    for m in shapes.iter().flat_map(|s| source_materials(seen, s.material)) {
         for id in m.texture.into_iter().chain(m.glow) {
             let Some(TextureSeen::File(source, drawn)) = seen.textures.get(id) else { continue };
             if ids.insert(id) {
@@ -431,6 +450,7 @@ fn shape_samples(
     mesh: &Mesh,
     source: &Seen,
     surface: &Surface<'_>,
+    phases: &[(Surface<'_>, f32)],
     budget: &mut usize,
     cancel: Cancel,
 ) -> Result<Vec<EmissionSample>, Stop> {
@@ -508,8 +528,18 @@ fn shape_samples(
         let w = [1.0 - u, u * (1.0 - v), u * v];
         let uv = interpolate(&mesh.uv0, triangle.corners, w, [0.0; 2]);
         let tint = interpolate(&mesh.colors, triangle.corners, w, [1.0; 4]);
-        let Some(radiance) = surface.radiance(uv, tint) else {
-            continue;
+        let radiance = if phases.is_empty() {
+            let Some(rgb) = surface.radiance(uv, tint) else { continue };
+            rgb
+        } else {
+            let mut sum = [0.0f32; 3];
+            for (phase, weight) in phases {
+                if let Some(rgb) = phase.radiance(uv, tint) {
+                    for (s, c) in sum.iter_mut().zip(rgb) { *s += c * weight; }
+                }
+            }
+            if sum == [0.0; 3] { continue; }
+            sum.map(|v| v.min(1.0))
         };
         let p = linear * Vec3::from_array(interpolate(points, triangle.corners, w, [0.0; 3]))
             + translation;
@@ -775,14 +805,17 @@ pub(super) fn sample<D: Files>(
     files: &D,
     mut shared: Shared<'_, D::File>,
     tally: &mut Tally,
-    deadline: Option<Instant>,
+    budget: Option<SamplerBudget>,
     cancel: Cancel,
 ) -> Result<Vec<EmissionSample>, Stop> {
     if seen.emissive_blends.is_empty() {
         return Ok(Vec::new());
     }
     let start = Instant::now();
-    let until = deadline.map(|end| start + end.saturating_duration_since(start) / 8);
+    let until = budget.map(|budget| start + match budget {
+        SamplerBudget::Entry(end) => end.saturating_duration_since(start) / 8,
+        SamplerBudget::Window(duration) => duration,
+    });
     let expired = || until.is_some_and(|end| Instant::now() >= end);
     let mut sampled = *tally;
     let result = collect(seen, files, &mut shared, &mut sampled, &|| cancel() || expired());
@@ -820,10 +853,14 @@ fn collect<D: Files>(seen: &Observed, files: &D, shared: &mut Shared<'_, D::File
             MeshSeen::Lost => None,
         };
         let Some(mesh) = mesh else { continue };
-        let Some(surface) = Surface::new(&seen.materials[shape.material], &textures) else {
+        let phases: Vec<_> = seen.source_phases.get(&shape.material).into_iter().flatten().filter_map(|&(m, w)| {
+            Surface::new(&seen.materials[m], &textures).map(|phase| (phase, w))
+        }).collect();
+        let first = Surface::new(&seen.materials[shape.material], &textures);
+        let Some(surface) = first.as_ref().or_else(|| phases.first().map(|(phase, _)| phase)) else {
             continue;
         };
-        let samples = shape_samples(mesh, &shape, &surface, &mut remaining_triangles, cancel)?;
+        let samples = shape_samples(mesh, &shape, surface, &phases, &mut remaining_triangles, cancel)?;
         if !samples.is_empty() {
             by_ref
                 .entry(shape.reference)

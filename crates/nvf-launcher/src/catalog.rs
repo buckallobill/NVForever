@@ -43,8 +43,8 @@ pub(crate) fn rule_holds(rule: &menu::Rule, kind: Option<&menu::Kind>, value: &s
         }
         // A switch's choices are "On" and "Off", as the game's page reads them (nvf_play
         // settings.rs `disabled_status`): a switch by its kind, a built-in row whose choices are
-        // all On/Off (the INI keeps it as `1` or `0`; #5135: Terrain parallax while anti-tiling
-        // is off), or built in by its value as the game reads a switch
+        // all On/Off (the INI keeps it as `1` or `0`; first for #5135's Terrain
+        // parallax rule, lifted in #7343), or built in by its value as the game reads a switch
         // (`nvf_settings_layout::parse_switch`: `1`, `true`, `on`, ...; #3009, the ray-traced rows
         // that need Physical lighting off).
         let switch = match kind {
@@ -164,7 +164,7 @@ impl Catalog {
                         tab: t.name.clone(),
                         heading: heading.clone(),
                         note: r.note.clone(),
-                        kind: Some(r.kind.clone()),
+                        kind: game_kind(&r.key, &r.kind),
                         default: (!r.default.is_empty()).then(|| r.default.clone()),
                         unlisted: false,
                         shown_with,
@@ -220,7 +220,7 @@ impl Catalog {
             if !game.note.trim().is_empty() {
                 row.note = game.note.clone();
             }
-            row.kind = Some(game.kind.clone());
+            row.kind = game_kind(&row.key, &game.kind);
             if !game.default.is_empty() {
                 row.default = Some(game.default.clone());
             }
@@ -240,6 +240,16 @@ impl Catalog {
     pub fn tab_names(&self) -> Vec<String> {
         self.tabs.iter().map(|(n, _)| n.clone()).collect()
     }
+}
+
+/// The game menu's control for row `key`, unless this launcher knows the row as a list
+/// ([`list_choices`]) and the file's is not one: a menu written by a game from before the row
+/// became a list (Reflections on authored materials' switch of before #6035, Ambient
+/// occlusion's of before 2026-11-19). The layout stamp does not cover a row's control, so a
+/// dev build's file of the same version passes it. `None`: the launcher's list
+/// ([`list_value`] reads the older 1/0).
+fn game_kind(key: &str, kind: &menu::Kind) -> Option<menu::Kind> {
+    (matches!(kind, menu::Kind::List { .. }) || !list_choices().contains_key(key)).then(|| kind.clone())
 }
 
 /// A Tweaks key the reference does not name, as words in sentence case, as the reference
@@ -359,6 +369,8 @@ pub fn list_choices() -> HashMap<&'static str, &'static [&'static str]> {
         ("ambient-occlusion", &["Off", "Performance", "Quality"][..]),
         // volumetric_clouds.rs `CLOUD_CHOICES` (2026-11-23); the engine also reads its older 1/0.
         ("volumetric-clouds", &["Off", "Performance", "Normal", "High"][..]),
+        // nvforever graphics.rs `Reflections::name` (#6035, 2026-12-11); the engine also reads its older 1/0.
+        ("authored-reflections", &["Off", "Sky and room", "Scene"][..]),
         // nvforever flashlight.rs `LightKind::name` (the Tweaks › Flashlight Type row, #3280).
         ("flashlight-type", &["Spot", "Point"][..]),
     ])
@@ -368,7 +380,8 @@ pub fn list_choices() -> HashMap<&'static str, &'static [&'static str]> {
 /// over from map to the choice they stand for (the Smooth terrain row's on/off of #2149:
 /// `1`, true, on, yes are `4x4`; `0`, false, off, no are `off`; the Ambient occlusion row's
 /// switch of before 2026-11-19: `Quality` and `Off`, the Volumetric clouds row's of before
-/// 2026-11-23: `Normal` and `Off`, as the engine reads them); anything else as it is (trimmed).
+/// 2026-11-23: `Normal` and `Off`, the Reflections on authored materials row's of before
+/// #6035: `Sky and room` and `Off`, as the engine reads them); anything else as it is (trimmed).
 pub fn list_value(key: &str, value: &str) -> String {
     let v = value.trim();
     // The Difficulty slider's part of before the menu overhaul: the nearest of the five
@@ -384,6 +397,7 @@ pub fn list_value(key: &str, value: &str) -> String {
         "smooth-terrain" => ("4x4", "off"),
         "ambient-occlusion" => ("Quality", "Off"),
         "volumetric-clouds" => ("Normal", "Off"),
+        "authored-reflections" => ("Sky and room", "Off"),
         _ => return v.to_string(),
     };
     match v.to_ascii_lowercase().as_str() {
@@ -392,6 +406,30 @@ pub fn list_value(key: &str, value: &str) -> String {
         // A choice written by hand in another case, which the engine takes too.
         _ => list_choices()[key].iter().find(|c| c.eq_ignore_ascii_case(v)).unwrap_or(&v).to_string(),
     }
+}
+
+/// The INI key of the game's former row Reflect the scene, which the Reflections on authored
+/// materials row's Scene took over from (#6035). No row has it; the launcher only reads it.
+const OLDER_SCENE_REFLECTIONS_KEY: &str = "scene-reflections";
+
+/// The `[Settings]` rows of the INI `text` as the game reads them, by key: an INI written while
+/// Reflect the scene was a row of its own, with `scene-reflections` on beside
+/// `authored-reflections` on or absent (its default then, on), reads as
+/// `authored-reflections=Scene`. The same rule as the
+/// game's INI migration `with_older_scene_row` (engine/nvforever/src/settings.rs; a test here
+/// fails when it changes). Only what is read changes: a save writes only the rows the player
+/// changed ([`with_edits`]), so a row left alone keeps the pair in the file and the game reads
+/// Scene from it too; a choice picked is written by its name, which the rule leaves alone.
+pub fn stored_rows(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut rows: std::collections::BTreeMap<String, String> = fnv_install::ini_pairs(text, "Settings").into_iter().collect();
+    // As the game reads them (`ini_get`: the first line; `nvf_settings_layout::parse_switch`,
+    // the game's own reader of a switch's words, which nvf_play's `parse_switch` hands on to).
+    let on = |key: &str| fnv_install::ini_get(text, "Settings", key).as_deref().and_then(nvf_settings_layout::parse_switch) == Some(true);
+    let absent = |key: &str| fnv_install::ini_get(text, "Settings", key).is_none();
+    if (on("authored-reflections") || absent("authored-reflections")) && on(OLDER_SCENE_REFLECTIONS_KEY) {
+        rows.insert("authored-reflections".to_string(), "Scene".to_string());
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -553,6 +591,30 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A menu from a game from before a row became a list (Reflections on authored materials'
+    /// switch of before #6035) does not lend its switch: the launcher's list instead, in both
+    /// paths (this build's table, another build's words). The game's own list is kept.
+    #[test]
+    fn a_stale_switch_for_a_list_row_gives_the_launchers_list() {
+        let key = "authored-reflections";
+        let with = |version: &str, kind: menu::Kind| {
+            let mut m = game_menu(version);
+            let mut r = m.tabs[0].categories[0].rows[0].clone();
+            (r.key, r.label, r.kind) = (key.into(), "Reflections on authored materials".into(), kind);
+            m.tabs[0].categories[0].rows.push(r);
+            m
+        };
+        let list = menu::Kind::List { choices: vec![menu::Choice { name: "Scene".into(), label: "Scene".into() }] };
+        let v = env!("CARGO_PKG_VERSION");
+        let kind = |c: &Catalog| c.rows.iter().find(|r| r.key == key).unwrap().kind.clone();
+        let this_build = Catalog::from_menu(&with(v, menu::Kind::Switch), v).unwrap();
+        assert_eq!(kind(&this_build), None, "this build's table");
+        assert_eq!(this_build.rows[0].kind, Some(menu::Kind::Switch), "a row with no launcher list keeps the file's switch");
+        assert_eq!(kind(&Catalog::from_menu(&with(v, list.clone()), v).unwrap()), Some(list.clone()));
+        assert_eq!(kind(&Catalog::built_in().with_game_words(&with("0.0.1", menu::Kind::Switch))), None, "another build's words");
+        assert_eq!(kind(&Catalog::built_in().with_game_words(&with("0.0.1", list.clone()))), Some(list));
+    }
+
     #[test]
     fn an_unnamed_tweak_is_labelled_in_sentence_case_from_its_key() {
         assert_eq!(super::readable_tweak("tweak-aiming-draws-weapon"), "Aiming draws weapon");
@@ -583,6 +645,13 @@ mod tests {
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvforever/src/volumetric_clouds.rs")).unwrap();
         let listed = list_choices()["volumetric-clouds"].iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(", ");
         assert!(src.contains(&format!("pub const CLOUD_CHOICES: [&str; 4] = [{listed}];")), "volumetric-clouds: the engine's CLOUD_CHOICES are no longer {listed}");
+        // The Reflections on authored materials row's (graphics.rs `Reflections::name`).
+        let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvforever/src/graphics.rs")).unwrap();
+        let variants = [("Off", "Off"), ("SkyAndRoom", "Sky and room"), ("Scene", "Scene")];
+        assert_eq!(variants.map(|(_, name)| name), list_choices()["authored-reflections"]);
+        for (variant, name) in variants {
+            assert!(src.contains(&format!("Reflections::{variant} => \"{name}\"")), "authored-reflections: {name} is no longer a choice in graphics.rs");
+        }
         // The Flashlight Type row's (flashlight.rs `LightKind::name`).
         let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/nvforever/src/flashlight.rs")).unwrap();
         for name in list_choices()["flashlight-type"] {
@@ -591,7 +660,8 @@ mod tests {
     }
 
     /// The Smooth terrain row's older on/off reads as its choices (4x4 and off), the Ambient
-    /// occlusion row's as Quality and Off, the Volumetric clouds row's as Normal and Off, so a launcher with an old INI offers the list, not
+    /// occlusion row's as Quality and Off, the Volumetric clouds row's as Normal and Off, the
+    /// Reflections on authored materials row's as Sky and room and Off, so a launcher with an old INI offers the list, not
     /// a switch; other values stay as they are.
     #[test]
     fn older_values_map_to_list_choices() {
@@ -612,6 +682,11 @@ mod tests {
             assert!(choices["volumetric-clouds"].contains(&got.as_str()));
         }
         assert_eq!(list_value("volumetric-clouds", "ultra"), "ultra");
+        for (v, want) in [("1", "Sky and room"), ("0", "Off"), ("on", "Sky and room"), ("false", "Off"), ("scene", "Scene"), (" Sky and Room ", "Sky and room")] {
+            let got = list_value("authored-reflections", v);
+            assert_eq!(got, want, "{v}");
+            assert!(choices["authored-reflections"].contains(&got.as_str()));
+        }
         assert_eq!(list_value("kill-camera", " 1 "), "1");
         for (v, want) in [("0.50", "Normal"), ("0", "Very Easy"), ("1.0", "Very Hard"), ("0.75", "Hard"), ("Custom", "Custom")] {
             assert_eq!(list_value("difficulty", v), want, "{v}");
@@ -624,5 +699,60 @@ mod tests {
         assert_eq!(Kind::of_value("0.50"), Kind::Slider);
         assert_eq!(Kind::of_value("1920x1080;desktop"), Kind::Text);
         assert_eq!(Kind::of_value("2"), Kind::Text);
+    }
+
+    /// #6035: an INI from while Reflect the scene was a row of its own reads as the game reads
+    /// it (the game's `an_ini_with_the_older_scene_row_loads_as_scene`, the same INIs):
+    /// `scene-reflections` on beside the row's older on, or with no row line (its default
+    /// then, on), is Scene; off or absent leaves the on as Sky and room (no line: the game's
+    /// default); a stored name or off is left alone. A save of another row keeps the pair; a
+    /// choice picked is written by its name.
+    #[test]
+    fn an_ini_with_the_older_scene_row_reads_as_scene() {
+        let key = "authored-reflections";
+        for (rows, want) in [
+            ("authored-reflections=1\nscene-reflections=1\n", Some("Scene")),
+            ("scene-reflections=on\nauthored-reflections=true\n", Some("Scene")),
+            ("authored-reflections=1\nscene-reflections=0\n", Some("Sky and room")),
+            ("authored-reflections=1\n", Some("Sky and room")),
+            ("authored-reflections=0\nscene-reflections=1\n", Some("Off")),
+            ("scene-reflections=1\n", Some("Scene")),
+            ("scene-reflections=0\n", None),
+            ("authored-reflections=Sky and room\nscene-reflections=1\n", Some("Sky and room")),
+            ("authored-reflections=Off\nscene-reflections=1\n", Some("Off")),
+            ("authored-reflections=Scene\nscene-reflections=1\n", Some("Scene")),
+        ] {
+            let ini = format!("[Settings]\n{rows}");
+            let stored = stored_rows(&ini);
+            assert_eq!(stored.get(key).map(|v| list_value(key, v)).as_deref(), want, "{ini}");
+            assert_eq!(stored.get(OLDER_SCENE_REFLECTIONS_KEY), fnv_install::ini_get(&ini, "Settings", OLDER_SCENE_REFLECTIONS_KEY).as_ref(), "the older line read as it is: {ini}");
+        }
+        // Only `[Settings]` counts.
+        assert_eq!(stored_rows("[Settings]\nauthored-reflections=1\n[Other]\nscene-reflections=1\n")[key], "1");
+        // A save of another row leaves the pair, which still reads as Scene; Sky and room
+        // picked is written by its name and reads as it.
+        let old = "[Settings]\nauthored-reflections=1\nscene-reflections=1\n".to_string();
+        let saved = with_edits(old.clone(), &std::collections::BTreeMap::from([("bloom".to_string(), "0".to_string())]));
+        assert_eq!(stored_rows(&saved)[key], "Scene", "{saved}");
+        let saved = with_edits(old, &std::collections::BTreeMap::from([(key.to_string(), "Sky and room".to_string())]));
+        assert_eq!(stored_rows(&saved)[key], "Sky and room", "{saved}");
+        // The game's rule, as this mirrors it: its migration on the same row, the older key,
+        // the words it takes for on, and the name it writes.
+        let engine = concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/");
+        let read = |p: &str| std::fs::read_to_string(format!("{engine}{p}")).unwrap_or_else(|e| panic!("{p}: {e}")).replace("\r\n", "\n");
+        let settings = read("nvforever/src/settings.rs");
+        for line in [
+            "add_ini_migration(app, crate::graphics::AUTHORED_REFLECTIONS_KEY, with_older_scene_row);",
+            "const OLDER_SCENE_REFLECTIONS_KEY: &str = \"scene-reflections\";",
+            "let on = |key: &str| fnv_install::ini_get(text, section, key).as_deref().and_then(nvf_play::settings::parse_switch) == Some(true);",
+            "let absent = |key: &str| fnv_install::ini_get(text, section, key).is_none();",
+            "if (on(crate::graphics::AUTHORED_REFLECTIONS_KEY) || absent(crate::graphics::AUTHORED_REFLECTIONS_KEY)) && on(OLDER_SCENE_REFLECTIONS_KEY) {",
+            "fnv_install::ini_set(text, section, crate::graphics::AUTHORED_REFLECTIONS_KEY, graphics::Reflections::Scene.name())",
+        ] {
+            assert!(settings.contains(line), "the game's with_older_scene_row changed (engine/nvforever/src/settings.rs): update stored_rows to match; missing {line}");
+        }
+        assert!(read("nvf-play/src/settings.rs").contains("nvf_settings_layout::parse_switch(v)"), "the game's parse_switch no longer hands on to nvf_settings_layout's, which stored_rows uses");
+        let graphics = read("nvforever/src/graphics.rs");
+        assert!(graphics.contains("pub const AUTHORED_REFLECTIONS_KEY: &str = \"authored-reflections\";") && graphics.contains("Reflections::Scene => \"Scene\""));
     }
 }

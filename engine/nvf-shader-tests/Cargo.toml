@@ -40,3 +40,7 @@ path = "tests/rt_spike.rs"
 [[test]]
 name = "rt_shadows_hook"
 path = "tests/rt_shadows_hook.rs"
+
+[[test]]
+name = "rtgi_sky"
+path = "tests/rtgi_sky.rs"

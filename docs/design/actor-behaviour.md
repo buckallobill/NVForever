@@ -455,7 +455,11 @@ actor that has arrived uses furniture when its package gives it some:
   reported GetSitting 3 in 7,395 samples; under EasyPeteHideInSaloonPackage in all 968];
 - a Sleep package: the nearest bed of the cell within the location's radius, anywhere
   in the cell for "in cell" [documented: Sleep Package; not seen in a capture: the
-  sleepers there were in unloaded cells and reported GetSleeping 0];
+  sleepers there were in unloaded cells and reported GetSleeping 0]. With a radius the
+  bed is on the actor's floor (within 200 units up or down); "in cell" takes every floor,
+  the nearest in three dimensions, so a bed on the actor's floor wins over one about as
+  far across a floor up [design, #7367; the same for a sandbox's objects and wander spots
+  of "in cell", `goal::on_reachable_floor`];
 - an Eat package: the nearest seat within 256 units [documented: "sitting down if
   furniture is available"; the distance is our choice].
 It is told to sit once it is drawn (`SitOn`); when its package changes, or ResetAI takes it

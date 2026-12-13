@@ -24,7 +24,8 @@
 //! Only actors the detector would attack count ([`Game::would_attack`]): what others do
 //! is never a threat.
 //!
-//! [design, #2010] [`Timers::read`] reads detection timers from the load order;
+//! [design, #2010] [`Timers::read`] reads detection timers from the load order, and again
+//! after a game setting changes at run time ([`fnv_sim::World::settings_generation`], #7365);
 //! Lost searches finish through [`Game::searched_once`], with a separate stall bound.
 
 use crate::detection::{Band, Detection};
@@ -474,7 +475,16 @@ impl Awareness {
     /// Put an alarm on the alert list, or refresh the one of the same owner and cause.
     /// An alert actor that hears an event adds its owner to its target list (not
     /// detected) [documented: Category:Detection].
+    ///
+    /// An "almost detected" event (`size` -20..0) while an event alarm detected above 0 is
+    /// active is ignored: a search about a detected event is recentred only by events
+    /// detected above 0 as well, whoever owns them and whatever their kind; one about an
+    /// almost-detected event is recentred by every new event [documented: GECK wiki Combat
+    /// Search; #7363].
     pub fn alarm(&mut self, owner: FormId, at: [f32; 3], size: f64, cause: Cause, now: f64, t: &Timers) {
+        if matches!(cause, Cause::Event(_)) && size <= 0.0 && self.alarms.iter().any(|a| matches!(a.cause, Cause::Event(_)) && a.size > 0.0 && a.expires > now) {
+            return;
+        }
         let expires = now + match cause {
             Cause::LostTarget => LOST_SEARCH_STALL_SECONDS,
             _ => t.alarm,
@@ -692,6 +702,9 @@ pub struct Awarenesses {
     /// and the one that had said a line of that kind.
     pub held_back: Vec<(&'static str, FormId, FormId)>,
     pub timers: Option<Timers>,
+    /// The [`fnv_sim::World::settings_generation`] `timers` were read at: a game setting
+    /// changed since (SetNumericGameSetting, `setgs`) reads them again (#7365).
+    pub timers_generation: u64,
     /// How close each actor wants to be to its target, and how far it may be before it
     /// has to close in again (its weapon's range, its reach), game units: the engine's
     /// combat AI says, the AI that moves actors closes in (`fnv_ai::alert`). Not set: it
@@ -815,7 +828,12 @@ pub(crate) struct KinFacts {
 }
 
 impl Game<'_> {
-    fn awareness_timers(&mut self) -> Timers {
+    pub(crate) fn awareness_timers(&mut self) -> Timers {
+        let generation = self.world.settings_generation();
+        if self.awareness.timers_generation != generation {
+            self.awareness.timers_generation = generation;
+            self.awareness.timers = None;
+        }
         match self.awareness.timers {
             Some(t) => t,
             None => {
@@ -1452,7 +1470,9 @@ impl Game<'_> {
     /// they are already in Combat"]. Returns whether it was.
     pub fn hear_event(&mut self, detector: FormId, ev: &DetectionEvent, det: &Detection) -> bool {
         // [design] A noise by itself does not interrupt a waiting Ambush.
+        // SetActorsAI 0: it processes no detection [documented: GECK wiki SetActorsAI].
         if det.band == Band::Hidden
+            || self.ai_off(detector)
             || self.awareness.state(detector) == State::Combat
             || self.waiting_to_ambush(detector)
             || !self.would_attack(detector, ev.owner)
@@ -2088,10 +2108,18 @@ pub fn stop_combat(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> 
 
 /// `actor.StopCombatAlarmOnActor`: every actor fighting or hunting the calling actor
 /// stops ([`Game::stop_combat`]) [documented: GECK wiki StopCombatAlarmOnActor, "Ends the
-/// fighting flag for all enemies targeting the specified actor"].
+/// fighting flag for all enemies targeting the specified actor"], and so does the calling
+/// actor itself: a fiend fighting the player and a settler left combat on the call
+/// (IsInCombat 0, no combat target, not the player's combat target), and the settler
+/// with it [observed: 2026-12-11, FNV 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, issue
+/// #7390, crime-karma.md]. The player calling it leaves only its hunters to stop:
+/// the capture had an NPC caller, and the player has no AI combat state here [design].
 pub fn stop_combat_alarm_on_actor(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    let hunters: Vec<FormId> = g.awareness.actors.iter().filter(|(_, a)| a.state.in_combat() && (a.targets.contains_key(&r) || a.alarms.iter().any(|x| x.owner == r))).map(|(id, _)| *id).collect();
+    let hunters: Vec<FormId> = g.awareness.actors.iter().filter(|(id, a)| **id != r && a.state.in_combat() && (a.targets.contains_key(&r) || a.alarms.iter().any(|x| x.owner == r))).map(|(id, _)| *id).collect();
+    if r != FormId::PLAYER_REF {
+        g.stop_combat(r);
+    }
     for h in hunters {
         g.stop_combat(h);
     }
@@ -2291,6 +2319,10 @@ impl Game<'_> {
 }
 
 #[cfg(test)]
+#[path = "stop_combat_alarm_tests.rs"]
+mod stop_combat_alarm_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2331,6 +2363,45 @@ mod tests {
         assert_eq!((bark_kind("AlertIdle"), bark_kind("LostIdle"), bark_kind("NormalToAlert")), ("idle", "idle", "NormalToAlert"));
         // The cooldown is the longer idle-bark wait.
         assert_eq!(Timers::default().bark_cooldown, Timers::default().idle_bark.1);
+    }
+
+    /// #7363 [documented: GECK wiki Combat Search]: an almost-detected event (-20..0)
+    /// neither replaces nor supersedes an active event alarm detected above 0, whoever
+    /// owns it and whatever its kind; a detected event recentres it; an almost-detected
+    /// search is recentred by every new event.
+    #[test]
+    fn an_almost_detected_event_leaves_a_detected_event_search_alone() {
+        let t = Timers::default();
+        let mut a = Awareness::default();
+        a.alarm(FOE, [100.0, 0.0, 0.0], 10.0, Cause::Event(EventType::Bullet), 0.0, &t);
+        // Same owner and kind, almost detected: ignored, not overwritten.
+        a.alarm(FOE, [500.0, 0.0, 0.0], -5.0, Cause::Event(EventType::Bullet), 1.0, &t);
+        // Another kind, another owner: no fresher alarm to hijack the search.
+        a.alarm(FOE, [600.0, 0.0, 0.0], -5.0, Cause::Event(EventType::Explosion), 2.0, &t);
+        a.alarm(FOE2, [700.0, 0.0, 0.0], 0.0, Cause::Event(EventType::Beam), 3.0, &t);
+        assert_eq!(a.alarms.len(), 1);
+        let s = a.search_alarm().unwrap();
+        assert_eq!((s.at, s.size), ([100.0, 0.0, 0.0], 10.0));
+        // A new detected event recentres it.
+        a.alarm(FOE2, [800.0, 0.0, 0.0], 3.0, Cause::Event(EventType::Bullet), 4.0, &t);
+        assert_eq!(a.search_alarm().unwrap().at, [800.0, 0.0, 0.0]);
+        // Once the detected alarms ran out, almost-detected events count again.
+        let later = 4.0 + t.alarm + 1.0;
+        a.alarm(FOE, [900.0, 0.0, 0.0], -5.0, Cause::Event(EventType::Bullet), later, &t);
+        assert_eq!(a.search_alarm().unwrap().at, [900.0, 0.0, 0.0]);
+
+        // An almost-detected search is recentred by any new event.
+        let mut b = Awareness::default();
+        b.alarm(FOE, [100.0, 0.0, 0.0], -10.0, Cause::Event(EventType::Bullet), 0.0, &t);
+        b.alarm(FOE2, [200.0, 0.0, 0.0], -3.0, Cause::Event(EventType::Explosion), 1.0, &t);
+        assert_eq!(b.search_alarm().unwrap().at, [200.0, 0.0, 0.0]);
+        b.alarm(FOE, [300.0, 0.0, 0.0], 4.0, Cause::Event(EventType::Bullet), 2.0, &t);
+        assert_eq!(b.search_alarm().unwrap().at, [300.0, 0.0, 0.0]);
+        // A noticed hostile's alarm is not an event: it does not block one.
+        let mut c = Awareness::default();
+        c.alarm(FOE, [100.0, 0.0, 0.0], 10.0, Cause::Noticed, 0.0, &t);
+        c.alarm(FOE2, [200.0, 0.0, 0.0], -5.0, Cause::Event(EventType::Bullet), 1.0, &t);
+        assert_eq!(c.alarms.len(), 2);
     }
 
     /// Hostiles Prioritize Player: with the choice set, the player while detected, else

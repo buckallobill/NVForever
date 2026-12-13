@@ -32,6 +32,7 @@ mod gpu;
 pub mod hook;
 mod made;
 mod plan;
+pub(crate) use gpu::{Held, RtgiGpu};
 pub(crate) use hook::{hook_patched, physical_hook_patched};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
@@ -70,9 +71,12 @@ pub(crate) fn hook_state() -> HookState {
     }
 }
 
-/// A visit of an interior: what a volume is for.
+/// A visit of an interior, or of the exterior (the window's, [`exterior_place`]): what a volume is
+/// for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
+    /// The interior cell's FormID; outdoors the worldspace's, which no cell has [design]: the two
+    /// kinds of visit never meet.
     pub(crate) cell: u32,
     /// `Streamer::travels`: a travel into the same cell is another visit.
     pub(crate) travels: u64,
@@ -91,6 +95,46 @@ pub(crate) fn place(streamer: Option<&crate::world::Streamer>, script: Option<&n
     Some(Place { cell: streamer.interior?, travels: streamer.travels, game: game_of(script) })
 }
 
+/// The exterior's visit, for the window's volume (#3009 exterior S3) [design]: the worldspace drawn,
+/// the travels so far and the running game, so walking from cell to cell stays one visit and a door's
+/// travel, a load or another worldspace makes another. None indoors.
+pub(crate) fn exterior_place(streamer: Option<&crate::world::Streamer>, script: Option<&nvf_play::script::ScriptState>, world: Option<&crate::world::WorldData>) -> Option<Place> {
+    let streamer = streamer.filter(|s| s.interior.is_none())?;
+    Some(Place { cell: world?.world, travels: streamer.travels, game: game_of(script) })
+}
+
+/// The visit the player's view is in, indoors ([`place`]) or out ([`exterior_place`]): what a request
+/// is bound for.
+pub(crate) fn here(streamer: Option<&crate::world::Streamer>, script: Option<&nvf_play::script::ScriptState>, world: Option<&crate::world::WorldData>) -> Option<Place> {
+    place(streamer, script).or_else(|| exterior_place(streamer, script, world))
+}
+
+/// The bounce light's GPU ceiling in this run (nvf_rtgi_live `Budget`): one for the entry (and the
+/// live updates and RT effects that draw on its budget) and for the exterior window's driver
+/// (#3009 exterior S4), so that what one still holds counts against the other.
+pub(crate) fn shared_budget() -> nvf_rtgi_live::Budget {
+    static BUDGET: std::sync::OnceLock<nvf_rtgi_live::Budget> = std::sync::OnceLock::new();
+    BUDGET.get_or_init(nvf_rtgi_live::Budget::default).clone()
+}
+
+/// Whether the exterior window's driver (#3009 exterior S4) may work on this device: the entry's
+/// stage one (ray queries, the kernels' limits, the fullest view's layout, the format) and what live
+/// updates ask of the texture's format and usages (the window's kernel writes it as theirs does).
+pub(crate) fn window_device(device: &bevy::render::renderer::RenderDevice, adapter: &bevy::render::renderer::RenderAdapter, layouts: &bevy::pbr::MeshPipelineViewLayouts) -> Result<(), String> {
+    admit::stage_one(device, adapter, layouts)?;
+    let features = adapter.get_texture_format_features(admit::FORMAT);
+    nvf_rtgi_live::live_writes(features, &device.limits())?;
+    if !features.allowed_usages.contains(admit::LIVE_USAGE) {
+        return Err(format!("{:?} is not allowed {:?}", admit::FORMAT, admit::LIVE_USAGE));
+    }
+    Ok(())
+}
+
+/// F8's view of the window (`NVF_PLAY_DEBUG_RTGI_SKY_VIEW`, a developer's), the made window's aid.
+pub(crate) fn sky_view() -> f32 {
+    made::sky_view()
+}
+
 /// How a room's bounce light is solved ([design], docs/design/rtgi-solver.md "The physical source"): under the
 /// Physical lighting row (`nvf_assets::authored::physical_pbr`, what lights.rs patches the light loop by) the lamps
 /// and the directional are lit as the physical light loop draws them, the light the physical hook
@@ -102,6 +146,57 @@ pub(crate) fn light_source() -> nvf_rtgi::Source {
     } else {
         nvf_rtgi::Source::Display
     }
+}
+
+/// The developer aid of the window's strength (rtgi-volume.md "The exterior window").
+pub(crate) const SKY_STRENGTH_AID: &str = "NVF_PLAY_DEBUG_RTGI_SKY_STRENGTH";
+/// Its default [design].
+pub(crate) const SKY_STRENGTH: f32 = 0.6;
+
+/// The share of the ambient light the sky takes away where none of it is seen: `NVF_PLAY_DEBUG_RTGI_SKY_STRENGTH`,
+/// clamped to 0..1, else 0.6 [design].
+pub(crate) fn sky_strength() -> f32 {
+    let Some(text) = crate::dev_aids::var(SKY_STRENGTH_AID) else { return SKY_STRENGTH };
+    strength_of(&text).unwrap_or_else(|| {
+        warn!("{SKY_STRENGTH_AID}={text:?} is no number; using {SKY_STRENGTH}");
+        SKY_STRENGTH
+    })
+}
+
+/// The developer aid of the gain on the window's bounce (rtgi-volume.md "The exterior window: the
+/// sun").
+pub(crate) const SUN_GAIN_AID: &str = "NVF_PLAY_DEBUG_RTGI_SUN_GAIN";
+/// Its default and its bounds [design]: the bounce as solved.
+pub(crate) const SUN_GAIN: f32 = 1.0;
+const MOST_SUN_GAIN: f32 = 4.0;
+
+/// The gain on the window's bounce irradiance (the sun's and the lamps' alike, the uniform's `sky.z`,
+/// rtgi_volume.wesl `nvf_rtgi_sky_light`): `NVF_PLAY_DEBUG_RTGI_SUN_GAIN`, clamped to 0..4, else 1
+/// [design]. Read once for the run.
+pub(crate) fn sun_gain() -> f32 {
+    static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *GAIN.get_or_init(|| {
+        let Some(text) = crate::dev_aids::var(SUN_GAIN_AID) else { return SUN_GAIN };
+        text.trim().parse::<f32>().ok().filter(|g| g.is_finite()).map(|g| g.clamp(0.0, MOST_SUN_GAIN)).unwrap_or_else(|| {
+            warn!("{SUN_GAIN_AID}={text:?} is no number; using {SUN_GAIN}");
+            SUN_GAIN
+        })
+    })
+}
+
+/// A strength from its text, clamped to 0..1; none of what is no finite number.
+fn strength_of(text: &str) -> Option<f32> {
+    text.trim().parse::<f32>().ok().filter(|s| s.is_finite()).map(|s| s.clamp(0.0, 1.0))
+}
+
+/// V(n), the CPU's twin of rtgi_volume.wesl `nvf_rtgi_sky_visibility` [design]: the sky a surface
+/// facing up by `n_up` (Bevy's world, Y up) sees, of the point's open share `s0` (rays that met
+/// nothing) and its upward moment `s_up`, relative to open flat ground (`s0` = `s_up` = 1/2), so an
+/// open street keeps the stock light: 1 there, 0 where nothing of the sky is seen.
+// The window's driver (#3009 exterior S4) is its caller; until it lands, the tests are.
+#[allow(dead_code)]
+pub(crate) fn sky_visibility(s0: f32, s_up: f32, n_up: f32) -> f32 {
+    ((s0 + s_up * n_up) / (0.5 + 0.5 * n_up).max(0.25)).clamp(0.0, 1.0)
 }
 
 /// The light's constants, which no volume has in it (rtgi-volume.md "The light").
@@ -137,6 +232,11 @@ struct Solved {
     /// Live updates write its texture (the entry kept its room, [`entry::live`]): made with the
     /// usages they need.
     live: bool,
+    /// The exterior window's (#3009 exterior S3): the strength of the sky's removal, the gain on
+    /// its bounce (the sun's, [`sun_gain`]) and the look's openness of the bounce (0..1, the
+    /// window's driver's), and its light in the place of the room's fit (`fit` is then
+    /// [`WINDOW_FIT`]). None: a room's.
+    sky: Option<[f32; 3]>,
     /// Its texture, made and filled off the main and render threads (the entry's worker,
     /// [`RtgiRequest::premade`]), which the extraction binds as it is in place of making one: so a
     /// volume published in play (late admission, rtgi-entry.md) costs the render thread no upload.
@@ -146,6 +246,11 @@ struct Solved {
 /// An allowance let go when the last holder is.
 pub(crate) type Charge = Arc<dyn std::any::Any + Send + Sync>;
 
+/// The window's constants in the uniform's rows [design]: the shader's window light reads none of a
+/// room's fit (b, pay, least, pull) but the bounce's gain, 1 (the solved irradiance as it is); b 1,
+/// pay 0, least 0, pull 0 are what a room's light would take as no change, should anything read them.
+const WINDOW_FIT: Fit = Fit { b: 1.0, g: 1.0, pay: 0.0, least: 0.0, pull: 0.0, direction: 0.0 };
+
 /// Main world: the volume the player's view is to have. Not there by default.
 #[derive(Resource, Clone)]
 pub(crate) struct RtgiRequest {
@@ -154,6 +259,9 @@ pub(crate) struct RtgiRequest {
     revision: u64,
     /// None: the empty texture, with the stock light's uniform.
     solved: Option<Solved>,
+    /// Of the exterior window (its place an [`exterior_place`]), for the log; the light goes by
+    /// `Solved::sky`.
+    exterior: bool,
 }
 
 /// Whether an interior RTGI probe volume is currently solved and contributing bounce light.
@@ -172,24 +280,102 @@ impl RtgiRequest {
 
     /// The stock light through the bindings.
     fn empty(place: Place, revision: u64) -> Self {
-        RtgiRequest { place, revision, solved: None }
+        RtgiRequest { place, revision, solved: None, exterior: false }
     }
 
     /// Of a volume that is what it says (`nvf_rtgi::Reader`).
     fn solved(place: Place, revision: u64, volume: Arc<SolvedVolume>, fit: Fit, share: f32) -> Result<Self, String> {
         nvf_rtgi::Reader::new(&volume)?;
-        Ok(RtgiRequest { place, revision, solved: Some(Solved { volume, fit, share, view: 0.0, charge: None, live: false, premade: None }) })
+        Ok(RtgiRequest { place, revision, solved: Some(Solved { volume, fit, share, view: 0.0, charge: None, live: false, sky: None, premade: None }), exterior: false })
     }
 
     /// Of a volume whose fit came to constants: the fit read it whole with the same reader
     /// (`nvf_rtgi::fit`, `Reader::scanned`), and refuses one that is not what it says, so it is
     /// not scanned again. `charge` goes with it to the texture's holder.
     fn fitted(place: Place, revision: u64, volume: Arc<SolvedVolume>, fit: Fit, share: f32, charge: Charge) -> Self {
-        RtgiRequest { place, revision, solved: Some(Solved { volume, fit, share, view: 0.0, charge: Some(charge), live: false, premade: None }) }
+        RtgiRequest { place, revision, solved: Some(Solved { volume, fit, share, view: 0.0, charge: Some(charge), live: false, sky: None, premade: None }), exterior: false }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // The exterior window's (#3009 exterior S3, rtgi-volume.md "The exterior window"): what the
+    // window's driver publishes, as the resource, for an [`exterior_place`].
+
+    /// The stock light through the bindings outdoors: what a visit of the exterior is to have under
+    /// its screen, so that the pipelines that read are the ones made (the first binding of a visit
+    /// comes only then, plan.rs).
+    pub(crate) fn window_empty(place: Place, revision: u64) -> Self {
+        RtgiRequest { exterior: true, ..RtgiRequest::empty(place, revision) }
+    }
+
+    /// The window's volume (alphas of slabs 2 and 3 the sky moments m S0 and m S_up), with the
+    /// strength of the sky's removal (0..1, [`sky_strength`]) and the share (0 the stock light, 1 all
+    /// of the new one); refused where it is not what it says ([`window_check`]).
+    pub(crate) fn window(place: Place, revision: u64, volume: Arc<SolvedVolume>, strength: f32, share: f32) -> Result<Self, String> {
+        window_check(&volume)?;
+        Ok(Self::window_of(place, revision, volume, strength, share))
+    }
+
+    /// The window's volume with nothing solved in it yet (every texel 0: m = 0, the stock light),
+    /// given without its bytes (`rgba16f_le` empty): its frame is checked ([`window_frame`]) but no
+    /// texel is made or read on the main thread, and its texture is made with no upload (gpu.rs
+    /// `make_texture`: wgpu zero-initialises a texture before its first use). The window's driver's
+    /// (rtgi_window/driver.rs), at each recentre.
+    pub(crate) fn window_cleared(place: Place, revision: u64, volume: Arc<SolvedVolume>, strength: f32, share: f32) -> Result<Self, String> {
+        if !volume.rgba16f_le.is_empty() {
+            return Err(format!("the cleared window: {} bytes given", volume.rgba16f_le.len()));
+        }
+        window_frame(&volume)?;
+        Ok(Self::window_of(place, revision, volume, strength, share))
+    }
+
+    fn window_of(place: Place, revision: u64, volume: Arc<SolvedVolume>, strength: f32, share: f32) -> Self {
+        let (strength, share) = (strength.clamp(0.0, 1.0), share.clamp(0.0, 1.0));
+        let solved = Solved { volume, fit: WINDOW_FIT, share, view: 0.0, charge: None, live: false, sky: Some([strength, SUN_GAIN, 0.0]), premade: None };
+        RtgiRequest { place, revision, solved: Some(solved), exterior: true }
+    }
+
+    /// A window's with this gain on its bounce (clamped to 0..4; [`sun_gain`]); a room's as it is.
+    pub(crate) fn with_sun_gain(mut self, gain: f32) -> Self {
+        if let Some(sky) = self.solved.as_mut().and_then(|s| s.sky.as_mut()) {
+            sky[1] = if gain.is_finite() { gain.clamp(0.0, MOST_SUN_GAIN) } else { SUN_GAIN };
+        }
+        self
+    }
+
+    /// A window's with this openness of its bounce (clamped to 0..1, 0 for what is no number: the
+    /// uniform's `sky.w`, rtgi_volume.wesl `nvf_rtgi_sky_light`); a room's as it is.
+    pub(crate) fn with_sun_open(mut self, open: f32) -> Self {
+        if let Some(sky) = self.solved.as_mut().and_then(|s| s.sky.as_mut()) {
+            sky[2] = if open.is_finite() { open.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        self
+    }
+
+    /// With an allowance its texture's holder lets go once the GPU is done with it.
+    pub(crate) fn with_charge(mut self, charge: Charge) -> Self {
+        if let Some(s) = self.solved.as_mut() {
+            s.charge = Some(charge);
+        }
+        self
+    }
+
+    /// With F8's view (a developer's): 0 the light, 1 the bounce alone, 2 the share of the ambient
+    /// taken away, 3 the window's V.
+    pub(crate) fn viewed(mut self, view: f32) -> Self {
+        if let Some(s) = self.solved.as_mut() {
+            s.view = view;
+        }
+        self
     }
 
     pub(crate) fn place(&self) -> Place {
         self.place
+    }
+
+    // The window's driver (#3009 exterior S4) keeps its own count; the tests read it.
+    #[allow(dead_code)]
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// One whose texture live updates write: made with their usages ([`admit::LIVE_USAGE`]).
@@ -230,8 +416,63 @@ impl RtgiRequest {
     }
 
     fn uniform(&self) -> RtgiVolumeUniform {
-        self.solved.as_ref().map_or_else(RtgiVolumeUniform::empty, |s| RtgiVolumeUniform::new(&s.volume, s.fit, s.share).viewed(s.view))
+        self.solved.as_ref().map_or_else(RtgiVolumeUniform::empty, |s| {
+            let uniform = RtgiVolumeUniform::new(&s.volume, s.fit, s.share).viewed(s.view);
+            s.sky.map_or(uniform, |[strength, gain, open]| uniform.sky(strength, gain).with_open(open))
+        })
     }
+}
+
+/// How far a window's alphas may go past their bounds, for half floats' rounding.
+const WINDOW_SLACK: f32 = 1.0 / 512.0;
+
+/// [`window_check`]'s part that reads no texel: a spacing and the origin on its multiples, the
+/// atlas of its dimensions (four slabs, a texel of shell all around), no side past 2048.
+fn window_frame(v: &SolvedVolume) -> Result<(), String> {
+    let origin = v.low.map(|c| c as f32 * v.spacing);
+    if !(v.spacing.is_finite() && v.spacing > 0.0 && v.offset.is_finite() && v.origin == origin && origin.iter().all(|c| c.is_finite())) {
+        return Err("the window: the spacing, the offset or the origin".into());
+    }
+    let padded = v.dimensions.map(|d| d.saturating_add(2));
+    let atlas = [padded[0], padded[1], padded[2].saturating_mul(nvf_rtgi::SLABS as u32)];
+    if v.dimensions.contains(&0) || v.atlas != atlas || atlas.iter().any(|s| *s > 2048) {
+        return Err(format!("the window: the dimensions {:?} or the atlas {:?}", v.dimensions, v.atlas));
+    }
+    Ok(())
+}
+
+/// Whether a window's volume is what it says [design]: a spacing and the origin on its multiples, the
+/// atlas of its dimensions (four slabs, a texel of shell all around) and as many bytes, finite texels,
+/// the shell zero, and at each point m in 0..1, m v at least 0, m S0 in 0..m and m S_up in -m..m (a
+/// room's [`nvf_rtgi::Reader`] refuses the last two alphas, which are 0 in a room's).
+pub(crate) fn window_check(v: &SolvedVolume) -> Result<(), String> {
+    window_frame(v)?;
+    let padded = v.dimensions.map(|d| d.saturating_add(2));
+    let atlas = [padded[0], padded[1], padded[2].saturating_mul(nvf_rtgi::SLABS as u32)];
+    let [w, h, deep] = padded.map(|s| s as usize);
+    if v.rgba16f_le.len() != 8 * w * h * deep * nvf_rtgi::SLABS {
+        return Err(format!("the window: {} bytes for an atlas of {atlas:?}", v.rgba16f_le.len()));
+    }
+    let texel = |i: usize| -> [f32; 4] { std::array::from_fn(|k| half::f16::from_le_bytes([v.rgba16f_le[8 * i + 2 * k], v.rgba16f_le[8 * i + 2 * k + 1]]).to_f32()) };
+    for z in 0..deep {
+        for y in 0..h {
+            for x in 0..w {
+                let t: [[f32; 4]; nvf_rtgi::SLABS] = std::array::from_fn(|s| texel(((z + s * deep) * h + y) * w + x));
+                let shell = x == 0 || y == 0 || z == 0 || x == w - 1 || y == h - 1 || z == deep - 1;
+                let m = t[0][3];
+                let fine = t.iter().flatten().all(|c| c.is_finite())
+                    && if shell {
+                        t.iter().flatten().all(|c| *c == 0.0)
+                    } else {
+                        (0.0..=1.0).contains(&m) && t[1][3] >= 0.0 && (-WINDOW_SLACK..=m + WINDOW_SLACK).contains(&t[2][3]) && t[3][3].abs() <= m + WINDOW_SLACK
+                    };
+                if !fine {
+                    return Err(format!("the window: the texel [{x}, {y}, {z}] (of the shell: {shell}): {t:?}"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `NvfRtgiVolume` of rtgi_volume.wesl, field for field.
@@ -243,6 +484,9 @@ struct RtgiVolumeUniform {
     fit: Vec4,
     light: Vec4,
     direction: f32,
+    /// The exterior window's (#3009 exterior S3): on (0 or 1), strength, the gain on its bounce, the
+    /// look's openness of the bounce.
+    sky: Vec4,
     /// Under Physical lighting, the last field (rtgi_volume.wesl `nvf_rtgi_physical`): floor, gain, 0, 0
     /// ([`physical_look`]).
     physical: Vec4,
@@ -275,6 +519,7 @@ impl RtgiVolumeUniform {
             fit: Vec4::new(fit.pay, fit.least, nvf_rtgi::THIN, fit.pull),
             light: Vec4::new(fit.b, fit.g, share, 0.0),
             direction: fit.direction,
+            sky: Vec4::ZERO,
             physical: physical_look(),
         }
     }
@@ -282,6 +527,19 @@ impl RtgiVolumeUniform {
     /// With F8's view (`light.w`, a developer's): 0 the light as it is.
     fn viewed(mut self, view: f32) -> Self {
         self.light.w = view;
+        self
+    }
+
+    /// The window's light (rtgi_volume.wesl `nvf_rtgi_sky_light`), with this strength and this gain
+    /// on its bounce.
+    fn sky(mut self, strength: f32, gain: f32) -> Self {
+        self.sky = Vec4::new(1.0, strength, gain, 0.0);
+        self
+    }
+
+    /// With the window's openness of its bounce (`sky.w`).
+    fn with_open(mut self, open: f32) -> Self {
+        self.sky.w = open;
         self
     }
 
@@ -295,6 +553,7 @@ impl RtgiVolumeUniform {
             fit: Vec4::new(0.0, 0.0, nvf_rtgi::THIN, 0.0),
             light: Vec4::new(1.0, 0.0, 0.0, 0.0),
             direction: 0.0,
+            sky: Vec4::ZERO,
             physical: Vec4::ZERO,
         }
     }
@@ -375,5 +634,7 @@ fn report(mut exit: MessageReader<AppExit>, counts: Res<RtgiCounts>) {
 mod made_tests;
 #[cfg(test)]
 mod owner_tests;
+#[cfg(test)]
+mod sky_tests;
 #[cfg(test)]
 mod tests;

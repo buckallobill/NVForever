@@ -222,7 +222,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Test aid `NVF_PLAY_TEST_SEE_THROUGH_WALLS=1` (module notes).
 fn sees_through_walls() -> bool {
@@ -815,6 +815,11 @@ struct Pose {
 #[derive(Resource, Default)]
 pub struct Fighters {
     fighters: HashMap<u32, Fighter>,
+    /// Creatures taking turns with their body guns (`body_weapons`, `body_weapon::
+    /// takes_turns`): each gun has a magazine, and one spent goes in `spent` for
+    /// `body_weapons` to hand the turn on (#2739).
+    turns: HashSet<u32>,
+    spent: HashSet<u32>,
     /// When each gunman may next throw a grenade, and at whom that wait was rolled
     /// (`npc_grenades`): kept over a change of fighter, rolled again for a new target.
     grenade_at: HashMap<u32, (FormId, f32)>,
@@ -915,6 +920,21 @@ impl Fighters {
     /// docs/spec-notes/actors.md §8.13) [design].
     pub fn lunge_room(&self, actor: u32) -> Option<f32> {
         self.poses.get(&actor).and_then(|p| Some((p.distance - p.contact.or(p.stop)?).max(0.0)))
+    }
+
+    /// `actor` takes turns with its body guns or not (`body_weapons`, #2739).
+    pub fn set_takes_turns(&mut self, actor: u32, on: bool) {
+        if on {
+            self.turns.insert(actor);
+        } else {
+            self.turns.remove(&actor);
+            self.spent.remove(&actor);
+        }
+    }
+
+    /// Whether `actor`'s body gun has spent its magazine since last asked (#2739).
+    pub fn take_spent(&mut self, actor: u32) -> bool {
+        self.spent.remove(&actor)
     }
 
     /// Whether a fighting actor reloads (it moves slower then, limping.rs).
@@ -2044,6 +2064,8 @@ pub(crate) fn fight(
                 Vec::new()
             };
             let fresh = f.fighters.get(&id).is_none_or(|x| x.target != target || x.arm != arm);
+            // Taking turns with its body guns, each has a magazine (#2739).
+            let turns = f.turns.contains(&id);
             if fresh {
                 // The same firearm on a new target keeps its magazine; a grenade
                 // has only its own controller, whose deadlines live in grenade_at.
@@ -2058,7 +2080,7 @@ pub(crate) fn fight(
                             let timing = Timing::of(ws, &ClipTiming::default(), &c.tuning).with_attack_rate(rate);
                             // A body weapon has no magazine until its creature's reload
                             // clip for it is known (below; `body_weapon::has_magazine`, #2739).
-                            Cycle::new(ws, timing, !fnv_combat::body_weapon::has_magazine(ws.embedded, None), ws.clip_size.max(1))
+                            Cycle::new(ws, timing, !(turns || fnv_combat::body_weapon::has_magazine(ws.embedded, None)), ws.clip_size.max(1))
                         })
                     }),
                     _ => None,
@@ -3198,7 +3220,7 @@ pub(crate) fn fight(
                                 };
                                 info!("npc combat: {me_name}'s body gun {} {pace}; {mag}", ws.edid.as_deref().unwrap_or("?"));
                             }
-                            cycle.no_ammo = !magazine;
+                            cycle.no_ammo = !(magazine || turns);
                         }
                     }
                     let reloading = cycle.reloading();
@@ -3270,6 +3292,12 @@ pub(crate) fn fight(
                     // An empty magazine is reloaded at once, whether it can fire or not;
                     // it carries what it loads (module notes).
                     let empty = cycle.magazine < cycle.ammo_use && cycle.regen.is_none();
+                    // Taking turns with its body guns: a spent one hands the turn on
+                    // (`body_weapons`); it reloads meanwhile, and goes on reloading when
+                    // no other gun suits (#2739).
+                    if empty && !reloading && turns && f.spent.insert(id) {
+                        info!("npc combat: {me_name} has spent its {}'s magazine", ws.edid.as_deref().unwrap_or("?"));
+                    }
                     let rounds = cycle.timing.rounds;
                     let events = cycle.step(&c.tuning, Input { trigger, reload: empty && !reloading, dt, carried: u32::MAX / 2 });
                     let (magazine, reload_secs) = ((cycle.magazine, cycle.clip_size), cycle.timing.reload);

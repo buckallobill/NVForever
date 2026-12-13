@@ -57,17 +57,18 @@ use bevy::core_pipeline::core_3d::main_opaque_pass_3d;
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::camera::MainPassResolutionOverride;
+use bevy::ecs::entity::EntityHashMap;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::render_resource::binding_types::{texture_2d, texture_depth_2d, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, CachedPipelineState,
-    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FragmentState, LoadOp, Operations,
-    PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages,
-    ShaderType, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
-    UniformBuffer,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, Buffer,
+    BufferId, CachedPipelineState, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d,
+    FragmentState, LoadOp, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, ShaderStages, ShaderType, StoreOp, TextureDescriptor, TextureDimension,
+    TextureFormat, TextureSampleType, TextureUsages, TextureViewId, UniformBuffer,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::texture::{CachedTexture, TextureCache};
@@ -213,9 +214,15 @@ impl Plugin for ScreenSssPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .init_resource::<SsssUniformBuffers>()
+            .init_resource::<SsssBindGroupCache>()
             .add_systems(RenderStartup, init_pipelines)
             .add_systems(ExtractSchedule, extract_skin_albedo)
-            .add_systems(Render, prepare.in_set(RenderSystems::PrepareResources))
+            .add_systems(
+                Render,
+                prepare
+                    .in_set(RenderSystems::PrepareResources)
+                    .after(bevy::core_pipeline::core_3d::prepare_prepass_textures),
+            )
             .add_systems(
                 Core3d,
                 clear_skin_albedo
@@ -313,6 +320,15 @@ fn extract_skin_albedo(
     }
 }
 
+type SsssPassViewFilter<Target, Prepass> = (With<ExtractedView>, With<Target>, With<Prepass>);
+
+fn prune_ssss_bind_group_cache<V, Target: Component, Prepass: Component>(
+    cache: &mut EntityHashMap<V>,
+    pass_views: &Query<(), SsssPassViewFilter<Target, Prepass>>,
+) {
+    cache.retain(|entity, _| pass_views.contains(*entity));
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn prepare(
     mut commands: Commands,
@@ -320,18 +336,22 @@ fn prepare(
     mut pipelines: ResMut<SsssPipelines>,
     mut textures: ResMut<TextureCache>,
     mut uniform_buffers: ResMut<SsssUniformBuffers>,
+    mut bg_cache: ResMut<SsssBindGroupCache>,
     (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
     mut views: Query<(Entity, &ExtractedView, &Msaa, Option<&ExtractedCamera>, Option<&MainPassResolutionOverride>, Has<SsssView>, Option<&mut NvfSkinAlbedoBindings>)>,
+    pass_views: Query<(), (With<ExtractedView>, With<ViewTarget>, With<ViewPrepassTextures>)>,
     placeholder: Option<Res<AlbedoPlaceholder>>,
 ) {
     uniform_buffers.0.retain(|e, _| views.contains(*e));
+    prune_ssss_bind_group_cache(&mut bg_cache.views, &pass_views);
     for (entity, view, msaa, camera, resolution, has, mut skin_albedo) in &mut views {
         // Without the pass the view keeps the placeholder (and its pipelines no split).
         if let (Some(b), Some(p)) = (skin_albedo.as_deref_mut(), placeholder.as_deref()) {
             b.texture = p.albedo.clone();
             b.spec = p.spec.clone();
         }
-        let drop_view = |commands: &mut Commands| {
+        let drop_view = |commands: &mut Commands, bg_cache: &mut SsssBindGroupCache| {
+            bg_cache.views.remove(&entity);
             if has {
                 commands.entity(entity).remove::<SsssView>();
             }
@@ -343,11 +363,11 @@ fn prepare(
         let near = view.clip_from_view.w_axis.z;
         let perspective = view.clip_from_view.w_axis.w == 0.0;
         let Some(full) = camera.and_then(|c| c.physical_target_size).filter(|s| s.x > 0 && s.y > 0) else {
-            drop_view(&mut commands);
+            drop_view(&mut commands, &mut bg_cache);
             continue;
         };
         if !camera.is_some_and(|c| c.hdr) || msaa.samples() > 1 || !perspective || proj_y.abs() <= 1e-4 || near <= 0.0 {
-            drop_view(&mut commands);
+            drop_view(&mut commands, &mut bg_cache);
             continue;
         }
         let format = view.target_format;
@@ -380,7 +400,7 @@ fn prepare(
         // Without the colour buffer bound, the skin pipelines take no split (nif_material.rs
         // `skin_split_applies`), so there is nothing to blur.
         let Some(mut skin_albedo) = skin_albedo else {
-            drop_view(&mut commands);
+            drop_view(&mut commands, &mut bg_cache);
             continue;
         };
         let albedo = textures.get(
@@ -461,15 +481,100 @@ fn clear_skin_albedo(view: ViewQuery<&SsssView>, mut ctx: RenderContext) {
     drop(pass);
 }
 
+fn canonical_view_pair<T: Ord + Copy>(a: T, b: T) -> (T, T) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+type SsssBlurHScope = (
+    BindGroupLayoutId,
+    Extent3d,
+    TextureViewId,
+    BufferId,
+    TextureViewId,
+    TextureViewId,
+    (TextureViewId, TextureViewId),
+);
+
+type SsssBlurVKey = (
+    BindGroupLayoutId,
+    Extent3d,
+    TextureViewId,
+    BufferId,
+    TextureViewId,
+    TextureViewId,
+    TextureViewId,
+);
+
+/// Per-view bind-group cache for the separable horizontal/vertical SSSS passes.
+/// `blur_h` splits invariant scope (layout/size/depth/uniform/albedo/spec) from the
+/// alternating `ViewTarget` source view so a resize or target swap immediately drops
+/// both ping-pong slots instead of pinning one stale handle.
+struct SsssViewBindGroupCache<Scope, Key, VKey, T> {
+    blur_h_scope: Option<Scope>,
+    blur_h: [Option<(Key, T)>; 2],
+    next_h: usize,
+    blur_v: Option<(VKey, T)>,
+}
+
+impl<Scope, Key, VKey, T> Default for SsssViewBindGroupCache<Scope, Key, VKey, T> {
+    fn default() -> Self {
+        Self { blur_h_scope: None, blur_h: [None, None], next_h: 0, blur_v: None }
+    }
+}
+
+impl<Scope: Copy + PartialEq, Key: Copy + PartialEq, VKey: Copy + PartialEq, T: Clone>
+    SsssViewBindGroupCache<Scope, Key, VKey, T>
+{
+    fn get_or_create_h(&mut self, scope: Scope, source: Key, create: impl FnOnce() -> T) -> T {
+        if self.blur_h_scope != Some(scope) {
+            self.blur_h_scope = Some(scope);
+            self.blur_h = [None, None];
+            self.next_h = 0;
+        }
+        for (cached_source, bg) in self.blur_h.iter().flatten() {
+            if *cached_source == source {
+                return bg.clone();
+            }
+        }
+        let idx = self.blur_h.iter().position(Option::is_none).unwrap_or_else(|| {
+            let i = self.next_h & 1;
+            self.next_h ^= 1;
+            i
+        });
+        let bg = create();
+        self.blur_h[idx] = Some((source, bg.clone()));
+        bg
+    }
+
+    fn get_or_create_v(&mut self, key: VKey, create: impl FnOnce() -> T) -> T {
+        if let Some((cached_key, bg)) = &self.blur_v {
+            if *cached_key == key {
+                return bg.clone();
+            }
+        }
+        let bg = create();
+        self.blur_v = Some((key, bg.clone()));
+        bg
+    }
+}
+
+#[derive(Resource, Default)]
+struct SsssBindGroupCache {
+    views: EntityHashMap<SsssViewBindGroupCache<SsssBlurHScope, TextureViewId, SsssBlurVKey, BindGroup>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn screen_sss_pass(
     view: ViewQuery<(&ViewTarget, &ViewPrepassTextures, &SsssView)>,
     pipelines: Res<SsssPipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
+    mut bg_cache: ResMut<SsssBindGroupCache>,
     mut ctx: RenderContext,
     mut active_logged: Local<bool>,
     mut error_logged: Local<bool>,
 ) {
+    let view_entity = view.entity();
     let (target, prepass, ssss) = view.into_inner();
     // Checked against this frame's textures: in the frame the anti-aliasing changes the
     // view's settings and its textures may disagree (ssao.rs `depth_multisampled`).
@@ -477,15 +582,20 @@ fn screen_sss_pass(
         || target.sampled_main_texture().is_some()
         || crate::ssao::depth_multisampled(prepass) != Some(false)
     {
+        bg_cache.views.remove(&view_entity);
         return;
     }
-    let Some(depth_tex) = prepass.depth.as_ref() else { return };
+    let Some(depth_tex) = prepass.depth.as_ref() else {
+        bg_cache.views.remove(&view_entity);
+        return;
+    };
     let size = target.main_texture().size();
     if depth_tex.texture.texture.size() != size
         || ssss.blurred_x.texture.size() != size
         || ssss.albedo.texture.size() != size
         || ssss.spec.texture.size() != size
     {
+        bg_cache.views.remove(&view_entity);
         return;
     }
     let (Some(blur_h), Some(blur_v)) = (cache.get_render_pipeline(pipelines.blur_h), cache.get_render_pipeline(ssss.blur_v)) else {
@@ -499,9 +609,13 @@ fn screen_sss_pass(
                 }
             }
         }
+        bg_cache.views.remove(&view_entity);
         return;
     };
-    let Some(depth_view) = prepass.depth_only_view() else { return };
+    let Some(depth_view) = prepass.depth_only_view() else {
+        bg_cache.views.remove(&view_entity);
+        return;
+    };
     if !*active_logged {
         info!("screen-space skin scattering: active (separable 17-tap diffusion profile blur after the opaque pass)");
         *active_logged = true;
@@ -511,19 +625,32 @@ fn screen_sss_pass(
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_screen_sss");
     let layout = cache.get_bind_group_layout(&pipelines.layout);
-    let uniform = ssss.uniform.as_entire_binding();
+    let main_view = target.main_texture_view();
+    let target_pair = canonical_view_pair(main_view.id(), target.main_texture_other_view().id());
+    let view_cache = bg_cache.views.entry(view_entity).or_default();
 
-    let group_h = device.create_bind_group(
-        "ssss_blur_h_group",
-        &layout,
-        &BindGroupEntries::sequential((
-            depth_view,
-            uniform.clone(),
-            target.main_texture_view(),
-            &ssss.albedo.default_view,
-            &ssss.spec.default_view,
-        )),
+    let scope_h = (
+        layout.id(),
+        size,
+        depth_view.id(),
+        ssss.uniform.id(),
+        ssss.albedo.default_view.id(),
+        ssss.spec.default_view.id(),
+        target_pair,
     );
+    let group_h = view_cache.get_or_create_h(scope_h, main_view.id(), || {
+        device.create_bind_group(
+            "ssss_blur_h_group",
+            &layout,
+            &BindGroupEntries::sequential((
+                depth_view,
+                ssss.uniform.as_entire_binding(),
+                main_view,
+                &ssss.albedo.default_view,
+                &ssss.spec.default_view,
+            )),
+        )
+    });
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssss_blur_h_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
@@ -542,21 +669,32 @@ fn screen_sss_pass(
     pass.draw(0..3, 0..1);
     drop(pass);
 
-    let group_v = device.create_bind_group(
-        "ssss_blur_v_group",
-        &layout,
-        &BindGroupEntries::sequential((
-            depth_view,
-            uniform,
-            &ssss.blurred_x.default_view,
-            &ssss.albedo.default_view,
-            &ssss.spec.default_view,
-        )),
+    let key_v = (
+        layout.id(),
+        size,
+        depth_view.id(),
+        ssss.uniform.id(),
+        ssss.blurred_x.default_view.id(),
+        ssss.albedo.default_view.id(),
+        ssss.spec.default_view.id(),
     );
+    let group_v = view_cache.get_or_create_v(key_v, || {
+        device.create_bind_group(
+            "ssss_blur_v_group",
+            &layout,
+            &BindGroupEntries::sequential((
+                depth_view,
+                ssss.uniform.as_entire_binding(),
+                &ssss.blurred_x.default_view,
+                &ssss.albedo.default_view,
+                &ssss.spec.default_view,
+            )),
+        )
+    });
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("ssss_blur_v_pass"),
         color_attachments: &[Some(RenderPassColorAttachment {
-            view: target.main_texture_view(),
+            view: main_view,
             depth_slice: None,
             resolve_target: None,
             ops: Operations { load: LoadOp::Load, store: StoreOp::Store },
@@ -802,5 +940,106 @@ mod tests {
         let shader = include_str!("../sss_screen.wesl");
         assert!(shader.contains("const SKIN_MARK: f32 = -0.5;"));
         assert!(shader.contains("if c.a > SKIN_MARK {"));
+    }
+
+    #[test]
+    fn ssss_bind_group_cache_clears_both_h_slots_on_resize_or_same_size_target_pair_replacement() {
+        let mut cache = SsssViewBindGroupCache::<(u32, u32, (u32, u32)), u32, (u32, u32), u32>::default();
+        let mut h_builds = 0u32;
+        let mut v_builds = 0u32;
+
+        // Ping-pong across two ViewTarget main views within the same target pair hits 100%.
+        let scope_pair_a = (1080, 1, canonical_view_pair(10, 11));
+        let scope_pair_a_flipped = (1080, 1, canonical_view_pair(11, 10));
+        assert_eq!(scope_pair_a, scope_pair_a_flipped);
+        assert_eq!(cache.get_or_create_h(scope_pair_a, 10, || { h_builds += 1; 100 }), 100);
+        assert_eq!(cache.get_or_create_h(scope_pair_a_flipped, 11, || { h_builds += 1; 101 }), 101);
+        assert_eq!(cache.get_or_create_h(scope_pair_a, 10, || panic!("expected h hit")), 100);
+        assert_eq!(cache.get_or_create_h(scope_pair_a_flipped, 11, || panic!("expected h hit")), 101);
+        assert_eq!(h_builds, 2);
+
+        // Same-size target-pair replacement (1080, depth=1 unchanged, new pair (20, 21))
+        // must immediately clear BOTH old ping-pong slots so neither old view stays pinned.
+        let scope_same_size_new_pair = (1080, 1, canonical_view_pair(20, 21));
+        assert_eq!(cache.get_or_create_h(scope_same_size_new_pair, 20, || { h_builds += 1; 200 }), 200);
+        assert!(cache.blur_h[1].is_none(), "old second ping-pong slot must be cleared on same-size target-pair swap");
+        assert_eq!(h_builds, 3);
+
+        // Resize / depth-swap also invalidates both horizontal ping-pong slots.
+        let scope_1440 = (1440, 2, canonical_view_pair(30, 31));
+        assert_eq!(cache.get_or_create_h(scope_1440, 30, || { h_builds += 1; 300 }), 300);
+        assert!(cache.blur_h[1].is_none(), "old second ping-pong slot must be cleared on resize");
+        assert_eq!(h_builds, 4);
+
+        // Vertical pass caches by exact key and rebuilds on key change.
+        assert_eq!(cache.get_or_create_v((1080, 1), || { v_builds += 1; 400 }), 400);
+        assert_eq!(cache.get_or_create_v((1080, 1), || panic!("expected v hit")), 400);
+        assert_eq!(cache.get_or_create_v((1440, 2), || { v_builds += 1; 401 }), 401);
+        assert_eq!(v_builds, 2);
+    }
+
+    #[test]
+    fn ssss_prepare_prunes_bind_group_cache_when_view_target_or_prepass_is_lost() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        #[derive(Component)]
+        struct MockTarget;
+        #[derive(Component)]
+        struct MockPrepass;
+        #[derive(Resource, Default)]
+        struct TestCache(EntityHashMap<u32>);
+
+        let extracted = || ExtractedView {
+            retained_view_entity: bevy::render::view::RetainedViewEntity::new(
+                bevy::render::sync_world::MainEntity::from(Entity::PLACEHOLDER),
+                None,
+                0,
+            ),
+            clip_from_view: Mat4::IDENTITY,
+            world_from_view: GlobalTransform::IDENTITY,
+            clip_from_world: None,
+            viewport: UVec4::new(0, 0, 1280, 720),
+            color_grading: Default::default(),
+            invert_culling: false,
+            target_format: TextureFormat::Rgba16Float,
+        };
+
+        let mut world = World::new();
+        let v_ok = world.spawn((extracted(), MockTarget, MockPrepass)).id();
+        let v_lose_target = world.spawn((extracted(), MockTarget, MockPrepass)).id();
+        let v_lose_prepass = world.spawn((extracted(), MockTarget, MockPrepass)).id();
+        let v_despawn = world.spawn((extracted(), MockTarget, MockPrepass)).id();
+
+        let mut cache = TestCache::default();
+        cache.0.insert(v_ok, 1);
+        cache.0.insert(v_lose_target, 2);
+        cache.0.insert(v_lose_prepass, 3);
+        cache.0.insert(v_despawn, 4);
+        world.insert_resource(cache);
+
+        let run_prune = |w: &mut World| {
+            let _ = w.run_system_once(
+                |mut cache: ResMut<TestCache>,
+                 pass_views: Query<(), SsssPassViewFilter<MockTarget, MockPrepass>>| {
+                    prune_ssss_bind_group_cache(&mut cache.0, &pass_views);
+                },
+            );
+        };
+
+        // All four eligible initially -> all retained.
+        run_prune(&mut world);
+        assert_eq!(world.resource::<TestCache>().0.len(), 4);
+
+        // Losing ViewTarget, losing ViewPrepassTextures, or despawning each prunes immediately.
+        world.entity_mut(v_lose_target).remove::<MockTarget>();
+        world.entity_mut(v_lose_prepass).remove::<MockPrepass>();
+        world.despawn(v_despawn);
+        run_prune(&mut world);
+
+        let kept = &world.resource::<TestCache>().0;
+        assert!(kept.contains_key(&v_ok));
+        assert!(!kept.contains_key(&v_lose_target), "missing ViewTarget must prune SSSS cache");
+        assert!(!kept.contains_key(&v_lose_prepass), "missing ViewPrepassTextures must prune SSSS cache");
+        assert!(!kept.contains_key(&v_despawn), "despawned view must prune SSSS cache");
     }
 }

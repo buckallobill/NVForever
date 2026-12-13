@@ -184,11 +184,15 @@ impl Game<'_> {
         for f in calls {
             self.small_run(&f);
         }
-        // SetTileScript: each frame while the trait is not zero [documented].
-        let scripts = self.small.tile_scripts.clone();
-        for (path, f) in scripts {
-            if self.ui_tree.get_float(&path).is_some_and(|v| v != 0.0) {
-                self.small_run(&f);
+        // SetTileScript: each frame while the trait is not zero [documented]. With no
+        // scripts there is nothing to read, so the copy taken to keep the two borrows
+        // apart is skipped.
+        if !self.small.tile_scripts.is_empty() {
+            let scripts = self.small.tile_scripts.clone();
+            for (path, f) in scripts {
+                if self.ui_tree.get_float(&path).is_some_and(|v| v != 0.0) {
+                    self.small_run(&f);
+                }
             }
         }
         self.typewriter_tick();

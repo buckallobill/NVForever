@@ -1564,6 +1564,10 @@ name = "Deutsch"
 "Enter a name of up to 80 characters." = "Gib einen Namen mit bis zu 80 Zeichen ein."
 "The Visual Preset Editor cannot open right now." = "Der Editor für visuelle Presets kann gerade nicht geöffnet werden."
 "Comparison with Default off: your edit shows." = "Vergleich mit Standard aus: deine Änderung ist zu sehen."
+"Preview Hour" = "Vorschau-Uhrzeit"
+"Reset Time" = "Uhrzeit zurücksetzen"
+"Available outdoors only." = "Nur im Freien verfügbar."
+"Previewing {time} (resets on close)" = "Vorschau {time} (wird beim Schließen zurückgesetzt)"
 
 # Code Mods settings
 "Code Mods" = "Code-Mods"

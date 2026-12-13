@@ -1563,6 +1563,10 @@ name = "Italiano"
 "Enter a name of up to 80 characters." = "Inserisci un nome di massimo 80 caratteri."
 "The Visual Preset Editor cannot open right now." = "L'editor dei preset visivi non può aprirsi ora."
 "Comparison with Default off: your edit shows." = "Confronto con Predefinito disattivato: la modifica è visibile."
+"Preview Hour" = "Ora di anteprima"
+"Reset Time" = "Ripristina ora"
+"Available outdoors only." = "Disponibile solo all'aperto."
+"Previewing {time} (resets on close)" = "Anteprima {time} (ripristinata alla chiusura)"
 
 # Code Mods settings
 "Code Mods" = "Mod di codice"

@@ -34,8 +34,12 @@
 //! - **Not under Physical lighting**: there the camera's cube is paired with the sky's
 //!   diffuse cube (physical_ibl.rs), and a probe's black diffuse cube would take that
 //!   diffuse light from authored surfaces in its box. One cube, as before, there.
+//! - **Under Scene** (the scene cube installed, scene_cube.rs): while a capture is bound, the
+//!   room marker it is anchored to gets no probe (reflection_sky.rs `wanted_probes`), so the
+//!   world camera's cube, that capture, serves it; the other near rooms keep theirs, the
+//!   eye's own too until its capture is the one shown.
 //! - **Logged**: `reflection sky: room probes in <cell>: <n> rooms (<ids>)` when the set
-//!   changes, each probe's first fill and its first with lamps (`reflection sky: room probe <id> in <cell>: …`, with
+//!   changes (under Scene with `; the room <id> of the shown capture has none, the captured scene serves it`), each probe's first fill and its first with lamps (`reflection sky: room probe <id> in <cell>: …`, with
 //!   the lamps it took and those in reach it left out past the [`MAX_LAMPS`] nearest), and in
 //!   the summary the probe fills and the most probes at once.
 
@@ -112,6 +116,8 @@ pub fn probe_inputs(light: &InteriorLight, id: u32, room: RoomBox, eye: Vec3, la
 
 /// Make, refill and drop the probes for this check (module notes): `wanted` are the rooms'
 /// (reference, box), nearest first; none outdoors, under Physical lighting or without rooms.
+/// `served`: the room of the bound capture, left to the captured scene (reflection_sky.rs
+/// `wanted_probes`), named in the set's log line.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update(
     state: &mut ReflectionSky,
@@ -119,6 +125,7 @@ pub(super) fn update(
     probes: &mut Query<(Entity, &mut RoomProbe)>,
     light: Option<&InteriorLight>,
     wanted: &[(u32, RoomBox)],
+    served: Option<u32>,
     eye: Vec3,
     lamps: &[(u64, Lamp)],
     profile: &DomeProfile,
@@ -157,12 +164,13 @@ pub(super) fn update(
     }
     let ids: Vec<u32> = wanted.iter().map(|(id, _)| *id).collect();
     state.probes_most = state.probes_most.max(ids.len());
-    if state.probe_set_logged.as_ref() != Some(&(cell, ids.clone())) {
-        if !ids.is_empty() {
+    if state.probe_set_logged.as_ref() != Some(&(cell, ids.clone(), served)) {
+        if !ids.is_empty() || served.is_some() {
             let names: Vec<String> = ids.iter().map(|id| format!("{id:08X}")).collect();
-            info!("reflection sky: room probes in {}: {} rooms ({})", cell.map_or("?".to_string(), |c| format!("{c:08X}")), ids.len(), names.join(", "));
+            let scene = served.map_or(String::new(), |id| format!("; the room {id:08X} of the shown capture has none, the captured scene serves it"));
+            info!("reflection sky: room probes in {}: {} rooms ({}){scene}", cell.map_or("?".to_string(), |c| format!("{c:08X}")), ids.len(), names.join(", "));
         }
-        state.probe_set_logged = Some((cell, ids));
+        state.probe_set_logged = Some((cell, ids, served));
     }
 }
 

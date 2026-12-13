@@ -91,6 +91,8 @@ impl Game<'_> {
         let regenerated = self.is_dead(r);
         // The abilities its pick gave it, read before the pick is rolled again (#7044).
         let old_abilities = if regenerated { self.given_pick_abilities(r) } else { Vec::new() };
+        // Back up while dying: its OnDeath never comes [hypothesis] (#7372).
+        self.dying.retain(|d| d.0 != r);
         let e = self.extra.entry(r).or_default();
         e.dead = false;
         e.unconscious = false;
@@ -115,6 +117,8 @@ impl Game<'_> {
         }
         if regenerated {
             e.rolls += 1;
+            // A new pick may bring other movement flags (#7419).
+            self.actor_flags_gen += 1;
         }
         let rolls = e.rolls;
         if was_culled {

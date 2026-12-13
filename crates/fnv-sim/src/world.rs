@@ -524,6 +524,12 @@ impl ZoneSession {
     }
 }
 
+/// The next [`World::settings_generation`]: run-wide, so no two changes share one.
+fn next_settings_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorldSession {
     setting_changes: BTreeMap<String, crate::settings::Setting>,
@@ -717,6 +723,8 @@ pub struct World<'a> {
     /// Editor ID; they replace the record's value for [`World::setting_value`] readers.
     /// Kept for the session, not saved ([`WorldSession`]).
     setting_changes: BTreeMap<String, crate::settings::Setting>,
+    /// Which state of the run-time setting changes this is ([`World::settings_generation`]).
+    settings_generation: u64,
     /// The player may wear power armour (SetPCCanUsePowerArmor; the game layer keeps the
     /// flag and sets it here, [`World::set_power_armor_training`]).
     power_armor_training: bool,
@@ -844,6 +852,7 @@ impl<'a> World<'a> {
             clone_items: BTreeMap::new(),
             item_overrides: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
+            settings_generation: 0,
             power_armor_training: false,
             player_equips_broken: false,
             player_ignores_keys: false,
@@ -2306,7 +2315,18 @@ impl<'a> World<'a> {
             return Err(SimError::SettingKind(edid.into()));
         }
         self.setting_changes.insert(k, value);
+        self.settings_generation = next_settings_generation();
         Ok(())
+    }
+
+    /// A number that changes whenever a game setting does at run time
+    /// ([`World::change_setting`], [`World::put_session`]): a cache of values read from
+    /// the settings stays good while it reads the same. 0 while no setting was changed
+    /// (the load order's values); any other value is never handed out twice in the run,
+    /// so a cache kept across a load does not mistake one world's changes for another's
+    /// [design, #7365].
+    pub fn settings_generation(&self) -> u64 {
+        self.settings_generation
     }
 
     /// Carried weight against capacity. Capacity = fAVDCarryWeightsBase +
@@ -3422,6 +3442,7 @@ impl<'a> World<'a> {
     /// Take over what lasts for the session ([`World::take_session`]).
     pub fn put_session(&mut self, s: WorldSession) {
         self.setting_changes = s.setting_changes;
+        self.settings_generation = if self.setting_changes.is_empty() { 0 } else { next_settings_generation() };
         self.leveled_edits = s.leveled_edits;
         self.base_edits = s.base_edits;
         self.container_respawns = s.container_respawns;

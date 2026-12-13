@@ -822,24 +822,31 @@ fn the_game_height_line_names_every_count() {
     assert_eq!(off.game_line(0.0), format!("off (NVF_GAME_PARALLAX_DEPTH=0) ({shape}); 0 material builds draw a NIF's own height map (texture-set slot 3, shader flag 11), 0 more had it replaced by an authored _p, 0 left it flat (alpha-tested, blended, double-sided, decal, unlit, refracting, a holes effect or without tangents on the drawn mesh), 0 could not load it; 0 later copies dropped one"));
 }
 
-/// #2979 review: the march's step at a grazing view. The divisor stops at
-/// [`PARALLAX_MIN_STEEPNESS`], so a view along the surface gives a finite, bounded shift and
-/// steeper views are as upstream; the vendored shader carries the same clamp (read here).
+/// #2979 / #6375: the march's step at grazing views. Steeper views (`|Vt.z| >= 0.45`) match
+/// exact ray-cast parallax; shallower views cap the divisor at [`PARALLAX_MIN_STEEPNESS`] and
+/// smoothly fade to zero at silhouettes so curved rock edges never warp; the vendored shader
+/// carries the same attenuation and clamp (read here).
 #[test]
 fn the_grazing_clamp_bounds_the_parallax_shift() {
     let d = 0.015;
     let along = Parallax::full_depth_shift(d, Vec3::new(1.0, 0.0, 0.0));
-    assert!(along.is_finite());
-    assert!((along.x - d / PARALLAX_MIN_STEEPNESS).abs() < 1e-6 && along.y == 0.0, "{along:?}");
-    let grazing = Parallax::full_depth_shift(d, Vec3::new(0.0, (1.0f32 - 0.01).sqrt(), 0.1));
-    assert!((grazing.y + d * (0.99f32).sqrt() / PARALLAX_MIN_STEEPNESS).abs() < 1e-6, "y is flipped and clamped: {grazing:?}");
+    assert!(along.is_finite() && along == Vec2::ZERO, "silhouette fades to zero: {along:?}");
+    let silhouette = Parallax::full_depth_shift(d, Vec3::new(0.0, (1.0f32 - 0.01).sqrt(), 0.1));
+    assert_eq!(silhouette, Vec2::ZERO, "at/below PARALLAX_GRAZING_FADE_LO shifts to zero: {silhouette:?}");
+    let mid_grazing = Parallax::full_depth_shift(d, Vec3::new(0.0, (1.0f32 - 0.25 * 0.25).sqrt(), 0.25));
+    assert!(mid_grazing.is_finite() && mid_grazing.y < 0.0 && mid_grazing.length() < d / PARALLAX_MIN_STEEPNESS, "y is flipped and tapered: {mid_grazing:?}");
     let steep = Parallax::full_depth_shift(d, Vec3::new(0.6, 0.0, 0.8));
-    assert!((steep.x - d * 0.6 / 0.8).abs() < 1e-7, "above the clamp the step is upstream's: {steep:?}");
-    for z in [0.0f32, 0.01, 0.1, 0.15, 0.5, 1.0] {
+    assert!((steep.x - d * 0.6 / 0.8).abs() < 1e-7, "above PARALLAX_GRAZING_FADE_HI the step is upstream's: {steep:?}");
+    for z in [0.0f32, 0.01, 0.1, 0.15, 0.25, 0.35, 0.45, 0.5, 1.0] {
         let vt = Vec3::new((1.0 - z * z).sqrt(), 0.0, z);
-        assert!(Parallax::full_depth_shift(d, vt).length() <= d / PARALLAX_MIN_STEEPNESS + 1e-6, "z {z}");
+        let shift = Parallax::full_depth_shift(d, vt);
+        assert!(shift.is_finite() && shift.length() <= d / PARALLAX_MIN_STEEPNESS + 1e-6, "z {z}: {shift:?}");
     }
     let shader = include_str!("../../../vendor/bevy_pbr/src/render/parallax_mapping.wesl");
+    assert!(
+        shader.contains(&format!("let grazing_fade = smoothstep({PARALLAX_GRAZING_FADE_LO:.2}, {PARALLAX_GRAZING_FADE_HI:.2}, view_steepness);")),
+        "the vendored march carries the same grazing fade window"
+    );
     assert!(shader.contains(&format!("/ max(view_steepness, {PARALLAX_MIN_STEEPNESS});")), "the vendored march clamps at the same steepness");
 }
 

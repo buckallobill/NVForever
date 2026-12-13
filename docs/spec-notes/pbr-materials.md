@@ -38,7 +38,8 @@ These choices are settled; pack authors and later versions can rely on them.
 | Drawing a surface with its set (ORM, normal) | **implemented** in source (stage 3) [documented: `engine/nvf-assets/src/nif_spawn.rs` `shape_material`, `authored.rs` `retexture`]; the setting Authored materials (`authored-materials`, on by default, read at the start; `--graphics-only no-authored-materials`). Its check is the field test `pbr-authored-field` (below). A sample pack was drawn in the game with the setting off and on by the main session as of head `bebd7841a` (pictures not committed; they show the pack's own values, and no reference look exists to judge them by); those pictures are owed again after the fixes that followed that head |
 | Height maps (`_p`, parallax) | **implemented** (stage 4, below: "Height maps"). The game's own height slot (#2979) is drawn too, and a set's `_p` replaces it (below: "The game's own height maps") |
 | Height maps on the landscape's texture layers | **implemented** in source, off by default (#3322 stage 1, below: "Terrain layers: parallax"); seen running with the generated ground pack (test aid, 2026-11-22), not yet with a real pack |
-| Metallic | read with the ORM; acts where the view has a reflection cube while the setting Reflections on authored materials is on (`authored-reflections`, on by default, read at the start; `--graphics-only no-authored-reflections`), **held at 0** otherwise (section "Reflections on authored materials") |
+| Metallic | read with the ORM; acts where the view has a reflection cube while the setting Reflections on authored materials is Sky and room or Scene (`authored-reflections`, one row of three choices Off / Sky and room / Scene, Sky and room by default, read at the start; `--graphics-only no-authored-reflections` for Off, `authored-reflections-scene` for Scene), **held at 0** with Off and wherever the view has no cube (section "Reflections on authored materials") |
+| The reflection cube captured from the scene (Reflections on authored materials: Scene) | **implemented** in source, not chosen by default (#6035; below: "The captured scene"); seen running with the developer aid [observed: the main session's runs of 2026-12-05] |
 | A pack validator (`fnvtool pbr check`, `fnvtool pbr selftest`) | **implemented** (`crates/fnvtool/src/pbr_check.rs`, docs/cli-contract.md `fnv.pbr.check/1`) |
 | A survey of an existing texture pack (`fnvtool pbr survey`) | **implemented** (`crates/fnvtool/src/pbr_survey.rs`, docs/cli-contract.md `fnv.pbr.survey/1`; below: "Surveying a pack") |
 
@@ -258,9 +259,9 @@ Maps tuned for other renderers need these notes:
   so a product below 0.089 draws a highlight as narrow as 0.089's. A raw green below 0.089
   can still end above that floor with a scale above 1.
 - **Metallic** acts only where the surface has something to reflect: with the setting
-  Reflections on authored materials on and a reflection cube on the view (the world camera
-  where the mount has authored sets). Elsewhere, and with the setting off, it is **held at
-  0**: a metal surface draws as a dielectric of its diffuse colour with the authored
+  Reflections on authored materials on Sky and room or Scene and a reflection cube on the
+  view (the world camera where the mount has authored sets). Elsewhere, and with the setting
+  on Off, it is **held at 0**: a metal surface draws as a dielectric of its diffuse colour with the authored
   roughness, since without a reflection source it would draw black except for lamp
   highlights. See "Reflections on authored materials".
 
@@ -329,7 +330,8 @@ beyond the field test below):
   neutral, so effects fade out of it; depth and coverage are unchanged.
   `NVF_PBR_METALLIC=1` builds authored materials metallic by the ORM's blue channel and keeps
   a metal's ambient highlight, a preview of a later metallic stage [design]; retired while
-  Reflections on authored materials is on (below), and working as before while it is off.
+  Reflections on authored materials is Sky and room or Scene (below), and working as before
+  while it is Off.
 - On the app's exit the log has one line `authored materials summary: ...` (or
   `authored materials summary: off (setting)`): counts of build events, not of visible
   shapes: material builds that applied an ORM set, the distinct ORM set stems seen at those
@@ -634,8 +636,12 @@ shaders) [documented: `engine/nvforever/src/lights/reflection_gate.rs`]; that is
 the cube's direct contribution, not a pixel comparison with the build before the feature,
 which has not been made (water's own screen trace, for one, shows the authored pixels it
 reflects as they are now drawn). The setting Reflections on authored
-materials (`authored-reflections`, Graphics > Detail and Distance after Authored materials,
-on in both looks [design, owner 2026-11-21, #3237], `--graphics-only no-authored-reflections`) is read once at the start
+materials (`authored-reflections`, Graphics > Detail and Distance after Authored materials)
+is one row of three choices since #6035 (docs/design/graphics-enhanced.md §8.9): Off (no
+cube, metallic held at 0; `--graphics-only no-authored-reflections`), Sky and room (the cube
+this section describes; the row's former on, chosen in both looks [design, owner 2026-11-21,
+#3237]) and Scene (the captured cube below; `--graphics-only authored-reflections-scene`).
+It is read once at the start
 (`engine/nvforever/src/main.rs`, `engine/nvf-assets/src/reflection_cube.rs` `set_enabled`);
 it acts only with Authored materials on, and changes no picture without a pack.
 
@@ -772,6 +778,200 @@ it acts only with Authored materials on, and changes no picture without a pack.
   fragment, terrain, grass and tree leaves in a view with a cube: only the opted-in NIF
   fragment reads the cube, and only it compiles the metal base colour's lift.
 
+### The captured scene (Reflections on authored materials: Scene, #6035)
+
+[design] With the setting Reflections on authored materials on Scene (`authored-reflections`,
+a list Off / Sky and room / Scene; Sky and room in both looks, Scene chosen by none;
+`--graphics-only authored-reflections-scene`; read once at the start: `engine/nvforever/src/main.rs`,
+`engine/nvforever/src/settings.rs` `reflections_after_ini`, where an INI written while the
+row was a switch reads 1 as Sky and room, and 1 beside the branch's former row Reflect the
+scene on (`scene-reflections=1`) as Scene: `with_older_scene_row`, which changes only the
+text read; no row writes `scene-reflections` again; the launcher reads the pair the same way,
+`crates/nvf-launcher/src/catalog.rs` `stored_rows`, so it shows Scene and a save of another
+row keeps the pair), the world camera's cube holds the scene around
+the camera instead of the synthetic sky and room above. The roadmap's decisions
+(docs/design/graphics-enhanced.md §8.9): one row with a choice rather than a second row,
+since one cube fits a view; the sun's shadows left out of the capture in the first pull
+request, the main camera's cascades shared only if a picture pair shows the difference
+matters; the 256-unit move a constant, a quality step only if a measurement on an
+integrated GPU shows the capture's cost matters; projecting the cube onto the room indoors
+and anything screen-space later issues. In a build with the developer aids
+`NVF_PLAY_DEBUG_SCENE_CUBE` overrides the row (`always` captures back to back, to measure
+the cost; `0` or `off` turns it off; any other value on), but not Physical lighting
+[documented: `engine/nvforever/src/scene_cube.rs` `run_mode`]. Without Scene nothing of it
+is made: no camera, texture, render pass or changed shader [documented: `scene_cube.rs`
+`install` and `run_mode`, which add the plugin only for Scene with Authored materials on and
+Physical lighting off]. Its start line names the choice that turned it on (`scene cube:
+switched on by the Scene choice of Reflections on authored materials (...)`, or with the
+developer aid `... by NVF_PLAY_DEBUG_SCENE_CUBE=<value> over the <choice> choice of ...`); a
+start that asked for it and has none says why in one line, `scene cube: off (...)`
+(`scene_cube.rs` `off_reason`: Authored materials off, or Physical lighting).
+
+- **Where.** [documented: `scene_cube.rs`] Only once the synthetic cube is filled and
+  attached to the world camera, so only with a mount that has an `_orm` set and the
+  reflection gate installed; until the first capture is filtered the synthetic cube stays
+  bound, and a change of room shows it again until the new room is captured. Under
+  Physical lighting the capture is not added at all (`run_mode`; the start line `scene
+  cube: off (Physical lighting ...)`) and Scene reflects as Sky and room does: there the world camera's environment map is the sky's diffuse image-based light
+  paired with the synthetic cube's specular (#5367, #6124; `engine/nvforever/src/physical_ibl.rs`
+  `select_specular_map`, `engine/nvf-assets/src/reflection_cube.rs` `attach_one`), which
+  would replace a bound capture's specular. Pairing the capture with the sky's light instead
+  is a later step [design].
+- **What is captured.** [documented: `scene_cube.rs`] A camera of its own at the world
+  camera's position draws the six faces of a 128 x 128 cube, one face a frame, into an HDR
+  picture (no tone mapping, no dither, no multisampling, no post effects) that the render
+  world copies into the cube's layer right after the camera driver; six frames make a
+  capture, all six drawn from the eye where the first was. It draws the world's layer and
+  the flat clouds' only. Left out: water (its pixel probe drives the water mirror), the
+  player's body and first-person arms and weapon, impact decals, camera overlays and the
+  volumetric clouds; the sun's shadow cascades (the camera opts out of them, so everything
+  in the reflection is sunlit; lamp shadows stay); and the cube itself (the capture camera
+  has none, so authored metals inside the capture draw as dielectrics, metallic held at 0,
+  and nothing feeds back). World streaming does not count the camera as another camera
+  beside the main view (`engine/nvforever/src/world.rs` `note_other_cameras`).
+- **Blur.** [documented: `engine/vendor/bevy_pbr/src/light_probe/generate.rs`] Bevy's
+  runtime filter (`GeneratedEnvironmentMapLight`) turns the capture into radiance levels,
+  level `mip` at roughness `mip / (levels - 1)`, the level Bevy reads for a surface's
+  perceptual roughness (`environment_map.rs`); for 128 x 128 that is eight levels against
+  the synthetic cube's six. It runs on two entities of their own, one filtered cube each,
+  a capture going into the one not shown, and only while a capture waits to be filtered,
+  since Bevy filters every frame the component is on [documented: `scene_cube.rs`
+  `observe_filter`]; its diffuse result is not used.
+- **Fade.** [design] A new capture does not replace the reflection in one frame: the world
+  camera is bound to a third cube of the same shape, which a small compute pass
+  (`scene_cube.rs` `blend_cubes`, `engine/nvforever/src/scene_cube_blend.wesl`) writes each
+  frame as the mix of the shown capture's filtered cube and the new one's, over every
+  level, the new one's share rising from 0 to 1 in 0.5 s (`FADE_SECS`, as long as the
+  shortest gap between captures, so while the camera keeps moving the reflection keeps
+  gliding toward the newest capture; at 60 frames a second the change is spread over 30
+  frames). The filter is linear, so the mix of the filtered cubes is the filtered mix of
+  the captures, and it still runs once a capture; a fade costs one dispatch a level a
+  frame, about 131,000 texels in all. A room's first capture is shown at once (nothing of
+  the room to fade from; the synthetic cube is another shape), and so is every capture in
+  the cost-measuring mode `always`. A new capture starts only once the fade is over, so
+  none lands during one; a change of room drops a fade under way. Worst case while moving,
+  at 60 frames a second: 6 frames of capture, 2 or 3 with the filter on, the 30 frames of
+  the fade, then the next capture: about 1.5 captures, 4 to 5 filtered frames and 30
+  frames of blending in every 39. Why: each capture used to swap the reflection in one
+  frame, which showed as steps on metals while walking [observed: play, 2026-12-05: 48
+  refreshes in one session, 19 for a move and 25 for a change of light, each a visible
+  step].
+- **Units.** [design] The shown cube is bound with the synthetic pair's black diffuse
+  cube and the synthetic cube's intensity (`light_unit()`), so the ambient stays the game's
+  flat colour and a texel is, as above, what the main view writes before tone mapping: the
+  capture camera has Bevy's default exposure and no tone mapping. Unlike the synthetic
+  cube's, the texels are not clipped: something brighter than the display clip
+  (`engine/nvforever/src/lights.rs` `GAME_CLIP`) keeps its value in the cube, so a bright
+  sky or lamp reflected in a dark metal can come out brighter than a clipped original
+  would. With eye adaptation on, the main view's exposure differs, as for the synthetic
+  cube.
+- **When.** [documented: `scene_cube.rs` `refresh_reason`; the constants are NVForever's
+  choices, not tuned] After a room is loaded (the first, an interior, a door's travel, once
+  its cells are in and, indoors, once the synthetic cube was filled for it), again 2 s later
+  (models and pipelines that came in after the first capture), and then at most twice a
+  second: outdoors when the camera has moved 256 units from the last capture's eye; indoors
+  when the room's box is another (its centre moved more than half its smaller horizontal
+  half extent and at least 128 units, a size changed by more than 40 %, or another room
+  marker or kind of box: the player walked into the next room of the cell), and never for a
+  move. The box is not compared at all while the eye is inside the box the room was
+  anchored to, grown by 64 units (`room_left`, `ROOM_STAY_MARGIN`): the rays' box is
+  measured again from each place the player stands and differs each time [observed: the
+  main session's run of 2026-12-05, a 20 s walk in the Prospector Saloon: 20 captures
+  for a new box without the rule, none with it]. The later captures of such a room (the
+  2 s one, a change of light) keep its point and its box. A change of light starts a capture, indoors or out, only when the light the
+  synthetic cube was last filled under (`reflection_sky.rs` `LightKey`: outdoors the dome's
+  colours, the ambient and the directional light; indoors the cell's ambient, fog colour
+  and directional light; lamps left out, since the lamps in reach change as the camera
+  moves) differs from the light at the last capture by more than 0.05 in a display value
+  or 10 degrees in the light's direction, and no sooner than 10 s after the last capture: a
+  refill of the synthetic cube alone starts nothing. So a player standing outdoors at noon
+  gets no capture for long stretches and a passing hour a handful, each faded. A capture
+  under way and its fade are finished before the next starts; only a change of room drops
+  them. Why: each refill used to start a capture [observed: play, 2026-12-05: a standing
+  session made 111 captures for light and none for a move, about one a second].
+- **Where from.** [design; documented: `scene_cube.rs` `room_point`, `pull_in`] Outdoors
+  the camera's eye. Indoors the room the synthetic fill measured (`reflection_sky.rs`
+  `ShownFill`: the box of the room marker the eye is in, else the physics rays' box; the
+  default box is drawn around the eye and anchors nothing): its centre across, at a
+  standing eye's height (120 units) over its floor but no higher than its middle, at least
+  16 units inside floor and ceiling, pulled back toward the eye, 16 units short, if the line
+  of sight from the eye to it hits the physics world. Without such a box, the eye where the
+  room's first capture was made. So indoors the reflection does not change as the player
+  walks about the room [design; the jumping it replaces observed in play, 2026-12-05, in the
+  Prospector Saloon]. Something without collision (a hanging sign, glass) can still stand
+  between the eye and the point, and a room marker's box can hold a pillar the line of sight
+  misses: the point may then sit inside a mesh, whose inner side Bevy culls, so the capture
+  sees through it.
+- **With the room probes.** [design; documented: `engine/nvforever/src/reflection_sky.rs`
+  `wanted_probes`, `engine/nvforever/src/reflection_sky/room_probes.rs`] In an interior with
+  room markers each room near the eye has a probe of its own synthetic box (below,
+  "Reflections indoors: the analytic room"), and Bevy reads a probe's cube for every
+  fragment inside its box, the camera's cube only where no box holds the fragment
+  [documented: `engine/vendor/bevy_pbr/src/light_probe/environment_map.wesl`]. With the
+  capture installed (`run_mode`; main.rs hands that to the reflection sky) and bound on the
+  world camera, the room marker the shown capture is anchored to gets no probe
+  (`scene_cube.rs` `Shown::room`, published after each `drive` by `publish_room` as
+  `ShownCaptureRoom`), so that room shows its capture; every other near room keeps its
+  probe of its own box, the eye's own too, so a room seen through a portal still reflects
+  its own room, as with Sky and room. Up to 7 such probes then (the 8 nearest rooms less the
+  captured one). Crossing a portal from room A into room B changes nothing at once: B keeps
+  its probe (its own synthetic room) and A, the shown capture's room, keeps none, so A seen
+  back through the portal still shows its capture. B is captured once the eye is more than
+  64 units outside A's box (`room_left`) and the capture gap is over, the six faces and the
+  filter done; through B's 0.5 s fade the shown capture still counts as A's: B keeps its
+  probe and never shows the mix, which starts as A's capture, while A, seen back, shows the
+  mix turning to B's capture. When the fade completes B's probe is dropped and A gets one,
+  filled on the worker (until it is on the GPU, A's fragments read the camera's cube, now
+  B's capture). The reflection sky reads the room in the next frame's Update (`produce`; a
+  change skips the check's wait), so for one frame after the fade B keeps its probe and A
+  still has none. A capture anchored by the rays (the eye in no marker's box) or at the
+  eye, and outdoors, leaves no room out, and so does a time with no capture bound (before
+  the first, after a change of interior or a door's travel, after a fall-back): main's
+  list, the eye's room's probe then holding what the camera's synthetic cube holds. What
+  remains: a captured room and a synthetic neighbour seen through a portal can differ in
+  brightness (the capture holds what the main view drew, unclipped, the probe the analytic
+  room); B reflects its synthetic room until its capture is shown, and then changes to it at
+  once, the fade not seen in B; the first moments in a new interior show the synthetic cube
+  and every room's probe. The set's log line names the room left out: `reflection sky: room
+  probes in <cell>: <n> rooms (<ids>); the room <id> of the shown capture has none, the
+  captured scene serves it`.
+- **Not there.** One cube for the whole view: no parallax. Outdoors it is captured at the
+  eye, so near things reflect as if far away. Indoors it is captured at the room's point
+  and read without a projection onto the room's box, so it is placed approximately (as the
+  synthetic room's cube is) but stays put as the camera moves; projecting it onto the box is
+  the later step. The left-out things above; the original's own environment-mapped shapes
+  are drawn as the main view draws them.
+- **What the runs showed.** [observed: the main session's runs of 2026-12-05, with the
+  developer aid before the setting existed, a pack mounted] In Goodsprings and in the Vault 21
+  gift shop the first capture finished 9 frames after it started, the cube was bound, the
+  settle capture followed, with no errors in the log. With test metals made perfect mirrors
+  the reflection showed the room, the ground and the sky at about the scene's own
+  brightness; at 128 x 128 the cube looked blocky on a perfect mirror only. Frames drawn in
+  15 s at one Goodsprings view, two runs each: off 2105 and 2108, on 2105 and 2112, back to
+  back (`always`) 1998 and 2006.
+- **The debug view.** [observed: the same runs] `NVF_PBR_VIEW=reflection` is a shader def
+  for every view, so the capture camera draws its authored surfaces in that view's orange
+  (authored, no cube) and mirrors then show orange: an artefact of the debug view, not of
+  the feature.
+- **Checking it.** The smoke scenario `scene-reflections-capture` (the generated sets of
+  `authored-reflections-sky`, Authored materials and the reflections' Scene pinned on): the capture's start, its binding
+  (logged once: each completed fade puts the shown cube on the world camera again, `bind`,
+  but only the first says so) and the exit summary, no fall-back. Unit tests in
+  `scene_cube.rs`: each face's camera looks where Bevy reads that face's texels (against
+  `reflection_cube::world_direction`), the start rules and their rate (no move captures
+  indoors, a new box, the light's steps and interval, the outdoor rules), the indoor
+  capture point (eye height, inside the box, short of a hit), the fade (a room's
+  first capture at once, start, progress, completion only once the render world wrote it,
+  no capture during a fade, a room change during one, the cost mode at once), the default
+  choice and Scene's needs, that without it nothing is registered, that the shown capture's
+  room (the old one's through a fade, the new one's once it completes, none for the rays, the
+  eye or outdoors) is published only while the capture is bound, and that it is left without
+  a room probe only when the capture is installed (`reflection_sky/tests.rs`: the shown
+  capture's room left out and the others kept, the eye's included, on either side of the
+  portal; nobody left out with no marker-anchored capture bound; main's list without it). In `settings.rs` and
+  `graphics.rs`: the row's three choices, the older on/off read as Sky and room and Off at
+  the start too, and the command line's words.
+
 ## Metal base colour
 
 [design] In the physically based model a metal has no diffuse colour: what it shows is its
@@ -876,7 +1076,11 @@ reflection); computed on the CPU from what the renderer already lights the room 
   reads that probe's cube, any other the camera's. Same refill steps, worker fills and fades
   as the camera's cube; chosen by distance, not by view, so turning around makes none.
   Not under Physical lighting, where the camera's cube is paired with the sky's diffuse cube
-  (`engine/nvforever/src/reflection_sky/room_probes.rs`).
+  (`engine/nvforever/src/reflection_sky/room_probes.rs`). Under Reflections on authored
+  materials: Scene, with the capture installed and bound, the room marker it is anchored to
+  gets no probe and shows the captured scene; the other near rooms keep theirs, the eye's
+  own too until its capture is the one shown [design; documented:
+  `reflection_sky.rs` `wanted_probes`; above, "The captured scene", "With the room probes"].
 - **When it is written.** With a room or ground lamps, besides stage 1's steps: the eye moved
   64 units from the last fill, a box moved 32, another set of lamps, a lamp's colour past
   1/128 or its place or radius past 8. Indoors against outdoors, another interior cell,
@@ -1083,7 +1287,9 @@ and is off by default and in both presets [design].
   then. At 0 % no layer has a depth and the march stops before reading a height map, but the
   parallax pipeline still draws, so the switch off is the free choice. Above 100 % the march
   reads up to twice as many steps' height maps at 200 % (its frame cost is not measured).
-  Greyed while Terrain parallax is off or greyed (Authored materials, Terrain anti-tiling).
+  Greyed while Terrain parallax is off or greyed (Authored materials); not by Terrain
+  anti-tiling since #7343 ("With anti-tiling" below), under which it scales the march over
+  the anti-tiling taps the same way (the same uniform values).
 - [design] **Contrast control** (#7403). The settings row Terrain parallax contrast
   (`terrain-parallax-contrast`, right after Terrain parallax depth: 0 % to 100 % in steps of
   10 %, 0 % by default, kept in the INI as the part 0 to 1 and taken to its nearest step on
@@ -1116,7 +1322,9 @@ and is off by default and in both presets [design].
   `select` returns the height as read, so 0 % is today's picture exactly. `parallax_depth_at`
   is the one reader of the height maps: the drawn march's linear search, its relief search
   and, under Physical lighting, the self-shadow (`parallax_self_shadow`, through
-  `parallax_depth_at_taps`) read the same reshaped heights; so the self-shadow follows the
+  `parallax_depth_at_taps`) read the same reshaped heights, and so does the march under
+  Terrain anti-tiling (`parallax_shift_taps`, each tap through `parallax_depth_at_taps`,
+  #7343) with its self-shadow; so the self-shadow follows the
   reshaped relief [documented: terrain.wesl; the look is not judged in pictures]. Height
   blending's weights are not reshaped: they come from the diffuses' colours (terrain_weights.wesl
   `terrain_height`), not from the height maps. The cost is one uniform read for each call of
@@ -1181,13 +1389,86 @@ and is off by default and in both presets [design].
   and the layers past the folded ones when the texture repeat does not divide the cell
   (none at the game's 256). A layer drawn on its own over a shifted folded base does not
   follow the base's shift: a seam that only those configurations show.
-- [design] **Not with anti-tiling.** While Terrain anti-tiling is on, a quadrant draws no
-  parallax (its pipeline key leaves it off): anti-tiling reads every texture at two or three
-  offset and turned places taken from the world, and a march at the plain coordinate would
-  measure other texels than the ones drawn. Sharing the taps would multiply every march
-  step's reads by the taps' count; left for a later stage. So the Terrain parallax row is
-  greyed while anti-tiling is on, in the game and in the launcher, and no height is read
-  from a diffuse's alpha meanwhile (#5135; below).
+- [design] **With anti-tiling** (#7343; from #5135 until then the two never met: the row was
+  greyed under anti-tiling and no alpha height was read there). Anti-tiling reads every
+  texture at up to three offset and turned places (Hex3 taps) taken from the world, not at
+  the texture coordinate, so a shift of that coordinate moves nothing drawn, and a march at
+  it would measure other texels than the ones drawn. Within a lattice triangle each tap's
+  place is a rotation of the surface coordinate plus an offset, `R_j (uv - corner_j) +
+  offset_j` [documented: nvf-assets terrain_sampling.wesl `terrain_lattice`, `terrain_hex3`],
+  so a surface shift s moves tap j by R_j s, and the taps' blend of the layers' depths,
+  sum_j w_j sum_k share_k d_k (1 - h_k(tap_j + R_j s)), is one height field in the surface's
+  own frame: the one the drawn colour blends. With both switches on, the folded material's
+  pipeline carries `TERRAIN_ANTI_TILING` and `TERRAIN_PARALLAX` and terrain.wesl marches that
+  field (`parallax_shift_taps`: `parallax_shift` line for line but for its depth reads, which
+  go through `parallax_depth_at_taps`; the test
+  `the_anti_tiled_march_is_the_plain_march_over_the_frozen_taps` keeps the two in step, so a
+  change to one march has to be made to both: #6403's grazing attenuation, the smoothstep
+  `grazing_fade` over the view's steepness from 0.08 to 0.34 on every step and the divisor held
+  at 0.25, is in both). The taps
+  and their weights are taken once at the plain place and kept for the whole march, and so
+  are the layers' weights (the anti-tiled path's: its ordered shares, or height blending's
+  from the plain taps' texels with its global reference; "Weights, once" above). Then every
+  tap moves by its rotation x the shift, the diffuses that contribute are read again at the
+  moved taps (only where the march moved them) and the normal maps are read there. The
+  march's footprint is the drawn reads' own (log2 of anti-tiling coordinate units per pixel,
+  the view's mip bias in it, as the plain march's is of its coordinate), so its height reads
+  take the level the drawn reads take. The depth row and the contrast row act through the
+  same uniform values as on the plain path: each tap's depth is `parallax_depth_at`, the one
+  reader, so every height the tap march reads is scaled by the depth row and reshaped by the
+  contrast curve ("Depth control", "Contrast control" above). The self-shadow is the plain
+  path's, unchanged and under Physical lighting only, as on the plain path: it starts from
+  the moved taps with the same weights and that footprint, where the plain path hands it its
+  one moved tap; under Display lighting nothing of it is compiled on either path. The plain
+  path is not touched (below), and the plain march's `in.uv` shift is fenced off from the
+  anti-tiled path, where it moved nothing.
+  - *The frozen taps.* At a shifted place the lattice weights would differ a little; the shift
+    stays under 4 x the depth since #6403's divisor of 0.25 (0.32 of a repeat at 0.08 and
+    100 %, 0.64 at 200 %)
+    against a lattice 4 repeats on a side, and the weights are continuous, so freezing them
+    leaves no seam [hypothesis on the look; on the CPU: one turned tap gives the turned plain
+    shift (terrain.rs `one_turned_tap_gives_the_turned_plain_shift`), a tap fading to 0 fades
+    out of the march (`a_tap_fading_to_nothing_fades_out_of_the_march`), and the field the
+    march reads is continuous across lattice edges for every shift (nvf-assets
+    terrain_sampling.rs `a_march_over_moved_taps_is_continuous_across_lattice_edges`)].
+    Rejected [design, from the plan of 2026-12-11]: marching the strongest tap alone (its
+    shift jumps where the strongest tap changes: seams along the lattice), marching each tap
+    on its own (no one surface: the blended relief ghosts), marching the unturned height (it
+    does not match the turned texture).
+  - *Cost* [documented: the shader's loops; the time is to be measured]. Every depth read of
+    the march and, under Physical lighting, of the self-shadow costs the live taps' count (1
+    to 3: the taps above anti-tiling's 1/256 cut) x the plain march's height reads (one per
+    layer with a share and a height map, the base's included: at most 7; each with the
+    contrast curve's `pow`, whose select keeps the height as read at 0 %). A march reads the
+    depth at most 1 + (most layers + 1) + 4 times: 22 at 100 % (16 layers), 38 at 200 % (32),
+    fewer as the view steepens or the ray meets the surface early; the self-shadow 6 times.
+    Worst case, a pixel at 200 % with seven height-mapped textures and three live taps: plain
+    38 x 7 = 266 height reads for the march and 6 x 7 = 42 for the shadow; anti-tiled 3 x
+    that, 798 and 126, and up to 7 x 3 = 21 diffuse reads again at the moved taps beyond
+    anti-tiling alone (the normal maps are read once either way). Near a lattice corner, where
+    one tap lives, it costs the plain march's reads. How many taps live on average over the
+    ground, and the ground pass's GPU time with both rows on against each alone: *to be
+    measured* (#7343; table to come). If the cost is too high, the issue offers the
+    maintainer a distance split instead (parallax fading out by about 1024 units, anti-tiling
+    fading in beyond, so no pixel has both).
+  - *Unchanged without both.* Without anti-tiling the plain path is as it was: its march's
+    block only gained `!TERRAIN_ANTI_TILING`, the new march is `@if(TERRAIN_PARALLAX &&
+    TERRAIN_ANTI_TILING)`, and the anti-tiled path's new lines need `TERRAIN_PARALLAX`; the key
+    and the uniform are the ones before wherever anti-tiling does not apply (terrain.rs
+    `without_anti_tiling_the_key_and_the_uniform_are_as_before`), and every variant without
+    both defs composes to the shader before, declaration for declaration (nvforever
+    mesh_blend_shader_tests
+    `terrain_without_both_parallax_and_anti_tiling_composes_as_before_the_tap_march`). No new
+    def, key bit or uniform field: the key's two switches choose the variant, and
+    `counts.w` records both feature bits.
+  - *Rows.* Terrain parallax, Terrain parallax depth and Terrain parallax contrast are no
+    longer greyed under anti-tiling, in the game and in the launcher, and heights from a
+    diffuse's alpha are read under it too (below). Smoke: `terrain-parallax-anti-tiling` (the
+    pipeline with both defs ready, the depth and contrast rows moved under anti-tiling),
+    `terrain-parallax-anti-tiling-ab` (the readback: grazing changed, head-on still),
+    `terrain-alpha-height-anti-tiling`.
+  - *Pictures* with both rows on (the ground pack's readback pose, Goodsprings): *to be
+    taken* (#7343).
 - [design] **The switch.** Settings row Terrain parallax (`terrain-parallax`, Graphics ›
   Detail and Distance), off by default and in both presets until its cost is measured
   (whether a look turns it on is the maintainer's call). In the game its availability follows
@@ -1231,21 +1512,20 @@ and is off by default and in both presets [design].
     that means something else would be read wrongly [hypothesis: none seen]. The verdict is
     `fnv_pbr::ground::ground_alpha`, which the engine and `fnvtool pbr survey` ("Surveying a
     pack" below) share.
-  - *Only while Terrain parallax is on* (and the run's Authored materials state is), and
-    anti-tiling does not apply (on, with a texture repeat that places its reads: the march
-    never runs then; #5135): the textures are made when both hold, so a player who leaves
-    parallax off, or anti-tiling on, pays nothing. Switched on (or anti-tiling off) in a
+  - *Only while Terrain parallax is on* (and the run's Authored materials state is), with
+    anti-tiling on or off (#7343: the march runs over the anti-tiling taps; from #5135 until
+    then they were not read while anti-tiling applied, when no march ran there): the textures
+    are made when it holds, so a player who leaves parallax off pays nothing. Switched on in a
     game, the loaded materials take theirs over some frames
     (`terrain::sync_alpha_heights`: each file is read on the main thread, a few a frame);
-    switched off (or anti-tiling on), they let go at once, keeping the parallax switch's
-    own state so they march again when anti-tiling goes off, and the images leave graphics memory with the texture
+    switched off, they let go at once, and the images leave graphics memory with the texture
     cache's usual grace (five minutes, sooner when memory runs short). On, each such layer
     costs half a byte a texel of graphics memory and a third more for the mips (a 2048 square
     one 2.7 MiB), and its file is read once more (not when it was read ahead).
   - *Not read:* a loose `textures\landscape\<name>_p.dds` beside the diffuse (most belong to
     rock and rubble meshes [observed: jojokengly, #3486]).
   - *Log:* `terrain: first folded material with heights from diffuse alphas: n of m layers`,
-    the count of materials and textures at each doubling, and at each switch how many of both. Smoke: `terrain-alpha-height`.
+    the count of materials and textures at each doubling, and at each switch how many of both. Smoke: `terrain-alpha-height`, `terrain-alpha-height-anti-tiling` (read under anti-tiling, #7343).
 - [design] **Checking it without a pack.** (`NVF_PLAY_TEST_PBR_GROUND_PACK=alpha` adds a flat
   diffuse with a checkerboard alpha for each texture, for #3789: world.md §3.) No data set has
   ground height maps, so two test
@@ -1348,8 +1628,8 @@ loose `_p` that no NIF of the pack names is not read; a landscape diffuse's DXT5
 terrain height when no set covers the layer ("Heights from a ground pack's diffuse alpha"
 above), and a layer is never faded by that alpha (#3820). The survey cannot know the
 player's settings, so its ground section counts the heights as Terrain parallax would read
-them and adds that with terrain anti-tiling on, these heights are not loaded (#5135: the
-march never runs under it). Five groups: the pack's textures
+them, with terrain anti-tiling on or off (#7343; until then it added that they were not
+loaded under anti-tiling, #5135). Five groups: the pack's textures
 (replacers of the game's own told apart with `--data`) and whether the texture loader takes
 them; per NIF shape with slot 3, drawn, flat (with the reason: `skin`, `eye` or `hair`
 first, then the gate's) or not loaded; the

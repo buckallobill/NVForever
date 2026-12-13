@@ -37,10 +37,12 @@
 //!   iHeavyArmorStealthPenalty for medium or heavy armour in the torso slot.
 //!
 //! Thresholds [documented: same page]: above 0 the target is detected; above
-//! fSneakNoticedMin (−20) it is noticed (the alert threshold); else it is hidden.
+//! fSneakNoticedMin (−20) it is noticed (the alert threshold); else it is hidden. The
+//! detected threshold is the game setting fSneakSeenMin where the load order or a run-time
+//! change has it, else 0 [hypothesis: the setting's name; issue #7365].
 //!
 //! The model is split so it can be tested without a world: [`Settings`] (the game
-//! settings, read once), [`Pair`] (what the two actors' records and actor values say,
+//! settings, read once and again after a run-time change, `fnv_sim::World::settings_generation`), [`Pair`] (what the two actors' records and actor values say,
 //! [`Game::detection_pair`]) and [`Situation`] (what the world shows this moment: distance,
 //! sight, light, movement; the engine's to measure). [`Detections`] holds the latest
 //! value of each pair for the script functions.
@@ -97,6 +99,11 @@ pub struct Settings {
     pub heavy_armor_penalty: f64,
     /// The alert threshold, fSneakNoticedMin.
     pub noticed_min: f64,
+    /// The detected threshold, fSneakSeenMin [hypothesis: the setting's name, #7365].
+    pub seen_min: f64,
+    /// Half the field of view, degrees: half of fDetectionViewCone
+    /// ([`crate::sight::in_view`]) [hypothesis: the setting's name, #7365].
+    pub view_cone_half: f64,
     /// The firing sound levels, iSoundLevelLoud, Normal and Silent.
     pub sound_loud: f64,
     pub sound_normal: f64,
@@ -134,6 +141,8 @@ impl Default for Settings {
             medium_armor_penalty: 10.0,
             heavy_armor_penalty: 20.0,
             noticed_min: -20.0,
+            seen_min: 0.0,
+            view_cone_half: crate::sight::HALF_FIELD_OF_VIEW as f64,
             sound_loud: 100.0,
             sound_normal: 50.0,
             sound_silent: 10.0,
@@ -177,6 +186,8 @@ impl Settings {
             medium_armor_penalty: s("iMediumArmorStealthPenalty", d.medium_armor_penalty),
             heavy_armor_penalty: s("iHeavyArmorStealthPenalty", d.heavy_armor_penalty),
             noticed_min: s("fSneakNoticedMin", d.noticed_min),
+            seen_min: s("fSneakSeenMin", d.seen_min),
+            view_cone_half: s("fDetectionViewCone", 2.0 * d.view_cone_half) / 2.0,
             sound_loud: s("iSoundLevelLoud", d.sound_loud),
             sound_normal: s("iSoundLevelNormal", d.sound_normal),
             sound_silent: s("iSoundLevelSilent", d.sound_silent),
@@ -216,7 +227,7 @@ impl Settings {
 
     /// The band a detection value falls in.
     pub fn band(&self, value: f64) -> Band {
-        if value > 0.0 {
+        if value > self.seen_min {
             Band::Detected
         } else if value > self.noticed_min {
             Band::Noticed
@@ -769,7 +780,9 @@ impl Game<'_> {
     /// [documented: GECK wiki SetUnconscious; hypothesis: detecting is part of it;
     /// observer check 3479-robotics-expert-deactivate]. Old World Blues' X-13 test needs
     /// it: its script watches GetDetected on the robots the player has shut down too
-    /// [observed: SCTX of OldWorldBlues.esm SCPT 0x01006DA6] (#3479).
+    /// [observed: SCTX of OldWorldBlues.esm SCPT 0x01006DA6] (#3479). A knocked-out NPC
+    /// (any cause, until it is up) is held so too [design, #7361: `Game::knock` hides
+    /// what it detected; docs/spec-notes/unconscious.md §3].
     pub fn detect(&mut self, settings: &Settings, detector: FormId, target: FormId, s: &Situation) -> (Detection, Option<Band>) {
         let p = self.detection_pair(detector, target);
         let mut d = settings.evaluate(&p, s);
@@ -778,9 +791,10 @@ impl Game<'_> {
         self.other.jip11.light.insert(target, s.light);
         if self.other.jip11.forced_detection.contains_key(&target) {
             d.value = self.forced_detection(target, d.value);
-            d.band = if d.value > 0.0 { Band::Detected } else if d.value > settings.noticed_min { Band::Noticed } else { Band::Hidden };
+            d.band = settings.band(d.value);
         }
-        if self.extra.get(&detector).is_some_and(|e| e.unconscious) || self.ghost_hidden_from(detector, target) {
+        let out_cold = self.extra.get(&detector).is_some_and(|e| e.unconscious || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
+        if out_cold || self.ghost_hidden_from(detector, target) {
             d.hide(settings);
         }
         let before = self.detection.record(detector, target, d, self.time);

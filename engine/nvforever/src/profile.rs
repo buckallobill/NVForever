@@ -1102,6 +1102,276 @@ pub(crate) fn thread_cpu_secs() -> Option<f64> {
     None
 }
 
+/// One thread of the process and the processor time it has used so far, user and kernel
+/// ([`threads_cpu`]; the frame-time log's `cpu time by thread:` line, graphics.rs).
+#[cfg_attr(not(any(windows, target_os = "linux", target_os = "android")), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ThreadCpu {
+    /// The OS's thread id (Windows' thread id, Linux's tid).
+    pub id: u64,
+    /// The thread's name as the OS holds it (Windows' thread description, Linux's `comm`,
+    /// which keeps the first 15 bytes); empty when it has none.
+    pub name: String,
+    pub secs: f64,
+    /// The process's first thread (Windows: the earliest created; Linux: tid = pid).
+    pub main: bool,
+}
+
+/// The groups of the `cpu time by thread:` line, in its order; `true`: listed even when
+/// the window gave it nothing, so lines of different runs line up.
+const THREAD_GROUPS: [(&str, bool); 14] = [
+    ("main", true),
+    ("render", true),
+    ("read pool", true),
+    ("compute", true),
+    ("async compute", true),
+    ("io", true),
+    ("pipelines", true),
+    ("terrain bake", false),
+    ("clouds", false),
+    ("physics", false),
+    ("scripts", false),
+    ("audio", false),
+    ("present", false),
+    ("other", true),
+];
+
+/// Thread name prefixes and their group, the first match winning. Each prefix is at most 15
+/// bytes, so Linux's cut names (`comm`, 15 bytes) match too. Where the names come from:
+/// - `Render thread`: Bevy's pipelined rendering (vendor/bevy_render pipelined_rendering.rs);
+/// - `NVF Read Pool (<i>)`: nvf-assets read_pool.rs;
+/// - `Async Compute Task Pool (<i>)`, `Compute Task Pool (<i>)`, `IO Task Pool (<i>)`:
+///   bevy_app's task_pool_plugin.rs (bevy_tasks names a pool's threads `<name> (<i>)`);
+///   the async one is tried first, as `Compute` alone would also start it after a cut;
+/// - `Pipeline Compile Pool`, `Pipeline List Pool`: vendor/bevy_render pipeline_cache.rs;
+/// - `lodgen <i>` (generated terrain LOD, lodgen.rs), `sun heightfield <i>`
+///   (sun_heightfield.rs): terrain bake;
+/// - `nvf-cloud-bake` (cloud_archetypes.rs), `cloud ground` (cloud_shadows.rs),
+///   `cloud-noise` (volumetric_clouds.rs): clouds;
+/// - `nvf-phys-loader`, `nvf-phys-release` (nvf-play phys): physics; `nvf-scripts`
+///   (nvf-play script.rs): scripts; `audio output` (nvf-play audio_out.rs): audio;
+/// - `nvf-deferred-present` (deferred_present.rs), `nvf-frame-gen-present`
+///   (fg_presenter.rs): present.
+///
+/// Anything else (the rayon pool, the OS's, drivers' and audio libraries' unnamed threads,
+/// the small helpers) is `other`.
+const THREAD_PREFIXES: [(&str, &str); 16] = [
+    ("Render thread", "render"),
+    ("NVF Read Pool", "read pool"),
+    ("Async Compute", "async compute"),
+    ("Compute Task", "compute"),
+    ("IO Task Pool", "io"),
+    ("Pipeline ", "pipelines"),
+    ("lodgen ", "terrain bake"),
+    ("sun heightfield", "terrain bake"),
+    ("nvf-cloud-bake", "clouds"),
+    ("cloud ground", "clouds"),
+    ("cloud-noise", "clouds"),
+    ("nvf-phys-", "physics"),
+    ("nvf-scripts", "scripts"),
+    ("audio output", "audio"),
+    ("nvf-deferred-p", "present"),
+    ("nvf-frame-gen-p", "present"),
+];
+
+/// The group of a thread named `name` ([`THREAD_PREFIXES`]); the process's first thread is
+/// `main` whatever its name.
+fn thread_group(name: &str, main: bool) -> &'static str {
+    if main {
+        return "main";
+    }
+    THREAD_PREFIXES.iter().find(|(prefix, _)| name.starts_with(*prefix)).map_or("other", |(_, group)| *group)
+}
+
+/// What the threads used between two samples, per group of [`THREAD_GROUPS`] (seconds), and
+/// (threads in `after`, threads new since `before`, threads gone). A new thread counts all
+/// its time (it started in the window); a gone thread's time since `before` is lost (its
+/// times went with it). A thread id the OS gave again to a new thread shows as less time
+/// than before: it counts as new.
+fn thread_group_secs(before: &[ThreadCpu], after: &[ThreadCpu]) -> ([f64; THREAD_GROUPS.len()], (usize, usize, usize)) {
+    let earlier: HashMap<u64, f64> = before.iter().map(|t| (t.id, t.secs)).collect();
+    let mut secs = [0.0; THREAD_GROUPS.len()];
+    let mut new = 0;
+    for t in after {
+        let used = match earlier.get(&t.id) {
+            Some(&b) if b <= t.secs => t.secs - b,
+            _ => {
+                new += 1;
+                t.secs
+            }
+        };
+        let group = thread_group(&t.name, t.main);
+        if let Some(i) = THREAD_GROUPS.iter().position(|(g, _)| *g == group) {
+            secs[i] += used;
+        }
+    }
+    let now: std::collections::HashSet<u64> = after.iter().map(|t| t.id).collect();
+    let gone = before.iter().filter(|t| !now.contains(&t.id)).count();
+    (secs, (after.len(), new, gone))
+}
+
+/// The `cpu time by thread:` line: each group's processor time between the two samples, ms
+/// a frame over `frames`, then the thread count (and the threads that started and ended).
+pub(crate) fn threads_line(before: &[ThreadCpu], after: &[ThreadCpu], frames: u32) -> String {
+    let (secs, (threads, new, gone)) = thread_group_secs(before, after);
+    let per = f64::from(frames.max(1));
+    let groups: Vec<String> = THREAD_GROUPS
+        .iter()
+        .zip(secs)
+        .filter(|((_, always), s)| *always || s * 1e3 / per >= 0.005)
+        .map(|((g, _), s)| format!("{g} {:.2}", s * 1e3 / per))
+        .collect();
+    let changed = if new > 0 || gone > 0 { format!("; {new} new, {gone} gone") } else { String::new() };
+    format!("cpu time by thread: {} ms a frame ({threads} threads{changed})", groups.join(", "))
+}
+
+/// Every thread of the process with its name and processor time so far: a Toolhelp
+/// snapshot of the threads, then each one opened for `GetThreadTimes` and
+/// `GetThreadDescription` (which std's `thread::Builder::name` sets) and closed. A thread
+/// that ended between the snapshot and its opening is left out. Costs a snapshot of the
+/// machine's threads, so it is only called by the frame-time aid, once a window.
+#[cfg(windows)]
+pub(crate) fn threads_cpu() -> Option<Vec<ThreadCpu>> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetThreadDescription, GetThreadTimes, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
+
+    /// `THREADENTRY32` of tlhelp32.h [documented: Microsoft Learn, "THREADENTRY32
+    /// structure"]; the OS fills it, only the two ids are read.
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct ThreadEntry32 {
+        size: u32,
+        usage: u32,
+        thread_id: u32,
+        owner_process_id: u32,
+        base_priority: i32,
+        delta_priority: i32,
+        flags: u32,
+    }
+    /// `TH32CS_SNAPTHREAD` [documented: Microsoft Learn, "CreateToolhelp32Snapshot"].
+    const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
+    // Toolhelp is kernel32's, which is linked anyway; windows-sys has it only under its
+    // feature `Win32_System_Diagnostics_ToolHelp`, which this crate does not turn on, so
+    // the three functions are declared here.
+    #[link(name = "kernel32")]
+    #[allow(non_snake_case)]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> HANDLE;
+        fn Thread32First(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
+        fn Thread32Next(snapshot: HANDLE, entry: *mut ThreadEntry32) -> i32;
+    }
+
+    // SAFETY: no arguments; it cannot fail.
+    let pid = unsafe { GetCurrentProcessId() };
+    // SAFETY: a plain call; the handle it gives is closed below, on every path.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut entry = ThreadEntry32 { size: std::mem::size_of::<ThreadEntry32>() as u32, usage: 0, thread_id: 0, owner_process_id: 0, base_priority: 0, delta_priority: 0, flags: 0 };
+    let mut ids = Vec::new();
+    // SAFETY: `snapshot` is the live snapshot; `entry` is a live THREADENTRY32 whose size
+    // field is set, as both calls ask.
+    let mut more = unsafe { Thread32First(snapshot, &mut entry) } != 0;
+    while more {
+        if entry.owner_process_id == pid {
+            ids.push(entry.thread_id);
+        }
+        // SAFETY: as for Thread32First.
+        more = unsafe { Thread32Next(snapshot, &mut entry) } != 0;
+    }
+    // SAFETY: the snapshot is open and not used after this.
+    unsafe { CloseHandle(snapshot) };
+
+    let secs = |f: &FILETIME| ((u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)) as f64 * 1e-7;
+    let mut threads = Vec::with_capacity(ids.len());
+    let mut first: Option<(u64, usize)> = None;
+    for id in ids {
+        // SAFETY: a plain call; a null handle (the thread ended) is skipped, any other is
+        // closed below.
+        let handle = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, 0, id) };
+        if handle.is_null() {
+            continue;
+        }
+        let mut t = [FILETIME::default(); 4];
+        // SAFETY: `handle` is open with the query right GetThreadTimes needs; the four out
+        // pointers are to live FILETIMEs.
+        let timed = unsafe { GetThreadTimes(handle, &mut t[0], &mut t[1], &mut t[2], &mut t[3]) } != 0;
+        let mut text: *mut u16 = std::ptr::null_mut();
+        // SAFETY: `handle` is open with the query right GetThreadDescription needs; `text`
+        // is a live out pointer.
+        let described = unsafe { GetThreadDescription(handle, &mut text) } >= 0;
+        let mut name = String::new();
+        if described && !text.is_null() {
+            let mut len = 0;
+            // SAFETY: on success the description is a nul-terminated UTF-16 string the OS
+            // allocated: every unit up to the nul is readable, then the units are copied
+            // out and the string freed with LocalFree, as the documentation asks, once.
+            unsafe {
+                while *text.add(len) != 0 {
+                    len += 1;
+                }
+                name = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+                LocalFree(text.cast());
+            }
+        }
+        // SAFETY: the handle is open and not used after this.
+        unsafe { CloseHandle(handle) };
+        if timed {
+            let created = (u64::from(t[0].dwHighDateTime) << 32) | u64::from(t[0].dwLowDateTime);
+            if first.is_none_or(|(c, _)| created < c) {
+                first = Some((created, threads.len()));
+            }
+            threads.push(ThreadCpu { id: u64::from(id), name, secs: secs(&t[2]) + secs(&t[3]), main: false });
+        }
+    }
+    if let Some((_, i)) = first {
+        threads[i].main = true;
+    }
+    Some(threads)
+}
+
+/// Every thread of the process with its name and processor time so far, from
+/// `/proc/self/task/<tid>/stat` [documented: proc(5)]. A thread that ended between the
+/// listing and its read is left out.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn threads_cpu() -> Option<Vec<ThreadCpu>> {
+    let pid = u64::from(std::process::id());
+    let mut threads = Vec::new();
+    for entry in std::fs::read_dir("/proc/self/task").ok()?.flatten() {
+        let Some(id) = entry.file_name().to_str().and_then(|s| s.parse::<u64>().ok()) else { continue };
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+        if let Some((name, secs)) = task_stat(&stat) {
+            threads.push(ThreadCpu { id, name, secs, main: id == pid });
+        }
+    }
+    Some(threads)
+}
+
+/// No reading of the threads here: no `cpu time by thread:` line.
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+pub(crate) fn threads_cpu() -> Option<Vec<ThreadCpu>> {
+    None
+}
+
+/// A thread's name and processor seconds from its `/proc/<pid>/task/<tid>/stat`: the name
+/// is `comm`, between the first `(` and the last `)` (it may hold spaces and brackets);
+/// utime and stime are fields 14 and 15, in clock ticks of 100 a second on the x86-64 and
+/// ARM kernels this runs on [documented: proc(5), time(7); perf_overlay/usage.rs's
+/// `USER_HZ`].
+#[cfg(any(test, target_os = "linux", target_os = "android"))]
+fn task_stat(stat: &str) -> Option<(String, f64)> {
+    const USER_HZ: f64 = 100.0;
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    let name = stat.get(open + 1..close)?.to_string();
+    let after_comm: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    // Field 3 (state) is the first here, so field 14 is index 11.
+    let utime: u64 = after_comm.get(11)?.parse().ok()?;
+    let stime: u64 = after_comm.get(12)?.parse().ok()?;
+    Some((name, (utime + stime) as f64 / USER_HZ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1221,5 +1491,72 @@ mod tests {
         let l = hitch_line(612.4, &t, LISTED_HITCH);
         assert!(l.starts_with("profile hitch: 612 ms; spans ms: b 500.0 (3), a 10.0 (1)"), "{l}");
         assert!(hitch_line(150.0, &HashMap::new(), LISTED_HITCH).contains("no spans seen"));
+    }
+
+    fn thread(id: u64, name: &str, secs: f64) -> ThreadCpu {
+        ThreadCpu { id, name: name.to_string(), secs, main: false }
+    }
+
+    #[test]
+    fn threads_group_by_name_whole_or_cut_to_linux_15_bytes() {
+        assert_eq!(thread_group("Render thread", false), "render");
+        assert_eq!(thread_group("NVF Read Pool (3)", false), "read pool");
+        assert_eq!(thread_group("NVF Read Pool (", false), "read pool");
+        assert_eq!(thread_group("Compute Task Pool (0)", false), "compute");
+        assert_eq!(thread_group("Compute Task Po", false), "compute");
+        assert_eq!(thread_group("Async Compute Task Pool (1)", false), "async compute");
+        assert_eq!(thread_group("Async Compute T", false), "async compute");
+        assert_eq!(thread_group("IO Task Pool (0)", false), "io");
+        assert_eq!(thread_group("Pipeline Compile Pool (2)", false), "pipelines");
+        assert_eq!(thread_group("Pipeline List Pool (0)", false), "pipelines");
+        assert_eq!(thread_group("lodgen 1", false), "terrain bake");
+        assert_eq!(thread_group("sun heightfield 0", false), "terrain bake");
+        assert_eq!(thread_group("audio output", false), "audio");
+        assert_eq!(thread_group("nvf-rayon-3", false), "other");
+        assert_eq!(thread_group("", false), "other");
+        assert_eq!(thread_group("", true), "main");
+        assert_eq!(thread_group("Render thread", true), "main");
+        for (prefix, group) in THREAD_PREFIXES {
+            assert!(prefix.len() <= 15, "{prefix}");
+            assert!(THREAD_GROUPS.iter().any(|(g, _)| *g == group), "{group}");
+        }
+    }
+
+    #[test]
+    fn thread_line_gives_each_groups_time_between_samples_per_frame() {
+        let mut main = thread(1, "", 10.0);
+        main.main = true;
+        let before = vec![main.clone(), thread(2, "Render thread", 5.0), thread(3, "Compute Task Pool (0)", 1.0), thread(4, "Compute Task Pool (1)", 2.0), thread(9, "cloud-noise", 3.0)];
+        main.secs = 10.5;
+        let after = vec![main, thread(2, "Render thread", 5.31), thread(3, "Compute Task Pool (0)", 1.1), thread(4, "Compute Task Pool (1)", 2.09), thread(5, "lodgen 0", 0.02)];
+        assert_eq!(
+            threads_line(&before, &after, 100),
+            "cpu time by thread: main 5.00, render 3.10, read pool 0.00, compute 1.90, async compute 0.00, io 0.00, pipelines 0.00, terrain bake 0.20, other 0.00 ms a frame (5 threads; 1 new, 1 gone)"
+        );
+        assert_eq!(
+            threads_line(&before, &before, 0),
+            "cpu time by thread: main 0.00, render 0.00, read pool 0.00, compute 0.00, async compute 0.00, io 0.00, pipelines 0.00, other 0.00 ms a frame (5 threads)"
+        );
+    }
+
+    #[test]
+    fn a_thread_id_given_again_counts_as_new() {
+        let before = vec![thread(7, "IO Task Pool (0)", 4.0)];
+        let after = vec![thread(7, "nvf-scripts", 0.5)];
+        let (secs, counts) = thread_group_secs(&before, &after);
+        let at = |g: &str| secs[THREAD_GROUPS.iter().position(|(n, _)| *n == g).unwrap()];
+        assert_eq!((at("scripts"), at("io")), (0.5, 0.0));
+        assert_eq!(counts, (1, 1, 0));
+        assert_eq!(thread_group_secs(&[], &[]).1, (0, 0, 0));
+    }
+
+    #[test]
+    fn task_stat_reads_comm_and_cpu_seconds() {
+        let stat = "4242 (Compute Task Po) S 1 4242 4242 0 -1 4194368 1 0 0 0 250 75 0 0 20 0 30 0 100 0 0";
+        assert_eq!(task_stat(stat), Some(("Compute Task Po".to_string(), 3.25)));
+        let odd = "7 (a) b (c)) R 1 1 1 0 -1 0 0 0 0 0 10 0 0 0 20 0 1 0 1 0 0";
+        assert_eq!(task_stat(odd), Some(("a) b (c)".to_string(), 0.1)));
+        assert_eq!(task_stat("7 (short) R 1"), None);
+        assert_eq!(task_stat(""), None);
     }
 }

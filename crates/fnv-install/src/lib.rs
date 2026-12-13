@@ -8,8 +8,9 @@
 //!   never writes the original plugin list
 //!   (`%LOCALAPPDATA%\FalloutNV\plugins.txt`).
 //! - Everything NVForever writes (settings, saves, logs, its own mods) lives under its own
-//!   **home** directory, chosen by `NVFOREVER_HOME` or a platform default (Windows:
-//!   `Documents\My Games\NVForever`); caches go to the local data folder.
+//!   **home** directory, chosen by `NVFOREVER_HOME`, the launcher's Home folder setting
+//!   ([`home_location`]) or a platform default (Windows: `Documents\My Games\NVForever`);
+//!   caches go to the local data folder.
 //! - The game's location is kept in the home's `NVForever.ini`; before a run,
 //!   [`GameInstall::missing_files`] names any base game file NVForever needs that is absent.
 //! - Which plugins load, and in what order, is NVForever's own `plugins.txt` in the home
@@ -18,6 +19,7 @@
 //!
 //! Path containment is checked on canonicalized paths, case-insensitively on Windows.
 
+pub mod home_location;
 pub mod mo2;
 pub mod mod_order;
 pub mod mod_tags;
@@ -155,46 +157,40 @@ pub struct EngineHome {
 /// `%LOCALAPPDATA%\NVForever` (the Local AppData known folder), macOS
 /// `~/Library/Application Support/NVForever`, other Unix `$XDG_DATA_HOME/nvforever` or
 /// `~/.local/share/nvforever`. The home of earlier builds on Windows.
-fn local_data_dir() -> Option<PathBuf> {
+pub(crate) fn local_data_dir() -> Option<PathBuf> {
     let name = if cfg!(any(windows, target_os = "macos")) { "NVForever" } else { "nvforever" };
     directories::BaseDirs::new().map(|d| d.data_local_dir().join(name))
 }
 
-fn home_env_set() -> bool {
-    std::env::var_os(HOME_ENV).is_some_and(|s| !s.is_empty())
-}
-
 impl EngineHome {
-    /// `NVFOREVER_HOME` if set; else on Windows `Documents\My Games\NVForever` (the
-    /// Documents known folder, so a redirected Documents is followed; beside the original
-    /// game's `My Games\FalloutNV`, never inside it), elsewhere the local data directory.
+    /// The home's folder, in order ([`home_location::resolve`]): `NVFOREVER_HOME` if set;
+    /// else the folder the launcher's Home folder setting chose, when it exists
+    /// ([`home_location::LOCATION_FILE`], #6080); else on Windows
+    /// `Documents\My Games\NVForever` (the Documents known folder, so a redirected Documents
+    /// is followed; beside the original game's `My Games\FalloutNV`, never inside it),
+    /// elsewhere the local data directory.
     pub fn default_root() -> Option<PathBuf> {
-        if let Some(h) = std::env::var_os(HOME_ENV).filter(|s| !s.is_empty()) {
-            return Some(PathBuf::from(h));
-        }
-        if cfg!(windows) {
-            directories::UserDirs::new().and_then(|u| u.document_dir().map(|d| d.join("My Games").join("NVForever")))
-        } else {
-            local_data_dir()
-        }
+        home_location::current().map(|c| c.root)
     }
 
     /// The home this user runs with: [`EngineHome::default_root`], with the cache in the
-    /// local data folder on Windows unless `NVFOREVER_HOME` chose the home.
+    /// local data folder on Windows when the home is the default one (a chosen home or
+    /// `NVFOREVER_HOME` keeps it in `<home>\cache`).
     pub fn user() -> Option<EngineHome> {
-        let root = EngineHome::default_root()?;
+        let choice = home_location::current()?;
         let cache_root = match local_data_dir() {
-            Some(l) if cfg!(windows) && !home_env_set() => l.join("cache"),
-            _ => root.join("cache"),
+            Some(l) if cfg!(windows) && choice.source == home_location::HomeSource::Default => l.join("cache"),
+            _ => choice.root.join("cache"),
         };
-        Some(EngineHome { root, cache_root })
+        Some(EngineHome { root: choice.root, cache_root })
     }
 
-    /// The home of earlier builds (`%LOCALAPPDATA%\NVForever`) on Windows when
-    /// `NVFOREVER_HOME` is not set: its settings and saves are brought over once
+    /// The home of earlier builds (`%LOCALAPPDATA%\NVForever`) on Windows when the home is
+    /// the default one: its settings and saves are brought over once
     /// ([`EngineHome::adopt_legacy`]).
     pub fn legacy() -> Option<EngineHome> {
-        if home_env_set() || !cfg!(windows) {
+        let default = home_location::current().is_some_and(|c| c.source == home_location::HomeSource::Default);
+        if !default || !cfg!(windows) {
             return None;
         }
         local_data_dir().map(EngineHome::new)
@@ -313,7 +309,7 @@ pub fn original_load_order_dir() -> Option<PathBuf> {
 }
 
 /// The original game's folders outside its install: its user folder and its load order's.
-fn original_dirs() -> impl Iterator<Item = PathBuf> {
+pub(crate) fn original_dirs() -> impl Iterator<Item = PathBuf> {
     [original_user_dir(), original_load_order_dir()].into_iter().flatten()
 }
 
@@ -351,20 +347,20 @@ pub fn check_separation(home: &EngineHome, game: &GameInstall, exe: Option<&Path
             )));
         }
     }
-    for u in original_dirs() {
-        if is_within(&home.root, &u) || is_within(&u, &home.root) {
-            v.push(Violation(format!(
-                "NVForever home {} overlaps the original game's user folder {}",
-                home.root.display(),
-                u.display()
-            )));
-        }
-    }
+    v.extend(original_overlaps(&home.root));
     v
 }
 
+/// The original game's folders outside its install that `home` is inside or holds.
+pub(crate) fn original_overlaps(home: &Path) -> Vec<Violation> {
+    original_dirs()
+        .filter(|u| is_within(home, u) || is_within(u, home))
+        .map(|u| Violation(format!("NVForever home {} overlaps the original game's user folder {}", home.display(), u.display())))
+        .collect()
+}
+
 /// The game install this process reads, set once at start-up ([`remember_game`]).
-static GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
+pub(crate) static GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
 
 /// Remember the game install this process reads, so that [`guard_write`] refuses writes
 /// into it even where the caller has no [`GameInstall`] at hand (a save, a test aid's
@@ -904,7 +900,7 @@ mod tests {
     #[test]
     fn code_page_is_read_and_kept() {
         assert_eq!(Config::from_ini("[Text]\nCodePage=\n").code_page, None);
-        for page in ["1251", "936"] {
+        for page in ["1251", "936", "65001", "UTF-8"] {
             let ini = format!("[Game]\nPath=C:\\FNV\n\n[Text]\nCodePage = {page}\n");
             assert_eq!(Config::from_ini(&ini).code_page.as_deref(), Some(page));
             let again = Config { game_dir: Some(PathBuf::from("D:\\FNV")), ..Config::default() }.to_ini(&ini);

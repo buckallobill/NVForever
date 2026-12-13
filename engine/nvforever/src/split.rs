@@ -2507,7 +2507,7 @@ pub(crate) mod test_pads {
         let t = &mut *t;
         if t.pads.len() < t.count {
             for n in 0..t.count {
-                let e = commands.spawn_empty().id();
+                let e = commands.spawn(nvf_play::AidPad).id();
                 let c = GamepadConnectionEvent::new(e, GamepadConnection::Connected { name: format!("Test controller {}", n + 1), vendor_id: Some(VENDOR), product_id: Some(n as u16) });
                 connections.write(c);
                 t.pads.push(e);

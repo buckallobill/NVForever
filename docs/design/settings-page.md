@@ -173,7 +173,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | NVF Features | Visual Only (after an empty line) | `weapon-inertia`, `animation-smoothing`, `camera-motion` (player-body.md §1.4a.3), then Third-person body motion (owner 2026-12-07, #6536, off by default): `third-person-motion` (its main switch), `third-person-head-look` (a list Off, Always, While moving), `third-person-diagonal`, `third-person-lean`, `third-person-lag`, `third-person-turn-sway`, `third-person-head-bob`, `third-person-interior-drop` (each greyed while the main switch is off) |
 | Graphics | Quality | `quality` (#1966; only when the install has its preset files: docs/spec-notes/quality-presets.md) |
 | Graphics | Picture | `enhanced` (#1966; removed by the overhaul), `grade`, `sun-shadows`, `upscaler`, `upscaler-quality`, `dlss-model`, `fsr-library`, `frame-generation`, `frame-generation-frames`, `anti-aliasing`, `latency-reduction`, `shadow-filter`, `ambient-occlusion`, `fine-shadows`, `cloud-shadows` (#2670), `terrain-shadows` (#2671), `light-shadows`, `bloom`, `glow`, `eye-adaptation`, `neon-glow`, `sharpen`, `anisotropic`, `terrain-height-blend` (#2550), `terrain-anti-tiling` (#2551), `terrain-parallax` (#3322; under Detail and Distance after `terrain-anti-tiling`, greyed while `authored-materials` is off), `terrain-parallax-depth` (#7342; right after it), `terrain-parallax-contrast` (#7403; right after the depth, greyed as it is), `light-shafts`, `heat-haze`, `desert-haze` (#2675; under Lighting and Effects since the overhaul), `aerial-perspective` (#2993, after `desert-haze`), `night-sky-detail` (#2995, after `aerial-perspective`), `water-reflections`, `water-mirror`, `smooth-terrain` (#2149) |
-| Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
+| Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off; a list Off, Sky and room, Scene since #6035, Sky and room in both looks: graphics-enhanced.md §8.9), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
 | Graphics | World | `head-tracking`, `foot-ik`, `npc-diagonal-movement` (#6536, owner 2026-12-08: off by default; under World and Animation with the other actors' animation rows), `sky-clock` |
 | Tweaks | (none) | none named yet |
 | Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149), `scope-3d` |
@@ -197,7 +197,7 @@ table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #2317's
 `frame-generation-frames`, #2550's `terrain-height-blend`, #2662's `grass-fire`, #2551's `terrain-anti-tiling`, #3322's `terrain-parallax` and #7342's `terrain-parallax-depth` (right after it, greyed while it is off or greyed) and #7403's `terrain-parallax-contrast` (right after the depth, greyed as it is), #2688's `sound-cover`, the casino screens' `poker-tables` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27) and `caravan-tips` (Display › Interface, after `sneak-gauges`), #2670's `cloud-shadows`, #2671's `terrain-shadows`, `light-shadows` (ALC shadows, once Lamp shadows, Graphics › Shadows after `terrain-shadows`; light_shadows.rs), #2910's `gore-shake`, #2149's `smooth-terrain` and `terrain-wireframe`, the Advanced Movement rows, #2843's `shadow-resolution` (under Graphics › Shadows after `shadow-filter`), #2661's `mesh-terrain-blend` (Graphics › Detail and Distance, after the terrain rows), the six `quick-loot` rows (#2933, NVF Features › Quick Loot), the heat haze prototype's `heat-haze` (Graphics › Lighting and Effects, after `light-shafts`), #2675's `desert-haze` (after `heat-haze`), #3000's `sprint` (NVF Features › Gameplay), #2993's `aerial-perspective` (after `desert-haze`), #2995's `night-sky-detail` (after `aerial-perspective`), #3032's `volumetric-clouds`, `volumetric-light` and `volumetric-light-strength` (Graphics › Lighting and Effects), #3016's `tree-distance`, #2981's
 `authored-materials` and `authored-reflections` (Graphics › Detail and Distance, the second
-right after the first), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
+right after the first; the second a list since #6035), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
 and Distance, after `distant-lod`), #3013's `distant-lights` (Detail and Distance, the last
 row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficulty-kill-xp`
 (Gameplay › Game, under `difficulty`, greyed unless Custom), #3280's ten `flashlight-*`
@@ -208,14 +208,16 @@ after `resolution`: a list, so before the switch `borderless`), #3783's `occlusi
 `localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
 `physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows
-`rt-bounce-light`, `rt-bounce-look` and `rt-lamp-shadows`
-(after `ssgi`, before `tonemap-preset`; off in every preset, read at the next start;
-the last two greyed while the bounce light is off, the lamp shadows
-while Physical lighting is on, a rule on a switch's choice `Off` (the look acts in both lightings: under Physical
-lighting it sets the bounce's gain); each greyed with a short reason
-while it is off and the device refused its feature in this run (on, it stays live so it can be
-turned off, the reason in its note), `engine/nvforever/src/rt_settings.rs`), #4690's
-`tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
+`rt-bounce-light`, `rt-bounce-light-outdoors`, `rt-bounce-look` and `rt-lamp-shadows`
+(after `ssgi`, before `tonemap-preset`, read at the next start).
+Every preset starts with bounce light, outdoors and lamp shadows off and the look set to Faithful.
+Outdoors is opt-in: turning the bounce light on leaves it off until the player turns it on (owner
+decision 2026-12-11 on #4992).
+The last three rows are greyed while the bounce light is off. The outdoors row and lamp shadows
+also require Physical lighting to be `Off`. Under Physical lighting the look sets the bounce gain.
+If the device refuses a feature, its row explains why for the rest of the run. A switch that is
+on can still be turned off. Once off, it is greyed. See `engine/nvforever/src/rt_settings.rs`.
+Other additions include #4690's `tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
 `PipBoyGlance` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27). The
 original puts the HUD and Pip-Boy colours and the crosshair in its Display category

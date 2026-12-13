@@ -85,33 +85,64 @@ pub fn display_clip() -> bool {
 
 /// The main view's tonemapper curve, which everything that writes display values into the
 /// HDR picture (the sky, the volumetric clouds) maps them for (nvf_assets tone_input.wesl
-/// `to_tonemap_input`). One place to ask. A visual preset's curve override (tone_presets.rs:
-/// AgX or Blender Filmic on the camera's `Tonemapping`, under linear-light tonemapping only)
-/// does not change it: there is no code for those curves, so those inputs keep Tony
-/// McMapface's inverse and the sky's colours shift with the override's curve
-/// (docs/design/tonemapping-presets.md). An inverse for another curve would add a code here
-/// and in tone_input.wesl.
+/// `to_tonemap_input`). One place to ask. When linear-light tonemapping is active and a
+/// visual preset overrides the camera's `Tonemapping` to `AgX` or `BlenderFilmic`
+/// (`tone_presets.rs`), [`active_tone_curve`] reports that curve so `tone_input.wesl` uses
+/// its matching inverse and weather sky colours stay faithful [design, #7524].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneCurve {
     /// Display values clipped ([`GAME_CLIP`], [`GAME_HDR`]): the value is the input.
     Clipped,
     /// Bevy's Tony McMapface: Physical lighting ([`physical_tony`]) and `NVF_TONEMAP=tony`.
     TonyMcMapface,
+    /// Bevy's AgX 3D LUT (visual preset override under linear-light tonemapping) [design, #7524].
+    AgX,
+    /// Bevy's Blender Filmic 3D LUT (visual preset override under linear-light tonemapping) [design, #7524].
+    BlenderFilmic,
 }
 
 impl ToneCurve {
-    /// The code the shaders take (tone_input.wesl `TONE_CLIPPED`).
+    /// The code the shaders take (tone_input.wesl `TONE_TONY` / `TONE_CLIPPED` /
+    /// `TONE_AGX` / `TONE_BLENDER_FILMIC`).
     pub fn code(self) -> f32 {
         match self {
-            ToneCurve::Clipped => 1.0,
             ToneCurve::TonyMcMapface => 0.0,
+            ToneCurve::Clipped => 1.0,
+            ToneCurve::AgX => 2.0,
+            ToneCurve::BlenderFilmic => 3.0,
+        }
+    }
+
+    /// Resolve the curve for `display_clip`, `linear_tonemap`, and a visual preset `curve`
+    /// override. Matches `PresetCurve::effective_bevy`: when `linear_tonemap` is false (e.g.
+    /// startup frames before `patch_clip` installs `GAME_CLIP` / `GAME_HDR`), the camera still
+    /// runs `Tonemapping::TonyMcMapface` rather than a preset's `AgX` / `BlenderFilmic` LUT.
+    pub fn from_preset(display_clip: bool, linear_tonemap: bool, curve: crate::tone_presets::PresetCurve) -> Self {
+        if display_clip {
+            return ToneCurve::Clipped;
+        }
+        if !linear_tonemap {
+            return ToneCurve::TonyMcMapface;
+        }
+        match curve {
+            crate::tone_presets::PresetCurve::Default | crate::tone_presets::PresetCurve::TonyMcMapface => ToneCurve::TonyMcMapface,
+            crate::tone_presets::PresetCurve::AgX => ToneCurve::AgX,
+            crate::tone_presets::PresetCurve::BlenderFilmic => ToneCurve::BlenderFilmic,
         }
     }
 }
 
-/// The main view's curve this frame.
+/// The main view's mode curve this frame (without visual preset curve overrides).
 pub fn tone_curve() -> ToneCurve {
     if display_clip() { ToneCurve::Clipped } else { ToneCurve::TonyMcMapface }
+}
+
+/// The main view's active curve this frame, accounting for a visual preset's `curve` override
+/// under linear-light tonemapping (falls back to [`tone_curve`] when absent, `Default`,
+/// bypassed, in display-value mode, or inside the character creator studio) [design, #7524].
+pub fn active_tone_curve(presets: Option<&crate::tone_presets::TonePresets>, in_studio: bool) -> ToneCurve {
+    let curve = presets.map_or(crate::tone_presets::PresetCurve::Default, |t| t.effective_for_scene_ref(in_studio).curve);
+    ToneCurve::from_preset(display_clip(), linear_tonemap_active(), curve)
 }
 
 /// Whether the main world view keeps Bevy's Tony McMapface curve under Physical lighting:
@@ -1013,6 +1044,31 @@ mod tests {
             assert_eq!(world.get::<SpotLight>(spot).unwrap().intensity, 15.0);
             assert_eq!(world.get::<SpotLight>(vanilla).unwrap().intensity, 60.0);
         }
+    }
+
+    #[test]
+    fn tone_curve_from_preset_maps_linear_overrides_and_keeps_display_clip() {
+        use crate::tone_presets::PresetCurve;
+        assert_eq!(ToneCurve::TonyMcMapface.code(), 0.0);
+        assert_eq!(ToneCurve::Clipped.code(), 1.0);
+        assert_eq!(ToneCurve::AgX.code(), 2.0);
+        assert_eq!(ToneCurve::BlenderFilmic.code(), 3.0);
+
+        // Display-value clip stays clipped regardless of preset curve override.
+        for curve in [PresetCurve::Default, PresetCurve::TonyMcMapface, PresetCurve::AgX, PresetCurve::BlenderFilmic] {
+            assert_eq!(ToneCurve::from_preset(true, false, curve), ToneCurve::Clipped);
+            assert_eq!(ToneCurve::from_preset(true, true, curve), ToneCurve::Clipped);
+        }
+        // Before patch_clip installs in display mode (display_clip=false, linear_tonemap=false),
+        // camera keeps TonyMcMapface regardless of preset override.
+        for curve in [PresetCurve::Default, PresetCurve::TonyMcMapface, PresetCurve::AgX, PresetCurve::BlenderFilmic] {
+            assert_eq!(ToneCurve::from_preset(false, false, curve), ToneCurve::TonyMcMapface);
+        }
+        // Under linear-light tonemapping, curve overrides resolve to their matching ToneCurve.
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::Default), ToneCurve::TonyMcMapface);
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::TonyMcMapface), ToneCurve::TonyMcMapface);
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::AgX), ToneCurve::AgX);
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::BlenderFilmic), ToneCurve::BlenderFilmic);
     }
 
     #[test]

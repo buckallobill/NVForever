@@ -1897,21 +1897,39 @@ below cover them all.
 
 ### `rt-bounce-light`: Ray-traced bounce light
 
-- On the page: On: lamp and Pip-Boy light bounce around rooms. Needs ray tracing. Takes effect
-  at the next start.
-- In full: Indoors, each room's bounce light is solved on the GPU by ray tracing under its
+- On the page: On: light bounces around rooms; outdoors only with its own row on (not with
+  Physical lighting yet). Needs ray tracing. Takes effect at the next start.
+- In full: Lamp and Pip-Boy light bounce around rooms. Indoors, each room's bounce light is
+  solved on the GPU by ray tracing under its
   loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
   light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
-  again in play. Needs a GPU and driver
+  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
+  how much of the sky each spot sees and takes the sky's light away where it is hidden
+  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
   with ray queries; on one without them, or short of a limit, the run keeps the stock light
   and the row says the reason for the rest of the run (nothing is saved of it): while on it
   can still be turned off, and once off it is greyed, so it cannot be turned on again on that
-  GPU (the same for the other two rows). Under Physical lighting it acts
+  GPU (the same for the other three rows). Under Physical lighting it acts
   with Reflections on authored materials on or off, and leaves a pack's reflections as they
   are; with them on, in a view with the reflection cube a NIF surface that is not an authored
   material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
 - Command-line switches: `--graphics-only` (`rt-bounce-light`)
 - More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-light-outdoors`: Bounce light outdoors
+
+- On the page: On: alleys, porches and spots under roofs get less of the sky's light. Not
+  with Physical lighting yet. Takes effect at the next start.
+- In full: The exterior part of Ray-traced bounce light, opt-in: off by default and in every
+  preset, and turning Ray-traced bounce light on leaves it off until it is turned on here
+  (owner decision 2026-12-11 on #4992); off, the bounce light acts indoors only. Greyed while
+  Ray-traced bounce light is off, while Physical lighting is on (its light loop keeps the sky's own light
+  outdoors, so the grid is not run there), and with the reason when the device refused it in
+  this run (while off: an On row can still be turned off). Read at the start.
+- Command-line switches: `--graphics-only` (`rt-bounce-light-outdoors` turns it on, with
+  `rt-bounce-light`; the older `no-rt-bounce-light-outdoors` is still taken and changes nothing)
+- More: docs/design/rtgi-volume.md "The exterior window"
 - Registered in `engine/nvforever/src/rt_settings.rs`
 
 ### `rt-bounce-look`: Bounce light look
@@ -1956,8 +1974,8 @@ below cover them all.
 - On the page: Visual look preset: tonemapping, grading, bloom, post, lighting and
   atmosphere. Default is the shipped look. Presets live in the Tonemapping folder. Not in
   the original.
-- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic), and user TOML
-  presets found in `<NVForever home>\Tonemapping\` at the start
+- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic, Mojave Clarity,
+  Desert Noir), and user TOML presets found in `<NVForever home>\Tonemapping\` at the start
   (docs/design/tonemapping-presets.md has the format). Applies tonemapping curve (under
   Physical lighting), colour grading, bloom/halation scaling, post effects (sharpening,
   warmth, vignette, film grain), time-of-day and interior/exterior lighting multipliers,
@@ -2134,21 +2152,33 @@ graphics preset leaves the switch off. Enhanced turns it on.
 
 ### `authored-reflections`: Reflections on authored materials
 
-- On the page: On: pack materials reflect the sky outside and nearby lights inside. Needs
-  Authored materials on. Takes effect at the next start.
+- On the page: Pack materials reflect: Off, Sky and room (the sky outside, lights inside) or
+  Scene (the world around them, at a cost). Takes effect at the next start.
 - In full: [design, #2981] Surfaces shaded from an authored set reflect a small cube of the
   world camera's surroundings, blurred by their roughness, and the `_orm`'s metallic channel
-  takes effect. Outdoors it reflects the sky, ground and a broad glow toward the sun or
-  moon. Nearby lamps can light the ground in the cube at night. Indoors it approximates
-  the room with a box lit by the cell's ambient light and nearby lamps. The cube omits
-  cloud shapes, the sun disc and nearby objects. A metal's base colour
-  is lifted by its set's metal gain (12 by default) so it reflects
-  as a metal. Only authored materials reflect: the game's own materials, terrain, trees, grass and water are
-  unchanged. Nothing changes without a pack, or with Authored materials off. Off: metallic
-  stays held at 0 and no cube is made. Read once at the start, so a change applies at the
-  next start. Not in the original.
-- Command-line switches: `--graphics-only` (`--graphics-only no-authored-reflections`)
-- More: docs/spec-notes/pbr-materials.md
+  takes effect. With Sky and room (the default in both looks) the cube is drawn from the
+  weather and the cell: outdoors it reflects the sky, ground and a broad glow toward the sun
+  or moon, and nearby lamps can light the ground in it at night; indoors it approximates the
+  room with a box lit by the cell's ambient light and nearby lamps. That cube omits cloud
+  shapes, the sun disc and nearby objects. With Scene [design, #6035] the cube is captured
+  from the scene around the camera instead: a second camera draws the six sides of a small
+  cube, one a frame, after a place is loaded, when the camera has moved some way, and when
+  the hour, weather or room light changed the reflections; the cube is then blurred for
+  rough surfaces. Water, the player, decals and sun shadows are left out of it, and
+  everything in it reflects as if far away. Until the first capture is ready the Sky and
+  room cube is shown; under Physical lighting Scene captures nothing and reflects as Sky and
+  room does. Scene costs frame rate and is chosen in no look. A metal's base colour is lifted
+  by its set's metal gain (12 by default) so it reflects as a metal. Only authored materials
+  reflect: the game's own materials, terrain, trees, grass and water are unchanged. Nothing
+  changes without a pack, or with Authored materials off. Off: metallic stays held at 0 and
+  no cube is made. Read once at the start, so a change applies at the next start. Not in the
+  original.
+- Shown as a list since #6035 (it was an on/off switch); an INI written while it was a
+  switch (`1`/`0`, true/false, on/off, yes/no) still loads as Sky and room or Off.
+- Command-line switches: `--graphics-only` (`no-authored-reflections` is Off,
+  `authored-reflections` Sky and room, `authored-reflections-scene` Scene)
+- More: docs/spec-notes/pbr-materials.md ("Reflections on authored materials", "The
+  captured scene"), docs/design/graphics-enhanced.md §8.9
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `terrain-height-blend`: Terrain height blending
@@ -2179,21 +2209,23 @@ graphics preset leaves the switch off. Enhanced turns it on.
 ### `terrain-parallax`: Terrain parallax
 
 - On the page: On: ground with height maps (textures\pbr\ sets or a ground pack's diffuse
-  alpha) shows depth near you, for some GPU time. Not with anti-tiling.
+  alpha) shows depth near you, for some GPU time, more with anti-tiling.
 - In full: [design, #3322] On: where a texture pack gives a landscape layer's texture a
   height map (`_p` in its set under `textures\pbr\`, the format of
   docs/spec-notes/pbr-materials.md), the ground near the camera shows that relief: one
   march over the layers' heights, blended as the layers are, moves the texture coordinate
   every ground texture is read at, fading out by 2048 units; each layer moves as far as its
   own set's depth asks, and so does the base texture of a quadrant (#3846). A base or layer
-  without a height map counts as flat. Not drawn while Terrain anti-tiling is on, so the
-  row is greyed then, in the game and in the launcher (#5135). The shadows, the depth prepass, the
+  without a height map counts as flat. With Terrain anti-tiling on too (#7343; greyed under
+  it before, #5135), the march runs over anti-tiling's turned and offset reads, so the relief
+  follows the anti-tiled texture; that costs up to three times the march's height reads
+  where three reads blend (the GPU time is to be measured). The shadows, the depth prepass, the
   collision, the mesh terrain blend and the distant landscape keep the plain surface, and
   so do layers drawn on their own (GPUs without bindless textures; a texture repeat that
   does not divide the cell). A layer or base whose texture has no set takes the height from its
   diffuse's alpha where that is a varying DXT5 alpha, as the ground packs for the original's
-  terrain parallax shaders have it (depth 0.03; read only while the switch is on and
-  anti-tiling is off, over some frames when either is switched in a game). Needs
+  terrain parallax shaders have it (depth 0.03; read only while the switch is on, with
+  anti-tiling or without, over some frames when it is switched on in a game). Needs
   Authored materials: in the game, as this run has it
   (greyed until a restart when it was off at the start; still available after turning it
   off for the next start); in the launcher, as saved. The original draws no relief on its
@@ -2217,7 +2249,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   as far as the relief does. Applies at once, no restart. Above 100 % the march takes more
   steps (up to twice as many at 200 %); at 0 % the ground is flat but the parallax pipeline
   still draws, so Terrain parallax off is the free choice. Greyed while Terrain parallax is
-  off or greyed (Authored materials, Terrain anti-tiling), in the game and in the launcher.
+  off or greyed (Authored materials), in the game and in the launcher; not by Terrain
+  anti-tiling (#7343).
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Depth control")
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -2236,8 +2269,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   0 % the picture is the one without the row. The self-shadow under Physical lighting reads
   the same reshaped heights; height blending is not changed. Applies at once, no restart; it
   costs a little arithmetic on heights already read, no texture read. Greyed while Terrain
-  parallax is off or greyed (Authored materials, Terrain anti-tiling), in the game and in the
-  launcher.
+  parallax is off or greyed (Authored materials), in the game and in the launcher; not by
+  Terrain anti-tiling (#7343).
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Contrast control")
 - Registered in `engine/nvforever/src/settings.rs`
 

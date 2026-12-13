@@ -116,13 +116,54 @@ impl Kernel {
 /// A buffer of these words; never empty, which could not be bound.
 fn held<T: bytemuck::NoUninit>(device: &wgpu::Device, label: &str, of: &[T], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
     let contents: &[u8] = if of.is_empty() { &[0; 16] } else { bytemuck::cast_slice(of) };
-    let size = (contents.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+    held_parts(device, label, contents, 0, &[], usage)
+}
+
+/// The mapped allocation is zero-initialized, including spare window source lanes.
+fn held_parts(device: &wgpu::Device, label: &str, head: &[u8], gap: usize, tail: &[u8], usage: wgpu::BufferUsages) -> Result<wgpu::Buffer, String> {
+    let size = ((head.len() + gap + tail.len()) as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some(label), size, usage, mapped_at_creation: true });
     // A refused allocation can leave an invalid buffer inside the error scope. Let the scope
     // report the driver error even when the initial mapping is unavailable.
-    buffer.get_mapped_range_mut(..).map_err(|e| format!("{label}: {e}"))?.slice(..contents.len()).copy_from_slice(contents);
+    {
+        let mut mapped = buffer.get_mapped_range_mut(..).map_err(|e| format!("{label}: {e}"))?;
+        mapped.slice(..head.len()).copy_from_slice(head);
+        if !tail.is_empty() {
+            mapped.slice(head.len() + gap..head.len() + gap + tail.len()).copy_from_slice(tail);
+        }
+    }
     buffer.unmap();
     Ok(buffer)
+}
+
+/// The existing area-source rows, packed for a single queue write between exterior sweeps.
+/// Unoccupied rows have zero area, so the gather casts no visibility ray for them.
+#[derive(Debug)]
+pub struct WindowEmission([[u32; 11]; nvf_rtgi::MAX_EMISSION_SAMPLES]);
+
+impl WindowEmission {
+    pub fn pack(samples: &[nvf_rtgi::EmissionSample]) -> Result<Self, String> {
+        let mut packed = Self([[0; 11]; nvf_rtgi::MAX_EMISSION_SAMPLES]);
+        if samples.len() > packed.0.len() {
+            return Err("too many window emission samples".into());
+        }
+        for (s, row) in samples.iter().zip(&mut packed.0) {
+            if !Tables::supports_position(s.position) || !(0.999..1.001).contains(&s.normal.length())
+                || !s.area.is_finite() || s.area <= 0.0 || !s.radiance.0.iter().all(|c| (0.0..=1.0).contains(c)) {
+                return Err("invalid window emission sample".into());
+            }
+            row[..3].copy_from_slice(&s.position.0.map(f32::to_bits));
+            row[3] = s.area.to_bits();
+            row[4..7].copy_from_slice(&s.normal.0.map(f32::to_bits));
+            row[7] = u32::from(s.two_sided);
+            row[8..].copy_from_slice(&s.radiance.0.map(f32::to_bits));
+        }
+        Ok(packed)
+    }
+
+    pub fn spare_bytes(tables: &Tables) -> u64 {
+        (nvf_rtgi::MAX_EMISSION_SAMPLES as u64 - u64::from(tables.emission_samples)) * size_of::<[u32; 11]>() as u64
+    }
 }
 
 /// A scene on a device.
@@ -136,6 +177,7 @@ pub struct Room {
     at: [u32; 4],
     rays: u32,
     emission_samples: u32,
+    window_emission_at: Option<u64>,
     triangles: u32,
 }
 
@@ -143,17 +185,46 @@ impl Room {
     /// The buffers are uploaded with the next submit; the structures have to be built ([`Room::record_build`]) before
     /// anything is encoded with them.
     pub fn new(device: &wgpu::Device, tables: &Tables) -> Result<Room, String> {
+        Self::upload(device, tables, false)
+    }
+
+    /// An outdoor scene whose sample rows can be replaced independently of ray geometry.
+    pub fn window(device: &wgpu::Device, tables: &Tables) -> Result<Room, String> {
+        Self::upload(device, tables, true)
+    }
+
+    pub fn write_window_emission(&self, queue: &wgpu::Queue, emission: &WindowEmission) -> Result<(), String> {
+        let offset = self.window_emission_at.ok_or("scene has no writable emission rows")?;
+        queue.write_buffer(&self.data, offset, bytemuck::cast_slice(&emission.0));
+        Ok(())
+    }
+
+    fn upload(device: &wgpu::Device, tables: &Tables, window: bool) -> Result<Room, String> {
+        if window {
+            let limits = device.limits();
+            let bytes = size_of_val(tables.data()) as u64 + WindowEmission::spare_bytes(tables);
+            if bytes > limits.max_buffer_size.min(limits.max_storage_buffer_binding_size) {
+                return Err(format!("window data with source rows needs {bytes} bytes"));
+            }
+        }
         let accel = Accel::new(device, tables)?;
         let storage = wgpu::BufferUsages::STORAGE;
         scoped(device, "the scene's tables", || Ok(Room {
             corners: held(device, "rtgi_live_corners", tables.corners(), storage | wgpu::BufferUsages::BLAS_INPUT)?,
             faces: held(device, "rtgi_live_faces", tables.faces(), storage)?,
-            data: held(device, "rtgi_live_data", tables.data(), storage)?,
+            data: if window {
+                let (head, tail) = tables.data().split_at(tables.data().len() - 256);
+                held_parts(device, "rtgi_live_data", bytemuck::cast_slice(head), WindowEmission::spare_bytes(tables) as usize,
+                    bytemuck::cast_slice(tail), storage | wgpu::BufferUsages::COPY_DST)?
+            } else {
+                held(device, "rtgi_live_data", tables.data(), storage)?
+            },
             texels: held(device, "rtgi_live_texels", tables.texels(), storage)?,
             opaque: tables.opaque(),
             at: tables.starts(),
             rays: tables.rays(),
-            emission_samples: tables.emission_samples,
+            emission_samples: if window { nvf_rtgi::MAX_EMISSION_SAMPLES as u32 } else { tables.emission_samples },
+            window_emission_at: window.then(|| 4 * (u64::from(tables.starts()[3]) + crate::tables::DIRECTION as u64 * u64::from(tables.rays()))),
             triangles: tables.triangles(),
             accel,
         }))?
@@ -936,6 +1007,23 @@ mod tests {
         for line in lines {
             assert!(WGSL.contains(&line), "{line}");
         }
+    }
+
+    #[test]
+    fn a_window_relight_writes_the_same_source_words_as_scene_upload() {
+        use nvf_rtgi::{directions, prepare, EmissionSample, Instance, Material, Mesh, SceneInput, SceneLimits};
+        let mesh = Mesh { positions: vec![[0.; 3], [1., 0., 0.], [0., 1., 0.]], indices: vec![0, 1, 2], ..Mesh::default() };
+        let placement = Instance { mesh: 0, material: 0, world_from_local: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]] };
+        let input = SceneInput { meshes: vec![mesh], materials: vec![Material::default()], instances: vec![placement], textures: vec![] };
+        let mut scene = prepare(input, &SceneLimits::default(), 1, &|| false).unwrap();
+        let sample = EmissionSample { position: V3::new(-2., 3., 5.), normal: V3::new(0., -1., 0.), two_sided: true, area: 8., radiance: V3::new(0.2, 0.3, 0.9) };
+        scene.set_emission_samples(vec![sample]).unwrap();
+        let tables = Tables::new(&scene, &directions(8)).unwrap();
+        let packed = WindowEmission::pack(&[sample]).unwrap();
+        let start = tables.starts()[3] as usize + crate::tables::DIRECTION * tables.rays() as usize;
+        assert_eq!(packed.0[0].as_slice(), &tables.data()[start..tables.data().len() - 256]);
+        assert!(packed.0[1..].iter().all(|row| *row == [0; 11]));
+        assert_eq!(WindowEmission::spare_bytes(&tables), size_of_val(&packed.0[1..]) as u64);
     }
 
     #[test]

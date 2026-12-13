@@ -256,10 +256,12 @@ fn show_knockouts(
                         // ([`GROUND_LOOK_DOWN`]).
                         let lying = nvf_play::space::to_game(pelvis);
                         let ground = phys.as_deref_mut().and_then(|p| p.ground_below(lying, GROUND_LOOK_UP, GROUND_LOOK_DOWN)).map(|h| h.point[2]);
+                        let mut elsewhere = false;
                         match ground {
                             Some(z) if got_up_elsewhere(z, t.translation.z) => {
                                 info!("knockout: {:08X} fell {:.0} units while it lay: it gets up at z {:.0}, not {:.0}", r.0, t.translation.z - z, z, t.translation.z);
                                 t.translation.z = z;
+                                elsewhere = true;
                             }
                             _ => info!("knockout: {:08X} gets up at the height it stood at, z {:.0} (pelvis at z {:.0}, ground under it {})", r.0, t.translation.z, lying[2], ground.map_or("not found".to_string(), |z| format!("at z {z:.0}"))),
                         }
@@ -268,6 +270,11 @@ fn show_knockouts(
                         // again where it stands when it next walks.
                         if let Some(res) = residents.as_deref_mut() {
                             res.put_walker(id, t.translation.to_array(), crate::nav::tr_heading(&t));
+                            // On another level the way it was on is gone: it takes up its
+                            // package afresh from where it stands (#7421).
+                            if elsewhere && res.got_up_elsewhere(&mut rt.game, id, t.translation.to_array(), crate::nav::tr_heading(&t)) {
+                                info!("knockout: {:08X} takes up its package afresh where it gets up", r.0);
+                            }
                         }
                         if let Some(p) = phys.as_deref_mut() {
                             p.remove_npc(r.0);

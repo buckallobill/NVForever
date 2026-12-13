@@ -21,7 +21,7 @@
 //! with this aid unless `NVF_PLAY_DEBUG_RTGI_LIVE=0`.
 
 use super::{place, Charge, Fit, Place, RtgiRequest};
-use crate::rtgi_collect::assemble::{assemble, Limits, Observed, Stop};
+use crate::rtgi_collect::assemble::{assemble, Limits, Observed, SamplerBudget, Stop};
 use crate::rtgi_collect::capture::{Capture, CaptureLimits};
 use crate::rtgi_collect::worker::{Polled, Worker};
 use crate::rtgi_collect::Disk;
@@ -154,7 +154,8 @@ pub(crate) fn add(app: &mut App) {
     let visits = Visits::new(limits());
     let limits = visits.limits();
     let link = Link::default();
-    let budget = Budget::default();
+    // The run's one budget, which the exterior window's driver draws on too (#3009 exterior S4).
+    let budget = super::shared_budget();
     let live = live::wanted();
     {
         let mut s = link.lock();
@@ -338,7 +339,10 @@ fn entry(
                 if let Some(v) = before.filter(|v| !v.done() && v.armed.is_some()) {
                     info!("rtgi entry: {:08X} visit {}: left before it was done (a travel, a load or the exit); its work dropped, nothing of it bound", v.place.cell, v.place.travels);
                 }
-                commands.remove_resource::<RtgiRequest>();
+                // Only the left visit's request: the exterior window's (another place) stays.
+                if let Some(v) = before {
+                    take_away(&mut commands, v.place);
+                }
                 (e.taken, e.fading, e.remove) = (None, None, None);
             }
             Do::Warm(place) => commands.insert_resource(RtgiRequest::empty(place, WARM)),
@@ -411,7 +415,8 @@ fn flip(keys: Option<Res<ButtonInput<KeyCode>>>, mut entry: ResMut<Entry>, reque
     }
     entry.mode = entry.mode.next();
     let level = entry.visits.level(Instant::now());
-    // Only the entry's own visit's request.
+    // Only the entry's own visit's request: the exterior window's (another place) keeps its share
+    // and view.
     let mine = entry.visits.visit().map(|v| v.place);
     let solved = request.filter(|r| Some(r.place) == mine).is_some_and(|mut r| shown(&mut r, entry.mode, level));
     info!("rtgi entry: F8: {}{}", entry.mode.name(), if solved { "" } else { " (no solved volume now; kept for the next)" });
@@ -594,7 +599,7 @@ impl Entry {
                 // screen may settle while a volume is still published and not drawn).
                 match v.stocked(screen) {
                     Stocked::Removed => self.remove = Some(v.place),
-                    Stocked::Emptied => commands.insert_resource(RtgiRequest::empty(v.place, GAVE_UP)),
+                    Stocked::Emptied => empty_again(commands, v.place),
                     Stocked::Kept => {}
                 }
                 self.fading = None;
@@ -614,13 +619,14 @@ impl Entry {
     /// light in play does (visit.rs
     /// `Visit::stocked`), and one still up takes the request away. Only for the visit it was left
     /// for, stocked; a visit left meanwhile (`Do::Forget`) took its request and the removal with it.
-    /// The commands are applied in `Last`, before the render world extracts this frame.
+    /// The commands are applied in `Last`, before the render world extracts this frame, and touch
+    /// only this visit's request ([`take_away`], [`empty_again`]).
     fn removal(&mut self, screen: bool, commands: &mut Commands) {
         let Some(place) = self.remove.take() else { return };
         let Some(v) = self.visits.visit().filter(|v| v.place == place && v.phase == Phase::Stock) else { return };
         match v.stocked(screen) {
-            Stocked::Removed => commands.remove_resource::<RtgiRequest>(),
-            Stocked::Emptied => commands.insert_resource(RtgiRequest::empty(place, GAVE_UP)),
+            Stocked::Removed => take_away(commands, place),
+            Stocked::Emptied => empty_again(commands, place),
             Stocked::Kept => {}
         }
     }
@@ -656,6 +662,30 @@ impl Entry {
     }
 }
 
+/// [design] The entry's one rule for taking its request away, as the exterior window's driver's
+/// (rtgi_window/driver.rs `writes` and its `end`): the resource is shared with the window, so the
+/// command looks at it as it is applied and takes away only a request of the entry's visit `place`;
+/// another place's (the window's, an exterior's) is never removed here. Used by a visit left
+/// (`Do::Forget`) and by the stock light's removal under the screen ([`Entry::removal`]).
+fn take_away(commands: &mut Commands, place: Place) {
+    commands.queue(move |world: &mut World| {
+        if world.get_resource::<RtgiRequest>().is_some_and(|r| r.place() == place) {
+            world.remove_resource::<RtgiRequest>();
+        }
+    });
+}
+
+/// [design] The stock light in play with a volume published (`Stocked::Emptied`): the empty texture
+/// [`GAVE_UP`] of the entry's visit `place` replaces this visit's request, or goes in where there is
+/// none; another place's (the window's) is never replaced here ([`take_away`]'s rule).
+fn empty_again(commands: &mut Commands, place: Place) {
+    commands.queue(move |world: &mut World| {
+        if world.get_resource::<RtgiRequest>().is_none_or(|r| r.place() == place) {
+            world.insert_resource(RtgiRequest::empty(place, GAVE_UP));
+        }
+    });
+}
+
 /// The capture's and the worker's times, for the line; a stage still at work said as unfinished.
 fn times(t: &Taken) -> String {
     let mut out = format!("capture {:.2} ms in one pass ({} shapes)", t.capture_ms, t.shapes);
@@ -688,7 +718,7 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
     let late = |stage: &str| if cancel() { format!("{stage}: cancelled") } else { format!("the give-up limit passed in {stage}") };
     let floor = Progress::stage(progress, "navmeshes", || disk.floor(here.cell))?;
     // The RT effects' parts (their aid's hard arm alone): records asked and boxes found only then.
-    let limits = Limits { deadline: Some(deadline), parts: crate::rt_shadows::wants_parts(), ..Limits::default() };
+    let limits = Limits { sampling: Some(SamplerBudget::Entry(deadline)), parts: crate::rt_shadows::wants_parts(), ..Limits::default() };
     let collected = Progress::stage(progress, "assembly", || assemble(observed, floor, disk, &limits, &stop)).map_err(|e| match e {
         Stop::Refused(why) => format!("the room: {why}"),
         Stop::Cancelled => late("the room"),

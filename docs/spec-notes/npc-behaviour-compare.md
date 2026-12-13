@@ -678,7 +678,13 @@ the player). No new run is planned for it in this round.
 follows these samples: GetIsAlerted is SetAlert's alone (0 in a fight); an actor in Combat
 or Lost keeps the target it fought as GetCombatTarget while it is out of sight; Lost reads
 procedure COMBAT 13 and package type COMBAT 5, no longer SEARCH 36 / SEARCH_FOR_ATTACKER 29.
-Alert alone (never fought) still reads SEARCH, uncaptured. How long the target is kept is
+Alert alone (never fought) read SEARCH until a capture settled it (#7391, 2026-12-11): a
+spawned LvlFiendGun brought to a never-detected Alert (ForceActorDetectionValue -10,
+GetPCDetectionState 1, GetDetected player 0, IsInCombat 1) and searching until the Alert
+ran out about 11 s later read package 5 COMBAT and procedure 13 COMBAT throughout, a
+run-time 0xFF… package, never 29 or 36 (a brief bark aside, 6 / 4) [observed: Fallout: New
+Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30]. Alert now reads COMBAT 5 / 13 as Combat and
+Lost do. How long the target is kept is
 our own rule (until it dies or is forgotten, StopCombat or Normal) [design]; the original's
 is the open question of #2010 and observer check 6.
 
@@ -1205,6 +1211,11 @@ the time from the hide to the combat target being cleared.
   of the others or an interaction]. What the extra seconds are was not isolated.
 - No SEARCH (36) procedure appeared at any sample in any run. After combat the Fiend
   wandered (procedure 7) in the runs where that was read (§15.6, `lost_detect_only`).
+- **Ours.** The settings here were changed in the running game and the original followed
+  them. NVForever's kept timers (`Awarenesses::timers`) and its other kept settings
+  (detection, combat groups, provocations) are read again after any run-time change
+  (SetNumericGameSetting, `setgs`), at their next use [design, #7365:
+  `World::settings_generation`].
 
 ### 16.2 Ambush (`ambush_hidden_inside`, `ambush_detected_outside`)
 
@@ -1235,13 +1246,23 @@ fDyingTimer read 2.
 - **Shot dead**: the last OnHit event came at 30.11 s (the event reported health 1.76;
   the sample at 30.1 s read -2.57); OnDeath at 32.12 s.
 - **So.** In both deaths the xNVSE OnDeath event came 2.0 s (fDyingTimer) after the
-  death, while GetDead already read 1. NVForever runs the OnDeath blocks with no dying
-  delay: at the kill, or, for a death inside a script, once that script run ends, or, for a
-  killing hit in the game, once the frame's dismemberment rolls are recorded
-  (dismemberment.md §5, #7230) [design: `Game::kill`, `crates/fnv-game/src/combat.rs`
-  `record_death`]. That the OnDeath
-  block runs with the event is a [hypothesis]. GetLifeState (JohnnyGuitar) was not
-  installed.
+  death, while GetDead already read 1. That the OnDeath block runs with the event is a
+  [hypothesis], as the GECK wiki's OnDeath page also says it waits for fDyingTimer
+  [documented: GECK wiki OnDeath]. GetLifeState (JohnnyGuitar) was not installed.
+- **NVForever** (#7372): the actor is dead at once (GetDead, death items, its death line)
+  and JohnnyGuitar's OnDying handlers run [documented: SetJohnnyOnDyingEventHandler];
+  the xNVSE OnDeath handlers and the OnDeath block run once fDyingTimer has run out and
+  a SayTo line the actor was saying has ended [documented: GECK wiki OnDeath, "triggers
+  AFTER sayto is done"], or never, if it is resurrected first [hypothesis]. The dying
+  starts where OnDeath used to run: at the kill, or, for a death inside a script, once
+  that script run ends, or, for a killing hit in the game, once the frame's
+  dismemberment rolls are recorded (dismemberment.md §5, #7230) [design:
+  `crates/fnv-game/src/combat.rs` `Game::on_death`, `Game::tick_dying`]. The waits in
+  progress are saved. A load order without fDyingTimer has no dying time, and the
+  player's own OnDeath does not wait [design; hypothesis for the player, whose death
+  was not captured]. GetLifeState reads 2 throughout: the original read 2 about 60
+  frames after a Kill, inside those 2 s [observed: unconscious.md,
+  `w6d7_40_set_unconscious_dead_and_get_life_state_all`].
 
 ### 16.4 StartCombat (`startcombat_allies_unseen`)
 

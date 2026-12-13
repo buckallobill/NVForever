@@ -803,6 +803,7 @@ impl<'a> Game<'a> {
             self.dialogue_serial = self.dialogue_serial.wrapping_add(1);
             let serial = self.dialogue_serial;
             self.dialogue = Some(Conversation { actor, through, line: None, choices, topic_list: true, lines: 0, then: None, ending: false });
+            self.force_greeter = None;
             self.consume_wake_talk(actor);
             self.emit(EventKind::DialogueStarted { actor, topic });
             self.dialogue_transition();
@@ -857,6 +858,8 @@ impl<'a> Game<'a> {
         self.dialogue_serial = self.dialogue_serial.wrapping_add(1);
         let serial = self.dialogue_serial;
         self.dialogue = Some(Conversation { actor, through, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
+        // Who started it, for GetDialogueSubject (#7074).
+        self.force_greeter = forced.then_some(actor);
         // [design, #2724] Opening by any route fulfils this actor's pending walk-up;
         // consume it before the first line's scripts can run (`Game::speak`).
         self.walk_up_greets.remove(&actor);
@@ -2043,6 +2046,7 @@ impl<'a> Game<'a> {
         if self.party.guest.take().is_some() && !self.party.closing_now() {
             self.party.out.push(crate::coop_party::Request::Leave);
         }
+        self.force_greeter = None;
         if let Some(l) = c.line {
             self.emit(EventKind::LineEnded { speaker: c.actor, info: l.info, cut: true });
         }

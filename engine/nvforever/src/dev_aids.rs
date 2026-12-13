@@ -34,7 +34,7 @@ pub(crate) fn bounded(name: &str, default: f32, range: std::ops::RangeInclusive<
     default
 }
 
-/// [design] Shared by room entries and their live rounds.
+/// [design] Shared by room entries, their live rounds and exterior scene solves.
 pub(crate) fn rtgi_emission_gain() -> f32 {
     use nvf_rtgi::GatherConfig;
     static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -68,6 +68,9 @@ mod tests {
             ("rtgi_volume/entry.rs", include_str!("rtgi_volume/entry.rs")),
             ("rtgi_volume/entry/live.rs", include_str!("rtgi_volume/entry/live.rs")),
             ("rtgi_volume/made.rs", include_str!("rtgi_volume/made.rs")),
+            ("rtgi_window.rs", include_str!("rtgi_window.rs")),
+            ("rtgi_window/driver.rs", include_str!("rtgi_window/driver.rs")),
+            ("rtgi_window/render.rs", include_str!("rtgi_window/render.rs")),
             ("rt_settings.rs", include_str!("rt_settings.rs")),
             ("rt_shadows.rs", include_str!("rt_shadows.rs")),
             ("solid_cores.rs", include_str!("solid_cores.rs")),

@@ -11,9 +11,12 @@
 // The texture holds four slabs along z, each of the grid's dimensions with a texel of zeros
 // all around: (C0, m), (Cx, m v), (Cy, 0), (Cz, 0), everything times m, which is 1 at a point
 // that counts and 0 at one that does not (rtgi-volume.md "The texture"). Four filtered reads,
-// all of explicit level, so they need no uniform control flow.
+// all of explicit level, so they need no uniform control flow. The exterior window's volume
+// (`sky.x` 1) has the sky moments in the last two alphas, (Cy, m S0) and (Cz, m S_up)
+// (rtgi-volume.md "The exterior window"); a room's has 0 there, and its light never reads them.
 
 @if(NVF_RT_BOUNCE_CONTACT) import nvforever::rt_shadows::nvf_overhead_visibility;
+@if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) import nvforever::rt_shadows::nvf_contact_occlusion;
 
 struct NvfRtgiVolume {
     // xyz: the first point that is not of the shell (Bevy's world, game units); w: 1 / spacing.
@@ -29,6 +32,10 @@ struct NvfRtgiVolume {
     light: vec4<f32>,
     // Strength of the directional spill experiment, zero for the faithful read.
     direction: f32,
+    // NVForever exterior sky (#3009 exterior S3): on (0 a room's volume, 1 the exterior
+    // window's), the strength of the sky's removal, the gain on its bounce (the sun's), the
+    // look's openness (how much of the bounce is added where the sky is seen, 0..1).
+    sky: vec4<f32>,
     // Under Physical lighting (`nvf_rtgi_physical`), the last field: the floor (the part of the
     // cube's diffuse light kept where the volume has support), the bounce's gain, 0, 0.
     physical: vec4<f32>,
@@ -67,6 +74,7 @@ fn nvf_rtgi_read(p: vec3<f32>, g: vec3<f32>, n: vec3<f32>) -> NvfRtgiRead {
     nvf_rtgi_support = 0.0;
     let q = (p + nvf_rtgi.dimensions.w * g - nvf_rtgi.origin.xyz) * nvf_rtgi.origin.w;
     if !(all(q > vec3(-1.0)) && all(q < nvf_rtgi.dimensions.xyz)) {
+        nvf_rtgi_sky_moments = vec3(0.0);
         return NvfRtgiRead(vec3(0.0), 0.0);
     }
     let t = q + 1.5;
@@ -76,6 +84,9 @@ fn nvf_rtgi_read(p: vec3<f32>, g: vec3<f32>, n: vec3<f32>) -> NvfRtgiRead {
     let cx = textureSampleLevel(nvf_rtgi_texture, nvf_rtgi_sampler, (t + slab) * nvf_rtgi.atlas.xyz, 0.0);
     let cy = textureSampleLevel(nvf_rtgi_texture, nvf_rtgi_sampler, (t + 2.0 * slab) * nvf_rtgi.atlas.xyz, 0.0);
     let cz = textureSampleLevel(nvf_rtgi_texture, nvf_rtgi_sampler, (t + 3.0 * slab) * nvf_rtgi.atlas.xyz, 0.0);
+    // The exterior window's sky moments, of the same four reads (kept aside; a room's light
+    // never reads them).
+    nvf_rtgi_sky_moments = vec3(c0.a, cy.a, cz.a);
     let w = 1.0 / max(c0.a, nvf_rtgi.fit.z);
     let e = max(w * (c0.rgb + cx.rgb * n.x + cy.rgb * n.y + cz.rgb * n.z), vec3(0.0));
     if nvf_rtgi.direction > 0.0 {
@@ -98,6 +109,74 @@ fn nvf_rtgi_linear(x: vec3<f32>) -> vec3<f32> {
 fn nvf_rtgi_luminance(x: vec3<f32>) -> f32 {
     return dot(x, vec3(0.2126, 0.7152, 0.0722));
 }
+
+// ---------------------------------------------------------------------------------------
+// NVForever exterior sky visibility (#3009 exterior S3, docs/design/rtgi-volume.md "The
+// exterior window") [design]. A block of its own: the window's light, read only where
+// `sky.x` is 1.
+
+// The filtered support and sky moments of the last read, (m, m S0, m S_up); 0 outside.
+var<private> nvf_rtgi_sky_moments: vec3<f32>;
+// V of the last light, for F8's view 3.
+var<private> nvf_rtgi_sky_seen: f32 = 1.0;
+
+// V(n): the sky a surface facing up by `n_up` sees, relative to open flat ground (S0 1/2,
+// S_up 1/2 there: V 1 for every normal that does not face down past -1/2).
+fn nvf_rtgi_sky_visibility(s0: f32, s_up: f32, n_up: f32) -> f32 {
+    return clamp((s0 + s_up * n_up) / max(0.5 + 0.5 * n_up, 0.25), 0.0, 1.0);
+}
+
+// [design] The window's support taken as all there is (as a room's read takes `fit.z`,
+// nvf_rtgi::THIN; a constant here, so the window's light reads nothing of a room's fit), and the
+// spacings over which the window's light fades out towards the window's faces.
+const NVF_RTGI_SKY_THIN: f32 = 0.25;
+const NVF_RTGI_SKY_EDGE: f32 = 6.0;
+
+// How far `p` is inside the window's points' box, in spacings over NVF_RTGI_SKY_EDGE: 0 on and
+// beyond its faces (its outer points), 1 from NVF_RTGI_SKY_EDGE spacings in. The window's light
+// fades out by it, so its edge is no line that jumps 8 spacings at each recentre.
+fn nvf_rtgi_sky_edge(p: vec3<f32>) -> f32 {
+    let q = (p - nvf_rtgi.origin.xyz) * nvf_rtgi.origin.w;
+    let inside = min(q, nvf_rtgi.dimensions.xyz - 1.0 - q);
+    return clamp(min(min(inside.x, inside.y), inside.z) / NVF_RTGI_SKY_EDGE, 0.0, 1.0);
+}
+
+// The window's light, in the place of S^2.2, for the fragment at `p`: the ambient alone shaded
+// by the sky visibility and strength, the bounce (gains `light.y` and `sky.z`, the sun's aid; the
+// window's kernel bounces the sun and the lamps) added with the weight mix(1 - V, 1, open), the
+// look's openness `sky.w` (Faithful 0: the bounce only gives back what the sky's shadowing took,
+// so where V is 1 nothing is added), the whole faded to the stock light by the support (taken as
+// all there is from NVF_RTGI_SKY_THIN up, as a room's read), the share and the distance to the
+// window's faces (`nvf_rtgi_sky_edge`). With V 1 and open 0 it is the stock light exactly, and
+// where no point counts (m 0) or on the window's faces too. Bevy's world is Y up.
+fn nvf_rtgi_sky_light(ambient: vec3<f32>, sum: vec3<f32>, occlusion: vec3<f32>, read: NvfRtgiRead, n: vec3<f32>, p: vec3<f32>) -> vec3<f32> {
+    let support = nvf_rtgi_sky_moments.x;
+    let per = 1.0 / max(support, 1e-4);
+    let visible = nvf_rtgi_sky_visibility(nvf_rtgi_sky_moments.y * per, nvf_rtgi_sky_moments.z * per, n.y);
+    let removed = (1.0 - visible) * nvf_rtgi.sky.y;
+    let sky_bounce = nvf_rtgi.light.y * nvf_rtgi.sky.z * mix(1.0 - visible, 1.0, nvf_rtgi.sky.w) * read.e * occlusion;
+    nvf_rtgi_taken = vec4(sky_bounce, removed);
+    nvf_rtgi_lit = true;
+    nvf_rtgi_sky_seen = visible;
+    let stock = nvf_rtgi_linear(sum);
+    let q = 1.0 - removed;
+    var base = stock;
+    if q < 1.0 {
+        // [design] DIFFUSE_LINE_HOOKED passes nvf_weights.x * nvf_ambient, including the
+        // occlusion already in the sum. P(S) - P(A) is the stock increment from direct lights.
+        let direct = stock - nvf_rtgi_linear(ambient);
+        base = clamp(direct + nvf_rtgi_linear(q * ambient), vec3(0.0), stock);
+    }
+    let lit = base + sky_bounce;
+    let here = min(support / NVF_RTGI_SKY_THIN, 1.0) * clamp(nvf_rtgi.light.z, 0.0, 1.0) * nvf_rtgi_sky_edge(p);
+    // At full weight keep lit exactly, including very dark ambient-only channels.
+    if here == 1.0 {
+        return lit;
+    }
+    return stock + here * (lit - stock);
+}
+// End of the exterior sky block.
+// ---------------------------------------------------------------------------------------
 
 // The geometric normal of the fragment with the shading normal `n`, seen from `to_view`: the
 // triangle's own normal (the shading normal where the triangle is too small to have one of its
@@ -122,14 +201,23 @@ fn nvf_rtgi_at(p: vec3<f32>, n: vec3<f32>, to_view: vec3<f32>) -> NvfRtgiRead {
 fn nvf_rtgi_light(ambient: vec3<f32>, sum: vec3<f32>, occlusion: vec3<f32>, p: vec3<f32>, n: vec3<f32>, to_view: vec3<f32>) -> vec3<f32> {
     let g = nvf_rtgi_side(n, to_view);
     let read = nvf_rtgi_read(p, g, n);
+    // The exterior window's light (its own block above): none of the room's fit.
+    if nvf_rtgi.sky.x > 0.5 {
+        return nvf_rtgi_sky_light(ambient, sum, occlusion, read, n, p);
+    }
     let k = nvf_rtgi.fit.y + (1.0 - nvf_rtgi.fit.y) * min(nvf_rtgi.fit.x * read.v, 1.0);
     @if(!NVF_RT_BOUNCE_CONTACT) let bounce = nvf_rtgi.light.y * read.e * occlusion;
-    @if(NVF_RT_BOUNCE_CONTACT) var bounce = nvf_rtgi.light.y * read.e * occlusion;
+    @if(NVF_RT_BOUNCE_CONTACT && !NVF_RT_CONTACT_AO) var bounce = nvf_rtgi.light.y * read.e * occlusion;
     // F8 Off and the removal view ignore the bounce. A zero gain, empty probe read or
     // complete occlusion also leaves no bounce to attenuate.
-    @if(NVF_RT_BOUNCE_CONTACT) if nvf_rtgi.light.z > 0.0 && nvf_rtgi.light.w < 1.5 && any(bounce > vec3(0.0)) {
+    @if(NVF_RT_BOUNCE_CONTACT && !NVF_RT_CONTACT_AO) if nvf_rtgi.light.z > 0.0 && nvf_rtgi.light.w < 1.5 && any(bounce > vec3(0.0)) {
         bounce *= nvf_overhead_visibility(p, g);
     }
+    @if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) var bounce_ao = occlusion;
+    @if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) if nvf_rtgi.light.z > 0.0 && nvf_rtgi.light.w < 1.5 {
+        bounce_ao = nvf_contact_occlusion(occlusion, g);
+    }
+    @if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) let bounce = nvf_rtgi.light.y * read.e * bounce_ao;
     nvf_rtgi_taken = vec4(bounce, k);
     nvf_rtgi_lit = true;
     var light = nvf_rtgi_linear(sum - (1.0 - nvf_rtgi.light.x) * k * ambient) + bounce;
@@ -155,9 +243,15 @@ fn nvf_rtgi_light(ambient: vec3<f32>, sum: vec3<f32>, occlusion: vec3<f32>, p: v
 // (`physical.x`) and the volume's bounce added on the albedo. The volume's irradiance is in
 // display-linear light (what the screen shows), hence the division by the exposure; it takes
 // the gain `physical.y` and none of the display fit's constants (b, g, pay, least, pull). At
-// share 0 (the empty uniform, F8 off) or outside the shell the cube's light exactly.
+// share 0 (the empty uniform, F8 off) or outside the shell the cube's light exactly; and with
+// the exterior window bound (`sky.x` 1) the cube's light exactly too: the window's volume holds
+// display-value light and sky moments, not a room's physical bounce (rtgi-volume.md "Under
+// Physical lighting").
 fn nvf_rtgi_physical(cube: vec3<f32>, albedo: vec3<f32>, occlusion: vec3<f32>, exposure: f32, p: vec3<f32>, n: vec3<f32>, to_view: vec3<f32>) -> vec3<f32> {
     let stock = cube * occlusion;
+    if nvf_rtgi.sky.x > 0.5 {
+        return stock;
+    }
     let read = nvf_rtgi_at(p, n, to_view);
     let here = min(nvf_rtgi_support / nvf_rtgi.fit.z, 1.0) * nvf_rtgi.light.z;
     let bounce = nvf_rtgi.physical.y * read.e * occlusion;
@@ -187,6 +281,11 @@ fn nvf_rtgi_view(color: vec4<f32>) -> vec4<f32> {
     }
     if nvf_rtgi.light.w < 1.5 {
         return vec4(nvf_rtgi_taken.rgb, color.a);
+    }
+    // 3: the exterior window's V as a grey (white where nothing of the sky's removal is
+    // computed: a room's volume).
+    if nvf_rtgi.light.w > 2.5 {
+        return vec4(vec3(nvf_rtgi_shown(nvf_rtgi_sky_seen)), color.a);
     }
     return vec4(vec3(nvf_rtgi_shown(nvf_rtgi_taken.a)), color.a);
 }

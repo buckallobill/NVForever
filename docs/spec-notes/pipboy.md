@@ -1952,6 +1952,21 @@ takes as the picture the rows' texture coordinates are of [design: the file has 
 | The player's arrow | `MM_LocalMapCursor`: `_x`/`_y`, `rotateangle` the negated heading and picture angle (`-data::arrow_turn`), `visible` 1 (the file's 0) | Turned about its middle by the file's axis traits. |
 | The highlight box | as on the World Map, its name a door's place name or a marker's | No reputation line. |
 
+**Stock headline/tab overlap verdict** [documented: installed `Fallout - Misc.bsa`,
+sha256 `61a2fdcff07eda5a19ceea6bb9cf661b250d36a231818e33d3d23be94f9299c2`,
+`map_menu.xml` extracted with `fnvtool`; re-verified 2026-12-09]: the tiles are
+`MM_MainRect` (y 50, height 650), `MM_HeadlineRect` (height 50, no own vertical
+offset, spanning 50–100), `MM_LocalMap_ClipWindow` (y 50 relative to the main
+rect, height 500, spanning 100–600) and `MM_Tabline` (y 650). The headline
+shares only a boundary with the map and the tabs start 50 units below it:
+**no overlap at either edge**. [design, #7019] On the Local Map only,
+`order_local_map` draws the visible headline subtree over the map when it
+crosses the window’s top edge, and the visible tab subtree when it crosses
+the bottom edge. The final piece indices determine draw order. Terrain,
+markers and the player arrow retain their relative order and existing clips,
+so they can remain visible through gaps in the bars. Unrelated pieces keep
+their slots. The stock layout and World Map keep their existing order.
+
 **The World Map's input** [design]: the tiles take the tabs and the hints (T8, as on the other
 tabs); the map's drag, the wheel's zoom, the controller's sticks, the highlight box and picking
 (the nearest marker within reach, a click a press and release with little movement), Enter and the

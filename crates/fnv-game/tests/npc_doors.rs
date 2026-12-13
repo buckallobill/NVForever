@@ -723,6 +723,101 @@ fn a_package_locking_a_load_door_locks_its_partners_lock() {
     }
 }
 
+// ---- the "at location" door flags only at the package's location (#7415) -----------
+
+/// A second cell, the package's location: DoorPlainREF stands in it.
+const LOCATION_CELL: u32 = 0x931;
+
+/// A game running packages whose walker's script package `flag`s the doors at the
+/// location, the cell LOCATION_CELL. The departure door (DoorLetsREF, the walker's cell)
+/// and the location's door (DoorPlainREF) both have a lock, set to `locked`.
+fn location_game(f: &mut Fixture, flag: u32, locked: bool) -> Game<'_> {
+    use fnv_game::package::{Location, LocationKind, PackageDef};
+    use fnv_sim::refs::Lock;
+    const PACK: u32 = 0x951;
+    let (depart, there) = (FormId(REF_LETS), FormId(REF_PLAIN));
+    for d in [depart, there] {
+        f.refs.refs.get_mut(&d).unwrap().lock = Some(Lock { level: 25, key: None, leveled: false });
+    }
+    f.refs.by_cell.get_mut(&FormId(CELL)).unwrap().retain(|&r| r != there);
+    f.refs.by_cell.entry(FormId(LOCATION_CELL)).or_default().push(there);
+    f.refs.refs.get_mut(&there).unwrap().cell = Some(FormId(LOCATION_CELL));
+    let location = Some(Location { kind: LocationKind::InCell(Some(FormId(LOCATION_CELL))), radius: 0 });
+    f.data.package_defs.insert(FormId(PACK), PackageDef { flags: flag, location, ..Default::default() });
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..GameConfig::default() });
+    g.new_game();
+    for d in [depart, there] {
+        if locked {
+            g.world.lock(g.world.lock_source(d), None).unwrap();
+        } else {
+            g.world.unlock(d).unwrap();
+        }
+        assert_eq!(g.world.lock_of(d).unwrap().locked, locked);
+    }
+    let npc = FormId(NPC_REF);
+    g.extra.entry(npc).or_default().script_package = Some(FormId(PACK));
+    assert_eq!(g.evaluate_package(npc), Some(FormId(PACK)));
+    g
+}
+
+fn locked(g: &Game, door: u32) -> bool {
+    g.world.lock_of(FormId(door)).unwrap().locked
+}
+
+/// [observed: 2026-12-11, #7415: a settler in GSGeneralStore given VRRCPapaKhanSleep,
+/// Lock Doors At Location, location in Red Rock Canyon, left the store's front door
+/// unlocked on every sample] The departure cell's doors stay as they were, at the start,
+/// while travelling and at the periodic choices; the location's lock on arrival, at once
+/// when the AI layer reports it.
+#[test]
+fn lock_doors_at_location_waits_for_the_actor_to_reach_the_location() {
+    use fnv_game::ai::AiPhase;
+    use fnv_game::package::flags;
+    let mut f = fixture();
+    let mut g = location_game(&mut f, flags::LOCK_DOORS_AT_LOCATION, false);
+    let npc = FormId(NPC_REF);
+    assert!(!locked(&g, REF_LETS), "the departure cell's door at the package's start");
+    assert!(g.package_door_notes.is_empty());
+    g.set_ai_phase(npc, Some(AiPhase::Travelling));
+    for _ in 0..3 {
+        g.time += 11.0;
+        g.tick();
+    }
+    assert!(!locked(&g, REF_LETS), "the departure cell's door at the periodic choices");
+    // Walking into the location's cell: still on its way.
+    g.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+    assert!(!g.at_package_location(npc, g.extra.get(&npc).and_then(|e| e.current_package).unwrap()));
+    // Arrived: the location's door locks at once, the departure's stays open.
+    g.set_ai_phase(npc, Some(AiPhase::There));
+    assert!(locked(&g, REF_PLAIN), "the location's door on arrival");
+    assert!(!locked(&g, REF_LETS));
+    assert_eq!(g.package_door_notes.len(), 1);
+}
+
+/// [design, #7415] Without the AI layer (no phase reported) the cell decides: the periodic
+/// choice unlocks the location's doors once the actor stands in its cell, never the
+/// departure's.
+#[test]
+fn unlock_doors_at_location_headless_applies_only_in_the_locations_cell() {
+    use fnv_game::package::flags;
+    let mut f = fixture();
+    let mut g = location_game(&mut f, flags::UNLOCK_DOORS_AT_LOCATION, true);
+    let npc = FormId(NPC_REF);
+    for _ in 0..3 {
+        g.time += 11.0;
+        g.tick();
+    }
+    assert!(locked(&g, REF_LETS) && locked(&g, REF_PLAIN), "away from the location nothing changes");
+    g.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+    for _ in 0..2 {
+        g.time += 11.0;
+        g.tick();
+    }
+    assert!(!locked(&g, REF_PLAIN), "the location's door at the next periodic choice");
+    assert!(locked(&g, REF_LETS), "the departure cell's door stays locked");
+}
+
 // ---- a scripted load door and a player a script disabled (#2617) -------------------
 
 /// The player's activations of `door` that teleported them.

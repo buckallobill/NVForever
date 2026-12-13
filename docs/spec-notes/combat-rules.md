@@ -54,6 +54,17 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - Unarmed: weapon damage × multiplier × condition + UnarmedDamage
      (`fAVDUnarmedDamageBase` + `fAVDUnarmedDamageMult` × Unarmed) + the crippled-arm
      term.
+   - A creature's own blow (no weapon drawn, CREA DATA Damage in the Fists' place):
+     its DATA Damage alone, without UnarmedDamage, neither the Unarmed-skill base nor
+     the actor value's modifiers; and its critical adds its DATA Damage again, 2 × DATA
+     Damage before armour [observed: issue #7420, 2026-12-11, Fallout: New Vegas
+     1.4.0.525, a spawned `CrCoyote` (DATA Damage 15) on an unarmoured settler: 15 a
+     blow with UnarmedDamage 0 and after `ModAV UnarmedDamage 50` alike, 30 a blow on
+     11 of 11 hits with CritChance 100] (`Attacker::creature`; `nvf_play::combat` sets
+     the critical damage to DATA Damage over the Fists' 0). Its blow takes no weapon
+     condition: the Fists' condition is not read, the blow is whole [design: a creature
+     carries no Fists]. The crippled-arm term on a creature's blow was not measured
+     and stays as for a person's [hypothesis].
    - The crippled-arm term is weapon damage × (`fDamageArmConditionBase` − 1 +
      `fDamageArmConditionMult` × arm condition) / 2.
    - The condition multiplier is the original's hard-coded one: full damage at and above
@@ -713,6 +724,19 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
   - The last hit (location, critical, attacker, weapon) is kept for `GetHitLocation`,
     which is now implemented.
   - OnHit runs with the attacker, then OnHitWith with the weapon.
+  - Order within the hit: JIP's hit handlers, then the xNVSE `OnHit` and `OnHitWith`
+    events (SetEventHandler), then the damage, then the target's OnHit and OnHitWith
+    blocks [documented: SetEventHandler's event table, the events run "before damage,
+    unlike the OnHit block" (ext-events.md §2); SetOnHitEventHandler, before the damage;
+    observed: npc-behaviour-compare.md §16.3, the event reported Health 1.76 on the
+    killing shot; hypothesis: JIP's handlers before xNVSE's] (#7373). Until 2026-12-12
+    the events ran with the blocks, after the damage.
+  - A hit on a corpse (enabled and not deleted) deals nothing, credits no one and does
+    not kill again, but becomes its last hit (`GetHitLocation`; the killing hit stays)
+    and runs the xNVSE events and the blocks [documented: GECK wiki OnHit, "Still runs
+    on dead actors. If a filter is needed, check GetDead or GetLifeState."] (#7374).
+    JIP's hit handlers and the weapon's own OnHit block do not run on it [hypothesis:
+    the wiki does not say]. Until 2026-12-12 a corpse ran nothing.
   - Child races and Invulnerable creatures take nothing.
   - Essential actors (base flag or `SetActorRefEssential`) fall unconscious at 1 health
     instead of dying [design]; they get up again (docs/spec-notes/unconscious.md).
@@ -755,7 +779,8 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
 - **Checked** [observed 2026-10-09, `nvforever --cell Goodsprings --play`, exit 0, "run
   finished"; screenshots kept privately]:
   - **Raven** (creature, 6 health): killed by one 9mm hit, its OnHit script ran, +1 XP
-    (very easy creature). Later hits on the corpse did nothing.
+    (very easy creature). Later hits on the corpse did nothing (it ran no OnHit then;
+    since #7374 a corpse's OnHit runs, nothing else changes).
   - **Goodsprings Settler** (55 health, Field Hand Outfit, DT 2): 7 hits (7.2 each, a
     23.2 critical) killed it, +10 XP.
   - **The body:** it lay in the death pose, the crosshair showed "Search", and

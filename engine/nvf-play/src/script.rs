@@ -1341,14 +1341,30 @@ impl Runtime {
                 info!("companion wheel: {} is a teammate, but a menu or conversation is open: talked to instead", g.data.name(actor));
             }
             // Asleep in its bed: it wakes and gets up first; the conversation starts
-            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`).
-            if g.asleep(actor) && g.wake_talk.is_none() {
-                g.wake(actor);
+            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`). An actor still
+            // in its bed never talks [design, #7366]: activated again while its wake talk
+            // is pending, the activation is swallowed and the pending talk kept; another
+            // sleeper woken meanwhile takes the one pending talk over, so the first does
+            // not open a conversation later.
+            if g.asleep(actor) {
                 self.skip.insert(i);
-                let request = WakeTalkId::next();
-                self.wake_talk_request = Some(request);
-                g.wake_talk = Some((actor, g.time));
-                info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                let pending = g.wake_talk.is_some_and(|(woken, _)| woken == actor);
+                let request = match self.wake_talk_request.filter(|_| pending) {
+                    Some(request) => {
+                        info!("dialogue: the player talks to {} again, still getting up: it talks once it is up", g.data.name(actor));
+                        request
+                    }
+                    None => {
+                        if !pending {
+                            g.wake(actor);
+                            g.wake_talk = Some((actor, g.time));
+                        }
+                        let request = WakeTalkId::next();
+                        self.wake_talk_request = Some(request);
+                        info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                        request
+                    }
+                };
                 done = Some(ByHand::Woken(request));
                 continue;
             }

@@ -838,6 +838,23 @@ fn flee(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
     Goal::Flee(Flee { from, distance: if n > 0 { n as f32 } else { flee_distance(game, actor) }, to })
 }
 
+/// Height of a floor for the furniture and idle markers an actor's package gives it:
+/// objects further above or below the actor than this are on another floor
+/// [our choice; the cap predates #7367].
+pub const SAME_FLOOR: f32 = 200.0;
+
+/// Whether an object `dz` units above (or below, negative) the actor may be used by a
+/// package whose reach across the floor is `reach`. A package of the whole cell
+/// ("in cell", infinite reach) uses every floor of it: a Sleep package's bed may be
+/// anywhere in the cell [documented: GECK wiki, Sleep Package; docs/design/actor-behaviour.md],
+/// a sandbox's objects come from the whole cell [design: actor-behaviour.md, Location
+/// radius]; one with a radius keeps to the actor's floor [design, #7367]. A sandbox object
+/// the actor finds no way to waits out the failed-route delays like any other
+/// (`Sandbox::failed`).
+pub fn on_reachable_floor(reach: f32, dz: f32) -> bool {
+    reach.is_infinite() || dz.abs() < SAME_FLOOR
+}
+
 /// The furniture a package gives an actor that has arrived at `at`, if any:
 /// - the package's location, when that reference (or the linked reference it names) is
 ///   furniture [observed: under Travel
@@ -881,6 +898,9 @@ pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId,
         _ => return None,
     };
     let cell = cell_of_place(refs, &at)?;
+    // Within the reach across the floor, on the actor's floor unless the package is the
+    // whole cell; the nearest in three dimensions, so a bed on the actor's floor wins over
+    // one about as far across but a floor up or down [design, #7367].
     let near: Vec<(f32, FormId)> = refs
         .by_cell
         .get(&cell)?
@@ -888,8 +908,8 @@ pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId,
         .filter(|r| free(r) && flags(**r).is_some_and(|f| f & want != 0))
         .filter_map(|r| {
             let p = refs.get(*r)?;
-            let d = (p.pos[0] - at.pos[0]).hypot(p.pos[1] - at.pos[1]);
-            (d <= reach && (p.pos[2] - at.pos[2]).abs() < 200.0).then_some((d, *r))
+            let [dx, dy, dz] = [p.pos[0] - at.pos[0], p.pos[1] - at.pos[1], p.pos[2] - at.pos[2]];
+            (dx.hypot(dy) <= reach && on_reachable_floor(reach, dz)).then(|| (dx.hypot(dy).hypot(dz), *r))
         })
         .collect();
     let excluded = eligibility.excluded_casual(game, actor, near.iter().map(|x| x.1));

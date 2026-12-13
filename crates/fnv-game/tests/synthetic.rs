@@ -2566,6 +2566,80 @@ fn combat_hits_damage_health_kill_and_reward() {
     assert!(r.died && r.xp == 0.0);
 }
 
+/// xNVSE's OnHit and OnHitWith events run before the hit's damage, the target's OnHit and
+/// OnHitWith blocks after it (#7373) [documented: SetEventHandler's event table,
+/// ext-events.md §2; observed: npc-behaviour-compare.md §16.3].
+#[test]
+fn extender_hit_events_see_health_before_the_damage() {
+    use fnv_game::combat::HitInfo;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let npc = FormId(NPC_REF);
+    // The NPC counts its hits in the activator's script: OnHit player +10, OnHitWith +1.
+    g.other.scripts.insert(FormId(NPC), Some(FormId(ACT_SCRIPT)));
+    g.run_query(
+        "Begin Function { }
+         SetEventHandler \"OnHit\" (Begin Function {ref rT, ref rBy}
+           let TestGlobal := TestGlobal + rT.GetAV Health
+         End)
+         SetEventHandler \"OnHitWith\" (Begin Function {ref rT, ref rWith}
+           let TestGlobal := TestGlobal + 1000 * rT.GetAV Health
+         End)
+         End",
+        Default::default(),
+    )
+    .unwrap();
+    g.world.set_global(FormId(GLOBAL), 0.0).unwrap();
+    let r = g.hit(npc, 30.0, HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(FormId(MESSAGE)), location: 1, ..HitInfo::default() });
+    assert_eq!((r.dealt, r.health), (30.0, 25.0));
+    // Both handlers read the 55 Health before the hit, not the 25 after it.
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 55.0 + 55_000.0);
+    // The blocks still ran, once each.
+    assert_eq!(g.var(InstKey::Ref { reference: npc }, 2).num(), 11.0);
+}
+
+/// A hit on a corpse runs its OnHit and OnHitWith blocks and events and is its last hit,
+/// with no damage, no second death and the killing hit kept (#7374) [documented: GECK
+/// wiki OnHit, "Still runs on dead actors"].
+#[test]
+fn a_hit_on_a_corpse_runs_its_hit_blocks() {
+    use fnv_game::combat::HitInfo;
+    const HIT_LOCATION: u16 = 0x1187;
+    const KILLING_BLOW_LIMB: u16 = 0x11F0;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let npc = FormId(NPC_REF);
+    g.other.scripts.insert(FormId(NPC), Some(FormId(ACT_SCRIPT)));
+    let hits = |g: &Game| g.var(InstKey::Ref { reference: npc }, 2).num();
+    let call = |g: &mut Game, op: u16| {
+        let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(npc), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[]).num()
+    };
+    let by_player = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(FormId(MESSAGE)), location: 1, ..HitInfo::default() };
+    let r = g.hit(npc, 500.0, by_player);
+    assert!(r.died && g.is_dead(npc));
+    assert_eq!(hits(&g), 11.0, "the killing hit ran OnHit and OnHitWith");
+    let xp = g.player.xp;
+    g.run_query("Begin Function { }\nSetEventHandler \"OnHit\" (Begin Function {ref rT, ref rBy}\nlet TestGlobal := TestGlobal + 1\nEnd)\nEnd", Default::default()).unwrap();
+    g.world.set_global(FormId(GLOBAL), 0.0).unwrap();
+    let r = g.hit(npc, 10.0, HitInfo { location: 7, ..by_player });
+    // Nothing dealt, still a corpse, as before (nvf-play skips its live hit effects on it).
+    assert!(r.corpse && r.immune && !r.died && r.dealt == 0.0 && r.overkill == 10.0, "{r:?}");
+    assert_eq!(hits(&g), 22.0, "the corpse ran OnHit and OnHitWith again");
+    assert_eq!(g.world.global(FormId(GLOBAL)).unwrap(), 1.0, "the OnHit event handler ran");
+    assert_eq!(call(&mut g, HIT_LOCATION), 7.0, "the corpse's last hit");
+    assert_eq!(call(&mut g, KILLING_BLOW_LIMB), 1.0, "the killing hit is kept");
+    assert_eq!(g.extra[&npc].killer, Some(FormId::PLAYER_REF), "no second death");
+    assert_eq!(g.player.xp, xp, "no second kill credit");
+    // A disabled corpse runs nothing.
+    g.run_source("TestNpcREF.Disable", Default::default()).unwrap();
+    let r = g.hit(npc, 10.0, by_player);
+    assert!(r.corpse);
+    assert_eq!(hits(&g), 22.0);
+}
+
 /// A hired companion's kill earns the player the same XP as the player's own (owner,
 /// 2026-10-27); anyone else's earns none.
 #[test]
@@ -2657,7 +2731,8 @@ fn only_the_hit_that_killed_is_the_killing_blow() {
     let mut o = Game::restore(&f.data, world, g.cfg, &old).unwrap();
     assert!(o.is_dead(npc));
     assert_eq!((call(&mut o, KILLING_BLOW_LIMB, &[]), call(&mut o, CAUSE, &[])), (-1.0, -1.0));
-    assert_eq!(call(&mut o, HIT_LOCATION, &[]), 1.0);
+    // The last hit is the one on the corpse (#7374: a corpse's hit is remembered).
+    assert_eq!(call(&mut o, HIT_LOCATION, &[]), 7.0);
 
     // Back from the dead the record is gone: a later death without a hit reads none.
     g.resurrect(npc, false);

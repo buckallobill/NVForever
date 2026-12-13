@@ -6,7 +6,8 @@ waiting for the next release or building from source. A switch in the launcher m
 changes: not the release workflow, not `Cargo.toml`'s version, not `tools/release/notes/`,
 and not what a stable launcher shows or offers.
 
-Status: agreed, 2026-12-10; nothing built yet. The owner's decisions are marked
+Status: agreed, 2026-12-10. Phase 1 (identity) in #7281; phase 2 (publishing:
+`.github/workflows/nightly.yml`, `tools/release/nightly.py`) built 2026-12-12. The owner's decisions are marked
 [design: owner 2026-12-10, #7279] and listed in §12.
 
 ## 1. Goals and limits
@@ -89,17 +90,21 @@ A new file. It does not call, change or share state with `release.yml`.
 
 - **When:** `schedule` once a day (e.g. 04:00 UTC) and `workflow_dispatch`. Scheduled runs
   always use `main`.
-- **Skip** when `main`'s head is the commit of the newest nightly (nothing merged).
-- **Gate:** publish only when `main`'s CI (`ci.yml`) passed on that exact commit (read with
-  `gh api repos/.../commits/<sha>/check-runs`); otherwise skip and say why in the run summary.
-  No game data in CI, so the smoke tests cannot gate it: a nightly is "CI green", nothing more.
-  **A docs-only head:** `ci.yml` does not run on a push to `main` that changes only paths its
-  `push.paths` filter leaves out (`docs/**`, `**/*.md` other than `tools/**/*.md`), so such a
-  head has no `ci` run. The gate then walks back from the head through commits whose changes
-  are all in those paths, to the first commit that does change built paths, and publishes the
-  head if `ci` passed on that commit (the head's build is the same code). It skips when that
-  commit's `ci` failed or is still running, or when no such commit is found within the last
-  50 commits, and says which commit it judged in the run summary [design].
+- **Skip** when the commit to build is the newest nightly's (nothing merged). Each
+  nightly's body ends with `<!-- nvf-commit: <sha> -->`, which is how the next run knows.
+- **Gate:** build the newest commit of `main` that `ci.yml` passed on (read with
+  `gh api repos/.../commits/<sha>/check-runs`), walking back along `main`'s first parents
+  at most 50 commits. No game data in CI, so the smoke tests cannot gate it: a nightly is
+  "CI green", nothing more. Two things make the head alone too strict [observed 2026-12-12]:
+  - **Docs-only commits** have no `ci` run: `ci.yml`'s `push.paths` leaves out `docs/**`
+    and `**/*.md` other than `tools/**/*.md`. They are walked over; when everything above
+    the green commit is docs only, the head itself is built (the same code).
+  - **Cancelled and never-run `ci`:** a newer push to `main` cancels any `ci` run still
+    queued, so commits merged close together often have none (the two newest `ci` runs on
+    `main` were cancelled when this was written). Commits whose `ci` failed, is running,
+    was cancelled or never ran are passed over, and the run summary lists them.
+  No nightly when the chosen commit is the newest nightly's, or no commit in the 50 passed
+  [design]. `tools/release/nightly.py gate`.
 - **Build:** the same steps and the same package layout as `release.yml`, with `NVF_OFFICIAL_BUILD=1`,
   `NVF_CHANNEL=nightly`, `NVF_BUILD_ID`, `NVF_GIT_COMMIT`. To keep the two in step without
   touching `release.yml` now, phase 1 copies the build job; phase 3 (optional) moves both to

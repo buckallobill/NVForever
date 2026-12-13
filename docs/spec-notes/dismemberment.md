@@ -347,6 +347,37 @@ kill 100 % and a torso kill 100 %: the torso part was the error.
   [documented: GECK wiki KillActor]; shooting corpses dismembers them, an everyday sight in the
   original). A corpse hit uses the killing hit's odds, its part counted as crippled
   [hypothesis: not measured].
+  [design] For a targeted corpse hit, NVForever uses the existing limb damage
+  calculation and reports the remaining condition. Only the transition to zero
+  sets `HitResult::crippled`. This skips live hit events, credit, disarm, HUD
+  notices and flinch. God mode still prevents player damage.
+  Selection and odds stay unchanged for intact and depleted parts, live killing
+  blows and untargeted blasts. The original proposal to require depletion before
+  selection remains unconfirmed [hypothesis]. Neither run below measured a loss,
+  and the low-condition control started above zero.
+
+  [observed: 2026-11-30, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+  JIP LN NVSE 57.30, NVForeverCapture 12, `FalloutNV.esm` only]. Generate the full- and
+  low-condition jobs with the [corpse limb probe](../../tools/capture/jobs/make_corpse_limb_wear.py)
+  (add `--low-condition` for the second job). Start a fresh character with `coc TestDance`,
+  equip the stock 9mm pistol, remove Bloody Mess, spawn a Wastelander, and kill it without
+  a weapon hit. In the low-condition run, the job used `DamageAV` after death to set all
+  six conditions to `5.0000` before firing. Use the player and weapon readbacks to identify
+  the pistol hits. The right-leg hits reported `10.2400` limb damage, with condition
+  `100.0000 → 89.7600` in the full-condition run and `5.0000 → 0.0000` with `cripple=1`
+  in the low-condition run. The low-condition torso hit also reached zero with `cripple=1`.
+
+  ```text
+  T108_LIMB|corpse_before|target=FF001099|dead=1|head_av=100.0000|head_gone=0|hit_location=-1|hit_limb_damage=0.0000|hit_health_damage=0.0000|cripple=0|sever=0|explode=0|attacker=00000000|weapon=00000000|av_head_torso_larm_rarm_lleg_rleg=100.0000,100.0000,100.0000,100.0000,100.0000,100.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_01|target=FF001099|dead=1|head_av=100.0000|head_gone=0|hit_location=10|hit_limb_damage=10.2400|hit_health_damage=9.6000|cripple=0|sever=0|explode=0|attacker=00000014|weapon=000E3778|av_head_torso_larm_rarm_lleg_rleg=100.0000,100.0000,100.0000,100.0000,100.0000,89.7600|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_before|target=FF001099|dead=1|head_av=5.0000|head_gone=0|hit_location=-1|hit_limb_damage=0.0000|hit_health_damage=0.0000|cripple=0|sever=0|explode=0|attacker=00000000|weapon=00000000|av_head_torso_larm_rarm_lleg_rleg=5.0000,5.0000,5.0000,5.0000,5.0000,5.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_01|target=FF001099|dead=1|head_av=5.0000|head_gone=0|hit_location=0|hit_limb_damage=9.6000|hit_health_damage=21.6000|cripple=1|sever=0|explode=0|attacker=00000014|weapon=000E3778|av_head_torso_larm_rarm_lleg_rleg=5.0000,0.0000,5.0000,5.0000,5.0000,5.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  T108_LIMB|corpse_03|target=FF001099|dead=1|head_av=5.0000|head_gone=0|hit_location=10|hit_limb_damage=10.2400|hit_health_damage=9.6000|cripple=1|sever=0|explode=0|attacker=00000014|weapon=000E3778|av_head_torso_larm_rarm_lleg_rleg=5.0000,0.0000,5.0000,5.0000,5.0000,0.0000|gone_head_torso_larm_rarm_lleg_rleg=0,0,0,0,0,0
+  ```
+
+  All gone-state readbacks in these controls stayed zero. The
+  [observer check](../handoff/observer-checks/4800-corpse-limb-wear.md) tracks the
+  dismemberment comparison. HUD feedback and weapon drops were outside this original-game run.
 
 The hit must land on a body part: a projectile's or the player's blow's; since 2026-10-25 a
 blast's, the part the line from the blast's centre to the actor first meets, and an NPC's
@@ -435,9 +466,10 @@ and whether each was severed or exploded (`RefExtra::limbs_gone`).
   `IsLimbGone 1` [observed: FalloutNV.esm, CookCookScript 0x000F81BB, FiendVioletScript
   0x000F81B9, FiendDriverNephiScript 0x000F81BA]. In the original OnDeath came 2.0 s
   (fDyingTimer) after the death (npc-behaviour-compare.md §16.3) [hypothesis: that the
-  roll is recorded before it]. The 2 s delay itself is not made, so a goo or ash death,
-  whose GooEnd or DisintegrateEnd the effect's script sets later, still reads as whole in
-  OnDeath. Headless runs (no roll after the hit) run OnDeath with the hit, as before.
+  roll is recorded before it]. The 2 s wait starts once the roll is recorded and
+  OnDeath runs when it is over (npc-behaviour-compare.md §16.3, #7372), so a goo or ash
+  death whose GooEnd or DisintegrateEnd the effect's script sets within those 2 s reads
+  as such in OnDeath. Headless runs (no roll after the hit) start it with the hit.
 
 The engine (`engine/nvforever/src/dismember.rs`) [design]:
 

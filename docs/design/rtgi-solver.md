@@ -186,8 +186,8 @@ unlit, explicit     L = emission_gain × clamp(albedo × e, 0, 1)
 [design] Operations are per channel. For an explicitly emissive unlit hit the tint modulates the
 drawn base, including XEMI, as the renderer tints an unlit picture. This replaces the legacy share
 so a black glow texel stays dark. Display caps the result at one for both kinds of hit. Hidden
-backs and cut-out holes contribute as before. An opaque textured non-emitter keeps its 0.4 base
-approximation.
+backs and cut-out holes contribute as before. The exterior uses the same rules and keeps both
+textures for emitters. An opaque textured non-emitter keeps its 0.4 base approximation.
 
 [design] In display mode `reflected` is the existing difference of the two clipped `lit()` values.
 Lamp display values enter *before* the 2.2 power. Emission enters *after* it in linear outgoing-light
@@ -244,10 +244,17 @@ keep the same samples and the sign still draws and animates, for a matched in-ga
 
 [design] Material state lasts for one interior entry. Switching a terminal, flickering a sign,
 changing its texture or advancing an XEMI drive during the visit does not refresh the material
-tables. Lamp-triggered live rounds reuse them. Re-entry takes a fresh snapshot.
+tables. Lamp-triggered live rounds reuse them. Re-entry takes a fresh snapshot. Outdoors, every
+scene build captures the current driven values. A sweep, a sun/weather relight or moving the
+probe grid within the same scene reuses the snapshot. The driver normally rebuilds after moving
+more than 2,048 units from its scene centre once the relevant cells are ready. A sustained change
+in a translucent source's selected animation, activation, or a fourfold change in linear scale requests another
+exterior scene. The driver polls known shapes every half second and requires three seconds of
+persistence. Short animation cycles and UV changes keep the current samples.
 
 [hypothesis] Small emitters may appear weak when few probe rays hit them or when a bright region
-occupies less than a colour-mip texel. More retained textures can bring a scene closer to its byte limit.
+occupies less than a colour-mip texel. Outdoors the existing 50-unit shape-size filter can also
+exclude an entire fixture. More retained textures can bring a scene closer to its byte limit.
 
 [design] Authored placed lamps and emitting surfaces supply their own contributions. Calibrating
 their combined strength on a particular fixture and tracking animated texture changes remain open.
@@ -541,10 +548,10 @@ light is 0 exactly where its display light is (both at u >= 1). The directional 
 not in the display mode: the solver's rays stop at both sides of a surface, so a ray towards it would find
 every closed room's ceiling, where Bevy's directional shadow map takes the room's meshes with their cull
 mode [hypothesis: single-sided walls seen from outside do not shadow]; it is therefore light on every
-surface that faces it. In the library's window mode (nvf-rtgi-live `Config::window`), it is traced:
+surface that faces it. Outdoors, in the exterior window (nvf-rtgi-live `Config::window`), it is traced:
 a shadow ray towards each directional that faces a hit (from the lamps' start, half its lift left out
 as theirs, #7336), those in sight bounced in both source modes
-(nvf-rtgi `window_gathered`). Unlit surfaces use the
+(rtgi-volume.md "The exterior window: the sun"; nvf-rtgi `window_gathered`). Unlit surfaces use the
 same unlit rule as in display mode. The explicit term is applied as specified in “Glowing surfaces”.
 `decode_hdr(s)` is computed once on the CPU (nvf-rtgi `physical_colour`) and packed in each lamp's row
 (tables.rs `LAMP_LINEAR`), so the kernel and the CPU have the same bits of it; the rest is in the same

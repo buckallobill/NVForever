@@ -57,8 +57,16 @@ print("child receipt " + json.dumps({
     "serve": env.get("NVF_SMOKE_SELFTEST_SERVE"),
     "from_scripts": env.get("NVF_PLAY_AIDS_FROM_SCRIPTS"),
     "unrelated_aid": env.get("NVF_PLAY_TEST_UNRELATED_ENV_TEST"),
-    "source_home_optin": env.get("NVF_PLAY_TEST_INLINE_SOURCE_HOME")
+    "source_home_optin": env.get("NVF_PLAY_TEST_INLINE_SOURCE_HOME"),
+    "home_files": sorted(p.name for p in Path(env["NVFOREVER_HOME"]).iterdir())
+        if env.get("NVFOREVER_HOME") and Path(env["NVFOREVER_HOME"]).is_dir() else None,
 }, ensure_ascii=True))
+# As the game stores its settings: the switch it flipped, written into its home.
+stored = env.get("NVF_SMOKE_SELFTEST_STORE")
+if stored:
+    home = Path(env["NVFOREVER_HOME"])
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "NVForever.ini").write_text(stored, encoding="utf-8")
 ''', encoding="utf-8")
         if os.name == "nt":
             self.exe = self.root / "child.cmd"
@@ -155,6 +163,41 @@ print("child receipt " + json.dumps({
         rerun = runner.Env(repo=self.repo, out=self.out, exe=self.exe, data="owned data", fnvtool=None)
         self.assertEqual(runner.fresh_home(str(fixture), rerun), first)
         self.assertEqual(sorted(p.name for p in Path(first).iterdir()), ["gl_plant.txt"])
+
+    def test_relative_home_is_clean_at_each_run(self):
+        # #7338: a home of the scenario's own (gore-shake-on-home) is a folder of the out
+        # folder, the game's working directory. Each run starts it empty; within a run the
+        # launches sharing it read what the earlier ones stored.
+        write = self.launch({"NVFOREVER_HOME": "own-home", "NVF_SMOKE_SELFTEST_STORE": "gore-shake=on"})
+        read = self.launch({"NVFOREVER_HOME": "own-home"})
+        for run in range(2):
+            self.env = runner.Env(repo=self.repo, out=self.out, exe=self.exe, data="owned data", fnvtool=None)
+            first = self.run_child(write)
+            self.assertEqual(first["home"], "own-home", "the game gets the home as the scenario wrote it")
+            self.assertIn(first["home_files"], (None, []), f"run {run + 1} starts without the last run's files")
+            self.assertEqual((self.out / "own-home" / "NVForever.ini").read_text(encoding="utf-8"), "gore-shake=on")
+            self.assertEqual(self.run_child(read)["home_files"], ["NVForever.ini"],
+                             "a later launch of the run reads what the earlier one stored")
+
+    def test_relative_home_is_emptied_once_per_run(self):
+        home = self.out / "own-home"
+        home.mkdir()
+        (home / "NVForever.ini").write_text("from the last run", encoding="utf-8")
+        self.assertEqual(runner.fresh_home("own-home", self.env), "own-home")
+        self.assertFalse(home.exists())
+        home.mkdir()
+        (home / "save.nvfsave").write_text("this run's", encoding="utf-8")
+        self.assertEqual(runner.fresh_home("own-home", self.env), "own-home")
+        self.assertTrue((home / "save.nvfsave").is_file(), "emptied before the first launch only")
+
+    def test_empty_and_escaping_homes_are_left_alone(self):
+        (self.out / "kept.txt").write_text("out", encoding="utf-8")
+        outside = self.root / "beside-out"
+        outside.mkdir()
+        self.assertEqual(runner.fresh_home("", self.env), "")
+        self.assertEqual(runner.fresh_home("../beside-out", self.env), "../beside-out")
+        self.assertTrue((self.out / "kept.txt").is_file())
+        self.assertTrue(outside.is_dir())
 
     def test_home_outside_fixtures_is_used_as_is(self):
         home = self.root / "player home"

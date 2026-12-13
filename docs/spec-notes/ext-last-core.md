@@ -404,11 +404,20 @@ explicit `SetFemale`/character-creator look overrides), and `runtime_minor_flags
 base via `template_source(..., |_| false)` without following template links, while
 each consumer retains its existing template-flag inheritance policy (`No Knockdowns`
 and `No VATS Melee` stay on the actor's own record; Base Data, Model/Animation, Stats,
-AI Data, and Traits flags follow their respective template flags). [hypothesis] That
-every consumer path reacts immediately in the original game without reloading the
-reference or cell, and the exact precedence when `SetEssential` or `SetFemale` has
-already run on the same actor, remain uncaptured; overrides retain the module's
-session-only lifetime (not saved in `GameSnapshot`).
+AI Data, and Traits flags follow their respective template flags). A live
+`SetActorBaseFlagsHigh` takes effect on an actor already loaded, with no reload
+[observed: issue #7419, 2026-12-11, Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN
+57.30: `SetActorBaseFlagsHigh 128` (Immobile) on a spawned `NVCrGecko` left it standing
+through a Fatigue knockdown at once, while an unmodified control was knocked down].
+[design] The engine follows it for the residents' rooting: every flags write (and a
+leveled pick rolled again by `ResurrectActor 0`, or a load) bumps
+`Game::actor_flags_generation`; the residents compare it each frame and, only when it
+moved, read Immobile and Flies again, rooting, letting go of or fixing the heading of
+each actor whose rooting changed (`engine/nvforever/src/residents.rs`,
+`Core::refresh_rooted`). [hypothesis] That every other consumer path reacts the same
+way, and the exact precedence when `SetEssential` or `SetFemale` has already run on the
+same actor, remain uncaptured; overrides retain the module's session-only lifetime (not
+saved in `GameSnapshot`).
 
 ## 11. Live `ARMO` flag, slot, trait, and repair-list overrides (`armor_overrides.rs`)
 

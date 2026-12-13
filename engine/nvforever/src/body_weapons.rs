@@ -40,6 +40,11 @@
 //!   protectron's `ProjectileNode_RHandLaser` in `1hprhandlaser.nif`, hung from
 //!   `Bip01 R Forearm` [observed: `fnvtool nif decode`]), [`place_muzzles`] puts the
 //!   [`Muzzle`] on that drawn node, moved with each switch of arms (#1535).
+//! - **Turns** ([`body_weapon::next_turn`], #2739): a creature that can use more than one
+//!   gun arm gives each a magazine of its Clip Size, reload clip or not; once the one in
+//!   use is spent it takes up the best other gun that suits its target's distance at
+//!   once, instead of reloading (with none, it reloads) [hypothesis: observer check 221,
+//!   a sentry bot fires one missile, then its gun, a turn each].
 //! - Body weapons do not wear (`nvf_play::combat::wear_weapon`) [design], and slow
 //!   nothing (the two-handed run penalty is for weapons in hand). A body gun reloads
 //!   (`npc_combat`) only where its creature's folder has the weapon's reload clip
@@ -406,7 +411,7 @@ type Armed<'w> = (Entity, &'w ActorRig, &'w mut BodyArms, &'w mut BlendPlayer, O
 fn switch(
     mut commands: Commands,
     time: Res<Time>,
-    fighters: Res<Fighters>,
+    mut fighters: ResMut<Fighters>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
     mut stats: ResMut<BodyStats>,
@@ -416,8 +421,10 @@ fn switch(
     for (e, rig, mut body, mut player, hold, own) in &mut armed {
         let id = rig.reference;
         let Some(d) = fighters.distance(id) else { continue };
+        // A gun that has spent its magazine hands the turn on at once (module notes).
+        let spent = fighters.take_spent(id);
         // The first choice in a fight at once, later ones apart (module notes).
-        if body.since.is_some_and(|t| now - t < body_weapon::SWITCH_SECONDS) {
+        if !spent && body.since.is_some_and(|t| now - t < body_weapon::SWITCH_SECONDS) {
             continue;
         }
         // Arms on a crippled limb are left out; a blast counts unless its combat style
@@ -444,14 +451,16 @@ fn switch(
         if ranged_only {
             body_weapon::restrict_ranged(&mut rules);
         }
-        let to = body_weapon::choose(&rules, d, body.current);
+        fighters.set_takes_turns(id, body_weapon::takes_turns(&rules));
+        let turn = if spent { body_weapon::next_turn(&rules, d, body.current) } else { None };
+        let to = turn.or_else(|| body_weapon::choose(&rules, d, body.current));
         if to == body.current {
             body.since.get_or_insert(now);
             continue;
         }
         let name = |i: Option<usize>| i.and_then(|i| body.arms.get(i)).map_or("nothing".to_string(), |a| a.name.clone());
         let (from_name, to_name) = (name(body.current), name(to));
-        info!("body weapons: {id:08X} switches from {from_name} to {to_name}, its target {d:.0} units away");
+        info!("body weapons: {id:08X} switches from {from_name} to {to_name}, its target {d:.0} units away{}", if turn.is_some() { " (its turn: the magazine is spent)" } else { "" });
         *stats.switches.entry((from_name, to_name)).or_default() += 1;
         let drawn = hold.is_some_and(|h| h.drawn) || own.is_some_and(|s| s.drawn);
         body.since = Some(now);

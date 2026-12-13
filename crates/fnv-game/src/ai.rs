@@ -14,7 +14,7 @@
 
 use crate::functions;
 use crate::game::Game;
-use crate::package::{flags, Clock, Day, PackageCheck, PackageDef, TargetKind};
+use crate::package::{flags, Clock, Day, LocationKind, PackageCheck, PackageDef, TargetKind};
 use crate::trace::EventKind;
 use fnv_sim::FormId;
 use std::collections::BTreeSet;
@@ -49,6 +49,14 @@ pub enum AiPhase {
     There,
     /// In the area of a Sandbox package: what it does there.
     Sandbox(SandboxPhase),
+    /// A Flee Not Combat package has a threat within its distance: the actor runs from it,
+    /// or stands at the package's location facing it. The original runs a flee package of
+    /// its own then, read as IsFleeing 1, GetCurrentAIPackage 10 FLEE and
+    /// GetCurrentAIProcedure 16 FLEE (`functions::ai_state`) [observed: issue #7392's
+    /// capture, 2026-12-11, VMS49StaceyREF on VMS49ChaseePackage (0x0014EB37) fleeing
+    /// VMS49MaxREF: runtime package 0xFF00130B, 10 / 16 / IsFleeing 1 on 160 of 160
+    /// samples; docs/spec-notes/packages.md §4].
+    Fleeing,
 }
 
 /// What a sandboxing actor does ([`AiPhase::Sandbox`]).
@@ -261,10 +269,23 @@ impl<'a> Game<'a> {
             // Keep the current list package when no other applies and its conditions
             // pass. Check them directly because a schedule or target problem can
             // short-circuit check_package before it reaches the conditions (#3041).
-            None => self.extra.get(&actor).and_then(|e| e.current_package).filter(|c| list.contains(c)).filter(|&c| {
-                self.check_package(actor, c) != PackageCheck::ConditionsFail
-                    && self.package_conditions_pass(actor, c)
-            }),
+            //
+            // Not an out-of-schedule package of an actor a script has put somewhere else
+            // since it was chosen (`RefExtra::package_relocated`): the move ended the
+            // errand, and the package's own hours are over (#3041: VERStalkersSouth01's
+            // day branch moves the 18 night stalkers to their holding interior one at a
+            // time and clears StalkersOn only after the last, so a stalker moved while
+            // still on its 23:00 raid would keep it at 08:00 and look for a road from a
+            // room with no door) [design].
+            None => {
+                let relocated = self.extra.get(&actor).is_some_and(|e| e.package_relocated);
+                self.extra.get(&actor).and_then(|e| e.current_package).filter(|c| list.contains(c)).filter(|&c| {
+                    let check = self.check_package(actor, c);
+                    check != PackageCheck::ConditionsFail
+                        && !(relocated && check == PackageCheck::OutOfSchedule)
+                        && self.package_conditions_pass(actor, c)
+                })
+            }
         };
         self.choosing_package.pop();
         valid.or(kept)
@@ -331,7 +352,7 @@ impl<'a> Game<'a> {
             }
             if let Some(p) = package {
                 self.package_doors(actor, p, flags::LOCK_DOORS_AT_START, flags::UNLOCK_DOORS_AT_START);
-                self.package_doors(actor, p, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION);
+                self.package_location_doors(actor, p);
             }
             // Keep `current_package` at `package` while the outgoing package's Change
             // script and OnPackageChange run: if either calls EvaluatePackage,
@@ -353,15 +374,15 @@ impl<'a> Game<'a> {
     /// A package's door flags (`flags::LOCK_DOORS_AT_START` … `UNLOCK_DOORS_AT_LOCATION`):
     /// "the actor will lock or unlock all the doors in the cell" when the package starts or
     /// ends, and "for the duration of the package … will keep all doors in the cell locked
-    /// or unlocked" [documented: GECK wiki Packages, Door Flags]. The cell is the actor's;
+    /// or unlocked" [documented: GECK wiki Packages, Door Flags]. The cell is the actor's
+    /// (the "at location" flags go through [`Game::package_location_doors`], which first
+    /// checks the actor is at the package's location);
     /// only doors with an applicable lock (`World::lock_of`) are changed [design,
     /// #2538]. Lock and Unlock both change the source lock (`World::lock_source`), so a load
     /// door locked from the side without its own XLOC keeps its partner's level and key
     /// instead of gaining a keyless level-0 lock of its own [hypothesis, #2538, #7050:
-    /// capture run15b_a checked refusals and reads, not package locking]. The "at
-    /// location" flags are applied as the package starts and at each periodic choice
-    /// ([`Game::tick_packages`]) [design: how often the original checks is not known].
-    /// Returns how many doors changed.
+    /// capture run15b_a checked refusals and reads, not package locking]. Returns how many
+    /// doors changed.
     pub(crate) fn package_doors(&mut self, actor: FormId, package: FormId, lock: u32, unlock: u32) -> usize {
         let data = self.data;
         let Some(def) = self.package_def(&package) else { return 0 };
@@ -388,6 +409,52 @@ impl<'a> Game<'a> {
             self.package_door_notes.push((actor, package, locks, changed));
         }
         changed
+    }
+
+    /// The "at location" door flags (`flags::LOCK_DOORS_AT_LOCATION`,
+    /// `flags::UNLOCK_DOORS_AT_LOCATION`) of `package`, applied to the actor's cell only
+    /// while the actor is at the package's location ([`Game::at_package_location`]): not
+    /// in the cell it sets out from nor in the cells it walks through [observed:
+    /// 2026-12-11, #7415: a settler in GSGeneralStore given VRRCPapaKhanSleep, Lock Doors
+    /// At Location, location in Red Rock Canyon, left the store's front door unlocked on
+    /// every sample]. Checked as the package starts, at each periodic choice
+    /// ([`Game::tick_packages`]), and at once on arrival ([`Game::set_ai_phase`] leaving
+    /// `AiPhase::Travelling`, [`Game::package_goal_met`]) [design: how often the original
+    /// checks is not known]. Returns how many doors changed.
+    pub(crate) fn package_location_doors(&mut self, actor: FormId, package: FormId) -> usize {
+        if !self.package_def(&package).is_some_and(|d| d.has(flags::LOCK_DOORS_AT_LOCATION) || d.has(flags::UNLOCK_DOORS_AT_LOCATION)) {
+            return 0;
+        }
+        if !self.at_package_location(actor, package) {
+            return 0;
+        }
+        self.package_doors(actor, package, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION)
+    }
+
+    /// Whether `actor` is at `package`'s location, for the door flags
+    /// ([`Game::package_location_doors`]) [design, #7415]:
+    /// - not while the layer that carries packages out reports it on its way
+    ///   (`AiPhase::Travelling`);
+    /// - when the location names a cell (In Cell), a reference (Near Reference, Near
+    ///   Linked Reference) or the actor's editor place (Near Editor Location), only in
+    ///   that cell (the reference's cell as it stands now);
+    /// - Near Current Location is where the actor is; a package with no location, or one
+    ///   whose place is a kind of object rather than a reference or whose form is not in
+    ///   the load order, has no cell to compare, so the actor counts as there (a headless
+    ///   game without the AI layer then keeps applying the flags in its cell, as before).
+    pub fn at_package_location(&self, actor: FormId, package: FormId) -> bool {
+        if self.extra.get(&actor).and_then(|e| e.ai_phase) == Some(AiPhase::Travelling) {
+            return false;
+        }
+        let Some(loc) = self.package_def(&package).and_then(|d| d.location) else { return true };
+        let cell = match loc.kind {
+            LocationKind::InCell(Some(c)) => Some(c),
+            LocationKind::NearReference(Some(r)) => self.cell_of(r),
+            LocationKind::NearLinked => self.linked_ref(actor).and_then(|r| self.cell_of(r)),
+            LocationKind::NearEditor => self.world.placed.get(actor).and_then(|p| p.cell),
+            _ => None,
+        };
+        cell.is_none_or(|c| self.cell_of(actor) == Some(c))
     }
 
     /// `EvaluatePackage`: the actor picks its package again ([`Game::select_package`])
@@ -434,7 +501,8 @@ impl<'a> Game<'a> {
     /// Asked while the actor chooses (a condition of one of its packages), it is the one
     /// the actor had, none on its first choice [hypothesis: choosing again from inside
     /// the choice would never end]; that case is traced as skipped, so that the sweep
-    /// lists the packages whose conditions do it.
+    /// lists the packages whose conditions do it. An unloaded actor flagged No Low Level
+    /// Processing chooses none ([`Game::unloaded_without_low_level`]).
     pub fn current_package(&mut self, actor: FormId) -> Option<FormId> {
         match self.extra.get(&actor).and_then(|e| e.current_package) {
             Some(p) => Some(p),
@@ -443,8 +511,23 @@ impl<'a> Game<'a> {
                 self.emit(EventKind::Skipped { unit: "packages".into(), what });
                 None
             }
+            // An unloaded actor flagged No Low Level Processing does not choose (#7417).
+            None if self.unloaded_without_low_level(actor) => None,
             None => self.evaluate_package(actor),
         }
+    }
+
+    /// Whether `actor` stands in a cell that is not loaded and its base is flagged No Low
+    /// Level Processing (`ACBS` bit 9, [`Game::no_low_level_processing`]): such an actor
+    /// neither chooses nor runs a scheduled package until its cell loads [documented: GECK
+    /// wiki Category:NPC, "No Low Level Processing"; observed: 2026-12-11, Fallout: New
+    /// Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, player in GSDocMitchellHouse at 07:00,
+    /// the target cells never visited: NCRCFCarterREF (0x000CEF3C) and
+    /// RSCharlieStepanicREF (0x001271D7), both flagged, read GetIsCurrentPackage 0 for their
+    /// scheduled packages; the unflagged CliffBriscoeREF (0x0008CD28) read 1 for his,
+    /// #7417]. An actor in no cell is not judged here [design].
+    pub fn unloaded_without_low_level(&self, actor: FormId) -> bool {
+        self.cell_of(actor).is_some_and(|c| !self.loaded_cells.contains(&c)) && self.no_low_level_processing(actor)
     }
 
     /// Whether `actor` (or the actor that speaks for it) is held by a conversation with a
@@ -519,11 +602,17 @@ impl<'a> Game<'a> {
             if let Some(e) = self.extra.get_mut(&actor) {
                 e.package_reached = true;
             }
+            if self.runs_packages() {
+                self.package_location_doors(actor, p);
+            }
             return;
         }
         let Some(e) = self.extra.get_mut(&actor) else { return };
         e.package_goal_met = true;
         if self.runs_packages() {
+            // The goal met is the place reached: the "at location" doors now, before the
+            // end script.
+            self.package_location_doors(actor, p);
             self.run_package_event(actor, p, 1);
         }
     }
@@ -552,13 +641,30 @@ impl<'a> Game<'a> {
         self.extra.get_mut(&actor).is_some_and(|e| std::mem::take(&mut e.ai_reset))
     }
 
+    /// `actor` runs from a threat under its Flee Not Combat package ([`AiPhase::Fleeing`]),
+    /// out of combat: IsFleeing reads 1, and GetCurrentAIPackage and GetCurrentAIProcedure
+    /// read FLEE (10 and 16) [observed: issue #7392's capture].
+    pub fn flees_by_package(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| {
+            e.ai_phase == Some(AiPhase::Fleeing) && e.current_package.and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == crate::package::PackageType::FleeNotCombat)
+        })
+    }
+
     /// The layer that carries packages out tells what `actor` does within its package
     /// ([`AiPhase`]; `None`: it does not run the actor now).
+    /// An actor that stops travelling (and is still run) has arrived: the package's "at
+    /// location" door flags apply at once ([`Game::package_location_doors`]) rather than
+    /// at its next periodic choice.
     pub fn set_ai_phase(&mut self, actor: FormId, phase: Option<AiPhase>) {
-        match self.extra.get_mut(&actor) {
-            Some(e) => e.ai_phase = phase,
-            None if phase.is_some() => self.extra.entry(actor).or_default().ai_phase = phase,
-            None => {}
+        let before = match self.extra.get_mut(&actor) {
+            Some(e) => std::mem::replace(&mut e.ai_phase, phase),
+            None if phase.is_some() => std::mem::replace(&mut self.extra.entry(actor).or_default().ai_phase, phase),
+            None => None,
+        };
+        if before == Some(AiPhase::Travelling) && phase.is_some_and(|p| p != AiPhase::Travelling) && self.runs_packages() {
+            if let Some(p) = self.extra.get(&actor).and_then(|e| e.current_package) {
+                self.package_location_doors(actor, p);
+            }
         }
     }
 
@@ -802,7 +908,8 @@ impl<'a> Game<'a> {
     }
 
     /// Placed actors whose packages the periodic choice covers: those in loaded cells
-    /// and those that already run a package [hypothesis: the game goes on choosing for
+    /// and those that already run a package, but for unloaded ones flagged No Low Level
+    /// Processing [hypothesis: the game goes on choosing for
     /// actors it has started; observed: actors in unloaded interiors changed package at
     /// their schedule, together, ai-observer.md §7].
     pub(crate) fn package_actors(&self) -> BTreeSet<FormId> {
@@ -812,12 +919,39 @@ impl<'a> Game<'a> {
         for c in &self.loaded_cells {
             out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
         }
-        out.extend(self.moved.iter().filter(|r| is_actor(r)));
-        // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
-        out.extend(self.created_actors());
+        out.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
+        // Actors scripts created (PlaceAtMe) choose packages as placed ones do: those
+        // in the loaded cells, from the world's index by cell rather than every
+        // reference ever created (`Game::created_actors`, deleted ones included; #1992).
+        let forms = self.world.forms;
+        let mut here = Vec::new();
+        for &c in &self.loaded_cells {
+            self.world.changed_in_cell(c, &mut here);
+        }
+        out.extend(here.into_iter().filter(|&r| {
+            r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base))
+        }));
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        out.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r));
+        // Unloaded actors flagged No Low Level Processing are left out until their cell
+        // loads (`Game::unloaded_without_low_level`, #7417).
+        out.extend(self.running_package_actors(is_actor).into_iter().filter(|r| !self.unloaded_without_low_level(*r)));
         out
+    }
+
+    /// The placed actors running a package (`RefExtra::current_package`), loaded or not:
+    /// from the lazy `ExtraIndex` and the writes it has not taken yet, not a walk over
+    /// every reference a playthrough touched (#1992) [design].
+    fn running_package_actors(&self, is_actor: impl Fn(&FormId) -> bool) -> Vec<FormId> {
+        if self.extra.index.initialized {
+            // The index is exact for every reference but those written since it was
+            // last brought up to date: only those are read again.
+            let dirty = self.extra.dirty_refs();
+            let mut out: Vec<FormId> = self.extra.index.packaged.iter().copied().filter(|r| !dirty.contains(r) && is_actor(r)).collect();
+            out.extend(dirty.iter().copied().filter(|r| is_actor(r) && self.extra.get(r).is_some_and(|e| e.current_package.is_some())));
+            out
+        } else {
+            self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r).collect()
+        }
     }
 
     /// Every actor the periodic choice covers chooses now, as at its turn
@@ -870,9 +1004,9 @@ impl<'a> Game<'a> {
             };
             let due = if now >= due {
                 self.update_package(a);
-                // Doors kept locked or unlocked while the package runs.
+                // Doors kept locked or unlocked while the actor is at the package's location.
                 if let Some(p) = self.extra.get(&a).and_then(|e| e.current_package) {
-                    self.package_doors(a, p, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION);
+                    self.package_location_doors(a, p);
                 }
                 due + interval * ((now - due) / interval).floor().max(0.0) + interval
             } else {

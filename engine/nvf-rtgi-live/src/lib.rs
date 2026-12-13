@@ -39,5 +39,5 @@ pub use accel::{allowance, fits, live_writes, measure_with, room_charge, scoped,
 pub use budget::{default_ceiling, set_default_ceiling, Budget, Reservation, Usage, DEFAULT_CEILING};
 pub use entry::{enter, enter_and_fit, Cause, CpuWaves, Entered, EntryConfig, EntryRoom, Kept, Rate, Refusal, Timings, Waves, WgpuWaves};
 pub use live::{Poll, Until};
-pub use live::{answers_of, inside_of, meetings_of, probes_of, reach_of, read_back, skipped_of, Answer, Config, Kernel, Live, Meeting, Relight, Room, RoomView, Target, MOST_RAYS_A_DISPATCH, WGSL};
+pub use live::{answers_of, inside_of, meetings_of, probes_of, reach_of, read_back, skipped_of, Answer, Config, Kernel, Live, Meeting, Relight, Room, RoomView, Target, WindowEmission, MOST_RAYS_A_DISPATCH, WGSL};
 pub use tables::{PackedLight, Points, Tables, MATERIAL_WORDS};

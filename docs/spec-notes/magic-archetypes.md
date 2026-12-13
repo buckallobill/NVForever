@@ -77,8 +77,10 @@ tags as in the charter.
   as it is knocked down (unconscious.md §5.4) [hypothesis]. A paralysed actor that is
   knocked out (essential, fatigue) stays down for the stronger cause, and still until the
   Paralysis effect ends when that outlasts the cause's own time [hypothesis]; a push
-  while it lies throws the body again. "No Knockdowns" and Immobile actors are paralysed all the
-  same [hypothesis: the flag names knockdowns, not paralysis].
+  while it lies throws the body again. An actor flagged "No Knockdowns" and an Immobile
+  creature are **not** laid down: the effect still raises Paralysis, but GetKnockedState
+  stays 0 [observed: #7393's 2026-12-11 capture, unconscious.md §2.3a; this replaces the
+  earlier hypothesis that they were paralysed all the same].
 - **Cure Paralysis** (30): ends the target's Paralysis effects [hypothesis from the name].
 - **Cure Poison** (32): ends the target's effects that come from a spell of type Poison
   [hypothesis from the name; the eight poisons Antivenom dispels are all of that type, §1].

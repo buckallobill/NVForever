@@ -562,7 +562,8 @@ fn is_default_extra(e: &RefExtra) -> bool {
 
 /// What [`PlayerState`] holds that belongs to one character and not to the shared game:
 /// who the character is and how it has grown. The fields have [`PlayerState`]'s names
-/// and meanings. Left shared (in [`PlayerState`] only): map markers and fast travel,
+/// and meanings. Left shared (in [`PlayerState`] only): map markers and fast travel (the markers a guest
+/// found are carried by the engine's guest save, `nvf-play` `save::carry_found_markers`),
 /// dialogue topics, reputation and crimes, factions the player is an enemy of,
 /// challenges, achievements, casino winnings and bans, the controls scripts disabled,
 /// hardcore, the character-generation flag, Pip-Boy display switches.

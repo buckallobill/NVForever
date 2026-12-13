@@ -242,6 +242,15 @@ impl<'a> Game<'a> {
         let new = if high { (cur & 0xFFFF) | (u32::from(half) << 16) } else { (cur & !0xFFFF) | u32::from(half) };
         self.other.acbs_flags.insert(b, new);
         self.field_overrides.insert((b, "ACBS/flags".into()), fnv_script::vm::XVal::Num(f64::from(new)));
+        self.actor_flags_gen += 1;
+    }
+
+    /// A count that changes whenever an actor's movement flags (Immobile, Flies) may have
+    /// changed since it was last read: an ACBS flags write, a leveled pick rolled again,
+    /// a load. The engine compares it each frame and re-reads [`Game::is_immobile`] and
+    /// [`Game::flies`] only when it moved (#7419) [design].
+    pub fn actor_flags_generation(&self) -> u64 {
+        self.actor_flags_gen
     }
 
     /// The resolved `(base_id, ActorDef)` supplying one group of `r`'s data: its base, or

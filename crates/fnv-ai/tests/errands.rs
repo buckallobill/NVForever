@@ -636,29 +636,43 @@ fn a_sprung_ambusher_goes_back_to_its_wait_location_after_the_fight() {
     assert!(!ev[over..].iter().any(|e| matches!(e, AiEvent::AmbushWaits { .. })), "not re-armed: {ev:?}");
 }
 
+/// What a script reads of `actor` (`GetCurrentAIPackage`, `GetCurrentAIProcedure`,
+/// `IsFleeing`).
+fn reads(s: &mut Sim, editor_id: &str) -> [f64; 3] {
+    ["GetCurrentAIPackage", "GetCurrentAIProcedure", "IsFleeing"].map(|f| {
+        match s.game.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({editor_id}.{f})\nEnd\n"), Default::default()) {
+            Ok(fnv_script::vm::XVal::Num(x)) => x,
+            other => panic!("{editor_id}.{f}: {other:?}"),
+        }
+    })
+}
+
 #[test]
 fn a_flee_package_runs_from_its_target_until_it_is_far_enough() {
+    // The guest is no enemy, and still the package's target: it runs from it at once
+    // (#7392: Freeside's Stacey runs from Max, neither hostile to the other), reading
+    // the original's run-time flee package, 10 FLEE / 16 FLEE, and IsFleeing 1.
     let f = fixture();
     let mut s = sim(&f, &[R_COWARD]);
-    // The guest is no enemy: it stands, and nothing threatens it.
-    s.run(2.0);
-    assert!(dist(s.feet(R_COWARD), [450.0, 150.0, 0.0]) < 1.0);
-    assert!(s.events(R_COWARD).iter().any(|e| matches!(e, AiEvent::FleeSafe { from: None, .. })), "{:?}", s.events(R_COWARD));
-    // The guest turns on it.
-    s.game.start_combat(FormId(R_GUEST), FormId(R_COWARD));
+    assert!(!s.game.would_attack(FormId(R_GUEST), FormId(R_COWARD)) && !s.game.would_attack(FormId(R_COWARD), FormId(R_GUEST)));
     s.run(1.0);
     assert!(s.events(R_COWARD).iter().any(|e| matches!(e, AiEvent::FleeRuns { from, .. } if from.0 == R_GUEST)), "{:?}", s.events(R_COWARD));
+    assert_eq!(s.game.extra[&FormId(R_COWARD)].ai_phase, Some(fnv_game::ai::AiPhase::Fleeing));
+    assert_eq!(reads(&mut s, "CowardRef"), [10.0, 16.0, 1.0]);
     s.run(10.0);
     assert!(dist(s.feet(R_COWARD), [150.0, 150.0, 0.0]) > 600.0, "{:?}", s.feet(R_COWARD));
     assert!(s.events(R_COWARD).iter().any(|e| matches!(e, AiEvent::FleeSafe { .. })));
     assert!(s.goal_met(R_COWARD));
     assert!(!s.game.awareness.state(FormId(R_COWARD)).in_combat(), "it does not fight");
+    // Far enough: its own package again, done, and no longer fleeing.
+    assert_eq!(reads(&mut s, "CowardRef"), [18.0, 17.0, 0.0]);
     // The guest comes near again: it runs again.
     let at = s.feet(R_COWARD);
     s.put(R_GUEST, [at[0] - 100.0, at[1], 0.0]);
     s.run(2.0);
     let runs = s.events(R_COWARD).iter().filter(|e| matches!(e, AiEvent::FleeRuns { .. })).count();
     assert_eq!(runs, 2, "{:?}", s.events(R_COWARD));
+    assert_eq!(reads(&mut s, "CowardRef"), [10.0, 16.0, 1.0]);
 }
 
 #[test]
@@ -674,6 +688,7 @@ fn a_flee_package_with_a_location_runs_there_and_one_with_no_threat_stands() {
     assert!(s.events(R_CALM).iter().any(|e| matches!(e, AiEvent::FleeSafe { from: None, .. })), "{:?}", s.events(R_CALM));
     assert!(s.goal_met(R_CALM));
     assert_eq!(s.ai.agents[&FormId(R_CALM)].activity, Activity::There);
+    assert_eq!(reads(&mut s, "CalmRef"), [18.0, 17.0, 0.0], "nothing to flee: DONE, not fleeing");
 }
 
 #[test]

@@ -10,7 +10,7 @@ use nvf_assets::model::geometry::MeshSource;
 use nvf_assets::texture::levels::{Drawn, ImageSource, Lost};
 use nvf_rtgi::{Cancel, Cone, Cull, Directional, Failed, Floor, FloorLimits, Instance, Lamp, Level, LightState, Material, Mesh, Room, SceneInput, Seeds, Texture, V3};
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 mod translucent;
 
@@ -20,6 +20,8 @@ pub(crate) struct Observed {
     pub instances: Vec<Seen>,
     /// Emissive blended shapes. These never become ray geometry or RT-effect parts.
     pub emissive_blends: Vec<Seen>,
+    /// Dwell fractions for cycling exterior sources, indexed by captured material.
+    pub source_phases: BTreeMap<usize, Vec<(usize, f32)>>,
     pub meshes: Vec<MeshSeen>,
     /// Their textures are indices into `textures`.
     pub materials: Vec<Material>,
@@ -165,12 +167,23 @@ pub(crate) trait Files {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SamplerBudget {
+    /// The sampler gets one eighth of the time left before the visit gives up.
+    Entry(Instant),
+    Window(Duration),
+}
+
+/// Outdoor workers have no loading-screen deadline. Allow one source-watch poll (500 ms)
+/// from sampler start. A new window proceeds without glow cards on expiry. An in-place
+/// relight keeps the installed samples until the driver's next retry.
+pub(crate) const WINDOW_SAMPLING: SamplerBudget = SamplerBudget::Window(Duration::from_millis(500));
+
 /// [design] The most of what is put together, each looked at before the work it bounds; the
 /// capture has its own (capture.rs).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Limits {
-    /// Whole visit's give-up time, when the caller has one.
-    pub deadline: Option<Instant>,
+    pub sampling: Option<SamplerBudget>,
     pub instances: usize,
     pub files: usize,
     pub textures: usize,
@@ -187,7 +200,7 @@ pub(crate) struct Limits {
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { deadline: None, instances: 20_000, files: 4096, textures: 4096, lamps: 4096, rooms: 1024, triangles: 1_000_000, bytes: 64 << 20, parts: false }
+        Limits { sampling: None, instances: 20_000, files: 4096, textures: 4096, lamps: 4096, rooms: 1024, triangles: 1_000_000, bytes: 64 << 20, parts: false }
     }
 }
 
@@ -549,11 +562,24 @@ pub(crate) fn assemble(seen: Observed, floor: Vec<[V3; 3]>, files: &impl Files, 
     let seeds = Seeds::of(Floor::new(&floor, &rooms, &FloorLimits::default(), cancel).map_err(stop)?);
     let parts = if limits.parts { parts_of(&instances, &meshes, &seen.meshes, &numbers) } else { Vec::new() };
     let scene = SceneInput { meshes, instances: instances.into_iter().map(|(_, i, _)| i).collect(), materials, textures: texture_list };
-    let emission_samples = translucent::sample(&seen, files, shared, &mut tally, limits.deadline, cancel)?;
+    let emission_samples = translucent::sample(&seen, files, shared, &mut tally, limits.sampling, cancel)?;
     if let Some(line) = tally.translucent_line() {
         bevy::log::info!("{line}");
     }
     Ok(Collected { scene, emission_samples, light, lamps, floor, rooms, seeds, tally, parts })
+}
+
+/// A source-only worker has no ordinary scene pass to seed its file cache.
+pub(crate) fn sample_sources(seen: &Observed, files: &impl Files, budget: SamplerBudget, cancel: Cancel) -> Result<Vec<nvf_rtgi::EmissionSample>, Stop> {
+    let mut tally = Tally::default();
+    let emission_samples = translucent::sample(seen, files, translucent::Shared::default(), &mut tally, Some(budget), cancel)?;
+    if tally.translucent_timed_out {
+        return refused(format!("sampler budget exhausted, {} shapes omitted", tally.translucent_dropped));
+    }
+    if let Some(line) = tally.translucent_line() {
+        bevy::log::info!("{line}");
+    }
+    Ok(emission_samples)
 }
 
 /// A mesh's box in its own space: least and greatest corner.

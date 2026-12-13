@@ -235,6 +235,24 @@ fn the_physical_light_is_the_designed_one() {
     assert_eq!(read.matches("nvf_rtgi_support = c0.a;").count(), 1);
 }
 
+/// Under Physical lighting the exterior window's volume is left alone (rtgi-volume.md "Under Physical
+/// lighting"): where the bound volume is the window's (`sky.x` 1) the physical hook gives the cube's light
+/// exactly, before anything of the volume is read; a room's (`sky.x` 0) goes on to the read. The window's
+/// uniform says so, a room's does not.
+#[test]
+fn the_physical_light_leaves_the_window_alone() {
+    let source = unix_lines(include_str!("../rtgi_volume.wesl"));
+    let wesl = resolve_known(&source, &[("NVF_RT_BOUNCE_CONTACT", false)]);
+    let body = block_after(&wesl, "fn nvf_rtgi_physical(");
+    let guard = body.find("if nvf_rtgi.sky.x > 0.5 {
+        return stock;
+    }").expect("the window's guard");
+    assert!(body.find("let stock = cube * occlusion;").unwrap() < guard && guard < body.find("let read = nvf_rtgi_at(p, n, to_view);").unwrap());
+    assert!(body.find("nvf_rtgi_taken").unwrap() > guard, "nothing of F8's views is taken for the window");
+    assert_eq!(RtgiVolumeUniform::empty().sky.x, 0.0);
+    assert_eq!(RtgiVolumeUniform::empty().sky(0.6, 1.0).sky.x, 1.0);
+}
+
 // ---------------------------------------------------------------------------------------
 // The view keys.
 
@@ -692,7 +710,7 @@ fn with_the_def_the_nif_fragment_reads_the_volume() {
         let uniform = module.global_variables.iter().find(|(_, g)| g.binding.as_ref().is_some_and(|b| (b.group, b.binding) == OURS[0])).expect("the uniform").1;
         let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else { panic!("a struct") };
         assert_eq!(u64::from(*span), RtgiVolumeUniform::min_size().get());
-        assert_eq!(members.iter().map(|m| (m.name.as_deref().unwrap_or(""), m.offset)).collect::<Vec<_>>(), [("origin", 0), ("dimensions", 16), ("atlas", 32), ("fit", 48), ("light", 64), ("direction", 80), ("physical", 96)]);
+        assert_eq!(members.iter().map(|m| (m.name.as_deref().unwrap_or(""), m.offset)).collect::<Vec<_>>(), [("origin", 0), ("dimensions", 16), ("atlas", 32), ("fit", 48), ("light", 64), ("direction", 80), ("sky", 96), ("physical", 112)]);
     };
     let coverage: [&[&'static str]; 4] = [&[], &["MAY_DISCARD"], &["MAY_DISCARD", "SOFT_EDGES", "DEPTH_PREPASS"], &["MAY_DISCARD", "PREPASS_COVERAGE", "COVERAGE_SAMPLES_4", "DEPTH_PREPASS"]];
     for i in 0..8 {

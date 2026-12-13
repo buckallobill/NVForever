@@ -214,6 +214,11 @@ pub struct PartyState {
     /// of it (set by the engine); the reach checks use it before the guest's actor, whose place
     /// the AI may have moved.
     pub spots: BTreeMap<u8, (FormId, [f32; 3])>,
+    /// The host: where the engine draws each actor now (its feet), set by the engine
+    /// (`nvf_play::coop_party`) while a guest's request waits; the reach checks take it before
+    /// the actor's place in the world's state, which can lag behind an actor a script walks.
+    /// The guests are shown the drawn place, so the check measures what the guest sees.
+    pub drawn: BTreeMap<FormId, [f32; 3]>,
     /// The host: while a guest acts, its values that stand for the player's (`functions::actor`).
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
@@ -548,12 +553,13 @@ impl Game<'_> {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
         };
-        let to = self.space_pos(place);
+        let to = self.space_pos(place).map(|(space, at)| (space, self.party.drawn.get(&place).copied().unwrap_or(at)));
         if within(Some(from), to, reach) {
             return Ok(());
         }
         let told = if self.party.spots.contains_key(&guest) { "its pose" } else { "its actor" };
-        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?}: out of reach ({reach})");
+        let drawn = if self.party.drawn.contains_key(&place) { "drawn" } else { "in the world's state" };
+        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({drawn}): out of reach ({reach})");
         Err(Refusal::OutOfReach)
     }
 

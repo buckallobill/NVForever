@@ -545,6 +545,25 @@ fn the_guests_heard_pose_counts_before_where_its_actor_was_left() {
 }
 
 #[test]
+fn an_npc_a_script_walks_is_measured_where_it_is_drawn() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let (_, at) = host.space_pos(clerk()).unwrap();
+    // The world's state still has the clerk where a script's MoveTo put it, far off; the
+    // engine draws it walking beside the guest (playtest 2026-12-11, Benny at the Tops).
+    host.world.get(clerk()).unwrap().pos = [at[0] + 5000.0, at[1], at[2]];
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach), "by the world's state alone it is too far");
+    host.party.drawn.insert(clerk(), at);
+    let r = open(&mut host, guest, &[]);
+    assert!(matches!(r.then, Then::Choices { .. }), "drawn 100 units away: within reach: {:?}", r.then);
+    // Drawn far off (the guest is not where it says): still refused.
+    host.party.talks.clear();
+    host.party.drawn.insert(clerk(), [at[0] + 5000.0, at[1], at[2]]);
+    host.world.get(clerk()).unwrap().pos = at;
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach), "the drawn place counts first");
+}
+
+#[test]
 fn a_guest_with_no_place_known_is_told_so_and_not_that_it_is_out_of_reach() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 50.0);

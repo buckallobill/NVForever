@@ -331,7 +331,7 @@ fn the_extraction_without_a_request_and_with_one() {
     // An older result, however large, changes nothing: what is held is what is admitted.
     let large = |revision| {
         let volume = Arc::new(SolvedVolume { atlas: [256, 256, 65], ..made::made([0; 3]) });
-        RtgiRequest { place: here, revision, solved: Some(Solved { volume, fit: made::FIT, share: 1.0, view: 0.0, charge: None, live: false, premade: None }) }
+        RtgiRequest { place: here, revision, solved: Some(Solved { volume, fit: made::FIT, share: 1.0, view: 0.0, charge: None, live: false, sky: None, premade: None }), exterior: false }
     };
     app.insert_resource(large(1));
     assert_eq!(frame(&mut app), ([4, 5, 3, 0], moved, held));

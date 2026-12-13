@@ -647,7 +647,13 @@ fn drop_desktop_input(
     }
 }
 
-fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, With<Gamepad>>, presses: Option<Res<RealPresses>>) {
+/// A controller an aid makes stand in for a real one (split screen's stand-in controllers,
+/// nvforever `split::test_pads`): not the desktop's, so an unattended run keeps it
+/// ([`drop_desktop_pads`]; #7387: they were left out with the desktop's).
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct AidPad;
+
+fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, (With<Gamepad>, Without<AidPad>)>, presses: Option<Res<RealPresses>>) {
     let scripted = presses.and_then(|p| p.pad);
     for pad in pads.iter().filter(|p| Some(*p) != scripted) {
         info!("test aid: a controller of the desktop ({pad}) left out (an unattended run)");

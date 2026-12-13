@@ -645,13 +645,14 @@ pub fn observe_weather_tick(
         return;
     }
     let worldspace = location.as_deref().map_or(0, |l| l.world);
-    let quantum = weather_clock_quantum(sky.days_passed, sky.hour);
+    let real_hour = sky.real_hour();
+    let quantum = weather_clock_quantum(sky.days_passed, real_hour);
     queue.record_weather_quantum(
         worldspace,
         sky.weather.form_id,
         sky.prev.as_ref().map(|w| w.form_id),
         sky.fade,
-        sky.hour,
+        real_hour,
         quantum,
     );
 }

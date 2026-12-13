@@ -323,6 +323,10 @@ impl LandCache {
 /// Who an actor is, for the checks before its feet are placed.
 type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVisibility, Has<Dying>, Has<Corpse>, Has<OnFurniture>);
 
+/// One body whose feet [`place`] sees to this frame: (root, rig, may stand, the
+/// character's key).
+type Todo = (Entity, ActorRig, bool, Option<Key>);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place(
     time: Res<Time>,
@@ -340,6 +344,7 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     mut land: Local<LandCache>,
+    mut todo: Local<Vec<Todo>>,
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
@@ -349,7 +354,8 @@ pub(crate) fn place(
     }
 
     // The player's body first, then the NPCs: (root, rig, may stand, the character's key).
-    let mut todo: Vec<(Entity, ActorRig, bool, Option<Key>)> = Vec::new();
+    // Kept across frames; drained below, so it starts empty.
+    todo.clear();
     if let Some((root, rig)) = body.as_deref().and_then(PlayerBody::third_rig) {
         let ch = phys.as_deref().and_then(|p| p.player.as_ref());
         let alive = !is_dead(script.as_deref(), FormId::PLAYER_REF.0);
@@ -367,7 +373,7 @@ pub(crate) fn place(
         todo.push((e, rig.clone(), stands, ch.map(|c| c.key())));
     }
 
-    for (root, rig, stands, key) in todo {
+    for (root, rig, stands, key) in todo.drain(..) {
         let Ok(mut st) = states.get_mut(root) else { continue };
         let st = &mut *st;
         let Some(legs) = st.legs else { continue };

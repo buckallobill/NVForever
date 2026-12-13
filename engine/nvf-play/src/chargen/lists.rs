@@ -10,7 +10,7 @@
 //! - Lengths are in the interface's units from the top left of the menus' 1024 × 800
 //!   rectangle, centred on the screen.
 
-use super::draw::{Align, Ctx, Which, BODY_H, THICK};
+use super::draw::{Align, Ctx, Which, BODY_H, LINE_PITCH, THICK};
 use crate::interface::{amber, at, u};
 use bevy::prelude::*;
 use crate::ui_pointer::Button;
@@ -136,6 +136,11 @@ pub enum ListButton {
     Done,
     ScrollUp,
     ScrollDown,
+    /// The trait menu's description box (the wheel over it scrolls its text) and the arrows
+    /// at its right [design: #6552].
+    Text,
+    TextUp,
+    TextDown,
     /// An attribute row's "+" and "−".
     Plus(usize),
     Minus(usize),
@@ -151,6 +156,9 @@ pub struct ListMenu {
     pub sheet: Sheet,
     pub selected: usize,
     pub scroll: usize,
+    /// The trait description's first line shown: a text longer than its box scrolls, as
+    /// the level-up menu's ([`crate::levelup`]) [design: #6552].
+    pub text_scroll: usize,
     /// The button under the pointer (drawn with its box).
     pub hover: Option<ListButton>,
 }
@@ -182,6 +190,7 @@ pub struct ListView {
     pub rows: Vec<RowView>,
     pub selected: usize,
     pub scroll: usize,
+    pub text_scroll: usize,
     pub icon: Option<String>,
     pub info: String,
     pub counter: String,
@@ -205,7 +214,7 @@ impl ListMenu {
             let allowed = s.traits.iter().map(|&t| chargen::requirements_met(g, t)).collect();
             Sheet::Traits { now: s.clone(), start: s, allowed }
         };
-        ListMenu { code, sheet, selected: 0, scroll: 0, hover: None }
+        ListMenu { code, sheet, selected: 0, scroll: 0, text_scroll: 0, hover: None }
     }
 
     pub fn rows(&self) -> usize {
@@ -255,6 +264,10 @@ impl ListMenu {
         if i >= self.rows() {
             return;
         }
+        // Another row's text starts at its top.
+        if i != self.selected {
+            self.text_scroll = 0;
+        }
         self.selected = i;
         let v = self.visible();
         if i < self.scroll {
@@ -276,6 +289,12 @@ impl ListMenu {
     pub fn scroll_by(&mut self, by: i32) {
         let most = self.rows().saturating_sub(self.visible()) as i32;
         self.scroll = (self.scroll as i32 + by).clamp(0, most) as usize;
+    }
+
+    /// Scroll the description by `by` lines, `most` being how far its text reaches past the
+    /// box (as last drawn, [`spawn`]'s answer).
+    pub fn scroll_text(&mut self, by: i32, most: usize) {
+        self.text_scroll = (self.text_scroll.min(most) as i32 + by).clamp(0, most as i32) as usize;
     }
 
     /// Tag or untag, take or give back the chosen row; on the attributes page raise it.
@@ -425,7 +444,7 @@ impl ListMenu {
                 )
             }
         };
-        ListView { code: self.code, labels: crate::pad::labels(), attributes: self.attributes(), title, rows, selected: self.selected, scroll: self.scroll, icon, info, counter, done: self.can_finish(), hover: self.hover }
+        ListView { code: self.code, labels: crate::pad::labels(), attributes: self.attributes(), title, rows, selected: self.selected, scroll: self.scroll, text_scroll: self.text_scroll, icon, info, counter, done: self.can_finish(), hover: self.hover }
     }
 }
 
@@ -503,8 +522,10 @@ pub fn marker(rows: usize, visible: usize, first: usize, list_h: f32) -> Option<
 
 // ---- drawing ---------------------------------------------------------------------------------
 
-/// Spawn the menu under `root` (a full-screen node).
-pub fn spawn(root: &mut ChildSpawnerCommands, v: &ListView, c: &mut Ctx) {
+/// Spawn the menu under `root` (a full-screen node). How many lines the description reaches
+/// past its box (0 when it fits, and on the menus whose box does not scroll).
+pub fn spawn(root: &mut ChildSpawnerCommands, v: &ListView, c: &mut Ctx) -> usize {
+    let mut most = 0;
     let s = shape(v.code, v.attributes);
     let bright = amber(255.0);
     let main = Node { width: u(MAIN.x), height: u(MAIN.y), ..default() };
@@ -523,10 +544,11 @@ pub fn spawn(root: &mut ChildSpawnerCommands, v: &ListView, c: &mut Ctx) {
             let [x, y, size] = s.icon;
             c.image(p, icon, at(x, y, size, size), bright, ());
         }
-        info(p, c, v, &s);
+        most = info(p, c, v, &s);
         buttons(p, c, v, &s);
         c.bottom_bracket(p, 0.0, MAIN.y, MAIN.x, bright);
     });
+    most
 }
 
 fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &ListView, s: &Shape) {
@@ -585,7 +607,24 @@ fn arrow(row: &mut ChildSpawnerCommands, c: &mut Ctx, picture: &str, x: f32, sig
     }
 }
 
-fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &ListView, s: &Shape) {
+/// The description box of the trait menu: 275 high, the text 5 down in it [hypothesis: the
+/// sizes this drawing has used since it was built; not checked against the file].
+const INFO_BOX_H: f32 = 275.0;
+const INFO_TEXT_TOP: f32 = 5.0;
+/// The trait menu's description bar: 130 high, 95 down in the box [documented: see
+/// [`info`]].
+const INFO_BAR_Y: f32 = 95.0;
+const INFO_BAR_H: f32 = 130.0;
+
+/// How many whole lines of the description the box shows: those whose letters end inside it
+/// [design: #6552].
+pub fn info_lines_shown() -> usize {
+    ((INFO_BOX_H - INFO_TEXT_TOP - BODY_H) / LINE_PITCH).floor() as usize + 1
+}
+
+/// The info rectangle; how many lines its text reaches past the box (the trait menu's
+/// scrolls, the tag-skill menu's does not).
+fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &ListView, s: &Shape) -> usize {
     let bright = amber(255.0);
     let [x, y, w] = s.info;
     if v.code == menus::TAG_SKILLS {
@@ -597,6 +636,7 @@ fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &ListView, s: &Shape) {
         if !v.counter.is_empty() {
             c.text(p, Which::Body, &v.counter, x + 20.0, y + 300.0 - THICK + 20.0, Align::Left, bright);
         }
+        0
     } else {
         // [documented] Lines 3 short of the width at the top and at 335, each with a line
         // fading down from its right end; the text 20 down, wrapping short of the scroll
@@ -609,16 +649,26 @@ fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &ListView, s: &Shape) {
             c.fade(p, x + w - THICK, yy, HEAD_CORNER, false, bright);
         }
         let text_w = w - BAR_W;
-        let node = Node { overflow: Overflow::clip(), ..at(x, y + 20.0, text_w, 275.0) };
+        let wrap = text_w - BAR_W;
+        // Whole lines, wrapping where they always did; what does not fit is scrolled to
+        // (the arrows, the wheel over the box), as the level-up menu's [design: #6552].
+        let total = c.kit.body.font.lines(&v.info, Some(wrap)).len();
+        let most = total.saturating_sub(info_lines_shown());
+        let first = v.text_scroll.min(most);
+        let box_y = y + 20.0;
+        let node = Node { overflow: Overflow::clip(), ..at(x, box_y, text_w, INFO_BOX_H) };
         p.spawn(node).with_children(|t| {
-            c.wrapped(t, &v.info, 0.0, 5.0, text_w - BAR_W, bright);
+            c.wrapped(t, &v.info, 0.0, INFO_TEXT_TOP - first as f32 * LINE_PITCH, wrap, bright);
         });
+        // The box takes the pointer so the wheel over it scrolls the text.
+        p.spawn((Button, ListButton::Text, at(x, box_y, text_w, INFO_BOX_H)));
         // [documented: the bar 130 high, at 95 in the box 20 down; observed: its arrows at
         // 432 and 515 pixels on the screenshot, shown with a short text]
-        let bar_y = y + 20.0 + 95.0;
-        c.image(p, "arrow_up.dds", at(x + text_w, bar_y, BAR_W, BAR_ARROW), bright, ());
-        c.image(p, "arrow_down.dds", at(x + text_w, bar_y + 130.0 - BAR_ARROW, BAR_W, BAR_ARROW), bright, ());
+        let bar_y = box_y + INFO_BAR_Y;
+        c.image(p, "arrow_up.dds", at(x + text_w, bar_y, BAR_W, BAR_ARROW), bright, (Button, ListButton::TextUp));
+        c.image(p, "arrow_down.dds", at(x + text_w, bar_y + INFO_BAR_H - BAR_ARROW, BAR_W, BAR_ARROW), bright, (Button, ListButton::TextDown));
         c.text(p, Which::Title, &v.counter, x, b + 20.0, Align::Left, bright);
+        most
     }
 }
 
@@ -648,7 +698,7 @@ mod tests {
     fn traits(n: usize) -> ListMenu {
         let list: Vec<FormId> = (1..=n as u32).map(FormId).collect();
         let sheet = TraitSheet { traits: list, chosen: BTreeSet::new(), max: 2, free: None };
-        ListMenu { code: menus::TRAITS, sheet: Sheet::Traits { now: sheet.clone(), start: sheet, allowed: vec![true; n] }, selected: 0, scroll: 0, hover: None }
+        ListMenu { code: menus::TRAITS, sheet: Sheet::Traits { now: sheet.clone(), start: sheet, allowed: vec![true; n] }, selected: 0, scroll: 0, text_scroll: 0, hover: None }
     }
 
     #[test]
@@ -680,12 +730,33 @@ mod tests {
     }
 
     #[test]
+    fn the_trait_description_scrolls_and_starts_again_on_another_trait() {
+        let mut m = traits(16);
+        m.scroll_text(1, 0);
+        assert_eq!(m.text_scroll, 0, "a text that fits does not scroll");
+        m.scroll_text(5, 3);
+        assert_eq!(m.text_scroll, 3, "no further than the text reaches");
+        m.scroll_text(-1, 3);
+        assert_eq!(m.text_scroll, 2);
+        m.scroll_by(2);
+        assert_eq!((m.text_scroll, m.scroll), (2, 2), "the list scrolls on its own");
+        m.select(0);
+        assert_eq!(m.text_scroll, 2, "the pointer resting on the same row keeps the scroll");
+        m.step(1);
+        assert_eq!(m.text_scroll, 0, "another trait's text starts at its top");
+        m.scroll_text(-1, 3);
+        assert_eq!(m.text_scroll, 0);
+        // Seven lines in the 275-high box, 35 apart.
+        assert_eq!(info_lines_shown(), 7);
+    }
+
+    #[test]
     fn the_attributes_page() {
         // Luck 10, the others 5, one point from Intense Training.
         let mut start = SpecialSheet::new([5, 5, 5, 5, 5, 5, 10]);
         start.total = 41;
         start.floor = start.values;
-        let mut m = ListMenu { code: menus::TAG_SKILLS, sheet: Sheet::Special { now: start, start }, selected: 6, scroll: 0, hover: None };
+        let mut m = ListMenu { code: menus::TAG_SKILLS, sheet: Sheet::Special { now: start, start }, selected: 6, scroll: 0, text_scroll: 0, hover: None };
         assert!(m.attributes() && !m.can_finish());
         assert!(!m.toggle(), "Luck is at 10");
         assert!(!m.adjust(3, false), "nothing to take back");

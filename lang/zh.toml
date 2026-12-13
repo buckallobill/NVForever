@@ -2797,6 +2797,10 @@ name = "简体中文"
 "Enter a name of up to 80 characters." = "请输入不超过 80 个字符的名称。"
 "The Visual Preset Editor cannot open right now." = "视觉预设编辑器现在无法打开。"
 "Comparison with Default off: your edit shows." = "已关闭与「默认」的对比：现在显示你的修改。"
+"Preview Hour" = "预览时间"
+"Reset Time" = "重置时间"
+"Available outdoors only." = "仅限室外使用。"
+"Previewing {time} (resets on close)" = "正在预览 {time}（关闭时重置）"
 
 # Code Mods settings
 "Code Mods" = "代码模组"

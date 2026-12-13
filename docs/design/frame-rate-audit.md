@@ -1404,7 +1404,12 @@ said. The bench made an INI from the owner's with those values and kept the game
   Novac measured 6.25 ms a frame whatever changed. The GPU's own time (the `gpu time` line:
   the sum of the top-level passes' timestamps) and processor time show a change instead:
   `--log-frame-times` now also logs `cpu time: main thread <m> ms a frame, process <p> ms a
-  frame` (graphics.rs; `profile::thread_cpu_secs`).
+  frame` (graphics.rs; `profile::thread_cpu_secs`), and beside it `cpu time by thread:
+  main <ms>, render <ms>, read pool <ms>, compute <ms>, async compute <ms>, io <ms>,
+  pipelines <ms>, …, other <ms> ms a frame (<n> threads)`: every thread's processor time
+  over the same period, summed by the thread's name (the table is `profile::THREAD_PREFIXES`;
+  Windows through a Toolhelp snapshot, `GetThreadTimes` and `GetThreadDescription`, Linux
+  and Android through `/proc/self/task/*/stat`).
 - **Novac at noon is the one view that is not held**: 7.1-7.7 ms a frame with the GPU at
   5.0-5.5 ms and the main thread at 4.4-4.9 ms of processor time a frame. A `profile` build
   (spans summed over threads, slower than release) put the render thread's

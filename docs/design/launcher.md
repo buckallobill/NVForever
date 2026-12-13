@@ -105,8 +105,19 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   other keys being saved. Each Save on the page (the folder's, the card's) keeps the other's
   unsaved change. The file is in `Documents\My Games\NVForever` on Windows,
   `~/Library/Application Support/NVForever` on macOS and `~/.local/share/nvforever` (or
-  `$XDG_DATA_HOME/nvforever`) on Linux; `NVFOREVER_HOME` overrides all three
-  (`fnv_install::EngineHome::default_root`).
+  `$XDG_DATA_HOME/nvforever`) on Linux, unless the Home folder row below moved it;
+  `NVFOREVER_HOME` overrides all of them (`fnv_install::EngineHome::default_root`).
+  A **Home folder** card (#6080, `src/home_folder.rs`) shows where the home is and where
+  that comes from: "the default", "chosen here" or the `NVFOREVER_HOME` variable (then
+  nothing on the card can change it). **Change…** picks a folder, then asks to copy the
+  settings, load order, saves and mods there (the default; files already there are kept,
+  the old folder is left as it is) or to start empty there; **Move** checks the folder
+  (refused inside or around the game install, `My Games\FalloutNV`, or the current home,
+  and while the game, a benchmark or an install runs; the reason is said), copies off the
+  UI thread, then writes `home-location.txt` and starts the launcher again on the new
+  home. **Reset to default** is the same move back to the default folder; when the chosen
+  folder is gone (an unplugged drive: the card says so in red and the default is in use) it
+  only forgets the choice. The rules: install-layout.md, Moving the home.
   The start's row (`src/start.rs`, #2945; on the Mods page until #4313) is `[General]
   sCharGenQuest` and `sIntroMovie`, written by the card's Save only when it changed (an empty
   field takes its line out, the game's default; "No intro film" writes `sIntroMovie=`). A

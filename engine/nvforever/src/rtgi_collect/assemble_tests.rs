@@ -121,6 +121,7 @@ fn room() -> Observed {
     Observed {
         instances: instances.iter().map(|&(reference, mesh, material, x)| Seen { reference, mesh, material, world_from_local: at(x), part: PartSeen::default() }).collect(),
         emissive_blends: Vec::new(),
+        source_phases: Default::default(),
         meshes: vec![block(r"meshes\b.nif", 3), block(r"meshes\b.nif", 3), block(r"meshes\a.nif", 7), MeshSeen::Live(quad(9.0, 1.0)), MeshSeen::Live(quad(9.0, 1.0)), block(r"meshes\b.nif", 1)],
         materials: vec![wall, grate, plain, wall, Material { texture: Some(1), ..wall }],
         textures: vec![file(r"textures\wall.dds", TextureFormat::Bc1RgbaUnormSrgb), file(r"textures\bc7.dds", TextureFormat::Bc7RgbaUnormSrgb)],
@@ -508,6 +509,19 @@ fn blended_emission_uses_world_area_and_alpha_without_changing_the_ray_scene() {
     }
     let shuffled = assemble(shuffled(&seen, 123), floor(), &files, &Limits::default(), NEVER).unwrap();
     assert_eq!(format!("{:?}", sampled.emission_samples), format!("{:?}", shuffled.emission_samples));
+
+    // The two held clips share the quad. Weight each sampled RGB after saturation and alpha
+    // coverage, and count the geometry's area once.
+    let blue = seen.materials.len();
+    seen.materials.push(Material { emission: [0., 0., 2.], ..seen.materials[material] });
+    seen.source_phases.insert(material, vec![(material, 0.25), (blue, 0.75)]);
+    let averaged = sample_sources(&seen, &files, WINDOW_SAMPLING, NEVER).unwrap();
+    assert_eq!(averaged.len(), sampled.emission_samples.len());
+    assert!((averaged.iter().map(|s| s.area).sum::<f32>() - area).abs() < 1e-4);
+    for s in &averaged {
+        assert_eq!(s.radiance.0, [0.0625, 0.03125, 0.1875]);
+    }
+
 }
 
 #[test]
@@ -559,7 +573,7 @@ fn the_sampler_timeout_logs_one_omission_and_keeps_the_room_but_a_cancelled_visi
     seen.emissive_blends.push(Seen { mesh: seen.meshes.len(), material: seen.materials.len(), reference: 0xaa, world_from_local: at(2.0), part: PartSeen::default() });
     seen.meshes.push(block(path, 0));
     seen.materials.push(Material { emission: [1.0; 3], ..Material::default() });
-    let limits = Limits { deadline: Some(std::time::Instant::now()), ..Limits::default() };
+    let limits = Limits { sampling: Some(SamplerBudget::Entry(std::time::Instant::now())), ..Limits::default() };
     let kept = tracing::subscriber::with_default(subscriber, || assemble(seen.clone(), floor(), &files, &limits, NEVER)).unwrap();
     assert_eq!(printed(&kept), printed(&ordinary));
     assert!(kept.emission_samples.is_empty());

@@ -1586,6 +1586,10 @@ name = "Русский"
 "Enter a name of up to 80 characters." = "Введите имя длиной до 80 символов."
 "The Visual Preset Editor cannot open right now." = "Редактор визуальных пресетов сейчас нельзя открыть."
 "Comparison with Default off: your edit shows." = "Сравнение с «По умолчанию» выключено: изменение видно."
+"Preview Hour" = "Время предпросмотра"
+"Reset Time" = "Сбросить время"
+"Available outdoors only." = "Доступно только на открытом воздухе."
+"Previewing {time} (resets on close)" = "Предпросмотр {time} (сбросится при закрытии)"
 
 # Code Mods settings
 "Code Mods" = "Моды с кодом"

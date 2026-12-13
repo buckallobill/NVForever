@@ -546,7 +546,7 @@ const BODY_CLEARANCE: f32 = 24.0;
     let depth = min(((*cascade).clip_from_world * vec4(at + to_sun * past, 1.0)).z, 0.99999);
     let uv = ndc.xy * vec2(0.5, -0.5) + vec2(0.5);
     let array_index = i32((*light).depth_texture_base_index + cascade_index);
-    return sample_shadow_map(uv, depth, array_index, in.frag_coord.xy, (*cascade).texel_size);
+    return sample_shadow_map(uv, depth, array_index, in.frag_coord.xy, (*cascade).texel_size, false);
 }
 
 // Prepare `PbrInput` for a fragment whose sun shadows are the darker of the shade light's
@@ -1591,14 +1591,21 @@ fn nif_fragment(
                 let luma_weights = vec3(0.2126, 0.7152, 0.0722);
                 reflection *= saturate(dot(lit_rgb, luma_weights) / max(dot(pbr_input.material.base_color.rgb, luma_weights), 0.02));
             }
-            // Physical lighting: the received light and a Schlick-shaped Fresnel weight
-            // (glass steeper than other shapes) [design, tuned by eye on #3828's branch].
-            @if(NVF_PHYSICAL_PBR) if surface.env_how.z < 0.5 {
-                let luma_w = vec3(0.2126, 0.7152, 0.0722);
-                let recv = clamp(dot(lit_rgb, luma_w) / max(dot(pbr_input.material.base_color.rgb, luma_w), 0.04), 0.02, 1.0);
+            // Non-window environment maps (metallic weapons, armor, props: env_how.z < 0.5):
+            // modulate by received fragment lighting (unless NVF_PLAY_DEBUG_ENV_LIGHT already
+            // applied it above) and a Schlick-shaped Fresnel weight so dark satin/gunmetal
+            // surfaces stay natural head-on and in shade instead of turning into bright chrome
+            // in linear HDR space, while keeping window panes (env_how.z >= 0.5) bright [design].
+            if surface.env_how.z < 0.5 {
                 let ndotv = max(dot(pbr_input.N, pbr_input.V), 0.0001);
-                let fresnel_w = select(0.35 + 0.65 * pow(1.0 - ndotv, 3.0), 0.08 + 0.92 * pow(1.0 - ndotv, 4.0), surface.env.y < 0.5);
-                reflection *= recv * fresnel_w;
+                let fresnel_w = select(0.18 + 0.82 * pow(1.0 - ndotv, 3.0), 0.08 + 0.92 * pow(1.0 - ndotv, 4.0), surface.env.y < 0.5);
+                if surface.env_how.y > 0.5 && surface.env_how.y < 1.5 {
+                    reflection *= fresnel_w;
+                } else {
+                    let luma_w = vec3(0.2126, 0.7152, 0.0722);
+                    let recv = clamp(dot(lit_rgb, luma_w) / max(dot(pbr_input.material.base_color.rgb, luma_w), 0.04), 0.02, 1.0);
+                    reflection *= recv * fresnel_w;
+                }
             }
             @if(NVF_OUTFIT && NVF_PHYSICAL_PBR) if surface.emissive_rule.w < 0.5 && surface.terrain.z >= 2.5 {
                 reflection *= 0.25;

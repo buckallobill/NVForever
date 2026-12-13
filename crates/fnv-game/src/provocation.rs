@@ -267,6 +267,9 @@ pub struct Provocations {
     pub attacked: std::collections::BTreeSet<FormId>,
     pub notes: Vec<Note>,
     pub settings: Option<Settings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game
+    /// setting changed since (SetNumericGameSetting, `setgs`) reads them again (#7365).
+    pub settings_generation: u64,
     /// Aggro radius warnings each actor gave the player inside its radius, and when it
     /// gave the last (`crate::aggro`).
     pub aggro_warnings: std::collections::BTreeMap<FormId, (u32, f64)>,
@@ -321,7 +324,12 @@ pub fn helps(assistance: i64, relation: i64) -> bool {
 }
 
 impl Game<'_> {
-    fn provocation_settings(&mut self) -> Settings {
+    pub(crate) fn provocation_settings(&mut self) -> Settings {
+        let generation = self.world.settings_generation();
+        if self.provocations.settings_generation != generation {
+            self.provocations.settings_generation = generation;
+            self.provocations.settings = None;
+        }
         match self.provocations.settings {
             Some(s) => s,
             None => {

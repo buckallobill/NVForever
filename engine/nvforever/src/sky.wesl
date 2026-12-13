@@ -16,6 +16,7 @@ import bevy_pbr::{
     render::mesh_functions::get_world_from_local,
 };
 import nvf_assets::tone_input::to_tonemap_input;
+import nvf_assets::tone_input::is_tone_clipped;
 
 // sky.rs SkyLight: daylight on the sky's colours, and the sun.
 struct SkyLight {
@@ -501,12 +502,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     } else if sky.params.y > 0.5 {
         // Moon disc (masser_*.dds): authored with a bright background behind a faint DXT5
         // alpha halo intended for D3D9 sRGB blending (~alpha^2.2 in linear light). Convert
-        // alpha to linear space so the noisy DXT5 halo disappears; under Tony McMapface
-        // (sky.glow.w < 0.5) emit direct HDR lunar radiance so optical Bloom produces a
-        // smooth phase-matched halo without tony_inverse asymptote shifts.
+        // alpha to linear space so the noisy DXT5 halo disappears; under linear-HDR
+        // tonemapping (`!is_tone_clipped(sky.glow.w)`: Tony McMapface, AgX, Blender Filmic)
+        // emit direct HDR lunar radiance so optical Bloom produces a smooth phase-matched
+        // halo without inverse-curve asymptote shifts.
         let a = clamp(c.a, 0.0, 1.0);
-        let moon_exp = select(2.6, 2.2, sky.glow.w > 0.5);
-        let moon_gain = select(4.5, 1.5, sky.glow.w > 0.5);
+        let clipped = is_tone_clipped(sky.glow.w);
+        let moon_exp = select(2.6, 2.2, clipped);
+        let moon_gain = select(4.5, 1.5, clipped);
         let moon_alpha = select(0.0, pow(a, moon_exp), a > 1e-5);
         out.color = vec4(c.rgb * moon_gain, moon_alpha);
     } else {

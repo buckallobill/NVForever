@@ -153,10 +153,14 @@ pub const PARALLAX_MASK_ENV: &str = "NVF_PBR_PARALLAX_MASK";
 pub const GAME_PARALLAX_DEPTH: f32 = 0.015;
 
 /// The least view steepness (|Vt.z|, the cosine of the view's angle to the surface normal)
-/// the parallax march divides by: the vendored `parallax_mapping.wesl` "NVForever grazing
-/// clamp" (engine/vendor/README.md). A shallower view shifts no further than at about 81
-/// degrees, and a view along the surface stays finite [design, #2979].
-pub const PARALLAX_MIN_STEEPNESS: f32 = 0.15;
+/// the parallax march divides by, together with its smooth grazing fade window
+/// ([`PARALLAX_GRAZING_FADE_LO`]..=[`PARALLAX_GRAZING_FADE_HI`]): the vendored
+/// `parallax_mapping.wesl` "NVForever grazing attenuation & clamp" (engine/vendor/README.md).
+/// Views steeper than ~63 deg (`|Vt.z| >= 0.45`) keep exact ray-cast parallax; shallower views
+/// smoothly taper to zero at rock/prop silhouettes so curved edges never stretch [design, #6375].
+pub const PARALLAX_MIN_STEEPNESS: f32 = 0.35;
+pub const PARALLAX_GRAZING_FADE_LO: f32 = 0.10;
+pub const PARALLAX_GRAZING_FADE_HI: f32 = 0.45;
 
 /// The environment variable of the game depth switch ([`game_parallax_depth`]).
 pub const GAME_PARALLAX_DEPTH_ENV: &str = "NVF_GAME_PARALLAX_DEPTH";
@@ -370,10 +374,14 @@ impl Parallax {
 
     /// The march's shift at full depth (layers x step) for a tangent-space view vector `vt`, as
     /// the vendored `parallax_mapping.wesl` `parallaxed_uv` computes it with its "NVForever
-    /// grazing clamp": `depth_scale x vt.xy x (1, -1) / max(|vt.z|, PARALLAX_MIN_STEEPNESS)`.
-    /// A CPU mirror for tests; the GPU does not call it [design, #2979].
+    /// grazing attenuation & clamp":
+    /// `depth_scale x smoothstep(0.10, 0.45, |vt.z|) x vt.xy x (1, -1) / max(|vt.z|, PARALLAX_MIN_STEEPNESS)`.
+    /// A CPU mirror for tests; the GPU does not call it [design, #2979, #6375].
     pub fn full_depth_shift(depth_scale: f32, vt: Vec3) -> Vec2 {
-        depth_scale * vt.truncate() * Vec2::new(1.0, -1.0) / vt.z.abs().max(PARALLAX_MIN_STEEPNESS)
+        let steepness = vt.z.abs();
+        let t = ((steepness - PARALLAX_GRAZING_FADE_LO) / (PARALLAX_GRAZING_FADE_HI - PARALLAX_GRAZING_FADE_LO)).clamp(0.0, 1.0);
+        let grazing_fade = t * t * (3.0 - 2.0 * t);
+        depth_scale * grazing_fade * vt.truncate() * Vec2::new(1.0, -1.0) / steepness.max(PARALLAX_MIN_STEEPNESS)
     }
 
     /// A NIF's own height map (#2979): `image` (texture-set slot 3, linear) at the run's game

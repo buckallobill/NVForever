@@ -777,17 +777,21 @@ impl Ai {
     // ---- Flee Not Combat -------------------------------------------------------------
 
     /// What threatens a fleeing actor now: the package's target within the flee
-    /// distance, else the nearest actor within it, either of them only when it is an
-    /// enemy: one of the two would attack the other [observed: a Goodsprings settler given
-    /// VTerrifyingPresencePackage (flee the player, 768) 200 units from the player, who
-    /// was no enemy, stood for 0.4 game hours in procedure FLEE, packages.md §4;
-    /// hypothesis: that an enemy makes it run].
+    /// distance, whoever it is, else the nearest enemy within it (one of the two would
+    /// attack the other). A named target is fled from even when neither would attack the
+    /// other [observed: issue #7392's capture, 2026-12-11: VMS49StaceyREF on
+    /// VMS49ChaseePackage ran across Freeside from VMS49MaxREF, GetFactionRelation 0 both
+    /// ways and IsInCombat 0; a Goodsprings settler given VTerrifyingPresencePackage (flee
+    /// the player, 768) read FLEE 10 / 16 with the player no enemy, standing at its "near
+    /// current location" destination, packages.md §4]. With no target named only an
+    /// enemy counts [observed: EasyPeteRef stood in DONE with the player about,
+    /// packages.md §4; hypothesis: that an enemy makes it run].
     fn threat(&self, game: &mut Game, actor: FormId, f: &Flee) -> Option<(FormId, Place)> {
         let feet = self.feet(actor);
         let near = |game: &Game, r: FormId| goal::place_of_ref(game, r).filter(|p| p.space == feet.space && hdist(p.pos, feet.pos) <= f.distance && Self::alive(game, r));
         let enemy = |game: &mut Game, r: FormId| game.would_attack(r, actor) || game.would_attack(actor, r);
         if let Some(t) = f.from {
-            return near(game, t).filter(|_| enemy(game, t)).map(|p| (t, p));
+            return near(game, t).map(|p| (t, p));
         }
         let mut best: Option<(f32, FormId, Place)> = None;
         for c in std::iter::once(FormId::PLAYER_REF).chain(self.agents.keys().copied()).filter(|r| *r != actor) {

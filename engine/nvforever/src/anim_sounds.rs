@@ -702,7 +702,7 @@ fn actor_keys(
     staged: crate::world::StagedHold,
     script: Option<Res<ScriptState>>,
     (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
-    mut loops: MessageWriter<SoundSource>,
+    (mut loops, mut moved): (MessageWriter<SoundSource>, Local<HashMap<Entity, Vec3>>),
     mut seen: Local<Vec<(Playing, f32)>>,
     mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
@@ -713,7 +713,9 @@ fn actor_keys(
     let dt = time.delta_secs();
     seen.clear();
     let listener = Vec3::from_array(player.feet);
-    let mut moved: HashMap<Entity, Vec3> = HashMap::new();
+    // Built here, then swapped with `s.last_pos` (the map's memory is
+    // reused; last frame's comes back to be cleared next frame).
+    moved.clear();
     let wants_footstep_hook = p2b_hooks
         .as_deref()
         .is_some_and(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep));
@@ -846,7 +848,7 @@ fn actor_keys(
     }
     s.last.retain(|(w, _, _), _| matches!(w, Who::Player(_)));
     s.last.extend(seen.drain(..));
-    s.last_pos = moved;
+    std::mem::swap(&mut s.last_pos, &mut *moved);
 }
 
 /// The sounds a creature lists, by reference (see the module notes); `None` for one

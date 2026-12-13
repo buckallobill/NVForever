@@ -116,6 +116,66 @@ struct Memory {
     /// turn or a place this frame (gathered, then swapped in).
     held_nodes: HashSet<Entity>,
     held_nodes_now: HashSet<Entity>,
+    /// Which of the watched references are looked at each frame.
+    watch: WatchedDrawn,
+}
+
+/// The watched references worth a look in a frame. A load order's scripts may watch
+/// thousands of references of which a handful are drawn [observed: 9,104 watched, 3 drawn,
+/// 300+ plugins, standing in Goodsprings], and the walk over all of them each frame was
+/// most of this system's time there. A reference that is not drawn and was not told last
+/// frame has nothing to tell or to forget, so only these are walked: the ones newly
+/// watched (once, as before), the ones told last frame (so a model that went is
+/// forgotten), and the ones with something drawn now [design].
+#[derive(Default)]
+struct WatchedDrawn {
+    /// SceneMirror::watched_stamp when seen was taken.
+    stamp: Option<u64>,
+    /// The watched references.
+    seen: HashSet<u32>,
+    /// VisualRootCache::refs_revision when isual was taken.
+    cache_revision: Option<u64>,
+    /// The watched references with a marked entity.
+    visual: Vec<u32>,
+    /// The watched references with a model last frame.
+    told: Vec<u32>,
+}
+
+impl WatchedDrawn {
+    /// This frame's references, each once: watched is read only when stamp differs
+    /// from the last call's, marked (the references with a marked entity) only then or
+    /// when marked_revision differs; others are the references drawn some other way
+    /// (rigs, dropped items, the player).
+    fn candidates(
+        &mut self,
+        stamp: u64,
+        watched: impl Iterator<Item = FormId>,
+        marked_revision: u64,
+        marked: impl Iterator<Item = u32>,
+        others: impl Iterator<Item = u32>,
+    ) -> Vec<FormId> {
+        let mut out: Vec<u32> = Vec::new();
+        let same = self.stamp == Some(stamp);
+        if !same {
+            let before = std::mem::replace(&mut self.seen, watched.map(|r| r.0).collect());
+            out.extend(self.seen.iter().filter(|r| !before.contains(r)));
+            self.stamp = Some(stamp);
+        }
+        if !same || self.cache_revision != Some(marked_revision) {
+            self.visual.clear();
+            self.visual.extend(marked.filter(|r| self.seen.contains(r)));
+            self.cache_revision = Some(marked_revision);
+        }
+        let mut have: HashSet<u32> = out.iter().copied().collect();
+        // Watched ones only: what another mirror was told (a loaded game) is not this one's.
+        let drawn = self.told.iter().chain(&self.visual).copied().chain(others).filter(|r| self.seen.contains(r));
+        for r in drawn {
+            if have.insert(r) {
+                out.push(r);
+            }
+        }
+        out.into_iter().map(FormId).collect()
+    }
 }
 
 /// A node of a model file: its name, its parent's index, its local transform.
@@ -1204,6 +1264,7 @@ fn mirror_game_impl(
         published_models,
         held_nodes,
         held_nodes_now,
+        watch,
     } = mem;
     game.scene.use_separate_player_models();
     let edits = game.scene.take_targeted_edits();
@@ -1222,7 +1283,19 @@ fn mirror_game_impl(
     }
     // Collect watched refs and wanted vertices upfront so a single per-frame pass
     // indexes rigs, flat drops, and RefVisual roots for every ref touched this frame.
-    let mut watched: Vec<FormId> = game.scene.watched().collect();
+    // With the marked entities' index, only the watched references that can have a model
+    // ([WatchedDrawn]); without it (tests) all of them.
+    let mut watched: Vec<FormId> = match visual_cache {
+        Some(cache) => watch.candidates(
+            game.scene.watched_stamp(),
+            game.scene.watched(),
+            cache.refs_revision(),
+            cache.references(),
+            rigs.0.iter().map(|(_, a)| a.reference).chain(dropped.0.iter().map(|(d, _, _)| d.0)).chain([FormId::PLAYER_REF.0]),
+        ),
+        None => game.scene.watched().collect(),
+    };
+    let mut told_now: Vec<u32> = Vec::new();
     // The player's and created references' trees, every frame from the first, when the
     // load order's scripts use NIF block functions; a load order without them walks
     // only the watched trees (docs/design/nif-blocks.md, #2133, #5247).
@@ -1620,6 +1693,12 @@ fn mirror_game_impl(
     let mut undrawn_new = 0usize;
     let mut undrawn_first: Option<u32> = None;
     for r in watched {
+        let views: &[ModelView] = if r == FormId::PLAYER_REF {
+            &[ModelView::ThirdPerson, ModelView::FirstPerson]
+        } else { &[ModelView::Reference] };
+        if watch.seen.contains(&r.0) && (index.drawn_flat(r.0).is_some() || views.iter().any(|v| index.root_of(r.0, *v).is_some())) {
+            told_now.push(r.0);
+        }
         if let Some(model) = index.drawn_flat(r.0) {
             if flat_published.get(&r.0).is_some_and(|(m, rev)| m == model && *rev == *flat_revision)
                 && game.scene.has_tree(r, ModelView::Reference)
@@ -1638,9 +1717,6 @@ fn mirror_game_impl(
             continue;
         }
         flat_published.remove(&r.0);
-        let views: &[ModelView] = if r == FormId::PLAYER_REF {
-            &[ModelView::ThirdPerson, ModelView::FirstPerson]
-        } else { &[ModelView::Reference] };
         for &view in views {
             let Some(root) = index.root_of(r.0, view) else {
                 // Each such reference is counted once per run and told in one line per
@@ -1823,6 +1899,7 @@ fn mirror_game_impl(
             }
         }
     }
+    watch.told = told_now;
     if let Some(first) = undrawn_first {
         info!("nif mirror: {undrawn_new} more watched reference(s) not drawn, first {first:08X}");
     }

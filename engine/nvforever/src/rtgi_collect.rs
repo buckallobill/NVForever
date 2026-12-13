@@ -27,6 +27,7 @@ use worker::{Polled, Worker};
 pub(crate) mod assemble;
 pub(crate) mod capture;
 mod dump;
+pub(crate) mod land;
 pub(crate) mod worker;
 
 /// The aid's variable; its dump's folder.
@@ -316,3 +317,5 @@ fn say(aid: &Aid, report: Report, here: Option<Place>) {
 mod assemble_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod window_tests;

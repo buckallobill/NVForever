@@ -1,7 +1,7 @@
 //! Android launcher requests. SAF and HTTPS use Android APIs; the launcher owns decisions and files.
 
 use crate::{catalog, display, launch, news, start, theme};
-use fnv_install::{ini_get, ini_pairs, ini_set, plugins, EngineHome, GameInstall};
+use fnv_install::{ini_get, ini_set, plugins, EngineHome, GameInstall};
 use nvf_settings_layout::menu;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -410,7 +410,7 @@ fn display_choices(key: &str, home: &Path) -> Option<Vec<display::Choice>> {
 fn settings(path: &Path, ini: &str, edits: &BTreeMap<String, String>) -> Value {
     let catalog = catalog::Catalog::load_mobile(Some(path), &TABS);
     let home = path.parent().unwrap_or(path);
-    let stored: BTreeMap<_, _> = ini_pairs(ini, "Settings").into_iter().collect();
+    let stored = catalog::stored_rows(ini);
     let current = |key: &str| edits.get(key).or_else(|| stored.get(key)).map(String::as_str);
     let holds = |rule: &menu::Rule| {
         let parent = catalog.rows.iter().find(|row| row.key == rule.parent);

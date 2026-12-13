@@ -7,8 +7,9 @@
 //! - **Default** is built in and carries Bevy's default grading, the rendering mode's own
 //!   curve, neutral bloom/sharpening multipliers (`1.0` / `0.0`), and zero post effects, so
 //!   vanilla, Enhanced, Physical lighting, and HDR output are unchanged to the bit.
-//! - Additional built-in opt-in presets (`AgX Neutral`, `Mojave Filmic`) sit beside Default
-//!   as opt-in choices on the `tonemap-preset` row and are never active by default.
+//! - Additional built-in opt-in presets (`AgX Neutral`, `Mojave Filmic`, `Mojave Clarity`,
+//!   `Desert Noir`) sit beside Default as opt-in choices on the `tonemap-preset` row and
+//!   are never active by default.
 //! - User presets are shareable TOML files (`format = 1`; 0.9.0's flat tonemapping files
 //!   still load, except one named like a newer built-in) in `<NVForever home>\Tonemapping\` (read at the start;
 //!   [`TonePreset::from_toml`]). Editing the active file on disk reloads it live without a
@@ -35,6 +36,14 @@ pub const AGX_NEUTRAL_NAME: &str = "AgX Neutral";
 /// Built-in opt-in preset: AgX curve with warm golden Mojave highlight roll-off, dusty
 /// desert shadow warmth, and subtle solar halation [design].
 pub const MOJAVE_FILMIC_NAME: &str = "Mojave Filmic";
+/// Built-in opt-in preset: crisp, cooler, lower-haze AgX desert daylight look with light
+/// sharpening and restrained bloom [design, #7524].
+pub const MOJAVE_CLARITY_NAME: &str = "Mojave Clarity";
+/// Built-in opt-in preset: moody desaturated Blender Filmic western look with subtle lens
+/// vignette, fine film grain, and atmospheric depth [design, #7524].
+pub const DESERT_NOIR_NAME: &str = "Desert Noir";
+/// All built-in preset names in settings-list order.
+const BUILTIN_NAMES: [&str; 5] = [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, MOJAVE_CLARITY_NAME, DESERT_NOIR_NAME];
 /// The file format this build reads and writes.
 pub const FORMAT: i64 = 1;
 /// Soft character caps for optional metadata strings [design].
@@ -780,13 +789,13 @@ impl TonePreset {
     }
 
     /// Built-in opt-in preset: Bevy's AgX curve with neutral grading, for AgX's highlight
-    /// roll-off on the sun and bright light under Physical lighting [design]. The sky's
-    /// display-value colours keep Tony McMapface's inverse under it (lights.rs `ToneCurve`),
-    /// so they shift with the curve (docs/design/tonemapping-presets.md).
+    /// roll-off on the sun and bright light under Physical lighting [design]. Display-value
+    /// sky layers use AgX's matching inverse curve (`lights.rs::active_tone_curve`,
+    /// `tone_input.wesl`) so weather colours stay faithful [design, #7524].
     pub fn agx_neutral_preset() -> Self {
         Self {
             name: AGX_NEUTRAL_NAME.into(),
-            description: Some("AgX curve with neutral grading: softer highlight roll-off. Sky colours shift with the curve.".into()),
+            description: Some("AgX curve with neutral grading: softer highlight roll-off.".into()),
             curve: PresetCurve::AgX,
             ..Self::default_preset()
         }
@@ -817,15 +826,74 @@ impl TonePreset {
         }
     }
 
+    /// Built-in opt-in preset: crisp, cooler, lower-haze AgX desert daylight look with light
+    /// sharpening and restrained bloom [design, #7524].
+    pub fn mojave_clarity_preset() -> Self {
+        Self {
+            name: MOJAVE_CLARITY_NAME.into(),
+            description: Some("Crisp, cooler AgX desert look with lighter haze, restrained bloom, and subtle sharpening.".into()),
+            curve: PresetCurve::AgX,
+            exposure: 0.0,
+            contrast: 1.0,
+            highlights: 0.04,
+            temperature: -0.045,
+            tint: 0.004,
+            post_saturation: 1.04,
+            shadows: SectionGrading { saturation: 0.98, gamma: 0.98, gain: 1.0, lift: 0.002 },
+            midtones: SectionGrading { saturation: 1.04, gamma: 1.0, gain: 1.0, lift: 0.0 },
+            highlights_grade: SectionGrading { saturation: 0.98, gamma: 1.0, gain: 1.0, lift: 0.0 },
+            bloom: BloomPreset { intensity: 0.85, threshold: 0.05, halation: 0.0 },
+            post: PostPreset { sharpening: 1.25, warmth: -0.10, vignette: 0.0, film_grain: 0.0 },
+            atmosphere: AtmospherePreset { fog_density: 0.85, haze: 0.80, sky_saturation: 1.08, shafts: 1.0 },
+            ..Self::default_preset()
+        }
+    }
+
+    /// Built-in opt-in preset: moody desaturated Blender Filmic western look with subtle lens
+    /// vignette, fine film grain, richer night/interior contrast, and dramatic light shafts
+    /// [design, #7524]. Keeps linear contrast at 1.0 so dark linear shadows are not crushed.
+    pub fn desert_noir_preset() -> Self {
+        Self {
+            name: DESERT_NOIR_NAME.into(),
+            description: Some("Moody desaturated Blender Filmic look with subtle vignette, fine film grain, and richer nights.".into()),
+            curve: PresetCurve::BlenderFilmic,
+            exposure: -0.06,
+            contrast: 1.0,
+            highlights: 0.12,
+            temperature: -0.015,
+            tint: 0.008,
+            post_saturation: 0.82,
+            shadows: SectionGrading { saturation: 0.85, gamma: 1.06, gain: 0.96, lift: -0.004 },
+            midtones: SectionGrading { saturation: 0.92, gamma: 1.02, gain: 1.0, lift: 0.0 },
+            highlights_grade: SectionGrading { saturation: 0.90, gamma: 1.0, gain: 1.04, lift: 0.0 },
+            bloom: BloomPreset { intensity: 1.15, threshold: 0.05, halation: 0.22 },
+            post: PostPreset { sharpening: 1.0, warmth: -0.06, vignette: 0.18, film_grain: 0.08 },
+            lighting: LightingPreset {
+                day: LightingSlot { sun: 1.05, sky: 0.95, ambient: 0.95, ao: 1.15 },
+                sunset: LightingSlot { sun: 1.12, sky: 0.95, ambient: 0.90, ao: 1.15 },
+                night: LightingSlot { sun: 0.95, sky: 0.85, ambient: 0.82, ao: 1.15 },
+                interior: LightingSlot { sun: 1.0, sky: 1.0, ambient: 0.90, ao: 1.15 },
+            },
+            atmosphere: AtmospherePreset { fog_density: 1.05, haze: 1.10, sky_saturation: 0.90, shafts: 1.25 },
+            ..Self::default_preset()
+        }
+    }
+
     /// All built-in presets in settings-list order: `Default` first, then opt-in looks.
-    pub fn builtins() -> [Self; 3] {
-        [Self::default_preset(), Self::agx_neutral_preset(), Self::mojave_filmic_preset()]
+    pub fn builtins() -> [Self; 5] {
+        [
+            Self::default_preset(),
+            Self::agx_neutral_preset(),
+            Self::mojave_filmic_preset(),
+            Self::mojave_clarity_preset(),
+            Self::desert_noir_preset(),
+        ]
     }
 
     /// The built-in presets, built once, for lookups that run every frame
     /// ([`TonePresets::effective_for_scene_ref`]) [design].
-    fn builtins_static() -> &'static [Self; 3] {
-        static BUILTINS: std::sync::LazyLock<[TonePreset; 3]> = std::sync::LazyLock::new(TonePreset::builtins);
+    fn builtins_static() -> &'static [Self; 5] {
+        static BUILTINS: std::sync::LazyLock<[TonePreset; 5]> = std::sync::LazyLock::new(TonePreset::builtins);
         &BUILTINS
     }
 
@@ -836,7 +904,7 @@ impl TonePreset {
 
     /// Whether `name` belongs to a built-in preset (case-insensitive).
     pub fn is_builtin_name(name: &str) -> bool {
-        [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME].iter().any(|b| b.eq_ignore_ascii_case(name))
+        BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(name))
     }
 
     /// The grading the preset lays on the world camera. Default's is Bevy's default.
@@ -895,8 +963,8 @@ impl TonePreset {
         if name.eq_ignore_ascii_case(DEFAULT_NAME) {
             return Err(format!("the name {DEFAULT_NAME} is the built-in preset's"));
         }
-        if let Some(builtin) = [AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME].into_iter().find(|b| b.eq_ignore_ascii_case(&name)) {
-            // These two became built-ins after 0.9.0, which took files of these names: a file
+        if let Some(builtin) = BUILTIN_NAMES[1..].iter().copied().find(|b| b.eq_ignore_ascii_case(&name)) {
+            // Opt-in built-ins added after 0.9.0, which took files of these names: a file
             // that was the saved pick now resolves to the built-in, so the line says so.
             return Err(format!("the name {name} is now a built-in preset's; the built-in {builtin} is used for that name, not this file"));
         }
@@ -1809,6 +1877,8 @@ mod tests {
         assert!(TonePreset::from_toml("format = 1\nname = \"default\"\n", "a").unwrap_err().contains("built-in"));
         assert!(TonePreset::from_toml("format = 1\nname = \"AgX Neutral\"\n", "a").unwrap_err().contains("built-in"));
         assert!(TonePreset::from_toml("format = 1\nname = \"mojave filmic\"\n", "a").unwrap_err().contains("built-in"));
+        assert!(TonePreset::from_toml("format = 1\nname = \"Mojave Clarity\"\n", "a").unwrap_err().contains("built-in"));
+        assert!(TonePreset::from_toml("format = 1\nname = \"desert noir\"\n", "a").unwrap_err().contains("built-in"));
         // A file named like a built-in added after 0.9.0: the line says the built-in is used.
         let why = TonePreset::from_toml("format = 1\n", "agx neutral").unwrap_err();
         assert!(why.contains("now a built-in") && why.contains("the built-in AgX Neutral is used"), "{why}");
@@ -1847,7 +1917,7 @@ mod tests {
             presets: vec![TonePreset { name: "Dusk".into(), exposure: 1.0, ..TonePreset::default_preset() }],
             ..Default::default()
         };
-        assert_eq!(s.names(), [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, "Dusk"]);
+        assert_eq!(s.names(), [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, MOJAVE_CLARITY_NAME, DESERT_NOIR_NAME, "Dusk"]);
         assert_eq!(s.toggle_bypass(), None, "Default has nothing to bypass");
         assert!(s.pick("mojave filmic"));
         assert_eq!(s.active, MOJAVE_FILMIC_NAME);
@@ -2089,7 +2159,7 @@ mod tests {
         )
         .unwrap();
         s.presets.push(custom);
-        for name in [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, "Custom Stage 2"] {
+        for name in [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, MOJAVE_CLARITY_NAME, DESERT_NOIR_NAME, "Custom Stage 2"] {
             assert!(s.pick(name));
             for in_studio in [false, true] {
                 let full = s.effective_for_scene(in_studio);
@@ -2314,5 +2384,39 @@ mod tests {
         assert!(s.selected_lut().is_none() && s.effective_lut(false).is_none());
         assert!(s.pick(DEFAULT_NAME));
         assert!(s.selected_lut().is_none());
+    }
+
+    #[test]
+    fn curated_builtins_are_opt_in_distinct_and_round_trip_when_duplicated() {
+        let builtins = TonePreset::builtins();
+        assert_eq!(builtins.len(), BUILTIN_NAMES.len());
+        assert_eq!(builtins[0], TonePreset::default_preset());
+        assert_eq!(TonePresets::default().active, DEFAULT_NAME);
+
+        // Every built-in is recognized case-insensitively, keeps linear contrast at 1.0 so
+        // linear shadows are not crushed, and round-trips losslessly when duplicated under a
+        // user name.
+        for (i, preset) in builtins.iter().enumerate() {
+            assert_eq!(preset.name, BUILTIN_NAMES[i]);
+            assert!(TonePreset::is_builtin_name(&preset.name));
+            assert!(TonePreset::is_builtin_name(&preset.name.to_ascii_uppercase()));
+            assert_eq!(preset.contrast, 1.0, "{} keeps linear contrast at 1.0", preset.name);
+
+            let mut dup = preset.clone();
+            dup.name = format!("{} Copy", preset.name);
+            let toml = dup.to_toml();
+            let (parsed, unknown) = TonePreset::from_toml_checked(&toml, "copy").unwrap();
+            assert!(unknown.is_empty(), "{} had unknown keys {unknown:?}", preset.name);
+            assert_eq!(parsed, dup, "{} round-trips through TOML", preset.name);
+        }
+
+        // Mojave Clarity and Desert Noir provide distinct curves and looks.
+        let clarity = TonePreset::mojave_clarity_preset();
+        let noir = TonePreset::desert_noir_preset();
+        assert_eq!(clarity.curve, PresetCurve::AgX);
+        assert_eq!(noir.curve, PresetCurve::BlenderFilmic);
+        assert!(clarity.post.sharpening > 1.0 && clarity.atmosphere.haze < 1.0);
+        assert!(noir.post_saturation < 1.0 && noir.post.vignette > 0.0 && noir.post.film_grain > 0.0);
+        assert_ne!(clarity.grading(), noir.grading());
     }
 }

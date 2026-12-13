@@ -175,3 +175,7 @@ path = "tests/pp_devkit_data.rs"
 [[test]]
 name = "yui_plugin_version"
 path = "tests/yui_plugin_version.rs"
+
+[[test]]
+name = "ui_hud_template_locus"
+path = "tests/ui_hud_template_locus.rs"

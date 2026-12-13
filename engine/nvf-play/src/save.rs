@@ -846,8 +846,6 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     // A co-op guest's save: its own game, with the character as it is now.
     let (game, engine) = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => {
-            let mut e = solo.engine.clone();
-            (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (engine.third_person, engine.distance, engine.sneak, engine.always_run, engine.flashlight, engine.magazine);
             let h = &solo.header;
             (header.place, header.location, header.weather) = (h.place.clone(), h.location.clone(), h.weather.clone());
             (header.game_year, header.game_month, header.game_day, header.game_hour) = (h.game_year, h.game_month, h.game_day, h.game_hour);
@@ -860,6 +858,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             if !undone.is_empty() {
                 info!("save: the host's story taken off the guest's save: {}", undone.join(", "));
             }
+            let e = guest_engine(&solo.engine, &engine, &mut now.player);
             (solo.game.clone().with_character_of(&now), e)
         }
         None => (game, engine),
@@ -1425,6 +1424,32 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
     e
 }
 
+/// A co-op guest's save's engine part: its own game's (`solo`), with the view and the
+/// weapon as they are now (`live`) and the map markers the character found while visiting
+/// (`now`'s claims: taken out, so its next load does not add them again).
+fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState) -> EngineSnapshot {
+    let mut e = solo.clone();
+    carry_found_markers(&mut e, std::mem::take(&mut now.claims.markers));
+    (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (live.third_person, live.distance, live.sneak, live.always_run, live.flashlight, live.magazine);
+    e
+}
+
+/// The map markers a co-op guest found while visiting go into its own game's found set:
+/// the character's knowledge of the places it has been, so fast travel to them stays when
+/// it comes back to its own game. `solo` is the guest's own engine part; `found` the markers
+/// the guest itself found (`compass::discover`), not the live found set: that one is the
+/// host world's, with every marker the host found (#6221).
+fn carry_found_markers(solo: &mut EngineSnapshot, found: std::collections::BTreeSet<fnv_sim::FormId>) {
+    const KEY: &str = "map_markers_found";
+    let mut all: std::collections::BTreeSet<u32> = solo.extra.get(KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let before = all.len();
+    all.extend(found.iter().map(|f| f.0));
+    if all.len() != before {
+        info!("save: {} map marker(s) found in co-op kept in the guest's own game", all.len() - before);
+        solo.extra.insert(KEY.to_string(), serde_json::to_value(all).unwrap_or_default());
+    }
+}
+
 fn header(world: &World, kind: SaveKind, game: &fnv_game::game::GameSnapshot, engine: &EngineSnapshot) -> SaveHeader {
     let mut h = SaveHeader::new(kind);
     let d = &world.resource::<PlayWorld>().0;
@@ -1694,15 +1719,8 @@ fn replay_claims(world: &mut World) {
             corner.push(l.into());
         }
     }
-    // The map markers found in another player's world (coop-shared-progress.md §2):
-    // found here too, as a save's own are (no notice, no XP).
-    let markers = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()).map(|rt| std::mem::take(&mut rt.game.player.claims.markers)).unwrap_or_default();
-    if !markers.is_empty() {
-        info!("co-op: {} map marker(s) found in co-op are found here too", markers.len());
-        let mut found = world.get_resource::<crate::pipboy::data::DataState>().map(|s| s.discovered().clone()).unwrap_or_default();
-        found.extend(markers.iter().map(|m| m.0));
-        crate::pipboy::data::DataState::restore_discovered(world, found);
-    }
+    // The map markers found in another player's world are not replayed here: the guest's
+    // save already put them in its own found set (`guest_engine`).
 }
 
 #[cfg(test)]
@@ -1720,6 +1738,49 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
+        let mut e = EngineSnapshot::default();
+        e.extra.insert("map_markers_found".into(), serde_json::json!(ids));
+        e
+    }
+
+    fn found_of(e: &EngineSnapshot) -> Vec<u32> {
+        serde_json::from_value(e.extra["map_markers_found"].clone()).unwrap()
+    }
+
+    /// A co-op guest's save keeps the map markers it found while visiting, with those its
+    /// own game already had, so fast travel to them is still there after it leaves.
+    #[test]
+    fn a_guests_save_keeps_the_markers_it_found_while_visiting() {
+        let ids = |v: &[u32]| v.iter().map(|&f| fnv_sim::FormId(f)).collect();
+        let mut solo = engine_with_found(&[0x10, 0x20]);
+        carry_found_markers(&mut solo, ids(&[0x20, 0x30, 0x40]));
+        assert_eq!(found_of(&solo), vec![0x10, 0x20, 0x30, 0x40]);
+        // Nothing found while visiting, or no found set in the guest's own game.
+        let mut same = engine_with_found(&[0x10]);
+        carry_found_markers(&mut same, ids(&[0x10]));
+        assert_eq!(found_of(&same), vec![0x10]);
+        let mut none = EngineSnapshot::default();
+        carry_found_markers(&mut none, ids(&[0x30]));
+        assert_eq!(found_of(&none), vec![0x30]);
+    }
+
+    /// A guest plays the host's world, so the live found set holds every marker the host
+    /// found. Its own save keeps only those the guest itself found while visiting (#6221).
+    #[test]
+    fn a_guests_save_does_not_take_the_hosts_markers() {
+        let solo = engine_with_found(&[0x10]);
+        // Live: the guest's own 0x10 is not in the host's world; 0x20 the host already
+        // knew; 0x30 the guest found while visiting.
+        let live = engine_with_found(&[0x20, 0x30]);
+        let mut now = fnv_game::game::PlayerState::default();
+        now.claims.markers.insert(fnv_sim::FormId(0x30));
+        let e = guest_engine(&solo, &live, &mut now);
+        assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
+        // Carried once: not left in the character for the next load to replay too.
+        assert!(now.claims.markers.is_empty());
+    }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).
     #[test]
