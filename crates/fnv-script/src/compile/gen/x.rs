@@ -475,6 +475,11 @@ impl Gen<'_> {
             Some((_, n)) => (None, n),
             None => (None, w),
         };
+        // A classic `set Quest.var to ...` becomes `Quest.var := ...` here. Only the
+        // first token names the destination when the RHS needs the extender parser.
+        if let Some(h) = head.filter(|_| self.set_line && p.i == 1 && p.peek().is_some_and(|t| t.is(XKind::Op, ":="))) {
+            return self.remote(h, name).map(val_expr);
+        }
         let is_local = head.is_none() && self.var(name).is_some();
         if !is_local {
             if let Some(f) = self.xfunction(name) {

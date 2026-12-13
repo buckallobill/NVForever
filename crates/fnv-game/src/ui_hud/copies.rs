@@ -1,6 +1,7 @@
 //! Template copies beside the existing drawing [design: ui-tile-tree.md §4.1].
 
 use super::{Shown, Texts};
+use fnv_ui::expr::{Arg, Op, Src};
 use fnv_ui::{MemSource, TileId, Ui, Value};
 
 /// Kinds supplied by the drawing, including its unused player marker [design].
@@ -92,6 +93,56 @@ impl Default for Frame {
     }
 }
 
+/// True when `src` names the parent tile: `parent()` or the bare `parent` spelling
+/// the stock/VUI+ files use.
+fn is_parent_src(src: &Src) -> bool {
+    matches!(src, Src::Parent) || matches!(src, Src::Named(name) if name.eq_ignore_ascii_case("parent"))
+}
+
+/// True when `ops` copies `trait_name` from the parent tile, including through
+/// nested operator sequences (`<sub><copy src="parent" trait="x"/></sub>`).
+fn expr_copies_parent_trait(ops: &[Op], trait_name: &str) -> bool {
+    ops.iter().any(|op| match &op.arg {
+        Arg::Ref { src, name } => is_parent_src(src) && name.eq_ignore_ascii_case(trait_name),
+        Arg::Seq(inner) => expr_copies_parent_trait(inner, trait_name),
+        _ => false,
+    })
+}
+
+/// True when `tile`'s `trait_name` expression copies that trait from its parent.
+fn trait_copies_parent(ui: &Ui, tile: TileId, trait_name: &str) -> bool {
+    ui.tile(tile)
+        .trait_index(trait_name)
+        .and_then(|index| ui.tile(tile).traits[index].expr.as_deref())
+        .is_some_and(|ops| expr_copies_parent_trait(ops, trait_name))
+}
+
+/// Marks only the VUI+ meter wrapper pattern with [`fnv_ui::input::NO_ORIGIN`]
+/// [design, #7014]: a `template_meter` subtree whose root `<rect name="meter">`
+/// wrapper omits `<locus>` and whose child copies the wrapper's parent `x`/`y`,
+/// so `HUDMainMenu`'s additive layout does not double-apply the wrapper's `(x, y)`
+/// onto that child (Vanilla UI Plus `menus\prefabs\hudtemplates.xml`; zero DLL/source
+/// consulted). Stock `template_meter` is an `<image>` root and both stock compass
+/// group rect templates set `<locus>1</locus>` authored `y` 5 (runtime `y` 30/10
+/// below), so they never match. Every other omitted-locus `<rect>` in any other
+/// template subtree is left untouched: this is deliberately narrower than marking
+/// every locus-less copied rect.
+fn mark_meter_wrapper_rects(ui: &mut Ui, root: TileId) {
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        let tile = ui.tile(id);
+        let children = tile.children.clone();
+        let is_omitted_locus_rect = tile.kind == "rect" && tile.trait_index("locus").is_none();
+        let child_copies_parent_xy = children
+            .iter()
+            .any(|&child| trait_copies_parent(ui, child, "x") && trait_copies_parent(ui, child, "y"));
+        if is_omitted_locus_rect && child_copies_parent_xy {
+            ui.set_trait(id, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        }
+        stack.extend(children);
+    }
+}
+
 /// All HUD code-copy creation goes here [design]. The copies are `Origin::Code`, so
 /// the tile renderer does not draw them as mod tiles.
 /// Includes are already expanded in loaded templates [documented:
@@ -100,6 +151,11 @@ fn code_copy(ui: &mut Ui, at: &str, template: &str, name: &str) -> Option<TileId
     let tile = ui.add_code_tile_from_template(&MemSource::default(), at, template, Some(name))?;
     // Keep separate pools even when templates are missing or share names [design].
     ui.set_trait(tile, "_NVFHudTemplate", Value::Str(template.into()));
+    // Narrow [design, #7014] gate: only `template_meter` subtrees can mark a
+    // wrapper; compass groups and every other template keep their authored locus.
+    if template == "template_meter" {
+        mark_meter_wrapper_rects(ui, tile);
+    }
     Some(tile)
 }
 

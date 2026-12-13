@@ -54,6 +54,17 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - Unarmed: weapon damage × multiplier × condition + UnarmedDamage
      (`fAVDUnarmedDamageBase` + `fAVDUnarmedDamageMult` × Unarmed) + the crippled-arm
      term.
+   - A creature's own blow (no weapon drawn, CREA DATA Damage in the Fists' place):
+     its DATA Damage alone, without UnarmedDamage, neither the Unarmed-skill base nor
+     the actor value's modifiers; and its critical adds its DATA Damage again, 2 × DATA
+     Damage before armour [observed: issue #7420, 2026-12-11, Fallout: New Vegas
+     1.4.0.525, a spawned `CrCoyote` (DATA Damage 15) on an unarmoured settler: 15 a
+     blow with UnarmedDamage 0 and after `ModAV UnarmedDamage 50` alike, 30 a blow on
+     11 of 11 hits with CritChance 100] (`Attacker::creature`; `nvf_play::combat` sets
+     the critical damage to DATA Damage over the Fists' 0). Its blow takes no weapon
+     condition: the Fists' condition is not read, the blow is whole [design: a creature
+     carries no Fists]. The crippled-arm term on a creature's blow was not measured
+     and stays as for a person's [hypothesis].
    - The crippled-arm term is weapon damage × (`fDamageArmConditionBase` − 1 +
      `fDamageArmConditionMult` × arm condition) / 2.
    - The condition multiplier is the original's hard-coded one: full damage at and above
@@ -419,6 +430,21 @@ between them in the original [observed: owner playtest, #2739].
     takes a multiplier of 1.0 (`ProjectileStats::fall`, the same rule as Bouncy Mult's
     0). Its flight, its reach in VATS, an NPC's throw choice and the aim of the low arc
     all use it. A Missile of 0 still flies straight.
+  - **An NPC's lobbed shot.** A Securitron's grenade launcher (`WeapNVSecuritronLauncher`,
+    max range 2,000, spread 2) fires `SecuritronGrenadeProjectile`: a Missile of speed
+    2,000, gravity 1.5, range 10,000 [observed: FalloutNV.esm WEAP/PROJ DATA]. Fired along
+    the line to its target, it falls 0.5 × 1,030 × t² below it: about 130 units at 1,000
+    units out, 500 at 2,000, so it lands well short; in the original it lands on its
+    target [observed: player report, Freeside's Securitrons in both games]. A gunman whose
+    round gravity bends (not hitscan, not a beam, PROJ gravity × the world's above 0)
+    now launches it on the low arc through its aim point: for speed v, flat distance d,
+    height h above the launch point and gravity g, tan θ = (v² − √(v⁴ − g(g d² + 2 h
+    v²))) / (g d); beyond that reach (no root), at 45° towards it. Its spread is then
+    drawn around that direction as before [design: the same solution as a scripted weapon
+    use and an NPC's grenade throw; how the original chooses its angle is not known,
+    hypothesis: the low arc]. The flight's gravity is constant and its step averages the
+    velocity over each frame, so the solved arc is the arc flown, with no drag to match.
+    Other shots still go straight along the line.
 - **Explosions.**
   - Without Alt. Trigger, the explosion goes off on impact.
   - With it, a lobber bounces (× its bouncy multiplier, else `default_bounce`) and
@@ -698,6 +724,19 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
   - The last hit (location, critical, attacker, weapon) is kept for `GetHitLocation`,
     which is now implemented.
   - OnHit runs with the attacker, then OnHitWith with the weapon.
+  - Order within the hit: JIP's hit handlers, then the xNVSE `OnHit` and `OnHitWith`
+    events (SetEventHandler), then the damage, then the target's OnHit and OnHitWith
+    blocks [documented: SetEventHandler's event table, the events run "before damage,
+    unlike the OnHit block" (ext-events.md §2); SetOnHitEventHandler, before the damage;
+    observed: npc-behaviour-compare.md §16.3, the event reported Health 1.76 on the
+    killing shot; hypothesis: JIP's handlers before xNVSE's] (#7373). Until 2026-12-12
+    the events ran with the blocks, after the damage.
+  - A hit on a corpse (enabled and not deleted) deals nothing, credits no one and does
+    not kill again, but becomes its last hit (`GetHitLocation`; the killing hit stays)
+    and runs the xNVSE events and the blocks [documented: GECK wiki OnHit, "Still runs
+    on dead actors. If a filter is needed, check GetDead or GetLifeState."] (#7374).
+    JIP's hit handlers and the weapon's own OnHit block do not run on it [hypothesis:
+    the wiki does not say]. Until 2026-12-12 a corpse ran nothing.
   - Child races and Invulnerable creatures take nothing.
   - Essential actors (base flag or `SetActorRefEssential`) fall unconscious at 1 health
     instead of dying [design]; they get up again (docs/spec-notes/unconscious.md).
@@ -740,7 +779,8 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
 - **Checked** [observed 2026-10-09, `nvforever --cell Goodsprings --play`, exit 0, "run
   finished"; screenshots kept privately]:
   - **Raven** (creature, 6 health): killed by one 9mm hit, its OnHit script ran, +1 XP
-    (very easy creature). Later hits on the corpse did nothing.
+    (very easy creature). Later hits on the corpse did nothing (it ran no OnHit then;
+    since #7374 a corpse's OnHit runs, nothing else changes).
   - **Goodsprings Settler** (55 health, Field Hand Outfit, DT 2): 7 hits (7.2 each, a
     23.2 critical) killed it, +10 XP.
   - **The body:** it lay in the death pose, the crosshair showed "Search", and
@@ -1245,6 +1285,10 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   player's own mines never go off for the player. They spare the player's teammates too,
   which is a hypothesis: they are the player's side. `iProjectileMineShooterCanTrigger` is
   1 in the data, which the owner's rule overrides; what the setting does is open.
+  A creature flagged "Flies" never sets one off [documented: GECK wiki Animation Tab,
+  "floor projectiles like mines do not get triggered"]: cazadors, bloatflies, eyebots and
+  Mister Gutsies, ED-E among them, the flag read through a leveled list's pick or a "Use
+  Model/Animation" template (`Game::flies`; `functions::sets_off_mine`, #7360).
 - **Fuse** [owner 2026-10-19: the player's Explosives skill sets how long you have, about
   3 s nominal]: the PROJ timer × (0.35 + 0.65 × the Explosives of whoever set it off ÷
   100), never below `fMinesDelayMin` [design, #1659]. For the frag mine (timer 3) that is

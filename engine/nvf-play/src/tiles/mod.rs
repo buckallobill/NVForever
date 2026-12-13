@@ -437,6 +437,7 @@ impl HudTiles<'_> {
                 text: note.text.clone(),
                 icon: note.icon.clone().unwrap_or_else(|| crate::corner_messages::DEFAULT_ICON.into()),
                 strength: f64::from(c.strength()),
+                source: note.source.clone(),
             })
         });
         let quest = self.quests.as_ref().filter(|_| shown.quests || shown.location).and_then(|q| {

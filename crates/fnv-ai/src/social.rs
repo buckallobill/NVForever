@@ -79,8 +79,14 @@
 //!   in a combat state", "places a mine near an actor"): when the player's body starts a
 //!   gun's shot, a throw or a mine (`Game::anim_state`), the nearest actor within
 //!   [`REACT_DISTANCE`] with a line says it, at most once per `fCommentOnPlayerActionsTimer`
-//!   (60) for the area [hypothesis: the setting's meaning]. The masters have lines only
-//!   for PLAYERFIREWEAPON, PLAYERTHROWGRENADE and PLAYERLAYMINE [observed].
+//!   (60) for the area [hypothesis: the setting's meaning]. PLAYERINIRONSITES is "used
+//!   when the player has an actor in their iron sights" [documented: Topics Tab, which
+//!   spells it PLAYERIRONSITES]: when the player aims down a gun's sights at an actor
+//!   (the crosshair's first reference at any range, GetCrosshairRefEx), or the sights
+//!   move onto another one, that actor says it if it is within [`REACT_DISTANCE`] and
+//!   has a line, on the same timer [hypothesis: who speaks and the timer; #6981]. The
+//!   masters have lines for PLAYERFIREWEAPON, PLAYERTHROWGRENADE, PLAYERLAYMINE and
+//!   PLAYERINIRONSITES [observed].
 //! - **Observe combat** ("ObserveCombat: actors in "spectator" mode -- watching a combat
 //!   but not joining in" [documented: Misc Tab]): an actor within [`OBSERVE_DISTANCE`]
 //!   of an actor in Combat, and within [`REACT_DISTANCE`] of the player, says its line,
@@ -202,6 +208,8 @@ pub(crate) struct Social {
     fleeing: BTreeMap<FormId, f64>,
     /// The player's body last frame: a gun's shot going, a throw going.
     player_was: (bool, bool),
+    /// The reference in the player's iron sights last frame (`None` when not aiming).
+    sighted: Option<FormId>,
     /// The Looks turning bodies, by actor: the target, how far the turn is, and the body's
     /// heading (radians; a walker's own heading stays its route's).
     looks: BTreeMap<FormId, (FormId, LookTurn, f32)>,
@@ -252,6 +260,7 @@ impl Default for Social {
             observed: BTreeMap::new(),
             fleeing: BTreeMap::new(),
             player_was: (false, false),
+            sighted: None,
             looks: BTreeMap::new(),
         }
     }
@@ -510,7 +519,8 @@ impl Ai {
     }
 
     /// Reactions to what the player does (module notes): a gun's shot, a grenade's throw
-    /// or a mine laid, seen as it starts on the player's body.
+    /// or a mine laid, seen as it starts on the player's body; an actor coming into the
+    /// player's iron sights.
     fn player_actions(&mut self, game: &mut Game, player: Place, events: &mut Vec<(FormId, AiEvent)>) {
         let body = game.anim_state(FormId::PLAYER_REF).cloned().unwrap_or_default();
         let gun = game.weapon_equipped(FormId::PLAYER_REF).and_then(|w| game.data.weapon_anim_types.get(&w)).is_some_and(|t| GUN_ANIM_TYPES.contains(t));
@@ -518,6 +528,10 @@ impl Ai {
         // alone could fall between two looks.
         let firing = gun && matches!(body.action, Some(AnimAction::Attack | AnimAction::FollowThrough | AnimAction::AttackReturn));
         let (was_firing, was_throwing) = std::mem::replace(&mut self.social.player_was, (firing, body.throwing));
+        // In the sights (a gun's, `AnimState::iron_sights`): what the crosshair meets first
+        // at any range.
+        let sighted = body.iron_sights.then(|| game.senses.crosshair_far.or(game.senses.crosshair_ref)).flatten();
+        let was_sighted = std::mem::replace(&mut self.social.sighted, sighted);
         let topic = if body.throwing && !was_throwing {
             if body.mine {
                 "PLAYERLAYMINE"
@@ -526,6 +540,8 @@ impl Ai {
             }
         } else if firing && !was_firing {
             "PLAYERFIREWEAPON"
+        } else if sighted.is_some() && sighted != was_sighted {
+            "PLAYERINIRONSITES"
         } else {
             return;
         };
@@ -535,6 +551,10 @@ impl Ai {
         }
         let Some(t) = game.data.by_edid(topic).filter(|t| game.data.topic_defs.contains_key(t)) else { return };
         let mut near: Vec<(FormId, Place, f32)> = self.onlookers(game, player, fallout::REACTION_TO_PLAYER_ACTIONS);
+        // Only the actor in the sights answers being aimed at.
+        if topic == "PLAYERINIRONSITES" {
+            near.retain(|(a, _, _)| Some(*a) == sighted);
+        }
         near.sort_by(|a, b| a.2.total_cmp(&b.2));
         for (actor, _, away) in near {
             if let Some(line) = game.say(actor, None, t, false) {
@@ -816,7 +836,8 @@ impl Ai {
     /// conversation between actors to the speaker (`Game::facings`: SayTo lines, hellos,
     /// conversations; not a line whose script asked for no turning); who waits for a
     /// partner turns to it as it comes. Not on furniture, on its way, or turning with its
-    /// Dialogue package already.
+    /// Dialogue package already; nor to one in another interior or worldspace, whose
+    /// coordinates are not this space's [design: as a script's Look, #7056].
     fn face_listeners(&mut self, game: &mut Game, dt: f32) {
         let mut pairs: Vec<(FormId, FormId)> = game.facings().into_iter().filter(|f| f.body).map(|f| (f.who, f.to)).collect();
         pairs.extend(self.agents.iter().filter_map(|(id, a)| match a.chat {
@@ -831,7 +852,7 @@ impl Ai {
             if !self.is_high(who) || a.using.is_some() || walking || a.talk == Some(Talking::Speaking) {
                 continue;
             }
-            if let Some(at) = goal::place_of_ref(game, to) {
+            if let Some(at) = goal::place_of_ref(game, to).filter(|at| at.space == a.walker.space) {
                 self.face(game, who, at, dt);
             }
         }
@@ -849,7 +870,7 @@ impl Ai {
     /// nothing turns the body back: a standing actor keeps its heading, a walker takes its
     /// route's again [observed: same]. Not turned (its head still is, the engine's): an
     /// actor out of the loaded area, dead, in furniture, or turning to the player for its
-    /// Dialogue package.
+    /// Dialogue package; nor one whose target is in another interior or worldspace (#7056).
     fn face_looks(&mut self, game: &mut Game, dt: f32) {
         let wanted = game.body_looks();
         let over: Vec<FormId> = self.social.looks.keys().copied().filter(|a| !wanted.iter().any(|(w, t)| w == a && self.social.looks.get(a).is_some_and(|l| l.0 == *t))).collect();
@@ -890,7 +911,9 @@ impl Ai {
                 }
                 continue;
             }
-            let Some(at) = goal::place_of_ref(game, to) else { continue };
+            // A target in another interior or worldspace: its coordinates are not this
+            // space's, so the body is not turned to them (#7056).
+            let Some(at) = goal::place_of_ref(game, to).filter(|at| at.space == a.walker.space) else { continue };
             let (feet, space, walking) = (a.walker.feet, a.walker.space, a.activity == Activity::Travelling);
             let d = [at.pos[0] - feet[0], at.pos[1] - feet[1]];
             if d[0].hypot(d[1]) < 1.0 {

@@ -317,7 +317,7 @@ fn actual_source_provenance_preserves_the_unusable_error_gate_and_neighbor_frequ
     let errors: Vec<_> = g.events.iter().filter_map(|event| match &event.kind {
         EventKind::ScriptError { unit, error } => Some((unit.as_str(), error.as_str())), _ => None,
     }).collect();
-    assert_eq!(errors, [("JIP hit handler", "0x00000000 is not a function script")]);
+    assert_eq!(errors, [("JIP hit handler (0x00000000)", "0x00000000 is not a function script")]);
 }
 
 #[test]

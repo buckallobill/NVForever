@@ -48,7 +48,10 @@
 //! - **Leaving.** Tab says goodbye: it picks the offered Goodbye choice that does nothing
 //!   but leave (`Game::choice_only_leaves`: no script, nothing offered after it), never a
 //!   companion's Wait or a workbench, which carry the Goodbye flag too (#6090); when every
-//!   Goodbye offered does something, Tab leaves without choosing one. A chosen line
+//!   Goodbye offered at a topic list does something, Tab leaves it without choosing one;
+//!   at a line's own choices Tab is then refused, as where none is offered (#7006: Doc
+//!   Mitchell's last choices all lead to the farewell whose end script opens his door, so
+//!   breaking off there soft-locked a new game). A chosen line
 //!   with the Goodbye flag is said on this screen like the lines before it, the player
 //!   held, and ends the conversation when it is over [owner statement 2026-11-11, issue
 //!   #2157: the last line of a conversation must hold the player like the rest; said in
@@ -65,7 +68,8 @@
 //!   when it is over [hypothesis, as before]. At a topic list (the top level)
 //!   without a Goodbye choice, Tab leaves it and a log line names the actor (#1595: Julie
 //!   Farkas's top level has no Goodbye in the data) [design]; at a line's own choices
-//!   without one Tab is refused (a forced conversation; a log line says so).
+//!   without a Goodbye that only leaves Tab is refused (a forced conversation; a log line
+//!   says so): the player chooses, and the chosen line's scripts run.
 //! - **The views.** The rules are here; a view only shows them and asks. The hand-built
 //!   menu's buttons and the menu drawn from its file (`crate::tiles::dialog_menu`) both come
 //!   back through [`ViewInput`]: hover, pick, a step and skip, held to the list they were for
@@ -87,7 +91,8 @@
 //!   choice (0-based, as `fnvtool dialogue talk`'s `index`), a topic's Editor ID or hex
 //!   FormID picks that topic, any other text picks the choice that reads so (ignoring
 //!   case; a part of it if only one choice contains it; quotes force text), `leave`
-//!   leaves as Tab does, `skip` skips the response being said, and `break` presses
+//!   leaves as Tab does (and breaks off where Tab is refused), `tab` presses Tab as the
+//!   player does (refused where the player's is), `skip` skips the response being said, and `break` presses
 //!   Shift+Tab (which does something only with the debug switch).
 //!
 //! `NVF_PLAY_TEST_TALK_DELAY=<seconds>` (default [`AID_CHOOSE_SECONDS`]) is how long the
@@ -146,6 +151,8 @@ pub enum Step {
     Skip,
     /// Leave as Tab does (the Goodbye choice), else break off.
     Leave,
+    /// Tab as the player presses it: refused where the player's is (#7006).
+    Tab,
     /// Shift+Tab: breaks the conversation off if the debug switch allows it.
     Break,
 }
@@ -169,6 +176,7 @@ fn parse_step(s: &str) -> Step {
     }
     match s.to_ascii_lowercase().as_str() {
         "leave" => Step::Leave,
+        "tab" => Step::Tab,
         "skip" => Step::Skip,
         "break" => Step::Break,
         _ => match s.parse::<usize>() {
@@ -246,7 +254,7 @@ pub fn pick(step: &Step, offers: &[Offer]) -> Result<usize, String> {
                 _ => Err(format!("{s:?} is part of several choices (offered: {})", listed(offers))),
             }
         }
-        Step::Skip | Step::Leave | Step::Break => Err("not a choice".into()),
+        Step::Skip | Step::Leave | Step::Tab | Step::Break => Err("not a choice".into()),
     }
 }
 
@@ -305,7 +313,7 @@ pub fn shown_text(text: &str) -> String {
 /// The name an actor is shown by: its template's or base form's display name, else its
 /// Editor ID (`SimState::ref_name`).
 fn speaker_name(g: &Game, sim: &SimState, actor: FormId) -> String {
-    sim.ref_name(Some(g), actor.0).map(str::to_string).unwrap_or_else(|| g.data.name(actor))
+    sim.ref_name(Some(g), actor.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(actor))
 }
 
 /// The text of the response being said in the conversation, if it has any.
@@ -654,15 +662,17 @@ enum Act {
 /// its index; `Game::choice_only_leaves`); at a topic list without one (`topic_list`),
 /// leave it, so no top level traps the player [design, #1595: Julie Farkas's top level
 /// has no Goodbye in the data; observer check 12 asks whether the original's Tab leaves
-/// any topic list]; where Goodbye choices are offered but each does something (`goodbye`:
-/// a companion's Wait, its workbench, a farewell that sets a stage), break off rather
-/// than run one [design, #6090: Tab is the way out, not an order]; else, forced, break
-/// off, or be refused (a line's own choices without a Goodbye: a forced conversation).
-fn resolve(act: Act, leave: Option<usize>, goodbye: bool, topic_list: bool) -> Act {
+/// any topic list], also where its Goodbyes each do something (a companion's Wait, its
+/// workbench), so none is run [design, #6090: Tab is the way out, not an order]; at a
+/// line's own choices without one, forced (the aids), break off, else be refused: a
+/// forced conversation, whose choices may all lead to a line the quest needs (#7006: Doc
+/// Mitchell's last three choices all end in the farewell 0x001057E7, whose end script
+/// opens his door; breaking off there skipped it) [design; observer check 298 asks the
+/// original].
+fn resolve(act: Act, leave: Option<usize>, topic_list: bool) -> Act {
     match (act, leave) {
         (Act::Leave { .. }, Some(i)) => Act::Choose(i),
         (Act::Leave { .. }, None) if topic_list => Act::LeaveTopicList,
-        (Act::Leave { .. }, None) if goodbye => Act::BreakOff,
         (Act::Leave { force: true }, None) => Act::BreakOff,
         (a, _) => a,
     }
@@ -967,6 +977,7 @@ pub(crate) fn input(
                         (Act::Leave { force: true }, "test aid")
                     }
                     Some(Step::Leave) => (Act::Leave { force: true }, "test aid"),
+                    Some(Step::Tab) => (Act::Leave { force: false }, "test aid (Tab)"),
                     Some(step) => match pick(&step, &offered) {
                         Ok(i) => {
                             info!("test aid NVF_PLAY_TEST_TALK: step {step:?} picks choice {i}");
@@ -994,7 +1005,14 @@ pub(crate) fn input(
     // The player.
     if act.is_none() && *state.get() == PlayState::Dialogue {
         let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
-        let confirm = keys.any_just_pressed([Enter, NumpadEnter, Space]) || controls.just_pressed(Control::Activate);
+        // On a controller pad A is Enter here (`crate::pad::menu_keys`, as it goes down); an
+        // Activate on that button is not read again (#7322).
+        let confirm = confirm_of(
+            keys.any_just_pressed([Enter, NumpadEnter, Space]),
+            activate_is_enter(&controls.bindings),
+            controls.just_pressed(Control::Activate),
+            crate::bindings::keys_with_pad() && controls.physical_just_pressed(Control::Activate),
+        );
         if keys.just_pressed(Tab) && shift {
             // Only with the debug switch; otherwise Shift+Tab does nothing (it is not Tab).
             if sc.debug_break {
@@ -1046,9 +1064,9 @@ pub(crate) fn input(
     if let Some((act, by)) = act {
         let leave = offered.iter().position(|o| o.only_leaves);
         let goodbye = offered.iter().any(|o| o.goodbye);
-        let act = resolve(act, leave, goodbye, conv.topic_list);
+        let act = resolve(act, leave, conv.topic_list);
         match act {
-            Act::LeaveTopicList | Act::BreakOff if goodbye => {
+            Act::LeaveTopicList if goodbye => {
                 info!("dialogue: {by} leaves {}: every Goodbye offered does something (a command, a script), so none is chosen (#6090)", conv.actor)
             }
             Act::LeaveTopicList => info!("dialogue: {by} leaves {}'s topic list, which offers no Goodbye (#1595: the data's or a condition's gap)", conv.actor),
@@ -1060,6 +1078,7 @@ pub(crate) fn input(
                 Act::Skip => ("skip", None, (!g.skip_response()).then(|| "nothing to skip".to_string())),
                 Act::BreakOff => ("break_off", None, (!g.end_dialogue()).then(|| "no conversation".to_string())),
                 Act::LeaveTopicList => ("leave", None, (!g.end_dialogue()).then(|| "no conversation".to_string())),
+                Act::Leave { .. } if goodbye => ("leave", None, Some("a line's own choices, whose every Goodbye does something (a script, a line after it): choose one (#7006)".to_string())),
                 Act::Leave { .. } => ("leave", None, Some("this conversation offers no goodbye".to_string())),
             })
         });
@@ -1074,6 +1093,35 @@ pub(crate) fn input(
     for n in notes {
         st.trace_note(n);
     }
+}
+
+/// Whether the controller's Activate sits on the button that is Enter in a conversation
+/// (`crate::pad::menu_keys`: pad A, as it goes down), so the conversation takes that press
+/// from Enter alone. Read as Activate too it would count twice when Activate shares its
+/// button with a hold or a double tap (`Grab=Hold A`): the resolver gives that Activate
+/// on the release, after Enter already skipped the line on the press, and the release
+/// then chose the reply shown next [observed: #7322's report, a DualSense through
+/// DS4Windows; the two readings: this module and `crate::pad::resolver`]. A combo on the
+/// button is still read as Activate (its own press, not A's alone). The keyboard and
+/// mouse keep their Activate.
+pub(crate) fn activate_is_enter(b: &crate::bindings::Bindings) -> bool {
+    use crate::pad::binding::PadBinding;
+    if b.device != crate::bindings::InputDevice::Controller {
+        return false;
+    }
+    let button = match b.pad_binding(Control::Activate) {
+        Some(PadBinding::Press(crate::pad::PadInput::Button(x)) | PadBinding::Hold(x) | PadBinding::Double(x)) => x,
+        _ => return false,
+    };
+    let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::DIALOGUE), tab: 0 };
+    crate::pad::menu_key_at(button, at) == Some(KeyCode::Enter)
+}
+
+/// The conversation's confirm this frame: Enter or Space gone down, or Activate. When
+/// Activate sits on the controller's Enter button ([`activate_is_enter`]) only its keyboard
+/// key counts (`keys_activate`, with Keys With Pad): the button's press is Enter's.
+fn confirm_of(enter: bool, activate_on_enter: bool, activate: bool, keys_activate: bool) -> bool {
+    enter || if activate_on_enter { keys_activate } else { activate }
 }
 
 /// `PlayState::Dialogue` exactly while a conversation runs, unless an engine menu
@@ -1128,7 +1176,7 @@ fn sync_state(
 pub struct ChoiceButton(pub usize, pub Option<ListId>);
 
 /// Hand the menu what it shows and the selection.
-fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
+pub(crate) fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
     let v = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| view(&rt.game, &sim));
     if menu.view != v {
         menu.view = v;
@@ -1156,23 +1204,120 @@ pub(crate) fn install_classic_input_fixture(app: &mut App) {
 mod tests {
     use super::*;
 
+    /// #7322: a conversation worked by a controller, frame by frame, as `input` reads it:
+    /// pad A as Enter on its way down (`crate::pad::menu_keys`), Activate as the resolver
+    /// gives it (`crate::pad::resolver`), and [`confirm_of`]. A confirm while a line is said
+    /// skips it and the replies come up; a confirm on the replies chooses.
+    struct PadTalk {
+        bindings: crate::bindings::Bindings,
+        resolver: crate::pad::resolver::PadResolver,
+        /// A down last frame.
+        was: bool,
+        /// The replies are up (the line was skipped).
+        choosing: bool,
+        chosen: usize,
+        /// Whether Activate is left to Enter ([`activate_is_enter`]); off: as before the fix.
+        fixed: bool,
+    }
+
+    impl PadTalk {
+        fn new(fixed: bool) -> PadTalk {
+            use crate::pad::binding::PadBinding;
+            use crate::pad::PadInput;
+            let mut bindings = crate::bindings::Bindings::game_defaults();
+            bindings.device = crate::bindings::InputDevice::Controller;
+            bindings.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+            bindings.set_pad_binding(Control::Grab, Some(PadBinding::Hold(GamepadButton::South)));
+            PadTalk { bindings, resolver: Default::default(), was: false, choosing: false, chosen: 0, fixed }
+        }
+
+        /// One frame with A down or up.
+        fn frame(&mut self, a: bool) {
+            use crate::pad::resolver::{ButtonNow, Timing};
+            let now = ButtonNow { pressed: a, just_pressed: a && !self.was, just_released: !a && self.was };
+            self.was = a;
+            let binds = self.bindings.pad_bindings();
+            self.resolver.step(&binds, Timing::default(), |b| if b == GamepadButton::South { now } else { ButtonNow::default() }, 1.0 / 60.0);
+            let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::DIALOGUE), tab: 0 };
+            let enter = now.just_pressed && crate::pad::menu_key_at(GamepadButton::South, at) == Some(KeyCode::Enter);
+            let activate = self.resolver.get(Control::Activate).map_or(now.just_pressed, |v| v.just_pressed());
+            let on_enter = self.fixed && activate_is_enter(&self.bindings);
+            if confirm_of(enter, on_enter, activate, false) {
+                if self.choosing {
+                    self.chosen += 1;
+                } else {
+                    self.choosing = true;
+                }
+            }
+        }
+
+        fn press(&mut self, held: usize, after: usize) {
+            for _ in 0..held {
+                self.frame(true);
+            }
+            for _ in 0..after {
+                self.frame(false);
+            }
+        }
+    }
+
+    #[test]
+    fn one_pad_a_press_that_skips_a_line_chooses_no_reply() {
+        // As reported: Activate=A and Grab=Hold A. Before the fix the press skipped (Enter)
+        // and its release chose (the resolver's Activate).
+        let mut before = PadTalk::new(false);
+        before.press(6, 4);
+        assert!(before.choosing && before.chosen == 1, "the reported double reading: skip and choose");
+
+        let mut t = PadTalk::new(true);
+        assert!(activate_is_enter(&t.bindings));
+        t.press(6, 4);
+        assert!(t.choosing, "the press skipped the line");
+        assert_eq!(t.chosen, 0, "and chose no reply");
+        // A later, separate press chooses.
+        t.press(6, 4);
+        assert_eq!(t.chosen, 1, "a second press chooses");
+        // Held past the Hold time (Grab's hold): still one press, one choice.
+        t.press(40, 4);
+        assert_eq!(t.chosen, 2, "a long press is one choice too");
+    }
+
+    #[test]
+    fn activate_is_read_as_before_off_the_controllers_enter() {
+        use crate::pad::binding::PadBinding;
+        use crate::pad::PadInput;
+        let mut b = crate::bindings::Bindings::game_defaults();
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+        // Keyboard and mouse: Activate as ever.
+        b.device = crate::bindings::InputDevice::KeyboardMouse;
+        assert!(!activate_is_enter(&b));
+        assert!(confirm_of(false, false, true, false), "E confirms");
+        // A controller with Activate on another button: Activate confirms.
+        b.device = crate::bindings::InputDevice::Controller;
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::West))));
+        assert!(!activate_is_enter(&b));
+        // On A: Enter's, and E with Keys With Pad still confirms.
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+        assert!(activate_is_enter(&b));
+        assert!(!confirm_of(false, true, true, false) && confirm_of(false, true, false, true) && confirm_of(true, true, false, false));
+    }
+
     #[test]
     fn tab_leaves_a_topic_list_without_goodbye() {
         let tab = Act::Leave { force: false };
         // A Goodbye choice that only leaves: Tab picks it, at the top level or not.
-        assert_eq!(resolve(tab, Some(2), true, true), Act::Choose(2));
-        assert_eq!(resolve(tab, Some(0), true, false), Act::Choose(0));
-        // #1595: Julie Farkas's top level offers none; Tab still leaves it.
-        assert_eq!(resolve(tab, None, false, true), Act::LeaveTopicList);
-        // #6090: a companion's top level, whose Goodbyes all give orders: left, none run.
-        assert_eq!(resolve(tab, None, true, true), Act::LeaveTopicList);
-        // A line's own choices whose Goodbyes all do something: broken off, none run.
-        assert_eq!(resolve(tab, None, true, false), Act::BreakOff);
-        // A line's own choices without one: a forced conversation, Tab is refused...
-        assert_eq!(resolve(tab, None, false, false), tab);
+        assert_eq!(resolve(tab, Some(2), true), Act::Choose(2));
+        assert_eq!(resolve(tab, Some(0), false), Act::Choose(0));
+        // #1595: Julie Farkas's top level offers none; Tab still leaves it. #6090: a
+        // companion's top level, whose Goodbyes all give orders: left, none run.
+        assert_eq!(resolve(tab, None, true), Act::LeaveTopicList);
+        // A line's own choices with no Goodbye that only leaves (none, or each does
+        // something: #7006, Doc Mitchell's last choices, all leading to the farewell that
+        // opens his door): a forced conversation, Tab is refused and nothing is cut...
+        assert_eq!(resolve(tab, None, false), tab);
         // ...unless forced (the aids), which break off.
-        assert_eq!(resolve(Act::Leave { force: true }, None, false, false), Act::BreakOff);
-        assert_eq!(resolve(Act::Choose(1), None, false, true), Act::Choose(1), "other acts pass through");
+        assert_eq!(resolve(Act::Leave { force: true }, None, false), Act::BreakOff);
+        assert_eq!(resolve(Act::Choose(1), None, true), Act::Choose(1), "other acts pass through");
     }
 
     #[test]
@@ -1197,7 +1342,7 @@ mod tests {
                 TalkScript { at: 3.0, after: None, who: Some("SunnyREF".into()), steps: vec![] },
             ]
         );
-        assert_eq!(parse_talks("1:*=Break|skip").unwrap()[0].steps, vec![Step::Break, Step::Skip]);
+        assert_eq!(parse_talks("1:*=Break|skip|tab").unwrap()[0].steps, vec![Step::Break, Step::Skip, Step::Tab]);
         // The debug switch is off unless it is given a value that is not a "no".
         assert!(!debug_switch(None));
         for off in ["", "0", "off", "FALSE", " no "] {

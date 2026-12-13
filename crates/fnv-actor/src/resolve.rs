@@ -815,7 +815,7 @@ impl<'a> Resolver<'a> {
     fn carried(&self, npc: FormId, ch: &mut Choices) -> Vec<FormId> {
         let Some(entries) = self.forms.entries(npc) else { return Vec::new() };
         let mut carried = Vec::new();
-        for e in entries {
+        for e in entries.iter() {
             ch.random |= e.count > 0 && leveled_item_random(self.forms, e.item, 0);
             // A leveled list that fails to resolve contributes nothing; the store
             // reports cycles when it loads.
@@ -828,7 +828,7 @@ impl<'a> Resolver<'a> {
     fn choose_armor(&self, carried: &[FormId]) -> Vec<FormId> {
         let mut candidates: Vec<(usize, FormId)> = Vec::new();
         for (order, &item) in carried.iter().enumerate() {
-            let is_armor = matches!(self.forms.get(item).map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor);
+            let is_armor = matches!(self.forms.get(item).as_deref().map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor);
             if is_armor && self.actors.armors.contains_key(&item) && !candidates.iter().any(|c| c.1 == item) {
                 candidates.push((order, item));
             }
@@ -941,7 +941,7 @@ fn yields_armor(forms: &FormStore, item: FormId, depth: u32, seen: &mut HashSet<
         let reachable = if list.use_all { eligible } else { pool };
         return depth <= MAX_DEPTH && reachable.iter().any(|e| yields_armor(forms, e.1, depth + 1, seen));
     }
-    matches!(forms.get(item).map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor)
+    matches!(forms.get(item).as_deref().map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor)
 }
 
 fn push_race_part(parts: &mut Vec<Part>, role: String, race: FormId, p: &RacePart, texture: Option<String>) {

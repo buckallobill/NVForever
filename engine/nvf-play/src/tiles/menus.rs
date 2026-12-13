@@ -668,6 +668,7 @@ pub struct Measured {
     string: String,
     font: f64,
     wrap: Option<f64>,
+    scale: f64,
     size: (f64, f64),
 }
 
@@ -727,6 +728,7 @@ pub fn write_text_sizes(ui: &mut Ui, menu: TileId, last: &mut SizesWritten, size
 /// for the fonts and the sizes both).
 pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritten, size: &Size<'_>) -> usize {
     last.retain(|t, _| tiles.contains(t));
+    super::layout::mark_zoom_scaled_texts(ui, tiles);
     let mut written = 0;
     for &t in tiles {
         let tile = ui.tile(t);
@@ -738,27 +740,34 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
         let string = tile.get("string").map(Value::text).unwrap_or_default();
         let font = tile.get("font").map_or(0.0, Value::num);
         let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
+        let scale = super::layout::text_scale(ui, t, size);
         let now = (tile.get("width").map(Value::num), tile.get("height").map(Value::num));
         if let Some(m) = last.get(&t) {
             let kept = (!own_width || now.0 == Some(m.size.0)) && (!own_height || now.1 == Some(m.size.1));
-            if m.string == string && m.font == font && m.wrap == wrap && kept {
+            if m.string == string && m.font == font && m.wrap == wrap && m.scale == scale && kept {
                 continue;
             }
         }
-        // Every empty `<text>` tile is measured via `size(font, "", wrap)` (one space wide,
-        // one line high) [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30 +
-        // JohnnyGuitar 5.28, 2026-12-08, GSDocMitchellHouse, pure vanilla FalloutNV.esm, isolated
-        // staging copy, `tools/capture/text_metrics_probe.py`: `P6856_EmptyText` (font 3, empty
-        // string) `w=14.000000 h=31.000000`, matching `P6856_FullText` (`A`, font 3)
-        // `w=14.000000 h=31.000000`, and `MM_Title` (font 6) `14 x 38` in hud_menus 2026-10-31].
-        let measured = size(font, &string, wrap);
+        // Every empty text tile is measured via size(font, "", wrap) (one space wide,
+        // one line high) [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN
+        // 57.30 + JohnnyGuitar 5.28, 2026-12-08, GSDocMitchellHouse, pure vanilla
+        // FalloutNV.esm, isolated staging copy, tools/capture/text_metrics_probe.py:
+        // P6856_EmptyText (font 3, empty string) w=14 h=31, matching P6856_FullText
+        // ("A", font 3) w=14 h=31, and MM_Title (font 6) 14 x 38 in hud_menus
+        // 2026-10-31]. Off the gated mod path `scale` is 1.0, so this is
+        // size(font, string, wrap) verbatim there; on a marked tile the wrap
+        // is divided by `scale` and the measured size is multiplied by it.
+        let measured = {
+            let (width, height) = size(font, &string, wrap.map(|w| w / scale));
+            (width * scale, height * scale)
+        };
         if own_width {
             ui.set_trait(t, "width", Value::Num(measured.0));
         }
         if own_height {
             ui.set_trait(t, "height", Value::Num(measured.1));
         }
-        last.insert(t, Measured { string, font, wrap, size: measured });
+        last.insert(t, Measured { string, font, wrap, scale, size: measured });
         written += 1;
     }
     written
@@ -786,6 +795,7 @@ pub(crate) fn load_quantity_fixture_for_touch_tests(ui:&mut Ui,change:impl FnOnc
 
 #[cfg(test)]
 mod tests {
+    use super::super::draw::{pieces, Look, Select};
     use super::*;
     use fnv_ui::MemSource;
 
@@ -1221,6 +1231,73 @@ mod tests {
         assert_eq!(quantity_tile(&ui, tile("QM_AmountMeter/Fill")), Some(QuantityTile::Meter));
         assert_eq!(quantity_tile(&ui, tile("QM_DecreaseArrow")), Some(QuantityTile::Decrease));
         assert_eq!(quantity_tile(&ui, tile("QM_AmountChosen")), None);
+    }
+
+    #[test]
+    fn text_zoom_scales_written_sizes_and_clamps_condition_runs_within_meter_backing() {
+        let source = MemSource::default().with(
+            "menu.xml",
+            r#"
+            <menu name="InventoryMenu">
+                <rect name="ConditionInfo"><user5>0.5</user5><_VUI+CNDmax>90</_VUI+CNDmax>
+                    <rect name="ConditionMeter"><width>120</width><height>16</height></rect>
+                    <text name="ConditionLabel"><string><copy src="parent" trait="user5"/><mul>90</mul></string>
+                      <zoom>80</zoom><brightness>0</brightness></text>
+                    <text name="ConditionLabelDiv"><string>/</string>
+                      <x><copy src="sibling(ConditionLabel)" trait="width"/></x>
+                      <zoom><copy src="sibling(ConditionLabel)" trait="zoom"/></zoom></text>
+                    <text name="ConditionLabelMax"><string>90</string>
+                      <x><copy src="sibling(ConditionLabelDiv)" trait="x"/><add src="sibling(ConditionLabelDiv)" trait="width"/></x>
+                      <zoom><copy src="sibling(ConditionLabel)" trait="zoom"/></zoom></text>
+                    <text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text>
+                </rect>
+            </menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "menu.xml").unwrap();
+        let mut measured = SizesWritten::new();
+        let size = |_: f64, s: &str, _: Option<f64>| (if s.is_empty() { 14.0 } else { s.len() as f64 * 10.0 }, 20.0);
+        for (zoom, width, factor, divider_left, max_left) in [(80.0, 120.0, 0.8, 16.0, 24.0), (50.0, 120.0, 0.5, 10.0, 15.0), (80.0, 33.0, 0.5, 10.0, 15.0)] {
+            ui.set_float("InventoryMenu/ConditionInfo/ConditionLabel/zoom", zoom);
+            ui.set_float("InventoryMenu/ConditionInfo/ConditionMeter/width", width);
+            ui.update();
+            write_text_sizes(&mut ui, menu, &mut measured, &size);
+            ui.update();
+            let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
+            let by_name = |name: &str| pieces.iter().find(|p| ui.tile(p.tile).name == name).unwrap();
+            let check = |name: &str, text: &str, left: f64, factor: f32| {
+                let piece = by_name(name);
+                assert!(matches!(piece.look, Look::Text { ref string, scale, .. } if string == text && scale == factor));
+                assert_eq!(piece.rect.left, left);
+                assert_eq!(piece.rect.width, f64::from(factor * text.len() as f32 * 10.0));
+            };
+            check("ConditionLabel", "45", 0.0, factor);
+            check("ConditionLabelDiv", "/", divider_left, factor);
+            check("ConditionLabelMax", "90", max_left, factor);
+            assert!(matches!(by_name("CI_TitleText").look, Look::Text { ref string, scale, .. } if string == "CND" && scale == 0.8));
+            assert_eq!(by_name("ConditionLabel").colour, [0.0, 0.0, 0.0, 1.0]);
+            assert!(ui.tile(by_name("ConditionLabel").tile).get(super::super::layout::ZOOM_SCALE_TEXT).is_some_and(fnv_ui::Value::truthy), "engine marks the mod runs");
+        }
+    }
+
+    #[test]
+    fn stock_zoom_text_is_not_scaled_in_written_sizes_or_pieces() {
+        let source = MemSource::default().with(
+            "menu.xml",
+            r#"<menu name="HUDMainMenu"><text name="H2O"><string>H2O</string><zoom>75</zoom></text></menu>"#,
+        );
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "menu.xml").unwrap();
+        let size = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let mut measured = SizesWritten::new();
+        assert_eq!(write_text_sizes(&mut ui, menu, &mut measured, &size), 1);
+        ui.update();
+        assert_eq!(ui.get_float("HUDMainMenu/H2O/width"), Some(30.0), "written at full size");
+        assert_eq!(ui.get_float("HUDMainMenu/H2O/height"), Some(20.0));
+        let (pieces, _) = pieces(&ui, menu, &size, Select::Whole { kept: &[], strip: None }, true);
+        let piece = pieces.iter().find(|p| ui.tile(p.tile).name == "H2O").unwrap();
+        assert!(matches!(piece.look, Look::Text { scale: 1.0, .. }), "stock zoom 75 drawn full-size (T12e)");
+        assert!(ui.tile(piece.tile).get(super::super::layout::ZOOM_SCALE_TEXT).is_none());
     }
 
     #[test]

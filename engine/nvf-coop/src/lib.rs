@@ -35,6 +35,7 @@ pub mod signal_io;
 pub mod sockets;
 pub mod stack;
 pub mod story;
+pub mod voice;
 pub mod world;
 
 // Arbitrary and mutated bytes against every decoder a peer or the network reaches (#4948).

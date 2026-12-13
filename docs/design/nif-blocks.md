@@ -45,7 +45,11 @@ are known by name only; no memory layout of the original is used (extender-compa
   shooter, read from its next shot (fighting.rs `fire_weapon`). An actor a script creates in view is drawn the frame after, its
   parts read then rather than by the read-ahead (residents.rs `at_once`, #2133). Any
   other reference is told from the frame after a script first asks about it: a first
-  read of it gives ar_Null or 0 [hypothesis: the original's reads it at once]. A created item drawn
+  read of it gives ar_Null or 0 [hypothesis: the original's reads it at once]. A form
+  with a JIP++ runtime node list is watched too (ext-jippp.md §1), so a load order can
+  watch thousands of forms that are not drawn: for those the walk does one lookup each
+  and forgets nothing it does not hold, and the log counts them in one line per frame
+  that finds new ones rather than a line each [design]. A created item drawn
   as flat shapes (a weapon on the ground) has no node entities: its tree is its model
   file's (names, parents, local transforms; rotation from the stored rows taken as
   columns [observed: the pistol's ProjectileNode reads 90 0 90]), with the scripts' set

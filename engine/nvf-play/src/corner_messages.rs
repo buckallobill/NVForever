@@ -372,11 +372,12 @@ fn draw(
             let bc = bc_supported(formats.as_deref());
             let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
             info!(
-                "corner message: \"{}\" for {} s, icon {} ({} waiting)",
+                "corner message: \"{}\" for {} s, icon {} ({} waiting){}",
                 note.text.replace('\n', " / "),
                 seconds(note),
                 note.icon.as_deref().map_or("default".into(), file_name),
-                corner.waiting()
+                corner.waiting(),
+                note.log_tag()
             );
             spawn_area(&mut commands, note, kit, data.as_deref(), &mut images, bc, strength);
         }
@@ -428,8 +429,8 @@ mod tests {
 
     #[test]
     fn the_screenshots_text_is_set_as_measured() {
-        // Too wide for one line: broken after "Well", as on the screenshot.
-        let l = layout("You are now Well Rested!", &font());
+        // Too wide for one line: broken after the fourth word, as on the screenshot (a line of our own, its words as long as that one's).
+        let l = layout("You can now rest easier!", &font());
         assert_eq!(l.len(), 2);
         assert_eq!((l[0].line.glyphs.len(), l[0].line.width), (13, 260.0));
         assert_eq!((l[0].x, l[0].base), (130.0, 30.0));

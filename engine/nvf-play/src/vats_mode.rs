@@ -505,6 +505,9 @@ pub struct VatsMode {
     classic_exit: bool,
     /// The AP regeneration factor last applied (Nerves of Steel, §18.4), for the log.
     regen_mult: Option<f64>,
+    /// The AP's regeneration stands still: a menu or a loading screen holds game logic
+    /// (`crate::pause::game_logic_held`, issue #7009), for the log.
+    regen_held: bool,
     /// SOUN FormIDs by Editor ID, found on first use.
     sounds: Option<HashMap<String, FormId>>,
     /// Every body part's chance on the actor under or nearest the crosshair, before it is
@@ -1872,7 +1875,18 @@ fn update(
         (Phase::Off, _) => {
             // Not while sprinting: a sprint's AP do not come back during it (`crate::sprint`).
             let sprinting = stance.as_deref().is_some_and(|s| s.sprinting);
-            if let Some(m) = regenerate(script.as_deref_mut(), &mut sim, combat.rules.ap_restore_rate, if sprinting { 0.0 } else { time.delta_secs() }) {
+            // Nor while a menu holds game logic: under `--menu-pause living` the virtual
+            // clock runs in the Pip-Boy, a container or barter, which hold the runtime's
+            // effects, radiation and needs (`Game::tick`); the AP waits with them (#7009).
+            let logic_held = crate::pause::game_logic_held_in(*state.get(), script.as_deref());
+            if logic_held != v.regen_held {
+                v.regen_held = logic_held;
+                if let Some((now, max, damage)) = player_ap(script.as_deref_mut(), &mut sim).filter(|a| a.2 > 0.0) {
+                    let what = if logic_held { "held (game logic stands still)" } else { "goes on" };
+                    info!("vats mode: AP regeneration {what} at {now:.1} of {max:.0} AP ({damage:.1} spent)");
+                }
+            }
+            if let Some(m) = regenerate(script.as_deref_mut(), &mut sim, combat.rules.ap_restore_rate, regen_seconds(sprinting, logic_held, time.delta_secs())) {
                 if v.regen_mult != Some(m) && (v.regen_mult.is_some() || m != 1.0) {
                     info!("vats mode: AP regenerates at {m:.2} x (the Action Point Regen perks)");
                 }
@@ -2130,6 +2144,16 @@ fn update(
 
 /// Spent AP comes back outside the mode (§7.2), faster with the Action Point Regen perks
 /// (Nerves of Steel, §18.4). The factor used, when any AP was spent.
+/// The seconds of this frame the AP regenerates for: none while sprinting (`crate::sprint`)
+/// or while game logic is held (`crate::pause::game_logic_held`, issue #7009).
+fn regen_seconds(sprinting: bool, logic_held: bool, dt: f32) -> f32 {
+    if sprinting || logic_held {
+        0.0
+    } else {
+        dt
+    }
+}
+
 fn regenerate(script: Option<&mut ScriptState>, sim: &mut SimState, rate: f32, dt: f32) -> Option<f64> {
     let rt = script.and_then(|s| s.rt.as_mut())?;
     if dt <= 0.0 {
@@ -3398,6 +3422,7 @@ fn object_name(sim: &SimState, script: Option<&ScriptState>, object: u32) -> Str
     sim.ref_shown_name(game, object)
         .filter(|s| !s.is_empty())
         .or_else(|| sim.base_of(object).and_then(|b| sim.name(b)).filter(|s| !s.is_empty()))
+        .as_deref()
         .unwrap_or("?")
         .to_string()
 }
@@ -5123,6 +5148,48 @@ mod tests {
         assert_eq!(live_chance(Some(&mut script), &mut sim, target, &weapon, base).to_bits(), base.to_bits());
         crate::codemods::m3b_tests::load_hooks(&mut script);
         assert_eq!(live_chance(Some(&mut script), &mut sim, target, &weapon, base), 37.5);
+    }
+
+    /// Issue #7009: the AP spent before the Pip-Boy opened stays spent while it is up (under
+    /// `--menu-pause living` its frames still carry seconds) and comes back once it is down.
+    #[test]
+    fn ap_does_not_regenerate_while_a_menu_holds_game_logic() {
+        let mut script = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let game = &script.rt.as_ref().unwrap().game;
+            (game.world.forms, game.world.placed)
+        };
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+            // No load order: the player's AP is given a whole of 100.
+            fnv_game::functions::set_actor_value_current(&mut rt.game, FormId::PLAYER_REF, ACTION_POINTS, 100.0).unwrap();
+            fnv_game::functions::add_actor_value_damage(&mut rt.game, FormId::PLAYER_REF, ACTION_POINTS, 40.0);
+        });
+        let spent = |script: &mut ScriptState, sim: &mut SimState| player_ap(Some(script), sim).expect("the player's AP").2;
+        assert_eq!(spent(&mut script, &mut sim), 40.0);
+        const RATE: f32 = 0.06;
+        // The Pip-Boy (its page's code on the runtime, the state `Menu`): ten seconds pass.
+        script.rt.as_mut().unwrap().game.open_menu(crate::script::MENU_INVENTORY);
+        for state in [PlayState::Menu, PlayState::Playing] {
+            let held = crate::pause::game_logic_held_in(state, Some(&script));
+            assert!(held, "{state:?} with the Pip-Boy's code open");
+            for _ in 0..10 {
+                assert_eq!(regenerate(Some(&mut script), &mut sim, RATE, regen_seconds(false, held, 1.0)), None);
+            }
+            assert_eq!(spent(&mut script, &mut sim), 40.0, "{state:?}: no AP came back in the menu");
+        }
+        // The frame the menu's state is set before its code reaches the runtime holds too.
+        script.rt.as_mut().unwrap().game.engine_menu_closed(crate::script::MENU_INVENTORY);
+        assert!(crate::pause::game_logic_held_in(PlayState::Menu, Some(&script)));
+        // Closed: the AP comes back again.
+        let held = crate::pause::game_logic_held_in(PlayState::Playing, Some(&script));
+        assert!(!held);
+        let m = regenerate(Some(&mut script), &mut sim, RATE, regen_seconds(false, held, 1.0));
+        let ap = player_ap(Some(&mut script), &mut sim);
+        assert!(m.is_some() && ap.unwrap().2 < 40.0, "{m:?} {ap:?}");
+        // A sprint holds it as before.
+        assert_eq!(regen_seconds(true, false, 1.0), 0.0);
+        assert_eq!(regen_seconds(false, false, 0.5), 0.5);
     }
 
     #[test]

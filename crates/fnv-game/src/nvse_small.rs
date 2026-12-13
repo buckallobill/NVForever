@@ -184,11 +184,15 @@ impl Game<'_> {
         for f in calls {
             self.small_run(&f);
         }
-        // SetTileScript: each frame while the trait is not zero [documented].
-        let scripts = self.small.tile_scripts.clone();
-        for (path, f) in scripts {
-            if self.ui_tree.get_float(&path).is_some_and(|v| v != 0.0) {
-                self.small_run(&f);
+        // SetTileScript: each frame while the trait is not zero [documented]. With no
+        // scripts there is nothing to read, so the copy taken to keep the two borrows
+        // apart is skipped.
+        if !self.small.tile_scripts.is_empty() {
+            let scripts = self.small.tile_scripts.clone();
+            for (path, f) in scripts {
+                if self.ui_tree.get_float(&path).is_some_and(|v| v != 0.0) {
+                    self.small_run(&f);
+                }
             }
         }
         self.typewriter_tick();
@@ -256,6 +260,13 @@ impl Game<'_> {
     /// or `None` when neither INI file is installed (`docs/spec-notes/yui-ini.md`).
     pub fn yui_config(&self) -> Option<crate::yui_ini::YuiConfig> {
         crate::ysi_filename::yui_config(self)
+    }
+
+    /// Whether yUI/ySI mod files (`NVSE\Plugins\yUI.ini`, `menus\ySI\ySI.ini`, or
+    /// `menus\ySI\ySI.xml`) are installed in Data (or explicitly configured via
+    /// [`Game::set_yui_config`]). Returns `false` in unmodded vanilla sessions [design].
+    pub fn yui_installed(&self) -> bool {
+        crate::ysi_filename::yui_installed(self)
     }
 
     /// Override the session's cached `yUI.ini` configuration (primarily for isolated tests).

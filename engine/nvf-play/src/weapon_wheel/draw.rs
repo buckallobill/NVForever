@@ -201,11 +201,11 @@ fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::C
         let item = sim.forms.item(id);
         let (carried, _) = crate::hotkeys::carried(&mut sim.world, *slot);
         let weapon = combat.and_then(|c| c.forms.weapons.get(&id));
-        let icon = item
+        let icon = item.as_ref()
             .and_then(|_| crate::hotkeys::icon_override(id, script))
-            .or_else(|| item.and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()))
-            .or_else(|| item.map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
-        let n = match (item.map(|i| i.kind), combat, weapon) {
+            .or_else(|| item.as_ref().and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()))
+            .or_else(|| item.as_ref().map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
+        let n = match (item.as_ref().map(|i| i.kind), combat, weapon) {
             (Some(ItemKind::Weapon), Some(c), Some(w)) if !c.forms.ammo_choices(w).is_empty() => {
                 let ammo = if in_hand == Some(id) { c.player_ammo() } else { c.preferred_ammo_for(id, keep_chosen, |a| count(sim, Some(a)) > 0) };
                 Some(count(sim, ammo).to_string())
@@ -238,7 +238,7 @@ fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Com
     };
     let id = FormId(slot.item);
     let name = crate::menu::model::display_name(sim.forms, id);
-    let Some(item) = sim.forms.item(id).cloned() else { return HubView { name, ..default() } };
+    let Some(item) = sim.forms.item(id) else { return HubView { name, ..default() } };
     let (carried, _) = crate::hotkeys::carried(&mut sim.world, slot);
     let mut h = HubView { kind: kind_name(item.kind).into(), name, ..default() };
     let condition = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(id));

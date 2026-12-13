@@ -283,7 +283,8 @@ impl Game<'_> {
         for f in hs {
             let args = if gained { vec![XVal::Ref(perk.0), XVal::Num(f64::from(before)), XVal::Num(f64::from(after))] } else { vec![XVal::Ref(perk.0)] };
             if let Err(error) = self.run_function(&f, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar perk handler".into(), error);
+                let kind = if gained { "JohnnyGuitar perk added handler" } else { "JohnnyGuitar perk removed handler" };
+                self.handler_failed(self.handler_unit(kind, &f), error);
             }
         }
     }
@@ -303,7 +304,7 @@ impl Game<'_> {
             }
             let args = vec![XVal::Num(f64::from(code)), XVal::Num(o), XVal::Num(n)];
             if let Err(error) = self.run_function(&f, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar actor value handler".into(), error);
+                self.handler_failed(self.handler_unit("JohnnyGuitar actor value handler", &f), error);
             }
         }
         self.gaps.av_telling = was;
@@ -321,7 +322,8 @@ impl Game<'_> {
             .collect();
         for f in hs {
             if let Err(error) = self.run_function(&f, None, vec![XVal::Ref(quest.0)], None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar quest handler".into(), error);
+                let kind = if started { "JohnnyGuitar start quest handler" } else { "JohnnyGuitar stop quest handler" };
+                self.handler_failed(self.handler_unit(kind, &f), error);
             }
         }
     }

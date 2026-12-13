@@ -380,7 +380,7 @@ fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut hotkeys: ResMut<Hotkeys
                 };
                 let kind = sim.forms.item(id).map(|i| i.kind);
                 let (mods, condition) = sim.world.inventory_mut(FormId::PLAYER_REF).ok().and_then(|inv| inv.groups().find(|g| g.0 == id).map(|g| (g.1.mods, g.1.condition))).unwrap_or((0, None));
-                let name = sim.name(id).unwrap_or("?").to_string();
+                let name = sim.name(id).as_deref().unwrap_or("?").to_string();
                 let slot = Slot { item: id.0, mods, condition };
                 match hotkeys.assign(n, slot, kind) {
                     Ok(_) => info!("hotkeys: slot {} holds {name} ({id}){}", n + 1, slot.condition_note()),

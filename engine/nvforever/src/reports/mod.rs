@@ -1003,7 +1003,7 @@ fn detect(
         c.detectors.check_memory(&mut c.summary, &c.here, t_s, m.vram_use_mb, m.ram_share);
     }
     if let Some(v) = voice {
-        c.detectors.check_voice(&mut c.summary, &c.here, t_s, v.missing);
+        c.detectors.check_voice(&mut c.summary, &c.here, t_s, v.missing, v.last_missing.as_ref());
     }
 }
 

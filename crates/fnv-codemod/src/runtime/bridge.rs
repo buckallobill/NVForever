@@ -213,6 +213,8 @@ pub(super) enum GuestOutput {
     Unit,
     Function(Result<types::Value, String>),
     Hook(Vec<u8>),
+    PreDamage(super::v02::combat_pipeline::DamageDecision),
+    DialogueChoice(super::v02::dialogue_audio::DialogueResponse),
 }
 
 pub(super) enum GuestCall<'a> {
@@ -220,6 +222,9 @@ pub(super) enum GuestCall<'a> {
     Tick,
     Config(&'a str),
     Event(events::Event),
+    EventV02(super::v02::events_v02::EventV02),
+    PreDamage(super::v02::combat_pipeline::PreDamageEvent),
+    DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
     Shutdown,
     Function {
@@ -260,6 +265,23 @@ impl GuestCall<'_> {
             Self::Event(event) => {
                 if let Some(f) = tier.on_event {
                     f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::EventV02(event) => {
+                if let Some(f) = tier.on_event_v02 {
+                    f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::PreDamage(event) => {
+                if let Some(f) = tier.on_pre_damage {
+                    let (decision,) = f.call_async(&mut tier.store, (event,)).await?;
+                    return Ok(GuestOutput::PreDamage(decision));
+                }
+            }
+            Self::DialogueChoice(event) => {
+                if let Some(f) = tier.on_dialogue_choice {
+                    let (response,) = f.call_async(&mut tier.store, (event,)).await?;
+                    return Ok(GuestOutput::DialogueChoice(response));
                 }
             }
             Self::Hook(hook, input) => {

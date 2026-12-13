@@ -975,7 +975,7 @@ fn trade_heard(s: &mut Social, m: Msg, sim: &SimState, now: f32, out: &mut Vec<(
 }
 
 fn item_name(sim: &SimState, item: u32) -> String {
-    sim.name(FormId(item)).map_or_else(|| FormId(item).to_string(), str::to_string)
+    sim.name(FormId(item)).map_or_else(|| FormId(item).to_string(), std::borrow::Cow::into_owned)
 }
 
 /// The trade's inventory moves (what the messages decided), its stock sent again when it

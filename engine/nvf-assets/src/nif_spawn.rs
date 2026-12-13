@@ -1225,6 +1225,13 @@ pub(crate) trait TextureSource {
     /// (`texture::alpha_all_opaque`), read from the archives once per file: asked only
     /// for the shapes [`blend_is_opaque`] concerns.
     fn alpha_is_opaque(&self, raw_path: &str) -> bool;
+    /// How solid the texture at a NIF texture path is (`texture::alpha_solidity`), read from
+    /// the archives once per file (`texture::WorkerTextures::solid_texels`): asked only for
+    /// the shapes [`blend_writes_depth`] concerns. Every production source answers; the
+    /// default (no solid texel) is for test doubles that have no textures.
+    fn solid_texels(&self, _raw_path: &str) -> crate::texture::SolidTexels {
+        crate::texture::SolidTexels::None
+    }
     /// The key a NIF texture path loads under (`texture::resolved_path` over this source's
     /// VFS): the diffuse's key is what an authored set is looked up by.
     fn resolve(&self, raw_path: &str) -> String;
@@ -1267,6 +1274,9 @@ impl TextureSource for StoreTextures<'_> {
     }
     fn alpha_is_opaque(&self, raw_path: &str) -> bool {
         self.textures.workers.alpha_is_opaque(raw_path, self.data)
+    }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.textures.workers.solid_texels(raw_path, self.data)
     }
 
     fn resolve(&self, raw_path: &str) -> String {
@@ -1375,13 +1385,16 @@ pub struct BlendSurveyShape {
     pub tested: bool,
     /// Everything holds but the window environment map, which keeps the blend.
     pub only_window_env: bool,
+    /// Kept blended, it writes its depth in the main pass ([`blend_writes_depth`], #6174).
+    pub writes_depth: bool,
 }
 
 /// The shapes of one model that are drawn blended by their NiAlphaProperty, with whether
 /// [`blend_is_opaque`] draws each opaque, `opaque` telling whether a texture path is opaque
-/// in every texel. The rule's own test, not a copy: a survey that counts what the engine
-/// does (#3230 asked for every world model).
-pub fn blend_opaque_survey(bytes: &[u8], schema: &fnv_nif::Schema, opaque: impl Fn(&str) -> bool) -> Vec<BlendSurveyShape> {
+/// in every texel and `solid` how solid it is (`texture::alpha_solidity`), for
+/// [`blend_writes_depth`]. The rules' own tests, not copies: a survey that counts what the
+/// engine does (#3230 asked for every world model, #6174 for the depth-writing blends).
+pub fn blend_opaque_survey(bytes: &[u8], schema: &fnv_nif::Schema, opaque: impl Fn(&str) -> bool, solid: impl Fn(&str) -> crate::texture::SolidTexels) -> Vec<BlendSurveyShape> {
     let Ok(file) = NifFile::parse(bytes, Some(schema)) else { return Vec::new() };
     let dec = Decoded::new(&file, bytes, schema);
     let objects = fnv_nif::scene::scene_objects(&file, &dec);
@@ -1403,7 +1416,8 @@ pub fn blend_opaque_survey(bytes: &[u8], schema: &fnv_nif::Schema, opaque: impl 
             p.env = None;
             blend_is_opaque(&p, None, mode, tex_opaque)
         };
-        out.push(BlendSurveyShape { shape: o.name.clone().unwrap_or_else(|| "?".into()), texture, drawn_opaque, tested: flags & 0x200 != 0, only_window_env });
+        let writes_depth = !drawn_opaque && blend_writes_depth(&props, None, mode, || solid(&texture));
+        out.push(BlendSurveyShape { shape: o.name.clone().unwrap_or_else(|| "?".into()), texture, drawn_opaque, tested: flags & 0x200 != 0, only_window_env, writes_depth });
     }
     out
 }
@@ -1453,6 +1467,33 @@ pub(crate) fn solid_core_rules(props: &Props, cut: Option<f32>, alpha_mode: Alph
         && !props.env.is_some_and(|e| e.window)
 }
 
+/// The alpha from which a blended shape that writes depth by [`blend_writes_depth`] draws
+/// and writes depth; fainter fragments are dropped, so the clear texels of its texture leave
+/// no invisible depth over its own far side [engineering choice: a dropped fragment would
+/// have let at least 95 % of what lies behind it through, so the colour barely changes].
+pub const BLEND_DEPTH_CUT: f32 = 0.05;
+
+/// Whether a blended shape writes its depth in the main pass, as hair does
+/// ([`NifSurface::depth_write`](crate::nif_material::NifSurface::depth_write), above
+/// [`BLEND_DEPTH_CUT`]): a shape the solid core's rules take ([`solid_core_rules`]: lit,
+/// SRC_ALPHA / INV_SRC_ALPHA, its shader's `ZBuffer_Write` set [documented: nif.xml
+/// BSShaderFlags2 bit 0], nothing but its base texture setting its alpha) that has an
+/// environment map (not a window's: the rules refuse that) and whose texture is nearly all
+/// solid (`texture::SolidTexels::Whole`, asked last). Without depth, a blended mesh's
+/// triangles paint in their stored order, so its far side drew over its near side: the AER14
+/// Prototype (`weapons\2handrifle\laserrifleUnique.nif`, shape `LaserRifle:0`, flags 4333,
+/// `ZBuffer_Write`, an environment map, `laserrifleUnique.dds` with about 0.7 % of its texels
+/// below 224 of 255) drew see-through in first and third person [observed: player report,
+/// #6174; fnvtool nif decode]. That the original writes depth there is a hypothesis (its
+/// shader asks for it). Such a shape without an environment map has its solid core at all
+/// times where it is placed (nvforever `solid_cores.rs`, #4290), which fixes the same order;
+/// one with an environment map has no such core, and an actor's parts (a weapon in the hands,
+/// first-person ones) have none at all, so this rule holds for the environment-mapped ones
+/// wherever they are drawn. Survey: docs/spec-notes/nif.md "Solid shapes that blend".
+pub(crate) fn blend_writes_depth(props: &Props, cut: Option<f32>, alpha_mode: AlphaMode, solid: impl FnOnce() -> crate::texture::SolidTexels) -> bool {
+    solid_core_rules(props, cut, alpha_mode) && props.env.is_some() && solid() == crate::texture::SolidTexels::Whole
+}
+
 /// The solid core of a blended material as it stands now: a copy drawn as a cut-out at
 /// [`SOLID_CORE_CUT`], so its solid texels are in the depth prepass, or `None` where it has
 /// none. The blended shape goes on being drawn over it: at the core's own depth the main
@@ -1477,7 +1518,9 @@ pub fn solid_core(m: &NifMaterial, cut: f32) -> Option<NifMaterial> {
         && b.depth_map.is_none()
         && b.specular_transmission == 0.0
         && b.diffuse_transmission == 0.0
-        && s.alpha_cut <= 0.0
+        // No cut, or the one of a blend that writes its depth by [`blend_writes_depth`] (hair's
+        // is refused by the rules before, `solid_core_rules`).
+        && (s.alpha_cut <= 0.0 && !s.depth_write || s.depth_write && s.alpha_cut == BLEND_DEPTH_CUT)
         && s.falloff == Falloff::NONE.params
         && s.holes == crate::nif_material::NO_HOLES
         && s.holes_texture.is_none()
@@ -1485,18 +1528,35 @@ pub fn solid_core(m: &NifMaterial, cut: f32) -> Option<NifMaterial> {
         && s.soft == Vec4::ZERO
         && s.terrain_repeat == 0.0
         && s.env_how.z == 0.0
-        && !(s.refract || s.decal || s.shade_light || s.depth_write || s.first_person || s.add_linear || s.pipboy_screen);
+        && !(s.refract || s.decal || s.shade_light || s.first_person || s.add_linear || s.pipboy_screen);
     if !plain {
         return None;
     }
     let mut core = m.clone();
     core.base.alpha_mode = AlphaMode::Mask(cut);
     core.extension.hard_edges = true;
+    // A cut-out writes its depth anyway; the blend's own cut is not the core's.
+    core.extension.alpha_cut = 0.0;
+    core.extension.depth_write = false;
     // The core is no source of anything: no FSR switch, no core of its own, no texture swap.
     core.extension.blended_cutout = None;
     core.extension.solid_core = None;
     core.extension.legacy = None;
     Some(core)
+}
+
+/// The base textures of the materials [`blend_writes_depth`] took this run, each logged once
+/// (the smoke scenario `aer14-blend-writes-depth` reads the line).
+static BLEND_WRITES_DEPTH: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn note_blend_writes_depth(texture: &str) {
+    let t = texture.to_ascii_lowercase();
+    if let Ok(mut seen) = BLEND_WRITES_DEPTH.lock() {
+        if !seen.contains(&t) {
+            info!("blended shape writes its depth (#6174): {t}");
+            seen.push(t);
+        }
+    }
 }
 
 /// How many materials [`blend_is_opaque`] turned opaque this run, and the first few
@@ -1753,9 +1813,17 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
         material.extension.alpha_cut = HAIR_DEPTH_CUT;
         material.extension.depth_write = true;
     }
+    if blend_writes_depth(props, cut, alpha_mode, || props.textures.first().map_or(crate::texture::SolidTexels::None, |t| textures.solid_texels(t))) {
+        material.extension.alpha_cut = BLEND_DEPTH_CUT;
+        material.extension.depth_write = true;
+        note_blend_writes_depth(props.textures.first().map_or("", String::as_str));
+    }
     material.extension.add_whole = if adds_whole(props) { 1.0 } else { 0.0 };
     if let Some((e, cube, mask, mode)) = env {
-        (material.extension.env, material.extension.env_how) = crate::env_map::env_uniforms(&e, mode, aids);
+        // Light by the final alpha mode: only a blended window shape (glass) keeps #2462's
+        // unscaled term (`EnvAids::light_for`, #6255).
+        let blended = matches!(alpha_mode, AlphaMode::Blend | AlphaMode::Premultiplied);
+        (material.extension.env, material.extension.env_how) = crate::env_map::env_uniforms(&e, mode, blended, aids);
         material.extension.env_cube = Some(cube);
         material.extension.env_mask = mask;
     }
@@ -2614,6 +2682,82 @@ mod tests {
         ] {
             assert!(!rules(&p), "{p:?}");
         }
+    }
+
+    /// Every texture loads; its solidity is told by its path: "whole", "mostly", "some".
+    struct SolidityTextures;
+    impl TextureSource for SolidityTextures {
+        fn texture(&mut self, _: &str, _: bool) -> Option<Handle<Image>> {
+            Some(Handle::default())
+        }
+        fn lacks_alpha(&self, _: &Handle<Image>) -> bool {
+            false
+        }
+        fn alpha_is_mask(&self, _: &str) -> bool {
+            false
+        }
+        fn alpha_is_opaque(&self, _: &str) -> bool {
+            false
+        }
+        fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+            use crate::texture::SolidTexels;
+            [("whole", SolidTexels::Whole), ("mostly", SolidTexels::Mostly), ("some", SolidTexels::Some)]
+                .into_iter()
+                .find_map(|(k, v)| raw_path.contains(k).then_some(v))
+                .unwrap_or(SolidTexels::None)
+        }
+        fn resolve(&self, raw_path: &str) -> String {
+            fnv_vfs::texture_path(raw_path)
+        }
+        fn pbr_set(&mut self, _: &str) -> Option<crate::authored::PbrSet> {
+            None
+        }
+        fn authored_on(&self) -> bool {
+            false
+        }
+    }
+
+    /// #6174: a shape like the AER14 Prototype's `LaserRifle:0` (NiAlphaProperty flags 4333,
+    /// threshold 128, `ZBuffer_Write`, an environment map, a texture with a few texels that
+    /// are not opaque) stays blended and writes its depth above [`BLEND_DEPTH_CUT`], so its
+    /// near side hides its far side; nothing else about it changes, and its solid core (under
+    /// the light in the air) is still a plain cut-out.
+    #[test]
+    fn a_nearly_solid_environment_mapped_blend_that_asks_for_depth_writes_it() {
+        let mut tri = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        tri.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]);
+        tri.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        let env = crate::env_map::EnvFlags { scale: 1.0, window: false, light_fade: false };
+        let rifle = Props { alpha: Some((4333, 128)), z_write: true, env: Some(env), textures: vec!["laserrifleunique_whole.dds".into()], ..Default::default() };
+        let build = |p: &Props| shape_material_with(p, &mut tri.clone(), &mut SolidityTextures, Tangents::Generate).0;
+
+        let m = build(&rifle);
+        assert_eq!(m.base.alpha_mode, AlphaMode::Blend, "kept blended: its texture is not opaque in every texel");
+        assert!(m.extension.depth_write);
+        assert_eq!(m.extension.alpha_cut, BLEND_DEPTH_CUT);
+        assert!(crate::nif_material::see_through(&m), "still see-through: no shadow of its own");
+        assert!(m.extension.blended_cutout.is_none());
+        let core = solid_core(&m, SOLID_CORE_CUT).expect("a core under the light in the air");
+        assert_eq!(core.base.alpha_mode, AlphaMode::Mask(SOLID_CORE_CUT));
+        assert!(!core.extension.depth_write && core.extension.alpha_cut == 0.0);
+
+        // Not for a texture less than nearly all solid, a shape without an environment map
+        // (placed, it has its core at all times), one whose shader writes no depth, a window
+        // reflection, hair or a vertex-alpha cut.
+        let plain = |p: &Props| {
+            let m = build(p);
+            !m.extension.depth_write && m.extension.alpha_cut <= 0.0
+        };
+        for texture in ["laserrifleunique_mostly.dds", "laserrifleunique_some.dds", "laserrifleunique.dds"] {
+            assert!(plain(&Props { textures: vec![texture.into()], ..rifle.clone() }), "{texture}");
+        }
+        assert!(plain(&Props { env: None, ..rifle.clone() }));
+        assert!(plain(&Props { z_write: false, ..rifle.clone() }));
+        assert!(plain(&Props { env: Some(crate::env_map::EnvFlags { window: true, ..env }), ..rifle.clone() }));
+        assert!(!blend_writes_depth(&rifle, Some(0.5), AlphaMode::Blend, || crate::texture::SolidTexels::Whole), "a vertex-alpha cut");
+        assert!(!blend_writes_depth(&rifle, None, AlphaMode::Opaque, || crate::texture::SolidTexels::Whole), "drawn opaque");
+        let hair = build(&Props { hair: true, ..rifle.clone() });
+        assert_eq!(hair.extension.alpha_cut, HAIR_DEPTH_CUT, "hair keeps its own cut");
     }
 
     /// The built material names its core's texture only for such a shape, and the core is a

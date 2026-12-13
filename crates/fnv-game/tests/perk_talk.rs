@@ -217,7 +217,7 @@ fn plugin_bytes() -> Vec<u8> {
         // The settler's greeting face to face.
         info(LINE_SETTLER, NPC, "Howdy.", vec![ctda(EQ, 1.0, GET_IS_ID, NPC), ctda(EQ, 0.0, TALKING_THROUGH, 0)]),
         // Chris's Goodbye greeting through an activator (the REPCONN intercom's).
-        info_flagged(LINE_CHRIS_BYE, CHRIS, 0x01, "I'm letting you in.", vec![ctda(EQ, 1.0, TALKING_THROUGH, 0)]),
+        info_flagged(LINE_CHRIS_BYE, CHRIS, 0x01, "Come on through.", vec![ctda(EQ, 1.0, TALKING_THROUGH, 0)]),
         // The Sink appliance's own line.
         info(LINE_SINK, SINK, "Hello, master.", vec![ctda(EQ, 1.0, GET_IS_ID, SINK)]),
     ]
@@ -767,6 +767,36 @@ fn a_talking_activators_own_line_and_its_actors_line_cut_each_other() {
     no_errors(&g);
 }
 
+/// A script's SayTo through a talking activator (#7075) is refused only where its line
+/// would be cut: the activator must be there, its talking actor need not be. A disabled
+/// Benny still speaks through it; a disabled activator says nothing, runs no begin script,
+/// and its SayToDone still runs.
+#[test]
+fn a_talking_activators_scripted_line_needs_the_activator_there_not_its_actor() {
+    let f = fixture();
+    let speaker = FormId(SPEAKER_REF);
+    let benny = FormId(BENNY_REF);
+    let mut g = game(&f);
+    call(&mut g, speaker, OP_SET_TALKING_ACTOR, &[ArgValue::Value(Value::Ref(BENNY_REF))]);
+    g.world.set_enabled(benny, false).unwrap();
+    assert_eq!(g.say_by_script(speaker, Some(P), FormId(T_SAY), true), Some(FormId(L_SAY_BENNY)));
+    g.tick();
+    assert!(g.speech.iter().any(|s| s.speaker == benny && s.through == Some(speaker)), "the line goes on");
+    // The activator disabled: refused up front.
+    let mut g = game(&f);
+    call(&mut g, speaker, OP_SET_TALKING_ACTOR, &[ArgValue::Value(Value::Ref(BENNY_REF))]);
+    g.world.set_enabled(speaker, false).unwrap();
+    let begin = g.world.global(FormId(G_BEGIN)).ok();
+    let from = g.events.len();
+    assert_eq!(g.say_by_script(speaker, Some(P), FormId(T_SAY), true), None);
+    assert!(g.speech.is_empty());
+    assert!(!g.events[from..].iter().any(|e| matches!(e.kind, EventKind::LineStarted { .. })), "no line starts");
+    assert_eq!(g.world.global(FormId(G_BEGIN)).ok(), begin, "no begin script ran");
+    g.tick();
+    let done = g.events[from..].iter().filter(|e| matches!(&e.kind, EventKind::BlockRun { block, on: Some(r), .. } if block == "SayToDone" && *r == speaker)).count();
+    assert_eq!(done, 1, "the refused SayTo still ends");
+}
+
 /// A conversation's line through a talking activator cuts the activator's own line, as a
 /// Say through it does (#2768): an actor talks to the loudspeaker while it says its own
 /// line, and Benny's answer through it takes over.
@@ -794,7 +824,7 @@ fn a_conversation_line_through_a_talking_activator_cuts_its_own_line() {
 }
 
 /// A Goodbye greeting through a talking activator opens a conversation, which the line
-/// ends (owner 2026-10-22): the REPCONN intercom's "I'm letting you in", said at the
+/// ends (owner 2026-10-22): the REPCONN intercom's Goodbye greeting (INFO 000CD87E), said at the
 /// player without one, was said out of hearing where its speaker stood.
 #[test]
 fn a_goodbye_greeting_through_an_activator_opens_a_conversation() {

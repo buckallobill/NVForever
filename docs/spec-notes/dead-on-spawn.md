@@ -95,7 +95,12 @@ Code: `crates/fnv-game/src/respawn.rs` (from `Game::set_loaded`),
   run: each dead actor reference placed in it (its authored cell) whose base respawns is
   recreated: alive, at its authored place and facing, its run-time state dropped (actor
   values and damage, killer, factions and packages set by scripts), its inventory rolled
-  again [hypothesis: "recreated" read as starting again as authored]. Respawning
+  again [hypothesis: "recreated" read as starting again as authored]. Its ash or goo pile
+  is removed and the effect shaders scripts played on its body stop, as ResurrectActor's
+  (ash-piles.md §3, resurrect.md) [hypothesis: as ResurrectActor, #7044]. Its active
+  effects end (no finish block runs), and its combat and awareness state, detections and
+  the script orders it was carrying out (UseWeapon, a walk-up greeting, Look) are dropped
+  with the rest of its run-time state; crimes against the player stay [design, #7044]. Respawning
   containers in the cell get their contents back (`World::attach_cell`, simulation.md §3;
   until now nothing in the engine called it). The engine takes the corpse away (death
   pose, ragdoll, the remembered resting pose) and the residents start the actor again
@@ -329,7 +334,9 @@ than it can hold" (a single-body item with extra entries), 12 "the model has no 
 (an `XRGD` on a model with no collision). The engine's `clutter_pose::pose` can also
 refuse with "fewer XRGD entries than bodies", "no XRGD entries", "a body's node is
 unnamed", "an entry is not finite" or "a node's parent comes after it"; none of those
-occur in the ten masters.
+occur in the ten masters. Since #6068 (§5.4) a body on the mesh root, and a lone body
+there with extra entries, are no longer refused: of the three reasons only "the model has
+no bodies" remains in the masters.
 
 The `not posable type` rows, by base type, with how many have a *fitting* `XRGD` (the
 count rule holds, every body on a named node below the root) [observed]:
@@ -417,3 +424,61 @@ references 0x000ED563)].
   door, script groups) stay unposed on both paths, as before.
 - Smoke: `wild-wasteland-fridge-skeleton` enables the enabler from the console and expects
   the line above and the collision's.
+
+### 5.4 A body on the model's root [2026-12-10, issue #6068]
+
+Players' logs (0.9.1) showed `clutter pose: … its XRGD does not fit` for the school globe
+(283 of 397 sessions), the hanging office lights and a few single-body items [reported:
+the issue, from the player reports store]. Both refusals of §5.2 that remained, "a
+body's node is not in the model" and "one body, but more XRGD entries than it can
+hold", turned out to be a body hung on the mesh root. Surveyed with `fnvtool esm decode`
+of every refused reference in FalloutNV.esm (343 with bodies) and `fnvtool nif decode`
+of the models [observed, private scripts, not committed]:
+
+- **The models**: `clutter\school\globe01.nif` has two bodies, the first on the root
+  `BSFadeNode` `Globe01`, the second on the ball's `NiNode` `Globe01b` (about 17 units
+  above the root, turned 30° about x), joined by a `bhkHingeConstraint`.
+  `dungeons\office\lights\offrmlighthanging01.nif` has three, the first on the root (the
+  ceiling plate, `bhkRigidBodyT`, motion system 7), then `c_Link02` and
+  `HanginPartMesh`, two nodes below the plate (each placed from its parent: the link
+  about 55 units out to the side, the hanging part about 25 units down), joined by a
+  `bhkRagdollConstraint` and a `bhkLimitedHingeConstraint`. `offrmlightoff01.nif`, `offrmlighthangingoff01.nif` and
+  `whetstone.nif` have one body, on the root.
+- **The root body's entry** (entry 0, the first body in block order) holds the
+  reference's own world place, not a transform under it: equal to the reference's `DATA`
+  position and rotation on 115 of 118 hanging lights and 80 of 84 globes; on the rest its
+  rotation still equals the reference's while its position is (0, 0, 0) (2 globes) or
+  another place 3 to 784 units off (5). Single-body weapons and items placed as STAT/MISC
+  have (0, 0, 0) or a place up to 99,227 units away (the Anti-Materiel Rifle). The
+  skeleton rule (§5.1, an entry is the node's transform under its parent, a node under
+  the root taken under the reference) does not carry over to the root itself: read so,
+  the globe would be drawn its own world position away from where it stands.
+- **The entries below the root** are local transforms as in §5.1: all 118 hanging lights
+  repeat `c_Link02`'s and `HanginPartMesh`'s file translations exactly, unturned (the
+  file's own pose); 77 of 84 globes repeat `Globe01b`'s; five globes turn the ball about
+  its axis (by up to about 75°, the rest equal; the most on 0x00103B28 in `SSHQ01`).
+- **One body with more entries** (125 references, every one with its body on the root):
+  the extra entries are another model's, naming nodes this model does not have. 95 repeat
+  the hanging light's two below-root nodes exactly (unlit office lights, a pipe, a rubble
+  pile) and 4 more a posed variant of them (`c_Link02` moved about 110 units aside);
+  13 repeat the globe's ball (whetstone, microscope, clipboards, books, a camera…); 9
+  carry one unturned entry a little above the root and 3 one a little aside and turned
+  about 30° about z, neither traced to a model; one car hulk carries four. Their entry 0 equals the reference's `DATA` on 61
+  of 75 `offrmlightoff01` and is stale on the rest (up to 825 units off).
+- [hypothesis] The editor stores every body's place when the pose is captured, the root
+  body's in world space; references swapped to another base keep the old base's entries.
+  Not checked against the original: whether it draws a root body at the reference
+  (`DATA`) or at its entry when the two differ, and whether the five turned globes show
+  their ball turned (observer check `docs/handoff/observer-checks/6068-root-body-pose.md`).
+- **In NVForever** [design, #6068]: a body on the mesh root keeps the reference's place
+  and its entry is not used, in the drawing (`clutter_pose::pose`, `BodyNode::Root`) and
+  the collision (`NodeTree::pose_objects`); the bodies below it take their entries as in
+  §5.1. A model whose one body hangs on the root takes the first entry for it and ignores
+  the rest (`xrgd::matching`'s `lone_on_root`); with every body on the root nothing
+  moves, so it is drawn and collided as the file has it (not counted as posed). A lone
+  body below the root with extra entries stays refused (none in the masters).
+  `fnvtool world posed-clutter` puts such references on a `root_only` branch. Over
+  FalloutNV.esm alone [observed: `--summary`, before → after]: posed 1,017 → 1,222,
+  refused 353 → 10 (all "the model has no bodies"), `root_only` 138.
+- Smoke: `posed-clutter-root-body` (the Sunset Sarsaparilla factory floor, `SSHQ01`:
+  the turned globe and the hanging lights posed, no refusal logged).

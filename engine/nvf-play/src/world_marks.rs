@@ -369,7 +369,7 @@ fn ping_input(
     let mut msg = PingMsg { world: loc.world, interior: loc.interior.unwrap_or(0), pos: hit.point, target, clear: false, actor };
     msg.clear = pings.undoes(me, hit.point, now);
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    let thing = sim.as_deref().filter(|_| target != 0).and_then(|s| s.ref_name(game, target)).map(str::to_string);
+    let thing = sim.as_deref().filter(|_| target != 0).and_then(|s| s.ref_name(game, target)).map(std::borrow::Cow::into_owned);
     if msg.clear {
         info!("world marks: ping taken away");
     } else {
@@ -440,7 +440,7 @@ fn take_pings(real: Res<Time<Real>>, mut pings: ResMut<Pings>, mut tables: ResMu
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     for (from, table, blob) in actions {
         let Some(msg) = PingMsg::decode(&blob).filter(|_| table == EVERYONE) else { continue };
-        let thing = sim.as_deref().filter(|_| msg.target != 0).and_then(|s| s.ref_name(game, msg.target)).map(str::to_string);
+        let thing = sim.as_deref().filter(|_| msg.target != 0).and_then(|s| s.ref_name(game, msg.target)).map(std::borrow::Cow::into_owned);
         let name = tables.name(from);
         if msg.clear {
             info!("world marks: {name} took its ping away");

@@ -117,6 +117,22 @@ fn stale_or_nonvisible_remote_names_keep_the_original_bytes() {
 }
 
 #[test]
+fn an_unresolved_set_destination_is_reported_as_a_variable_even_with_an_extender_rhs() {
+    let (plugins, original) = plugins(
+        "set TargetQuest.neverDeclared to GetINIFloat \"Section:Key\" \"test.ini\"",
+        true,
+        true,
+    );
+    let data = build(&plugins);
+    let unit = source_result(&data);
+    let error = unit.error.as_ref().unwrap();
+    assert_eq!(error.kind, "unresolved_remote_variable");
+    assert_eq!(error.detail, "TargetQuest.neverDeclared");
+    assert!(unit.unknown_functions.is_empty(), "{unit:?}");
+    assert_eq!(data.unit(data.scripts[&FormId(VIEWER_SCRIPT)]).unit.bytes, original);
+}
+
+#[test]
 fn metadata_survives_when_a_nonvisible_override_empties_the_script() {
     let (plugins, _) = plugins("set TargetRef.masterFlag to 1", false, false);
     let data = build(&plugins);

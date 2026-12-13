@@ -81,9 +81,14 @@ pub fn read(data: &GameData, from: &ImageSource, drawn: &Drawn, tested: bool) ->
 }
 
 fn read_within(data: &GameData, from: &ImageSource, drawn: &Drawn, tested: bool, most: usize) -> Result<Texture, Lost> {
+    levels(&file_bytes(data, &from.path, most)?, from.usage, drawn, tested)
+}
+
+/// Read once when several drawn views need different levels or samplers of the same file.
+pub fn file_bytes(data: &GameData, path: &str, most: usize) -> Result<Vec<u8>, Lost> {
     // Guarded as the decode is: the test aid's broken files panic in the read.
-    match guarded(|| Ok(data.read_at_most(&from.path, most, most))) {
-        Ok(Some(Ok(bytes))) => levels(&bytes, from.usage, drawn, tested),
+    match guarded(|| Ok(data.read_at_most(path, most, most))) {
+        Ok(Some(Ok(bytes))) => Ok(bytes),
         Ok(Some(Err(e))) => Err(match e.kind() {
             ErrorKind::FileTooLarge => Lost::TooLarge(e.to_string()),
             ErrorKind::NotFound => Lost::Missing,
@@ -146,7 +151,8 @@ fn drawn_as(file: Format, usage: TextureUsage, drawn: TextureFormat) -> bool {
         (Format::Bc5U, Linear | NormalTwoChannel) => &[Bc5RgUnorm, Rg8Unorm],
         (Format::Bc5S, Linear) => &[Bc5RgSnorm, Rg8Snorm],
         (Format::Bc5S, NormalTwoChannel) => &[Rg8Unorm],
-        (Format::Bc5U | Format::Bc5S, Normal) => &[Rgba8Unorm],
+        (Format::Bc5U, Normal) => &[Bc5RgUnorm, Rgba8Unorm],
+        (Format::Bc5S, Normal) => &[Rgba8Unorm],
         (Format::Bc4U | Format::Bc4S | Format::Bc5U | Format::Bc5S, _) => &[],
         _ => &[Rgba8Unorm],
     };
@@ -204,7 +210,7 @@ impl TextureCache {
             }
         };
         for (clamped, map) in [(false, &self.map), (true, &self.clamped)] {
-            for (key, (handle, _)) in map.iter().filter_map(|(k, h)| Some((k, h.as_ref()?))) {
+            for (key, (handle, _, _)) in map.iter().filter_map(|(k, h)| Some((k, h.as_ref()?))) {
                 add(key, handle.id(), clamped);
             }
         }
@@ -414,9 +420,9 @@ mod tests {
                 }
             }
         }
-        // BC4 and BC5 on the grid (2 + 2 + 5 + 4) and off it (1 + 1 + 3 + 3), BC7 on it; BC1 to
+        // BC4 and BC5 on the grid (2 + 2 + 6 + 4) and off it (1 + 1 + 3 + 3), BC7 on it; BC1 to
         // BC3 as blocks or decoded, off the grid decoded alone.
-        assert_eq!((undecoded, taken), (13 + 2 * 8 + 4, 3 * 4 * (2 + 1 + 1)));
+        assert_eq!((undecoded, taken), (14 + 2 * 8 + 4, 3 * 4 * (2 + 1 + 1)));
     }
 
     /// Out of the mounted files: the drawn image's own file, one that is gone and one over the
@@ -448,13 +454,15 @@ mod tests {
         let clamped = cache.get_clamped("old.dds", true, &owned.data, &mut images, None).unwrap();
         let worker = worker_texture("signed.dds", TextureUsage::Normal, &owned.data, &TextureSnapshot::new(), &cache.workers, &images.get_handle_provider(), true).unwrap().0;
         // The file holds no cube map, so the key's entry is made by hand.
-        let cube = images.add(Image::default());
-        cache.map.insert((super::super::cube_path(r"textures\old.dds"), TextureUsage::Color), Some((cube.clone(), false)));
+        let placeholder = Image::default();
+        let format = placeholder.texture_descriptor.format;
+        let cube = images.add(placeholder);
+        cache.map.insert((super::super::cube_path(r"textures\old.dds"), TextureUsage::Color), Some((cube.clone(), format, false)));
         let (torn, other) = (images.add(Image::default()), images.add(Image::default()));
         for usage in [TextureUsage::Color, TextureUsage::Linear] {
-            cache.map.insert((r"textures\torn.dds".into(), usage), Some((torn.clone(), false)));
+            cache.map.insert((r"textures\torn.dds".into(), usage), Some((torn.clone(), format, false)));
         }
-        cache.map.insert((r"textures\other.dds".into(), TextureUsage::Color), Some((other, false)));
+        cache.map.insert((r"textures\other.dds".into(), TextureUsage::Color), Some((other, format, false)));
         cache.map.insert((r"textures\gone.dds".into(), TextureUsage::Color), None);
         let wanted = HashSet::from([&plain, &clamped, &worker, &cube, &torn].map(|h| h.id()));
         let at = |path: &str, usage, clamped| Some(ImageSource { path: format!(r"textures\{path}"), usage, clamped });

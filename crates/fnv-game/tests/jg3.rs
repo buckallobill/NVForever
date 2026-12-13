@@ -26,6 +26,8 @@ const NOTE: u32 = 0x909;
 const NOTE2: u32 = 0x90A;
 const QUST: u32 = 0x90B;
 const QUST_NO_DELAY: u32 = 0x90C;
+const CSNO_COMPS: u32 = 0x90D;
+const QUST_COMPS: u32 = 0x90E;
 const CELL: u32 = 0x200;
 
 fn f32b(v: f32) -> Vec<u8> {
@@ -79,6 +81,13 @@ fn csno_data() -> Vec<u8> {
     [f32b(0.5), f32b(1.5), u32s(&[1; 7]), u32s(&[4, 1000, CHIP, 0, 0])].concat()
 }
 
+/// A second casino whose DATA names its winnings quest (`casino_winnings_quest`), as the
+/// Strip's five do [observed: FalloutNV.esm, e.g. UltraLuxeCasinoData 0x00144C40 names
+/// VCasinoCompsUltraLuxe 0x00160301].
+fn csno_comps_data() -> Vec<u8> {
+    [f32b(0.5), f32b(1.5), u32s(&[1; 7]), u32s(&[4, 1000, CHIP, QUST_COMPS, 0])].concat()
+}
+
 fn plugin_bytes() -> Vec<u8> {
     let npc = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]);
     let efsh = edid(b"EFSH", EFSH, "TestShader", &[sub(b"ICON", z("effects\\fill.dds")), sub(b"NAM7", z("effects\\holes.dds")), sub(b"DATA", efsh_data())]);
@@ -98,7 +107,11 @@ fn plugin_bytes() -> Vec<u8> {
         ],
     );
     let chip = [edid(b"CHIP", CHIP, "TestChip", &[]), edid(b"CHIP", CHIP2, "TestChip2", &[])].concat();
-    let csno = edid(b"CSNO", CSNO, "TestCasino", &[sub(b"FULL", z("Test Casino")), sub(b"DATA", csno_data())]);
+    let csno = [
+        edid(b"CSNO", CSNO, "TestCasino", &[sub(b"FULL", z("Test Casino")), sub(b"DATA", csno_data())]),
+        edid(b"CSNO", CSNO_COMPS, "TestCompsCasino", &[sub(b"FULL", z("Test Comps Casino")), sub(b"DATA", csno_comps_data())]),
+    ]
+    .concat();
     let note = [edid(b"NOTE", NOTE, "TestNote", &[]), edid(b"NOTE", NOTE2, "TestNote2", &[])].concat();
     let term = [
         edid(
@@ -121,7 +134,13 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     // Quest delay 0.5 s; the other has none (5 s).
-    let qust = [edid(b"QUST", QUST, "TestQuest", &[sub(b"DATA", [vec![0, 50, 0, 0], f32b(0.5)].concat())]), edid(b"QUST", QUST_NO_DELAY, "TestQuestNoDelay", &[sub(b"DATA", vec![0, 50, 0, 0])])].concat();
+    let qust = [
+        edid(b"QUST", QUST, "TestQuest", &[sub(b"DATA", [vec![0, 50, 0, 0], f32b(0.5)].concat())]),
+        edid(b"QUST", QUST_NO_DELAY, "TestQuestNoDelay", &[sub(b"DATA", vec![0, 50, 0, 0])]),
+        // Not Start Game Enabled, as the Atomic Wrangler's and Vikki & Vance's are.
+        edid(b"QUST", QUST_COMPS, "TestWinningsQuest", &[sub(b"DATA", vec![0, 60, 0, 0])]),
+    ]
+    .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     [
         tes4(),
@@ -481,6 +500,49 @@ fn no_casino_bans_restore_keeps_raw_standing_and_reapplies_only_the_existing_opt
     back.tweaks.no_casino_bans = false;
     assert_eq!(n(&mut back, "GetCasinoWinningsLevel TestCasino"), 4.0);
     assert_eq!(back.player.casino_earnings[&FormId(CSNO)], 1000);
+}
+
+/// #7219: the casino's winnings quest (CSNO DATA) is started once the winnings level is 1
+/// or more, and again after a comp line's StopQuest when the level rises (blackjack.md §4
+/// "The winnings quest"); a casino without one, or a level of 0, starts nothing.
+#[test]
+fn winnings_quest_starts_at_each_level_after_a_comp_stops_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    let running = |g: &Game| g.quest_state(FormId(QUST_COMPS)).running;
+    assert!(!running(&g));
+    assert_eq!(f.data.casinos[&FormId(CSNO_COMPS)].quest, Some(FormId(QUST_COMPS)));
+
+    // A losing round and a win still under level 1 start nothing.
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), -100, 1000);
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 300, 1000);
+    assert!(!running(&g), "level 0: the quest waits");
+
+    // Level 1 (a quarter of 1000): the quest starts.
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 100, 1000);
+    assert_eq!(g.player.casino_levels[&FormId(CSNO_COMPS)], 1);
+    assert!(running(&g), "level 1: the winnings quest starts");
+
+    // The Small Fry line's end script stops it (VCasinoCompsUltraLuxe's lines do).
+    q(&mut g, "StopQuest TestWinningsQuest");
+    assert!(!running(&g));
+    // Level 2: started again, so the Big Winner comp can come.
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 300, 1000);
+    assert_eq!(g.player.casino_levels[&FormId(CSNO_COMPS)], 2);
+    assert!(running(&g), "level 2: started again after the comp line stopped it");
+
+    // The script setters do the same: SetCasinoWinnings (JG), SetCasinoWinningsLevel, SetCasinoBan (ITR).
+    for set in ["SetCasinoWinnings TestCompsCasino 800", "SetCasinoWinningsLevel TestCompsCasino 3", "SetCasinoBan TestCompsCasino 1"] {
+        q(&mut g, "StopQuest TestWinningsQuest");
+        q(&mut g, set);
+        assert!(running(&g), "{set}");
+    }
+
+    // The other casino names no quest: its rounds start none.
+    let others = |g: &Game| [QUST, QUST_NO_DELAY].map(|id| g.quest_state(FormId(id)).running);
+    let before = others(&g);
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO), 900, 1000);
+    assert_eq!(others(&g), before);
 }
 
 #[test]

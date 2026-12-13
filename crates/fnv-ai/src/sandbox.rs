@@ -309,6 +309,12 @@ fn hdist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
+/// Distance in three dimensions: the nearest bed or seat of a sandbox that spans floors is
+/// the one on the actor's floor before one about as far across a floor up [design, #7367].
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    hdist(a, b).hypot(a[2] - b[2])
+}
+
 impl Sandbox {
     /// The sandbox of `actor` under `def`, starting at `at` (where the actor arrived).
     pub fn start(game: &Game, actor: FormId, package: FormId, def: &PackageDef, goal: &Goal, at: Place) -> Sandbox {
@@ -424,7 +430,8 @@ impl Sandbox {
     }
 
     /// The objects of the area: references of the centre's cell within the radius, at
-    /// about the actor's height, present, not waiting out a failed way to them, not given
+    /// about the actor's height unless the area is the whole cell (every floor of it,
+    /// #7367), present, not waiting out a failed way to them, not given
     /// to another actor.
     fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
         let refs = game.world.placed;
@@ -437,7 +444,7 @@ impl Sandbox {
             .filter_map(|r| {
                 let p = refs.get(*r)?;
                 let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
-                (near && (p.pos[2] - at.pos[2]).abs() < 200.0 && game.present(*r)).then_some((*r, p.pos, p.rot[2]))
+                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(*r)).then_some((*r, p.pos, p.rot[2]))
             })
             .collect()
     }
@@ -454,6 +461,11 @@ impl Sandbox {
         let reach = if self.radius.is_infinite() { 2048.0 } else { self.radius };
         let centre = self.centre.pos;
         let step = self.min_step();
+        // Near the actor's floor, unless the area is the whole cell: the spots are of the
+        // actor's own walkable area, so a spot a floor up or down has a way there
+        // [design, #7367].
+        let in_cell = self.radius.is_infinite();
+        let level = |pos: [f32; 3]| in_cell || (pos[2] - at.pos[2]).abs() < 400.0;
         // A guard's small area holds few triangle centres (outdoors one or two within 128
         // units of a Goodsprings settler's editor location [observed: `fnvtool nav near`]):
         // a random point of the actor's walkable area within the radius, else a centre as
@@ -464,7 +476,7 @@ impl Sandbox {
                 let (x, y) = (centre[0] + out * turn.cos(), centre[1] + out * turn.sin());
                 let Some(t) = nav.locate(at.space, [x, y, centre[2]], 256.0) else { continue };
                 let pos = [x, y, nav.height_on(t, x, y)];
-                if nav.area[t as usize] == area && (pos[2] - at.pos[2]).abs() < 400.0 && hdist(pos, at.pos) > step {
+                if nav.area[t as usize] == area && level(pos) && hdist(pos, at.pos) > step {
                     return Some(Place { space: at.space, pos });
                 }
             }
@@ -475,7 +487,7 @@ impl Sandbox {
             .filter(|t| nav.area[*t as usize] == area && nav.usable(*t))
             .filter(|t| {
                 let c = nav.centre(*t);
-                hdist(c, centre) <= reach && (c[2] - at.pos[2]).abs() < 400.0 && hdist(c, at.pos) > step
+                hdist(c, centre) <= reach && level(c) && hdist(c, at.pos) > step
             })
             .collect();
         if spots.is_empty() {
@@ -513,7 +525,7 @@ impl Sandbox {
         let excluded = eligibility.excluded_casual(game, actor, objects.iter().map(|o| o.0));
         let flags = |r: FormId| refs.get(r).filter(|_| !excluded.contains(&r)).and_then(|p| data.furniture.get(&p.base)).copied();
         let nearest = |want: u32| {
-            objects.iter().filter(|o| flags(o.0).is_some_and(|f| f & want != 0)).min_by(|a, b| hdist(a.1, at.pos).total_cmp(&hdist(b.1, at.pos))).copied()
+            objects.iter().filter(|o| flags(o.0).is_some_and(|f| f & want != 0)).min_by(|a, b| dist(a.1, at.pos).total_cmp(&dist(b.1, at.pos))).copied()
         };
         let place = |pos: [f32; 3]| Some(Place { space: at.space, pos });
         // Night: to bed, if there is one.
@@ -732,6 +744,10 @@ impl Sandbox {
         self.points && (at.space != self.centre.space || hdist(at.pos, self.centre.pos) > self.radius)
     }
 }
+
+#[cfg(test)]
+#[path = "floors_tests.rs"]
+mod floors_tests;
 
 #[cfg(test)]
 mod game_settings_tests {

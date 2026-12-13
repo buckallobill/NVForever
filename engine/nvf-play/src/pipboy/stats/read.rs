@@ -213,7 +213,7 @@ const PLAYER_BASE: FormId = FormId(7);
 /// Read everything the page shows. Without the scripts' game the figures it keeps are
 /// left out ("--").
 pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut ScriptState>) -> Snapshot {
-    let mut s = Snapshot { name: sim.name(PLAYER_BASE).unwrap_or("").to_string(), limbs: [1.0; 6], ..Snapshot::default() };
+    let mut s = Snapshot { name: sim.name(PLAYER_BASE).as_deref().unwrap_or("").to_string(), limbs: [1.0; 6], ..Snapshot::default() };
     // The hints' counts.
     let mut texts: [String; 4] = Default::default();
     let mut counts = [0; 4];
@@ -221,7 +221,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     for (i, edid) in HINT_ITEMS.iter().enumerate() {
         let id = dobj[i].map(FormId).or_else(|| sim.forms.by_edid(edid));
         counts[i] = id.and_then(|id| sim.world.item_count(FormId::PLAYER_REF, id).ok()).unwrap_or(0);
-        let name = id.and_then(|id| sim.name(id)).unwrap_or(edid).to_string();
+        let name = id.and_then(|id| sim.name(id)).as_deref().unwrap_or(edid).to_string();
         texts[i] = model::hint_text(&name, counts[i]);
     }
     s.hints = Hints::new(texts, counts);
@@ -400,20 +400,30 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             }
             s.effects.push(EffectLine { name, text: model::changes_text(&changes) });
         }
-        // Aid items taking effect now (ALCH sources of active effects), after the worn
-        // apparel [hypothesis: the order]. An effect whose conditions fail (a Stimpak's
-        // Hardcore heal outside Hardcore) is held inactive and changes nothing: not
-        // listed (#1438).
+        // Aid items and actor effects taking effect now (ALCH and SPEL sources of
+        // active effects, not worn), after the worn apparel, in the game's order
+        // [hypothesis: the order]. An effect whose conditions fail (a Stimpak's Hardcore
+        // heal outside Hardcore, radiation poisoning's Regen without Rad Child) is held
+        // inactive and changes nothing: not listed (#1438). A spell (Well Rested cast by
+        // a bed, a disease such as radiation poisoning, an addiction, an ability) is
+        // listed by its FULL as an aid item is, with its values and the names of its
+        // effects shown by name (Well Rested's "+10% XP") [hypothesis: the original's
+        // line shape is not checked, #7352]; one with no name, or nothing to show (only
+        // script effects without Display Name Only), is left out.
         let mut seen: Vec<FormId> = Vec::new();
-        for e in g.effects.iter().filter(|e| e.target == p && !e.inactive) {
-            if seen.contains(&e.source) || g.data.sig(e.source) != Some(*b"ALCH") {
+        for e in g.effects.iter().filter(|e| e.target == p && !e.inactive && e.worn.is_none()) {
+            let sig = g.data.sig(e.source);
+            if seen.contains(&e.source) || !listed_source(sig) {
                 continue;
             }
             seen.push(e.source);
+            if sig == Some(*b"SPEL") && forms.text(e.source.0).name.trim().is_empty() {
+                continue;
+            }
             let changes: Vec<Change> = g
                 .effects
                 .iter()
-                .filter(|x| x.target == p && x.source == e.source && !x.inactive)
+                .filter(|x| x.target == p && x.source == e.source && !x.inactive && x.worn.is_none())
                 .filter_map(|x| {
                     let (modifier, detrimental) = forms.effect(x.effect.0);
                     let code = forms.ench_code(e.source.0, x.index)?;
@@ -424,7 +434,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
                 .collect();
             // Script effects shown by name (Psycho's "Damage +25%"), after the values (#3119).
             let mut named: Vec<FormId> = Vec::new();
-            for x in g.effects.iter().filter(|x| x.target == p && x.source == e.source && !x.inactive) {
+            for x in g.effects.iter().filter(|x| x.target == p && x.source == e.source && !x.inactive && x.worn.is_none()) {
                 if !named.contains(&x.effect) && g.data.magic_effects.get(&x.effect).is_some_and(|m| m.shows_name()) {
                     named.push(x.effect);
                 }
@@ -433,7 +443,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             if !text.is_empty() {
                 // The player's tweak adds the seconds left [design: docs/design/tweaks.md].
                 let name = forms.text(e.source.0).name.clone();
-                let name = if g.tweaks.effect_time_left && e.duration > 0.0 { format!("{name} ({:.0}s)", (e.duration - e.elapsed).max(0.0)) } else { name };
+                let name = if g.tweaks.effect_time_left && !e.permanent && e.duration > 0.0 { format!("{name} ({:.0}s)", (e.duration - e.elapsed).max(0.0)) } else { name };
                 s.effects.push(EffectLine { name, text });
             }
         }
@@ -441,6 +451,14 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     skills.sort_by(|a, b| a.name.cmp(&b.name));
     s.skills = skills;
     s
+}
+
+/// Whether the EFF list takes a line from active effects of a source of this signature:
+/// aid items (ALCH, #1438) and actor effects (SPEL: actor effects, diseases, addictions,
+/// abilities, #7352). Worn enchantments (ENCH) have their own lines, and ingredients
+/// (INGR) none [hypothesis].
+fn listed_source(sig: Option<[u8; 4]>) -> bool {
+    matches!(sig.as_ref().map(|s| &s[..]), Some(b"ALCH" | b"SPEL"))
 }
 
 /// An item's effect text: its value changes, then the names of its effects shown by name

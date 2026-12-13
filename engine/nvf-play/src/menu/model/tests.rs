@@ -151,6 +151,8 @@ fn plugin_bytes() -> Vec<u8> {
     let gmst = cat(&[
         &record(b"GMST", 0, 0x160, &[sub(b"EDID", z("fAVDCarryWeightsBase")), sub(b"DATA", 150f32.to_le_bytes().to_vec())]),
         &record(b"GMST", 0, 0x162, &[sub(b"EDID", z("fAVDCarryWeightMult")), sub(b"DATA", 10f32.to_le_bytes().to_vec())]),
+        // A test line of our own: the menu takes the load order's text (#7067).
+        &record(b"GMST", 0, 0x163, &[sub(b"EDID", z("sTeammateOverencumbered")), sub(b"DATA", z("test: full"))]),
     ]);
     let key = |fid: u32, edid: &str, full: &str, value: i32| {
         let [e, f] = named(edid, full);
@@ -1544,6 +1546,66 @@ fn a_companion_takes_no_more_than_it_can_carry() {
     assert_eq!(carry_cap(10, 2.0, 1.0), 1);
     assert_eq!(carry_cap(10, 2.0, -5.0), 1);
     assert_eq!(carry_cap(10, 0.0, 0.0), 10);
+}
+
+/// A teammate is given no more than its Carry Weight holds (#7067): One is refused whole,
+/// the whole stack gives what fits, a weightless item always fits. The box stands in for
+/// a teammate carrying 260 with a Carry Weight of 260.75.
+#[test]
+fn a_teammate_is_given_no_more_than_its_carry_weight() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.teammate_capacity = Some(260.75);
+    let full = Some("Cash Box test: full");
+    // The pistol (3) does not fit: nothing moves.
+    select(&mut m, Side::Player, "Pistol");
+    let a = m.apply(&mut w, Command::One);
+    assert!(!a.changed);
+    assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, 0x14, PISTOL)), (0, 1));
+    assert_eq!(m.status.as_deref(), full);
+    // Weightless: the whole stack of caps.
+    select(&mut m, Side::Player, "Bottle Cap");
+    m.apply(&mut w, Command::Stack);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 205);
+    assert_eq!(m.status.as_deref(), Some("Stored Bottle Cap x5"));
+    // Of two aid (0.5 each) one fits: the stack gives it and says the line.
+    select(&mut m, Side::Player, "Aid");
+    let a = m.apply(&mut w, Command::Stack);
+    assert!(a.changed);
+    assert_eq!((count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)), (1, 1));
+    assert_eq!(m.status.as_deref(), full);
+    // Full now (260.5 of 260.75): one more aid is refused.
+    select(&mut m, Side::Player, "Aid");
+    m.apply(&mut w, Command::One);
+    assert_eq!(count(&mut w, 0x14, AID), 1);
+    assert_eq!(m.status.as_deref(), full);
+    // Not a teammate: no limit.
+    m.teammate_capacity = None;
+    select(&mut m, Side::Player, "Aid");
+    m.apply(&mut w, Command::One);
+    assert_eq!(count(&mut w, BOX_REF, AID), 2);
+}
+
+/// Store All with a teammate moves what fits row by row and says the line once (#7067).
+#[test]
+fn store_all_gives_a_teammate_what_fits() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.teammate_capacity = Some(260.75);
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed);
+    // One aid of two, the weightless ammo and caps; the pistol stays.
+    assert_eq!((count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)), (1, 1));
+    assert_eq!((count(&mut w, BOX_REF, BULLETS), count(&mut w, BOX_REF, CAPS)), (10, 205));
+    assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, 0x14, PISTOL)), (0, 1));
+    assert_eq!(m.status.as_deref(), Some("Cash Box test: full"));
+    // With room for everything, everything goes.
+    m.teammate_capacity = Some(1000.0);
+    m.apply(&mut w, Command::StoreAll);
+    assert_eq!((count(&mut w, 0x14, AID), count(&mut w, 0x14, PISTOL)), (0, 0));
+    assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
 }
 
 

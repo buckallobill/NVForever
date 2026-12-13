@@ -427,14 +427,16 @@ impl Game<'_> {
     /// GetPCDetectionState [documented: its page, 0 hidden, 1 caution, 2 detected, 3
     /// danger]: the highest band any actor has the player in (`detection::Detections`);
     /// detected by an actor fighting the player is danger [hypothesis: the split of 2 and
-    /// 3]; no measure reads 0.
+    /// 3], whichever detector scores highest: a friend surer of the player than the enemy
+    /// does not hide the fight (#7052); no measure reads 0.
     fn jip4_pc_detection(&self) -> f64 {
         use crate::detection::Band;
+        let fights_player = |who: FormId| self.combat_target_of(who) == Some(FormId::PLAYER_REF);
         match self.detection.highest(FormId::PLAYER_REF) {
             None => 0.0,
             Some((_, d)) if d.band == Band::Hidden => 0.0,
             Some((_, d)) if d.band == Band::Noticed => 1.0,
-            Some((who, _)) if self.combat_target_of(who) == Some(FormId::PLAYER_REF) => 3.0,
+            Some(_) if !self.detection.detected_by(FormId::PLAYER_REF, fights_player).is_empty() => 3.0,
             Some(_) => 2.0,
         }
     }

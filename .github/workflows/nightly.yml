@@ -1,0 +1,288 @@
+name: nightly
+
+# The nightly channel (docs/design/nightly-channel.md, #7279): once a day, when `main`
+# changed and its `ci` passed, builds every program as release.yml does and publishes them
+# as a release of the code-free repository NVForever-Nightly, never of this one (shipped
+# launchers read this repository's releases as news and update offers, §2). Nothing here
+# writes to this repository: no commits, no tags, no files.
+#
+# The build is the same as release.yml's, copied (§4: a shared build.yml can come later),
+# plus the identity variables nvf-build reads (§3). Keep the tools/engine/package jobs in
+# step with release.yml's.
+#
+# The gate and the notes: tools/release/nightly.py. Only the publish job holds the
+# publishing token (NIGHTLY_PUBLISH_TOKEN, a fine-grained token with contents: write on
+# NVForever-Nightly alone); the build jobs, which run every dependency's build script, see
+# no token that can write anywhere (#1999).
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if the newest nightly already has main's head"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NIGHTLY_REPO: LootJunkieAzza/NVForever-Nightly
+
+jobs:
+  # Decides whether to build: main moved since the newest nightly, and `ci` passed on it
+  # (or, for a docs-only head, on the newest commit below it that changes built paths).
+  # Always main's head, whichever branch a hand run names.
+  gate:
+    if: github.repository == 'LootJunkieAzza/NVForever'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
+      head: ${{ steps.gate.outputs.head }}
+      build_id: ${{ steps.gate.outputs.build_id }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          # The whole first-parent history (docs-only walk, notes since the last stable
+          # tag), without file contents the job never reads.
+          fetch-depth: 0
+          filter: blob:none
+      - name: Gate
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force && '--force' || '' }}
+        run: python3 tools/release/nightly.py gate --repo "$GITHUB_REPOSITORY" --nightly-repo "$NIGHTLY_REPO" $FORCE
+      - name: Notes
+        if: steps.gate.outputs.publish == 'true'
+        env:
+          HEAD_SHA: ${{ steps.gate.outputs.head }}
+          PREVIOUS: ${{ steps.gate.outputs.previous }}
+        run: python3 tools/release/nightly.py notes --repo "$GITHUB_REPOSITORY" --head "$HEAD_SHA" --previous "$PREVIOUS" --out notes.md
+      - uses: actions/upload-artifact@v7
+        if: steps.gate.outputs.publish == 'true'
+        with:
+          name: nightly-notes
+          path: notes.md
+          if-no-files-found: error
+          retention-days: 1
+
+  tools:
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+          # Pinned for its glibc: see release.yml's tools job.
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.head }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Linux system libraries
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/linux-libs.sh
+      - name: Build fnvtool and the launcher
+        run: cargo build --release --locked -p fnvtool -p nvf-launcher
+        env:
+          NVF_CHANNEL: nightly
+          NVF_BUILD_ID: ${{ needs.gate.outputs.build_id }}
+          NVF_GIT_COMMIT: ${{ needs.gate.outputs.head }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-tools-${{ matrix.target }}
+          path: |
+            target/release/fnvtool${{ matrix.exe }}
+            target/release/nvforever-launcher${{ matrix.exe }}
+          if-no-files-found: error
+          retention-days: 1
+
+  engine:
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.head }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - name: Linux system libraries for Bevy
+        if: runner.os == 'Linux'
+        run: bash .github/scripts/linux-libs.sh
+      - name: Build nvforever and nvf-viewer
+        run: cargo build --release --locked -p nvforever -p nvf-viewer
+        working-directory: engine
+        env:
+          # An official build (player reports may be sent, for players who said yes, §8).
+          NVF_OFFICIAL_BUILD: "1"
+          NVF_BUILD_ORIGIN: ${{ github.repository }}
+          NVF_CHANNEL: nightly
+          NVF_BUILD_ID: ${{ needs.gate.outputs.build_id }}
+          NVF_GIT_COMMIT: ${{ needs.gate.outputs.head }}
+      - name: Third-party notices
+        shell: bash
+        run: python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "engine/target/release/THIRD-PARTY-LICENSES.txt"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bin-engine-${{ matrix.target }}
+          path: |
+            engine/target/release/nvforever${{ matrix.exe }}
+            engine/target/release/nvf-viewer${{ matrix.exe }}
+            engine/target/release/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: [gate, tools, engine]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe: .exe
+            archive: zip
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe: ""
+            archive: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.head }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-tools-${{ matrix.target }}
+          path: target/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-engine-${{ matrix.target }}
+          path: engine/target/release
+
+      - name: Linux glibc floor
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          floor=2.39
+          fail=0
+          for b in target/release/fnvtool target/release/nvforever-launcher engine/target/release/nvforever engine/target/release/nvf-viewer; do
+            need=$(objdump -T "$b" | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -uV | tail -1)
+            echo "$b needs glibc $need (floor $floor)"
+            if [ "$(printf '%s\n%s\n' "$floor" "$need" | sort -V | tail -1)" != "$floor" ]; then
+              echo "::error file=.github/workflows/nightly.yml::$b needs glibc $need, newer than the floor $floor"
+              fail=1
+            fi
+          done
+          exit $fail
+
+      - name: Package
+        shell: bash
+        env:
+          BUILD_ID: ${{ needs.gate.outputs.build_id }}
+        run: |
+          name="NVForever-nightly-${BUILD_ID}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/release/fnvtool${{ matrix.exe }}" "dist/$name/"
+          cp "target/release/nvforever-launcher${{ matrix.exe }}" "dist/$name/"
+          cp "engine/target/release/nvforever${{ matrix.exe }}" "dist/$name/"
+          cp "engine/target/release/nvf-viewer${{ matrix.exe }}" "dist/$name/"
+          cp -r schemas "dist/$name/schemas"
+          cp -r lang "dist/$name/lang"
+          cp README.md LICENSE LEGAL.md tools/release/README-release.md "dist/$name/"
+          cp engine/target/release/THIRD-PARTY-LICENSES.txt "dist/$name/"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cp tools/release/nvforever.cmd tools/release/nvf-viewer.cmd "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" > /dev/null)
+          else
+            cp tools/release/nvforever.sh tools/release/nvf-viewer.sh "dist/$name/"
+            chmod +x "dist/$name/"*.sh "dist/$name/nvforever" "dist/$name/nvf-viewer" "dist/$name/fnvtool" "dist/$name/nvforever-launcher"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/*.${{ matrix.archive }}
+          if-no-files-found: error
+
+  # Publishes into NVForever-Nightly with its own token; this repository's token stays
+  # read-only. Not a pre-release there, so that repository's /releases/latest is always
+  # the newest nightly (what the launcher will read, §7). Then keeps the newest 7 (§4).
+  publish:
+    needs: [gate, package]
+    runs-on: ubuntu-latest
+    steps:
+      # This workflow's own commit, not the one built: publish needs only
+      # tools/release/nightly.py, which the built commit may predate (the gate can build an
+      # older green commit; the first nightly, 20261212.1, failed its prune that way).
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@v8
+        with:
+          name: nightly-notes
+          path: notes
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.NIGHTLY_PUBLISH_TOKEN }}
+          BUILD_ID: ${{ needs.gate.outputs.build_id }}
+          HEAD_SHA: ${{ needs.gate.outputs.head }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The NIGHTLY_PUBLISH_TOKEN secret is not set (docs/design/nightly-channel.md §2)."
+            exit 1
+          fi
+          day=$(date -u -d "${BUILD_ID%%.*}" '+%-d %b %Y')
+          n=${BUILD_ID##*.}
+          title="Nightly $day"
+          [ "$n" != 1 ] && title="$title #$n"
+          gh release create "nightly-$BUILD_ID" dist/* \
+            --repo "$NIGHTLY_REPO" \
+            --title "$title (${HEAD_SHA:0:7})" \
+            --notes-file notes/notes.md \
+            --latest
+      - name: Keep the newest 7
+        env:
+          GH_TOKEN: ${{ secrets.NIGHTLY_PUBLISH_TOKEN }}
+        run: python3 tools/release/nightly.py prune --nightly-repo "$NIGHTLY_REPO" --keep 7

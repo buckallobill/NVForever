@@ -243,6 +243,13 @@ pub(super) struct Repl {
     /// and those the host's world took away (its own pickup or another player's).
     shared: HashMap<u32, (u32, i32)>,
     host_took: BTreeSet<u32>,
+    /// A guest's: the host world's live mines this player activated, since when: once
+    /// gone here (disarmed) each is asked of the host ([`mines_out`], [`guest_drops`]).
+    mines_touched: HashMap<u32, f32>,
+    /// A guest's: every reference the host's world sent as a player's dropped item, or
+    /// named as its copy of this player's drop (`Loose::Made`), for this session. None of
+    /// them is this player's own drop to send ([`own_drops`]), whatever its number (#6098).
+    host_items: BTreeSet<u32>,
     /// Players' drops made, taken and refused (both sides).
     loose: u64,
     /// The object this guest's physics moves (held, or falling after it let go), the
@@ -323,7 +330,8 @@ fn world_values(world: &fnv_sim::World, r: FormId) -> Option<Vec<Value>> {
         Some(st) => (st.base, Some(st)),
         None => (placed?.base, None),
     };
-    let data = world.forms.get(base).map(|b| &b.data);
+    let form = world.forms.get(base);
+    let data = form.as_deref().map(|b| &b.data);
     let actor = matches!(data, Some(fnv_sim::forms::BaseData::Actor(_)));
     let item = matches!(data, Some(fnv_sim::forms::BaseData::Item(_)));
     let mut out = Vec::with_capacity(5);
@@ -550,7 +558,7 @@ pub(super) fn replicate(
     // the host's to every guest.
     send_carry(coop, grab.as_deref(), phys.as_deref(), now);
     let moved = if host {
-        host_side(coop, sim, script.as_deref_mut(), (actor_world.as_deref(), nav.as_deref().map(|n| &n.graph)), phys.as_deref(), now)
+        host_side(coop, sim, script.as_deref_mut(), (actor_world.as_deref(), nav.as_deref().map(|n| n.graph.as_ref())), phys.as_deref(), now)
     } else if solo.is_none() {
         // Not before this game is kept as the guest's own (`nvf_play::save::SoloBase`,
         // coop.rs module notes): what the host's stream changes here (an NPC dressed as the
@@ -805,7 +813,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             None => Place::Interior(c.0),
         }, s.pos))
     });
-    drain_start_backlog(r, host_checks, now, |rf| world_values(&sim.world, rf), |rf| sim.ref_name(None, rf).unwrap_or("?").to_string());
+    drain_start_backlog(r, host_checks, now, |rf| world_values(&sim.world, rf), |rf| sim.ref_name(None, rf).as_deref().unwrap_or("?").to_string());
     for e in std::mem::take(&mut r.inbox) {
         match e {
             Event::RelReset { id } => {
@@ -849,7 +857,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     }
                     r.carries_heard += 1;
                     if c.done {
-                        info!("replication: player {} put {} {rf} down at {:?}", id + 1, sim.ref_name(None, rf.0).unwrap_or("?"), c.pos);
+                        info!("replication: player {} put {} {rf} down at {:?}", id + 1, sim.ref_name(None, rf.0).as_deref().unwrap_or("?"), c.pos);
                     }
                     if let Some(values) = world_values(&sim.world, rf) {
                         let shadow = r.shadows.entry(id).or_default();
@@ -882,7 +890,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         }
                     }
                 } else if let Some(d) = repl::unpack_digest(&item) {
-                    host_digest(r, host_checks, id, &d, now, |rf| world_values(&sim.world, rf), |rf| sim.ref_name(None, rf).unwrap_or("?").to_string());
+                    host_digest(r, host_checks, id, &d, now, |rf| world_values(&sim.world, rf), |rf| sim.ref_name(None, rf).as_deref().unwrap_or("?").to_string());
                 }
             }
             _ => {}
@@ -1074,9 +1082,12 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             }
                         }
                         match c.value {
-                            // Not one this player has already taken (a digest sends it again).
-                            Value::Item { base, count, .. } if !sim.world.peek(FormId(c.reference)).is_some_and(|s| s.deleted()) => {
-                                r.shared.insert(c.reference, (base, count));
+                            Value::Item { base, count, .. } => {
+                                r.host_items.insert(c.reference);
+                                // Not one this player has already taken (a digest sends it again).
+                                if !sim.world.peek(FormId(c.reference)).is_some_and(|s| s.deleted()) {
+                                    r.shared.insert(c.reference, (base, count));
+                                }
                             }
                             Value::Enabled { deleted: true, .. } if r.shared.contains_key(&c.reference) => {
                                 r.host_took.insert(c.reference);
@@ -1099,7 +1110,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         moved.push(c.reference);
                     }
                     if c.done {
-                        info!("replication: the host put {} {rf} down at {:?}", sim.ref_name(None, rf.0).unwrap_or("?"), c.pos);
+                        info!("replication: the host put {} {rf} down at {:?}", sim.ref_name(None, rf.0).as_deref().unwrap_or("?"), c.pos);
                     }
                 } else if let Some(l) = repl::unpack_loose(&item) {
                     guest_loose(link, r, sim, l, &mut moved);
@@ -1376,7 +1387,7 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                         s.player_drop = true;
                     }
                     r.loose += 1;
-                    info!("replication: player {} dropped {} x{count}: made here as {made}, every player sees it", id + 1, sim.name(FormId(base)).unwrap_or("?"));
+                    info!("replication: player {} dropped {} x{count}: made here as {made}, every player sees it", id + 1, sim.name(FormId(base)).as_deref().unwrap_or("?"));
                     // A full stream refuses it; the stream starts again and resends the whole state.
                     let _ = link.send_reliable(Some(id), repl::pack_loose(&Loose::Made { local, host: made.0 }));
                     // A guest's drops lying here are bounded: its oldest goes.
@@ -1386,6 +1397,23 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                     }
                 }
                 Err(e) => warn!("replication: player {}'s dropped {base:#010X} cannot be made here: {e:?}", id + 1),
+            }
+        }
+        Loose::Took { reference } if live_mine(&sim.world, FormId(reference)) => {
+            // A guest disarmed a mine of this world: not per-player loot, it goes here too,
+            // before this world's stand-in of that guest sets it off (#6100) [design]. The
+            // guest took the item; no loose one is left here.
+            r.loose += 1;
+            let verdict = match guest {
+                Some(g) => checks::disarmed(&checks::SimWorld { sim, combat: None, phys }, g, reference),
+                None => Err(checks::why::TAKE_TARGET),
+            };
+            if let Err(why) = verdict {
+                super::refused_by(host_checks, id, why, now);
+                return;
+            }
+            if host_disarms(&mut sim.world, FormId(reference)) {
+                info!("replication: player {} disarmed {} {reference:#010X}: gone for every player", id + 1, sim.ref_name(None, reference).as_deref().unwrap_or("?"));
             }
         }
         Loose::Took { reference } => {
@@ -1406,10 +1434,10 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                 Some((_, count, true)) => {
                     let _ = sim.world.set_deleted(rf, true);
                     host_checks.taken(reference);
-                    info!("replication: player {} took {} x{count} {rf}: gone for every player", id + 1, sim.ref_name(None, reference).unwrap_or("?"));
+                    info!("replication: player {} took {} x{count} {rf}: gone for every player", id + 1, sim.ref_name(None, reference).as_deref().unwrap_or("?"));
                 }
                 Some((base, count, false)) => {
-                    info!("replication: player {} took {} {rf}, but it was already taken: it gives it back", id + 1, sim.ref_name(None, reference).unwrap_or("?"));
+                    info!("replication: player {} took {} {rf}, but it was already taken: it gives it back", id + 1, sim.ref_name(None, reference).as_deref().unwrap_or("?"));
                     // A full stream refuses it; the stream starts again and resends the whole state.
                     let _ = link.send_reliable(Some(id), repl::pack_loose(&Loose::Refused { reference, base, count }));
                 }
@@ -1438,10 +1466,11 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
                         }
                     }
                     r.shared.insert(host, (s.base.0, s.count));
+                    r.host_items.insert(host);
                     if !moved.contains(&host) {
                         moved.push(host);
                     }
-                    info!("replication: this player's dropped {} {lf} is {hf} in the host's world", sim.name(s.base).unwrap_or("?"));
+                    info!("replication: this player's dropped {} {lf} is {hf} in the host's world", sim.name(s.base).as_deref().unwrap_or("?"));
                 }
                 None => {
                     // Taken back here before the host had it: taken there too.
@@ -1454,7 +1483,7 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
         Loose::Refused { reference, base, count } => {
             r.loose += 1;
             let back = sim.world.remove_item(FormId::PLAYER_REF, FormId(base), count).unwrap_or(0);
-            info!("replication: another player took {} {reference:#010X} first: {back} of {count} given back", sim.name(FormId(base)).unwrap_or("?"));
+            info!("replication: another player took {} {reference:#010X} first: {back} of {count} given back", sim.name(FormId(base)).as_deref().unwrap_or("?"));
         }
         Loose::Dropped { .. } | Loose::Took { .. } => {}
     }
@@ -1462,14 +1491,25 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
 
 /// A guest: its own drops that came to rest go to the host, and its pickups of the
 /// players' dropped items are asked of it (module notes).
-fn guest_drops(link: &Link, r: &mut Repl, sim: &nvf_play::sim::SimState, phys: Option<&nvf_play::phys::PhysState>, now: f32) {
-    type Mine = (FormId, u32, i32, u32, [f32; 3], [f32; 3]);
-    let mine: Vec<Mine> = sim
-        .world
+/// A guest's own drop not yet sent: (its reference, base, count, cell, pos, rot).
+type OwnDrop = (FormId, u32, i32, u32, [f32; 3], [f32; 3]);
+
+/// A guest's own dropped items lying here not yet sent to the host: created by this game
+/// ([`GUEST_CREATED`] and up), and none the host's world sent (`host_items`). A host's
+/// world can number its own created references in that range too (its counter is its
+/// save's), and before, each of its dropped items that came to a guest went back to the
+/// host as the guest's drop, made there again, and so on: a few drops became 40 after a
+/// rejoin (#6098).
+fn own_drops(world: &fnv_sim::World, drops_sent: &BTreeSet<u32>, host_items: &BTreeSet<u32>) -> Vec<OwnDrop> {
+    world
         .created()
-        .filter(|(k, s)| k.0 >= GUEST_CREATED && s.player_drop && !s.deleted() && s.enabled() && !r.drops_sent.contains(&k.0))
+        .filter(|(k, s)| k.0 >= GUEST_CREATED && s.player_drop && !s.deleted() && s.enabled() && !drops_sent.contains(&k.0) && !host_items.contains(&k.0))
         .map(|(k, s)| (k, s.base.0, s.count, s.cell.map_or(0, |c| c.0), s.pos, s.rot))
-        .collect();
+        .collect()
+}
+
+fn guest_drops(link: &Link, r: &mut Repl, sim: &nvf_play::sim::SimState, phys: Option<&nvf_play::phys::PhysState>, now: f32) {
+    let mine = own_drops(&sim.world, &r.drops_sent, &r.host_items);
     r.drops_waiting.retain(|k, _| mine.iter().any(|m| m.0 .0 == *k));
     for (k, base, count, cell, pos, rot) in mine {
         let (pos, rot, sleeping) = phys.and_then(|p| p.ref_pose_now(k.0)).unwrap_or((pos, rot, false));
@@ -1486,7 +1526,24 @@ fn guest_drops(link: &Link, r: &mut Repl, sim: &nvf_play::sim::SimState, phys: O
         r.drops_sent.insert(k.0);
         r.drops_waiting.remove(&k.0);
         r.loose += 1;
-        info!("replication: this player dropped {} x{count} {k}, at rest at {pos:?}: it goes to the host", sim.name(FormId(base)).unwrap_or("?"));
+        info!("replication: this player dropped {} x{count} {k}, at rest at {pos:?}: it goes to the host", sim.name(FormId(base)).as_deref().unwrap_or("?"));
+    }
+    // The host's mines this player disarmed (gone here after its activation): asked of the
+    // host, whose world has them still (#6100). One still here after a while was not
+    // disarmed (a script's activation, a refused one).
+    let mut disarmed = Vec::new();
+    r.mines_touched.retain(|&k, since| {
+        if disarmed_here(&sim.world, FormId(k)) {
+            disarmed.push(k);
+            return false;
+        }
+        now - *since < MINE_WAIT
+    });
+    for k in disarmed {
+        r.loose += 1;
+        info!("replication: this player disarmed the host's {} {k:#010X}: asked of the host", sim.ref_name(None, k).as_deref().unwrap_or("?"));
+        // A full stream refuses it; the stream starts again and resends the whole state.
+        let _ = link.send_reliable(None, repl::pack_loose(&Loose::Took { reference: k }));
     }
     let gone: Vec<u32> = r.shared.keys().copied().filter(|&k| sim.world.peek(FormId(k)).is_none_or(|s| s.deleted() || !s.enabled())).collect();
     for k in gone {
@@ -1495,7 +1552,7 @@ fn guest_drops(link: &Link, r: &mut Repl, sim: &nvf_play::sim::SimState, phys: O
             continue;
         }
         r.loose += 1;
-        info!("replication: this player took the dropped {} {k:#010X}: asked of the host", sim.ref_name(None, k).unwrap_or("?"));
+        info!("replication: this player took the dropped {} {k:#010X}: asked of the host", sim.ref_name(None, k).as_deref().unwrap_or("?"));
         // A full stream refuses it; the stream starts again and resends the whole state.
         let _ = link.send_reliable(None, repl::pack_loose(&Loose::Took { reference: k }));
     }
@@ -1584,6 +1641,49 @@ fn perf_line(coop: &mut Coop, now: f32) {
 /// The optional corner readout ([`HUD_ENV`]): the newest perf line, top right.
 #[derive(Component)]
 pub(super) struct ReplHud;
+
+/// How long (seconds) a guest waits for a host mine it activated to be gone here.
+const MINE_WAIT: f32 = 2.0;
+
+/// Whether `r` is a mine (a placed explosive the player's activation disarms,
+/// `fnv_sim::World::activate`), whatever its state.
+fn is_mine_ref(world: &fnv_sim::World, r: FormId) -> bool {
+    let base = world.peek(r).map(|s| s.base).or_else(|| world.placed.get(r).map(|p| p.base));
+    base.and_then(|b| world.forms.get(b)).is_some_and(|b| matches!(b.data, fnv_sim::forms::BaseData::Projectile { item: Some(_), .. }))
+}
+
+/// A mine of this world still lying armed: there and not taken away.
+fn live_mine(world: &fnv_sim::World, r: FormId) -> bool {
+    is_mine_ref(world, r) && world.peek(r).is_none_or(|s| !s.deleted()) && world.is_enabled(r).unwrap_or(false)
+}
+
+/// The host's: a guest disarmed its mine `r`: taken away here as the host's own disarm
+/// takes it (`World::activate`), its fuse with it (`nvf_play::mines`); the `deleted` flag
+/// of a mine (no item) goes to every guest. Whether it was still live.
+fn host_disarms(world: &mut fnv_sim::World, r: FormId) -> bool {
+    live_mine(world, r) && world.set_deleted(r, true).is_ok()
+}
+
+/// A guest's: whether the host world's mine `r` is gone here (this player disarmed it). Not
+/// this game's own (its created references), which the host's world does not have.
+fn disarmed_here(world: &fnv_sim::World, r: FormId) -> bool {
+    r.0 < GUEST_CREATED && is_mine_ref(world, r) && world.peek(r).is_some_and(|s| s.deleted())
+}
+
+/// A guest's: the host world's mines this player activates are watched ([`guest_drops`]
+/// asks the host for each it disarmed). Before, a disarm was this game's alone: the mine
+/// lay armed in the host's world, the guest's stand-in set it off there, and its blast
+/// hit the guest that held it (#6100).
+pub(super) fn mines_out(mut coop: ResMut<Coop>, sim: Option<Res<nvf_play::sim::SimState>>, time: Res<Time<Real>>, mut activated: MessageReader<nvf_play::world_sounds::Activated>) {
+    let guest = coop.link.as_ref().is_some_and(|l| !l.is_host());
+    let now = time.elapsed_secs();
+    for a in activated.read() {
+        let r = FormId(a.reference);
+        if guest && r.0 < GUEST_CREATED && sim.as_deref().is_some_and(|s| is_mine_ref(&s.world, r)) {
+            coop.repl.mines_touched.insert(a.reference, now);
+        }
+    }
+}
 
 /// The host's: every body part gone here goes to the guests (`Effect::Dismember`).
 pub(super) fn dismember_out(mut coop: ResMut<Coop>, mut gone: MessageReader<nvf_play::dismember::Dismembered>) {
@@ -2053,6 +2153,92 @@ mod tests {
             super::apply(&mut guest, &mut slow, c, None, &mut commands);
         }
         assert!(guest.world.peek(lying).is_some_and(|s| s.deleted()), "gone for the guest too");
+    }
+
+    /// #6100: a mine of the host's world a guest disarms (and then picks up) is gone in the
+    /// host's world too, and so for every other guest; the guest's own items are never
+    /// asked of the host. Before, the host's copy stayed armed and the guest's stand-in
+    /// set it off there.
+    #[test]
+    fn a_mine_a_guest_disarms_is_gone_in_the_hosts_world_too() {
+        use fnv_sim::forms::{ArmorClass, BaseData, BaseForm, Item, ItemKind};
+        let mut forms = fnv_sim::forms::FormStore::default();
+        let (weapon, proj) = (FormId(0x0000_4001), FormId(0x0000_4002));
+        let item = Item {
+            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
+            not_for_npcs: false, thrown: true, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
+        };
+        forms.bases.insert(weapon, BaseForm { id: weapon, sig: *b"WEAP", edid: None, name: None, script: None, prompt: None, voice_filter: false, data: BaseData::Item(item) });
+        forms.sigs.insert(weapon, *b"WEAP");
+        let mine_base = BaseData::Projectile { item: Some(weapon), can_be_disabled: true };
+        forms.bases.insert(proj, BaseForm { id: proj, sig: *b"PROJ", edid: None, name: None, script: None, prompt: None, voice_filter: false, data: mine_base });
+        forms.sigs.insert(proj, *b"PROJ");
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let make = || nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        let (mut host, mut guest, mut other) = (make(), make(), make());
+        // A mine the host's world made (a thrown one at rest), as every game has it.
+        let mine = FormId(0xFF00_0010);
+        for g in [&mut host, &mut guest, &mut other] {
+            g.world.place_as(mine, proj, None, [10.0, 0.0, 0.0], [0.0; 3]).unwrap();
+        }
+        assert!(live_mine(&host.world, mine) && !disarmed_here(&guest.world, mine));
+        // The guest disarms it: its own game makes a loose Frag Mine (its own reference).
+        let done = guest.world.activate(FormId::PLAYER_REF, mine).unwrap();
+        let fnv_sim::world::Outcome::Disarmed { placed: Some(loose), .. } = done.outcome else { panic!("{:?}", done.outcome) };
+        assert!(disarmed_here(&guest.world, mine), "asked of the host");
+        assert!(!disarmed_here(&guest.world, loose), "the guest's own item is not the host's");
+        // The host takes it away; then it is no longer live there, and once only.
+        assert!(host_disarms(&mut host.world, mine));
+        assert!(!live_mine(&host.world, mine), "the host's world has no armed mine left");
+        assert!(!host_disarms(&mut host.world, mine), "once");
+        // Its gone state goes to the other guests (a mine is no per-player loot).
+        let mut shadow = Shadow::default();
+        let sent = guest_changes(&mut shadow, &[mine], &BTreeSet::new(), |rf| world_values(&host.world, rf), |_, _| false);
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        let mut slow = HashMap::new();
+        for c in &sent {
+            super::apply(&mut other, &mut slow, c, None, &mut commands);
+        }
+        assert!(!live_mine(&other.world, mine), "gone for the other guest too");
+    }
+
+    /// #6098: a dropped item of the host's world that a guest's game makes (its
+    /// `Value::Item`) is never sent back as the guest's own drop, even when the host's
+    /// world numbers it where the guest numbers its own ([`GUEST_CREATED`] and up); the
+    /// guest's own drop is sent, once. Before, each such host item went back to the host
+    /// as a new drop and was made there again.
+    #[test]
+    fn a_hosts_dropped_item_is_never_sent_back_as_the_guests_drop() {
+        use fnv_sim::forms::{ArmorClass, BaseData, BaseForm, Item, ItemKind};
+        let mut forms = fnv_sim::forms::FormStore::default();
+        let base = FormId(0x0001_3DEA);
+        let item = Item {
+            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
+            not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
+        };
+        forms.bases.insert(base, BaseForm { id: base, sig: *b"WEAP", edid: None, name: None, script: None, prompt: None, voice_filter: false, data: BaseData::Item(item) });
+        forms.sigs.insert(base, *b"WEAP");
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut guest = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        guest.world.number_created_from(GUEST_CREATED + 0x1000);
+        // The host's dropped item, numbered in the guest's range by the host's own counter.
+        let hosts = FormId(GUEST_CREATED + 0x300);
+        let heard = Change { reference: hosts.0, value: Value::Item { base: base.0, count: 1, cell: 0, pos: [1.0, 2.0, 3.0], rot: [0.0; 3] } };
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        assert!(super::apply(&mut guest, &mut HashMap::new(), &heard, None, &mut commands));
+        let host_items = BTreeSet::from([hosts.0]);
+        // The guest's own drop.
+        let own = guest.world.place(base, None, [5.0; 3], [0.0; 3], 1).unwrap();
+        guest.world.get(own).unwrap().player_drop = true;
+        let sent: Vec<FormId> = own_drops(&guest.world, &BTreeSet::new(), &host_items).iter().map(|d| d.0).collect();
+        assert_eq!(sent, [own], "only the guest's own drop goes to the host");
+        assert!(own_drops(&guest.world, &BTreeSet::from([own.0]), &host_items).is_empty(), "once");
     }
 
     /// The snapshot lag over a host started again: its clock counts from zero, so without

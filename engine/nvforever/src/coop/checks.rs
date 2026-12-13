@@ -88,6 +88,7 @@ pub mod why {
     pub const DROP_CELL: &str = "drop in another space";
     pub const TAKE_TARGET: &str = "take of no player's dropped item";
     pub const TAKE_REACH: &str = "take out of reach";
+    pub const DISARM_REACH: &str = "disarm out of reach";
     pub const CARRY_TARGET: &str = "carry of nothing loaded";
     pub const CARRY_KIND: &str = "carry of a thing that cannot be carried";
     pub const CARRY_STEP: &str = "carry moved too far at once";
@@ -300,6 +301,17 @@ pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
     let t = w.thing(reference).filter(|t| t.player_drop).ok_or(why::TAKE_TARGET)?;
     if !near(g, &t, TAKE_REACH) {
         return Err(why::TAKE_REACH);
+    }
+    Ok(())
+}
+
+/// A guest's disarm of a mine of the host's world (`Loose::Took` on a live mine,
+/// `super::replication`): the mine loaded in the guest's space, within
+/// [`ACTIVATE_REACH`] (a disarm is an activation). The caller knows it is a mine.
+pub fn disarmed(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
+    let t = w.thing(reference).ok_or(why::TAKE_TARGET)?;
+    if !near(g, &t, ACTIVATE_REACH) {
+        return Err(why::DISARM_REACH);
     }
     Ok(())
 }

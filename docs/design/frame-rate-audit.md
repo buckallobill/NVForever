@@ -929,6 +929,13 @@ about 0.1 ms.
    - A first try without the sample mask (depth equality with the old prepass) lost the
      soft edges: grass thinned out and fence wires broke up. That is why the prepass writes
      them.
+   - The equality alone let a cut-out's clear texels through where another surface lies
+     in its plane (its depth in the prepass equals the cut-out's): the Tops' grime drips
+     drew as a black panel (#5823). The main pass now drops a fragment the prepass's mask
+     gives no sample; that fragment's depth test could only pass on such a surface, so the
+     early depth test (no depth is written) still rejects the rest before shading
+     [hypothesis: not measured; observed 2026-12-10: the Tops at night drawn whole, the
+     Prospector Saloon at noon the same to the pixel with and without the drop].
    - On Vulkan it needs the vendored naga's fix (engine/vendor/README.md, "naga"; #2413):
      upstream naga declares the sample mask output as a scalar, which Vulkan forbids, and
      Intel's shader compiler crashed on it.
@@ -1397,7 +1404,12 @@ said. The bench made an INI from the owner's with those values and kept the game
   Novac measured 6.25 ms a frame whatever changed. The GPU's own time (the `gpu time` line:
   the sum of the top-level passes' timestamps) and processor time show a change instead:
   `--log-frame-times` now also logs `cpu time: main thread <m> ms a frame, process <p> ms a
-  frame` (graphics.rs; `profile::thread_cpu_secs`).
+  frame` (graphics.rs; `profile::thread_cpu_secs`), and beside it `cpu time by thread:
+  main <ms>, render <ms>, read pool <ms>, compute <ms>, async compute <ms>, io <ms>,
+  pipelines <ms>, …, other <ms> ms a frame (<n> threads)`: every thread's processor time
+  over the same period, summed by the thread's name (the table is `profile::THREAD_PREFIXES`;
+  Windows through a Toolhelp snapshot, `GetThreadTimes` and `GetThreadDescription`, Linux
+  and Android through `/proc/self/task/*/stat`).
 - **Novac at noon is the one view that is not held**: 7.1-7.7 ms a frame with the GPU at
   5.0-5.5 ms and the main thread at 4.4-4.9 ms of processor time a frame. A `profile` build
   (spans summed over threads, slower than release) put the render thread's

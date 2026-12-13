@@ -187,6 +187,10 @@ pub enum Control {
     /// Open the emote wheel (`crate::emotes`), NVForever's own, unbound until the player
     /// binds it [design].
     Emote,
+    /// Co-op voice chat: talk while held, in Push to Talk mode (`crate::coop_voice`), NVForever's
+    /// own, bound to B by default: V, the natural key, is the original's VATS key and a binding
+    /// never shares its key, and B is free in the original's key layout [design].
+    VoicePushToTalk,
     /// Toggle the active visual preset on/off (A/B comparison against Default;
     /// `nvforever::tone_presets`), unbound until the player binds it [design].
     ToggleVisualPreset,
@@ -221,7 +225,7 @@ pub enum Control {
 /// until the player binds it under Controls, Actions (the pause menu's Photo Mode entry
 /// opens it meanwhile) [design, #3634: the maintainer's decision]; Vanity Camera on Z, Grab's
 /// key, with no controller button (module notes) [design, #6536: the owner's choice of key].
-pub const GAME_CONTROLS: [(Control, &str, u32); 72] = [
+pub const GAME_CONTROLS: [(Control, &str, u32); 73] = [
 
     (Control::Forward, "Forward", 0x0011FF13),
     (Control::Back, "Back", 0x001FFF14),
@@ -292,6 +296,7 @@ pub const GAME_CONTROLS: [(Control, &str, u32); 72] = [
     (Control::ActivateGrab, "Activate Grab", 0xFFFFFFFF),
     (Control::Ping, "Ping", 0xFFFFFFFF),
     (Control::Emote, "Emote", 0xFFFFFFFF),
+    (Control::VoicePushToTalk, "Voice: Push to Talk", 0x0030FFFF),
     (Control::ToggleVisualPreset, "Toggle Visual Preset", 0xFFFFFFFF),
     (Control::VisualPresetEditor, "Visual Preset Editor", 0xFFFFFFFF),
     // Bound by default, as before they were bindings (the keys as the INI codes them).
@@ -370,12 +375,16 @@ pub const SCREEN_CONTROLS: [Control; 17] = [
 ];
 
 /// Where the Tweaks tab's keys start in [`GAME_CONTROLS`]: none is bound unless the
-/// player binds it (`crate::tweaks`), but the console's and the screenshot's at the end
-/// ([`BOUND_EXTRA_CONTROLS`]), bound by default.
+/// player binds it (`crate::tweaks`), but Push to Talk ([`Control::VoicePushToTalk`],
+/// bound to B by default, left unbound when an INI without its line already uses B) and,
+/// at the end, the console's and the screenshot's ([`BOUND_EXTRA_CONTROLS`]), bound by
+/// default.
 pub const TWEAK_CONTROLS: usize = 35;
 
-/// The controls after the Tweaks tab's that are bound by default: the console and the
-/// screenshot ([`Control::Console`], [`Control::Screenshot`]).
+/// The controls at the very end of [`GAME_CONTROLS`] that are bound by default as before
+/// they were bindings: the console and the screenshot ([`Control::Console`],
+/// [`Control::Screenshot`]). Push to Talk, also bound by default, sits before them and is
+/// not counted here (it is new, with its own rule on load).
 pub const BOUND_EXTRA_CONTROLS: usize = 2;
 
 /// How many of [`GAME_CONTROLS`] are the game's own (the extender's control codes 0–27).
@@ -994,6 +1003,7 @@ pub fn label(c: Control) -> &'static str {
         ActivateGrab => "Grab (Hold)",
         Ping => "Ping",
         Emote => "Emote",
+        VoicePushToTalk => "Voice: Push to Talk",
         ToggleVisualPreset => "Toggle Visual Preset",
         VisualPresetEditor => "Visual Preset Editor",
         Console => "Console",
@@ -1228,6 +1238,19 @@ pub fn read_controls(text: &str, b: &mut Bindings, bad: &mut Vec<String>) -> (us
         if grab != was {
             changed.push(format!("{vanity} {} -> {} (Grab's)", was.text(), grab.text()));
             b.set(Control::VanityCamera, grab);
+        }
+    }
+    // An INI from before the voice chat has no Push to Talk line, so the control keeps its
+    // default key (B). If a control of that INI already holds the key, Push to Talk stays
+    // unbound: the chat's microphone must never open on a key the player uses for
+    // something else (the lines above are applied without a swap).
+    if ini_get(text, SECTION, Bindings::name(Control::VoicePushToTalk)).is_none() {
+        if let Some(key) = b.get(Control::VoicePushToTalk).key {
+            if b.map.iter().any(|(k, x)| *k != Control::VoicePushToTalk && x.key == Some(key)) {
+                let mut x = b.get(Control::VoicePushToTalk);
+                x.key = None;
+                b.set(Control::VoicePushToTalk, x);
+            }
         }
     }
     let switch = |section: &str, key: &str, at: &mut bool, found: &mut usize, changed: &mut Vec<String>, bad: &mut Vec<String>| {
@@ -2000,8 +2023,9 @@ pub struct ControlInput<'w, 's> {
     pub photo: Option<Res<'w, crate::photo_mode::PhotoMode>>,
     /// A live tool has the screen (`crate::live_tool`).
     pub live_tool: Option<Res<'w, crate::live_tool::LiveTool>>,
-    /// A screen in the world has its controls' keys and buttons ([`AskHold`]).
-    pub ask: Option<Res<'w, AskHold>>,
+    /// A screen in the world has its controls' keys and buttons ([`AskHold`]), paired with
+    /// Code Mods 0.2 per-frame vanilla control intercepts ([`ControlConsumeState`]).
+    pub ask: (Option<Res<'w, AskHold>>, Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>),
     /// The vanity camera's double tap on the keyboard ([`KeyTaps`]).
     pub taps: Option<Res<'w, KeyTaps>>,
 }
@@ -2328,7 +2352,8 @@ impl ControlInput<'_, '_> {
             && !(crate::kill_cam::move_during() && matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight | Control::Run | Control::AlwaysRun | Control::AutoMove)))
             // The glance's own buttons on a controller ([`ControlHold`]).
             || self.hold.as_ref().is_some_and(|h| h.holds(c, self.controller()))
-            || self.ask.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
+            || self.ask.0.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
+            || self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
     }
 
     /// A controller works the controls.
@@ -2828,11 +2853,44 @@ mod tests {
             assert!(x.key.is_some() || x.mouse.is_some(), "{c:?}");
         }
         let extra = GAME_CONTROLS.len() - MODE_CONTROLS - BOUND_EXTRA_CONTROLS;
-        for (c, _, _) in &GAME_CONTROLS[TWEAK_CONTROLS..extra] {
+        // Push to Talk, the voice chat's, starts on B (a key no other default binding uses).
+        for (c, _, _) in GAME_CONTROLS[TWEAK_CONTROLS..extra].iter().filter(|(c, _, _)| *c != Control::VoicePushToTalk) {
             assert_eq!(b.get(*c), Binding { key: None, mouse: None }, "{c:?}");
         }
+        assert_eq!(b.get(Control::VoicePushToTalk), Binding { key: Some(KeyCode::KeyB), mouse: None });
         assert_eq!(b.get(Control::Console), Binding { key: Some(KeyCode::Backquote), mouse: None });
         assert_eq!(b.get(Control::Screenshot), Binding { key: Some(KeyCode::F12), mouse: None });
+    }
+
+    /// An INI from before the voice chat has no Push to Talk line: the default B must not
+    /// land on a control that already uses B (read without a swap), or the microphone would
+    /// open with that control. A free B, or a line the player wrote, is kept.
+    #[test]
+    fn push_to_talk_default_never_shares_a_key() {
+        let ptt = Control::VoicePushToTalk;
+        let b_key = Binding { key: Some(KeyCode::KeyB), mouse: None };
+        // An old INI binds Jump to B and has no Push to Talk line.
+        let mut taken = Bindings::game_defaults();
+        taken.set(Control::Jump, b_key);
+        let old: String = with_controls("", &taken).lines().filter(|l| !l.starts_with("Voice: Push to Talk")).map(|l| format!("{l}
+")).collect();
+        let mut back = Bindings::game_defaults();
+        assert_eq!(back.get(ptt), b_key);
+        read_controls(&old, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::Jump), b_key);
+        assert_eq!(back.get(ptt), Binding { key: None, mouse: None });
+        // B free in the old INI: the default stays.
+        let free: String = with_controls("", &Bindings::game_defaults()).lines().filter(|l| !l.starts_with("Voice: Push to Talk")).map(|l| format!("{l}
+")).collect();
+        let mut back = Bindings::game_defaults();
+        read_controls(&free, &mut back, &mut vec![]);
+        assert_eq!(back.get(ptt), b_key);
+        // A Push to Talk line (B written by the player) is theirs, shared or not.
+        let written = with_controls("", &taken);
+        assert!(written.contains("Voice: Push to Talk="), "{written}");
+        let mut back = Bindings::game_defaults();
+        read_controls(&written, &mut back, &mut vec![]);
+        assert_eq!(back.get(ptt), b_key);
     }
 
     /// Photo Mode's one binding, its opener (#3634, the maintainer's decision): no key and no

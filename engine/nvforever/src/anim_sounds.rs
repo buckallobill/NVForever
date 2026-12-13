@@ -57,7 +57,7 @@ use crate::player_body::PlayerBody;
 use crate::world::bevy_to_game;
 use bevy::prelude::*;
 use fnv_actor::anim_sounds::{
-    Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
+    Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
 };
 use fnv_combat::rng::SplitMix;
 use fnv_phys::{layers, Filter, Key, Owner};
@@ -464,6 +464,7 @@ fn player_keys(
     mut out: MessageWriter<PlaySound>,
     mut footsteps: MessageWriter<PlayerFootstep>,
     mut seen: Local<Vec<(Playing, f32)>>,
+    mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let (Some(sfx), Some(body), Some(player)) = (sfx, body, player) else { return };
     let s = &mut *s;
@@ -503,6 +504,17 @@ fn player_keys(
         if let KeySound::Foot(side) = key {
             if !stepped.insert(side) {
                 continue;
+            }
+            if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep)) {
+                let gait = clip_gait(&clip.text_keys, &clip.name);
+                let surface_material = phys.as_deref().and_then(|p| p.player.as_ref()).and_then(|c| c.ground_info().surface_material);
+                q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                    actor: FormId::PLAYER_REF,
+                    feet: player.feet,
+                    left: side == Side::Left,
+                    surface_material,
+                    running: gait == Gait::Run,
+                });
             }
         }
         sound_heard(s, &mut out, None, &mut phys, &d, location.world, Heard { who, clip, key }, None, player.feet, exclude.clone(), &foley, swimming, FormId::PLAYER_REF);
@@ -690,8 +702,9 @@ fn actor_keys(
     staged: crate::world::StagedHold,
     script: Option<Res<ScriptState>>,
     (mut out, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
-    mut loops: MessageWriter<SoundSource>,
+    (mut loops, mut moved): (MessageWriter<SoundSource>, Local<HashMap<Entity, Vec3>>),
     mut seen: Local<Vec<(Playing, f32)>>,
+    mut p2b_hooks: Option<ResMut<nvf_play::codemod_p2b::Phase2bEventQueue>>,
 ) {
     let (Some(sfx), Some(player)) = (sfx, player) else { return };
     let s = &mut *s;
@@ -700,16 +713,50 @@ fn actor_keys(
     let dt = time.delta_secs();
     seen.clear();
     let listener = Vec3::from_array(player.feet);
-    let mut moved: HashMap<Entity, Vec3> = HashMap::new();
+    // Built here, then swapped with `s.last_pos` (the map's memory is
+    // reused; last frame's comes back to be cleared next frame).
+    moved.clear();
+    let wants_footstep_hook = p2b_hooks
+        .as_deref()
+        .is_some_and(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep));
     for (e, bp, gt, rig, lo) in &actors {
         if crate::world::in_staged_place(&staged, e) {
             continue;
         }
         let feet = bevy_to_game(gt.translation());
-        if out_of_range(feet, listener, second.as_deref()) {
+        let audible = !out_of_range(feet, listener, second.as_deref());
+        if !audible && !wants_footstep_hook {
             continue;
         }
         let who = Who::Actor(e);
+        if !audible {
+            // Deterministic gameplay footstep cue ahead of listener culling (Code Mods 0.2 Phase 2B).
+            let mut stepped = HashSet::new();
+            for (clip, phase) in actor_sound_sources(bp, lo) {
+                let now = clip.start + phase.clamp(0.0, 1.0) * clip.length();
+                for k in keys_of(&s.last, &mut seen, (who, Arc::as_ptr(clip) as usize, 0), clip, now, false) {
+                    if let Some(KeySound::Foot(side)) = parse(k) {
+                        if stepped.insert(side) {
+                            if let (Some(r), Some(q)) = (rig, p2b_hooks.as_deref_mut()) {
+                                let gait = clip_gait(&clip.text_keys, &clip.name);
+                                let surface_material = phys
+                                    .as_deref()
+                                    .and_then(|p| p.npcs.get(&r.reference))
+                                    .and_then(|n| n.ch.ground_info().surface_material);
+                                q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                                    actor: FormId(r.reference),
+                                    feet: feet.to_array(),
+                                    left: side == Side::Left,
+                                    surface_material,
+                                    running: gait == Gait::Run,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         // A creature's sounds, and its loops while it lives and is awake: an out-cold one
         // (a robot switched off by SetUnconscious or the perk's Deactivate, #5519) sounds no
         // Conscious Loop [hypothesis: the type's name].
@@ -772,11 +819,25 @@ fn actor_keys(
         let mut stepped = HashSet::new();
         for (clip, key) in heard {
             if let KeySound::Foot(side) = key {
-                // The player's tweak keeps teammates' feet quiet [design: docs/design/tweaks.md].
-                if quiet_team {
+                if !stepped.insert(side) {
                     continue;
                 }
-                if !stepped.insert(side) {
+                if let (Some(r), Some(q)) = (reference, p2b_hooks.as_deref_mut().filter(|q| q.wants(nvf_play::codemod_p2b::Phase2bHook::Footstep))) {
+                    let gait = clip_gait(&clip.text_keys, &clip.name);
+                    let surface_material = phys
+                        .as_deref()
+                        .and_then(|p| p.npcs.get(&r))
+                        .and_then(|n| n.ch.ground_info().surface_material);
+                    q.push(nvf_play::codemod_p2b::Phase2bEvent::Footstep {
+                        actor: FormId(r),
+                        feet: feet.to_array(),
+                        left: side == Side::Left,
+                        surface_material,
+                        running: gait == Gait::Run,
+                    });
+                }
+                // The player's tweak keeps teammates' feet quiet [design: docs/design/tweaks.md].
+                if quiet_team {
                     continue;
                 }
             }
@@ -787,7 +848,7 @@ fn actor_keys(
     }
     s.last.retain(|(w, _, _), _| matches!(w, Who::Player(_)));
     s.last.extend(seen.drain(..));
-    s.last_pos = moved;
+    std::mem::swap(&mut s.last_pos, &mut *moved);
 }
 
 /// The sounds a creature lists, by reference (see the module notes); `None` for one

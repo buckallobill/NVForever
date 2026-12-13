@@ -50,6 +50,7 @@ fn layout_text_pieces(ui: &Ui, root: TileId) -> Vec<Piece> {
                     font: text.font as u8,
                     wrap: text.wrapwidth,
                     alignment: text.alignment,
+                    scale: 1.0,
                 },
                 rect: item.rect,
                 clip: item.clip,

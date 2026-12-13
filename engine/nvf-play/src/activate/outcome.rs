@@ -67,6 +67,8 @@ pub enum Action {
     /// A knocked-out companion a Stimpak gets up (the player's Revive Unconscious
     /// Companions tweak, docs/design/tweaks.md).
     ReviveCompanion,
+    /// Custom `[E]` activator verb registered by Code Mods 0.2 (`dialogue-audio.register-activator-prompt`).
+    Custom(String),
 }
 
 /// A lock level by the name the game gives it: the levels the editor offers, 0 Very Easy,
@@ -133,6 +135,7 @@ impl Action {
             Action::HostOnly { host } => trf("Wait for {host}", &[("host", host)]),
             // Our word for the tweak's prompt.
             Action::ReviveCompanion => "Revive".into(),
+            Action::Custom(verb) => verb.clone(),
         }
     }
 }

@@ -281,15 +281,31 @@ fn is_rect_pair(open: &str, close: &str) -> bool {
 /// mismatches, from what works in the original: MCM runs with both `<_KeyInut>` …
 /// `</_KeyInput>` and a `<_target>` whose `<onlyif>` is never closed (ModListRect.xml).
 /// Observer check: menu-xml.md §8].
+///
+/// Except that a stray end tag whose name is no tile kind (nor `template`) never closes a
+/// tile: when none of its name is open and the innermost open element is a tile, it is
+/// dropped [hypothesis, from what works in the original: "Pip-Boy - True Condition"'s
+/// `TrueCondition\ConditionLabel.xml` closes its `<x>` twice (lines 19 and 20) inside
+/// `<text name="ConditionLabel">` and its `<y>`, `<visible>`, `<font>`, `<zoom>`,
+/// `<depth>` follow; with the same mods the original shows one condition value in the
+/// CND box [observed: owner's report, Pip-Boy inventory]. Letting `</x>` close the
+/// `<text>` instead made those traits the injected-into `ConditionInfo`'s (its `y` among
+/// them, so the whole CND card moved up over the CHC card) and left the label without
+/// them. In the whole Nuclear Sunset load order this is the only tile a trait's end tag
+/// closed [observed: log nvforever-20261210-131320-10248.log, every other mended tile
+/// is a `<hotrect>`/`</rect>` pair]].
 fn close(stack: &mut Vec<Element>, name: &str, line: u32, warnings: &mut Vec<String>) {
     if stack.len() == 1 {
         warnings.push(format!("line {line}: </{name}> closes nothing open; dropped"));
         return;
     }
-    let at = (1..stack.len())
-        .rev()
-        .find(|&k| stack[k].name.eq_ignore_ascii_case(name) || is_rect_pair(&stack[k].name, name))
-        .unwrap_or(stack.len() - 1);
+    let named = (1..stack.len()).rev().find(|&k| stack[k].name.eq_ignore_ascii_case(name) || is_rect_pair(&stack[k].name, name));
+    let innermost = &stack[stack.len() - 1];
+    if named.is_none() && is_container(&innermost.name) && !is_container(name) {
+        warnings.push(format!("line {line}: </{name}> closes nothing open inside <{}> (line {}); dropped", innermost.name, innermost.line));
+        return;
+    }
+    let at = named.unwrap_or(stack.len() - 1);
     let closing_enclosing_container = at < stack.len() - 1 && is_container(&stack[at].name);
     while stack.len() > at {
         let mut el = stack.pop().unwrap();
@@ -731,6 +747,50 @@ mod tests {
         let img3 = el(&end.nodes[0]);
         assert_eq!(img3.elements().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["systemcolor"]);
         assert_eq!(end.warnings.len(), 1, "{:?}", end.warnings);
+    }
+
+    #[test]
+    fn a_trait_end_tag_written_twice_does_not_close_the_tile() {
+        // Reduced from the shape of True Condition's `ConditionLabel.xml` (a prefab
+        // fragment UIO injects into `ConditionInfo`): `</x>` twice, then more traits.
+        // The second `</x>` must not close `<text>`, or `y`, `visible` and `depth` land
+        // on the tile the fragment is included into and move that card.
+        let src = r#"<!-- label -->
+<text name="ConditionLabel">
+	<string> <copy src="parent" trait="user5" /> </string>
+	<x>
+		<copy src="sibling(ConditionMeter)" trait="x"/>
+		<sub> <copy src="sibling(ConditionMeter)" trait="width"/> </sub>
+	</x>
+	</x>
+	<y> <copy src="sibling(ConditionMeter)" trait="y"/> <add> 2 </add> </y>
+	<font> <copy src="parent" trait="font" /> </font>
+	<visible> <copy src="parent" trait="visible"/> </visible>
+	<zoom> 80 </zoom>
+	<depth> 20 </depth>
+</text>"#;
+        let d = parse(src);
+        let tops: Vec<_> = d.nodes.iter().filter_map(|n| match n {
+            Node::Element(e) => Some(e.name.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(tops, ["text"], "nothing may spill out of the tile: {:?}", d.warnings);
+        let label = d.nodes.iter().find_map(|n| match n {
+            Node::Element(e) => Some(e),
+            _ => None,
+        }).unwrap();
+        let traits: Vec<_> = label.elements().map(|e| e.name.as_str()).collect();
+        assert_eq!(traits, ["string", "x", "y", "font", "visible", "zoom", "depth"]);
+        assert_eq!(d.warnings.len(), 1, "{:?}", d.warnings);
+        assert!(d.warnings[0].starts_with("line 8: </x> closes nothing open inside <text> (line 2)"), "{:?}", d.warnings);
+
+        // A stray end tag inside a trait still closes that trait (VUI+, JLM), and a tile
+        // kind's end tag still closes a tile of another kind.
+        let d = parse("<rect><_a> 1 </_b><x> 2 </x></rect><rect><text><x>1</x></image><y>3</y></rect>");
+        let r = el(&d.nodes[0]);
+        assert_eq!(r.elements().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["_a", "x"]);
+        let r2 = el(&d.nodes[1]);
+        assert_eq!(r2.elements().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["text", "y"]);
     }
 
     #[test]

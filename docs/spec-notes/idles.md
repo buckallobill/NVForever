@@ -256,7 +256,7 @@ below 30).
   `LooseNVDocChairExitLeft` names an existing file; no record of `FalloutNV.esm` refers to
   either by FormID, and neither name occurs in any script.
 - Built: the furniture idles' conditions can ask the game for a quest's stage
-  (`fnv_actor::furniture::UseIdles::pick_in`, `GetStage` only), so Doc Mitchell gets up by
+  (`fnv_actor::furniture::UseIdles::pick_in`: `GetStage`, and of the actor `GetInFaction` and `GetCurrentAIProcedure`, furniture.md §3), so Doc Mitchell gets up by
   his own clip. Before, a condition on anything but the furniture's user failed and he got
   up by the plain exit.
 - Open [hypothesis needed]: *when* he gets up. In ours his package is chosen again by the
@@ -794,7 +794,10 @@ menu (`MenuMode 1009 == 1`). Below it, in order (conditions abridged):
 - **Furniture** [from the data]: a seated actor goes into `FurnitureIdles` first, so it
   gets the chair's talk and listen clips, laid over its sitting clip as the speaker
   idles already are (§7). An actor whose furniture branch gives a leaf outside the
-  dialogue groups gets no gesture.
+  dialogue groups gets no gesture. A fidget on furniture would hold them off as
+  "another idle" (it loops): it fades out when its actor is drawn into the conversation,
+  and one still waiting for its clip is dropped (furniture.md §8.3) [design, #7413;
+  whether the original cuts it at once or lets it play out is not known].
 - **Lip sync and head tracking** [design]: lip sync moves the face's vertices, not
   bones, so it plays on top of whatever the head does. Head tracking (dialogue-play.md
   §8.1) turns the head bone after the frame's animation and aims only the clip's slow

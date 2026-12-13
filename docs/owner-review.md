@@ -123,7 +123,8 @@ the bullet and note the ruling in the spec it links to.
     ([camera §4.1](spec-notes/camera.md))
 11. **Scope sway.** Sways by `scopewobble.nif`, at most half of spread × 5.955°, halved
     unless you fired in the last 0.5 s (about 1° for a new character's sniper rifle).
-    The scope comes up 0.25 s after Block. ([weapon-scopes](spec-notes/weapon-scopes.md))
+    The scope comes up as Block is pressed, the zoom running behind it (#6972; was 0.25 s
+    later, at full zoom). ([weapon-scopes](spec-notes/weapon-scopes.md))
 12. **Blood on the screen when hurt.** ceil(lost/max × 25) splats for 20 s, at most 25,
     and it can cover the view in fights. Less? ([screen-splatter §4](spec-notes/screen-splatter.md))
 27. **NPCs use their stimpaks.** A hurt NPC (in a fight, or hit within the last 15 s) uses
@@ -345,6 +346,17 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **A companion's stray shots are forgiven like your own in a fight, Neutrals included
+  (#6310).** [design] A companion's hit on someone it is not fighting counts as your
+  friendly fire, judged by how that actor stands to you, always with the in-combat
+  allowances: an ally of yours never turns, a friend or a neutral bystander only after
+  more than 4 hits (iFriendHitCombatAllowed in FalloutNV.esm) within fFriendHitTimer, and then on
+  the companion alone. Companions also hold fire or step aside when anyone who would not
+  attack you is in the way. Your own hits still turn a neutral at once. Choices: (a) keep
+  it; (b) a neutral turns at a companion's first stray hit, as at yours. Observer check
+  6310-companion-stray-hits asks the original
+  ([provocation module notes](../crates/fnv-game/src/provocation.rs)).
+
 - **Sound occlusion: off by default, on the Sound tab, and voices muffled too (#6028).**
   [design] Physics rays muffle placed sounds behind walls, floors and closed doors: up to
   10.5 dB quieter through a 1 kHz low-pass. It is a new Sound tab row, Sound occlusion,
@@ -354,6 +366,17 @@ the bullet and note the ruling in the spec it links to.
   as well (a talking actor in a closed room); say if voices should stay clear instead.
   The strength (10.5 dB, 1 kHz) is a first guess to tune by ear
   ([audio §14.8](spec-notes/audio.md)).
+
+- **Companions leave alone a coward a script set on you (#6091).** [design] When a
+  script starts a Cowardly actor's fight with you and you did nothing to it (the Silver
+  Rush intro's customer, made to run out that way), Boone, ED-E and the others no longer
+  shoot it, and it is not set on them either, so its friends (the Van Graffs) are not
+  drawn into a fight with your companions. A brave actor a script sets on you (General
+  Oliver) is still fought, and one you hit is fair game. Choices: (a) keep it; (b)
+  companions fight anyone a script sets on you, as before. Powder Gangers stay hostile
+  after a console reputation change: their enmity is the game's own one-shot script
+  (Vilified), not ours. Observer check 6091-companions-scripted-fights-and-console-reputation
+  asks the original ([followers §3](design/followers.md)).
 
 - **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
   through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
@@ -973,6 +996,14 @@ the bullet and note the ruling in the spec it links to.
   seen. Ruling otherwise: such corpses are shown dead without a ragdoll (no physics, no
   fall-through warnings from them) ([physics §4.3](spec-notes/physics.md),
   [dead-on-spawn §3](spec-notes/dead-on-spawn.md))
+- **Trudy and Joe Cobb appear only once Sunny's tutorial is over (#7257).** [observed:
+  FalloutNV.esm] Both start disabled; only Sunny's last line (0x0015F8B6, reached from every
+  way out of Back in the Saddle and the campfire) or Sunny's death enables them. A player who
+  skips Sunny, or takes the campfire part and never brings the ingredients, finds no Trudy,
+  so Ghost Town Gunfight never starts (a player report). NVForever keeps the data's rule;
+  smoke `trudy-after-sunny-declined`/`-night` show the chain works. Ruling otherwise: enable
+  them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
+  7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
@@ -1122,3 +1153,13 @@ Not a gameplay decision, and not needed before phase M5. The script host (an aut
 route with no compiler) runs either Lua or GECK/xNVSE-style script compiled by
 NVForever's own compiler. Hooks for ESP scripts are a third option.
 [code-mods](design/code-mods.md) §12.1, §17 item 8.
+
+## Launcher: the mod list on the game's command line (2026-12-10)
+
+Not a gameplay decision. The launcher gives the game its mod list as one `--mod-layer
+<folder>` per enabled mod. Windows caps a command line at 32,767 characters, which a list of
+roughly 300 to 400 mods under a usual path fills [hypothesis: estimated, not measured]. The launcher
+now refuses such a start with a message (#7248). The lasting fix is an engine change: a
+launch option that names a file holding the list (say `--mod-layers-file <path>`), written by
+the launcher before each start. Yes, or keep the refusal and the per-mod arguments?
+[launcher-mods](design/launcher-mods.md), umbrella #7235.

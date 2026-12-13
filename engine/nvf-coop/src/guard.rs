@@ -19,6 +19,8 @@
 //!   [`crate::net::NAME_MAX`] bytes. (The lobby's proof is the session's
 //!   [`crate::seam::Admission`]; a wrong one is counted here as [`Reason::Secret`].)
 //! - **Look**: at most [`crate::net::LOOK_MAX`] bytes.
+//! - **Voice**: the frame within [`crate::voice::VOICE_FRAME_MAX`] and naming the sender's
+//!   own id, at most [`crate::voice::RATE`] (a burst of 10, 60 a second).
 //! - **Revive**: its perks keep the bits this build knows ([`crate::net::revive_perk::KNOWN`]).
 //! - **Rel**: each item within [`crate::rel::ITEM_MAX`], and the frame within
 //!   [`crate::rel::PACKET_BUDGET`] as a sender packs one.
@@ -86,6 +88,8 @@ pub enum Kind {
     Clock,
     Scene,
     Actors,
+    /// Proximity voice (`crate::voice`): unreliable frames, guest to host.
+    Voice,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -122,6 +126,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Unlock => copies(4.0, 2.0),
         Kind::Door => copies(8.0, 4.0),
         Kind::Revive => copies(3.0, 1.0),
+        Kind::Voice => Some(crate::voice::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
@@ -461,6 +466,12 @@ impl Guard {
                 *name = clean_name(name);
                 Ok(None)
             }
+            // The sender is the guest its address belongs to; a frame naming another
+            // player, or over the size, is dropped (`crate::voice::check`).
+            Msg::Voice(f) => match peer.map(|id| crate::voice::check(id, f)) {
+                Some(Ok(())) | None => Ok(None),
+                Some(Err(_)) => Err(Reason::Bounds),
+            },
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
             Msg::Rel { frame, .. } => bounded(frame_fits(frame)),
             Msg::State { state, .. } => {

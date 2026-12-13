@@ -161,7 +161,8 @@ linked to it]: a map marker's linked reference (`XLKR`) is where the player arri
 182 of the 189 named map markers in FalloutNV.esm have one [observed]; Goodsprings'
 marker 0x000CDF51 links 0x001658B7, an `XMarkerHeading` named
 `GoodspringsArrivalMarker` [observed]. Without one the player arrives at the marker
-itself [hypothesis]. The player is put on the ground by the arrival rule every travel
+itself [hypothesis]. A link a script set with JIP's SetLinkedReference counts first, as
+GetLinkedRef reads it [design: #7058]. The player is put on the ground by the arrival rule every travel
 uses (`crate::phys`, simulation.md §7), facing the destination's heading.
 
 **The loading.** The trip goes as every door's does: the Pip-Boy is put away and a

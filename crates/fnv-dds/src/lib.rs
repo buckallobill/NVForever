@@ -149,8 +149,11 @@ const DX10_ALPHA_MODE_OPAQUE: u32 = 3;
 /// the code is an `_SRGB` one, the DXGI name) [documented: MS "DXGI_FORMAT
 /// enumeration", the numbers of `dxgiformat.h`]. R8G8B8A8 is stored R, G, B, A (the
 /// A8B8G8R8 layout of dds.md §2.1) and B8G8R8A8 is stored B, G, R, A (A8R8G8B8)
-/// [documented: MS "Programming Guide for DDS", the table of common formats].
-const DXGI_FORMATS: [(u32, Format, bool, &str); 16] = [
+/// [documented: MS "Programming Guide for DDS", the table of common formats]. The 16-bit
+/// B5G6R5, B5G5R5A1 and B4G4R4A4 and the 32-bit B8G8R8X8 are the legacy R5G6B5, A1R5G5B5,
+/// A4R4G4B4 and X8R8G8B8 [documented: MS "Legacy Formats: Map Direct3D 9 Formats to
+/// Direct3D 10"], read as those (dds.md §6.2).
+const DXGI_FORMATS: [(u32, Format, bool, &str); 21] = [
     (28, Format::A8B8G8R8, false, "R8G8B8A8_UNORM"),
     (29, Format::A8B8G8R8, true, "R8G8B8A8_UNORM_SRGB"),
     (71, Format::Dxt1, false, "BC1_UNORM"),
@@ -163,10 +166,15 @@ const DXGI_FORMATS: [(u32, Format, bool, &str); 16] = [
     (81, Format::Bc4S, false, "BC4_SNORM"),
     (83, Format::Bc5U, false, "BC5_UNORM"),
     (84, Format::Bc5S, false, "BC5_SNORM"),
+    (85, Format::R5G6B5, false, "B5G6R5_UNORM"),
+    (86, Format::A1R5G5B5, false, "B5G5R5A1_UNORM"),
     (87, Format::A8R8G8B8, false, "B8G8R8A8_UNORM"),
+    (88, Format::X8R8G8B8, false, "B8G8R8X8_UNORM"),
     (91, Format::A8R8G8B8, true, "B8G8R8A8_UNORM_SRGB"),
+    (93, Format::X8R8G8B8, true, "B8G8R8X8_UNORM_SRGB"),
     (98, Format::Bc7, false, "BC7_UNORM"),
     (99, Format::Bc7, true, "BC7_UNORM_SRGB"),
+    (115, Format::A4R4G4B4, false, "B4G4R4A4_UNORM"),
 ];
 
 fn dxgi(code: u32) -> Option<&'static (u32, Format, bool, &'static str)> {
@@ -1227,6 +1235,33 @@ mod tests {
         assert!(matches!(Dds::parse(&odd), Err(DdsError::Unsupported(_))));
     }
 
+    /// 24-bit R8G8B8 rows are packed tight, `(width * 24 + 7) / 8` bytes, never padded to 4
+    /// [documented: MS "Programming Guide for DDS", DDS File Layout, the pitch of "other
+    /// formats"]: a 5x3 file of three levels (5x3, 2x1, 1x1) holds 45 + 6 + 3 bytes, and each
+    /// level is cut where its tight rows end. A file one byte short is cut off.
+    #[test]
+    fn r8g8b8_rows_are_tight_on_every_level_whatever_the_width() {
+        let masks = [0xFF0000, 0xFF00, 0xFF, 0];
+        let d = build(5, 3, 3, PF_RGB, &[0; 4], 24, masks, 0, 54);
+        let t = Dds::parse(&d).unwrap();
+        assert_eq!(t.format, Format::R8G8B8);
+        assert_eq!(t.levels[0].iter().map(|l| l.len()).collect::<Vec<_>>(), [45, 6, 3]);
+        assert_eq!(t.header.expected_size(Format::R8G8B8), 54);
+        assert_eq!(Dds::parse(&d[..d.len() - 1]).unwrap_err(), DdsError::SizeMismatch { expected: 54, actual: 53 });
+        // An odd width over two rows and two levels (3x2, 1x1): rows of 9 bytes, the second
+        // starting at byte 9, not at a padded 12; every texel read in order, stored B, G, R.
+        let mut d = build(3, 2, 2, PF_RGB, &[0; 4], 24, masks, 0, 0);
+        d.extend(1..=21u8);
+        let t = Dds::parse(&d).unwrap();
+        assert_eq!(t.levels[0].iter().map(|l| l.len()).collect::<Vec<_>>(), [18, 3]);
+        assert_eq!(
+            to_rgba8(t.format, t.levels[0][0]).unwrap(),
+            [3, 2, 1, 255, 6, 5, 4, 255, 9, 8, 7, 255, 12, 11, 10, 255, 15, 14, 13, 255, 18, 17, 16, 255]
+        );
+        assert_eq!(to_rgba8(t.format, t.levels[0][1]).unwrap(), [21, 20, 19, 255]);
+        assert_eq!(alpha_all_opaque(&d), Some(true), "no alpha: opaque");
+    }
+
     #[test]
     fn layouts_beyond_the_base_games() {
         let fmt = |flags, bits, masks| Dds::parse(&build(1, 1, 1, flags, &[0; 4], bits, masks, 0, (bits / 8) as usize)).map(|d| d.format);
@@ -1437,8 +1472,11 @@ mod dx10_tests {
             (77, Format::Dxt5, Some(false)), (78, Format::Dxt5, Some(true)),
             (80, Format::Bc4U, Some(false)), (81, Format::Bc4S, Some(false)),
             (83, Format::Bc5U, Some(false)), (84, Format::Bc5S, Some(false)),
-            (87, Format::A8R8G8B8, Some(false)), (91, Format::A8R8G8B8, Some(true)),
+            (85, Format::R5G6B5, Some(false)), (86, Format::A1R5G5B5, Some(false)),
+            (87, Format::A8R8G8B8, Some(false)), (88, Format::X8R8G8B8, Some(false)),
+            (91, Format::A8R8G8B8, Some(true)), (93, Format::X8R8G8B8, Some(true)),
             (98, Format::Bc7, Some(false)), (99, Format::Bc7, Some(true)),
+            (115, Format::A4R4G4B4, Some(false)),
         ];
         assert_eq!(expected.len(), DXGI_FORMATS.len());
         for (code, format, srgb) in expected {
@@ -1462,6 +1500,29 @@ mod dx10_tests {
         let bgra_bytes = dx10(ext(87), 1, 1, 1, 0, 4);
         let bgra = Dds::parse(&bgra_bytes).unwrap();
         assert_eq!(to_rgba8(bgra.format, &[1, 2, 3, 4]).unwrap(), [3, 2, 1, 4]);
+        // B8G8R8X8 and its sRGB twin are stored B, G, R and an unused byte (opaque); the 16-bit
+        // B-first codes keep blue in the low bits and convert as the legacy masks they equal.
+        // The channels of a vector are distinct and non-zero (B5G5R5A1 also with its alpha bit
+        // clear), so two channels or two codes swapped fail. Widening: 5 bits (c << 3) | (c >> 2), 6 bits
+        // (c << 2) | (c >> 4), 4 bits c * 17.
+        let le = |v: u16| v.to_le_bytes().to_vec();
+        for (code, texel, rgba) in [
+            (88u32, vec![0x30u8, 0x60, 0x90, 0x7F], [0x90u8, 0x60, 0x30, 255]),
+            (93, vec![0x30, 0x60, 0x90, 0x7F], [0x90, 0x60, 0x30, 255]),
+            // r 8, g 48, b 28: 0x4000 | 0x0600 | 0x1C -> 66, 195, 231.
+            (85, le(0x461C), [66, 195, 231, 255]),
+            // r 6, g 17, b 27: 0x1800 | 0x0220 | 0x1B -> 49, 140, 222; the top bit is alpha.
+            (86, le(0x9A3B), [49, 140, 222, 255]),
+            (86, le(0x1A3B), [49, 140, 222, 0]),
+            // a 3, r 12, g 5, b 9: 0x3C59 -> 204, 85, 153, 51.
+            (115, le(0x3C59), [204, 85, 153, 51]),
+        ] {
+            let d = dx10(ext(code), 1, 1, 1, 0, texel.len());
+            let t = Dds::parse(&d).unwrap_or_else(|e| panic!("dxgi {code}: {e}"));
+            assert_eq!(to_rgba8(t.format, &texel).unwrap(), rgba, "dxgi {code}");
+        }
+        // Every pixel of a B8G8R8X8 is opaque, whatever its fourth byte.
+        assert_eq!(alpha_all_opaque(&dx10(ext(88), 1, 1, 1, 0, 4)), Some(true));
         // A legacy file has no hint and its data at 128.
         let mut legacy = vec![0u8; HEADER_LEN];
         legacy[..4].copy_from_slice(b"DDS ");

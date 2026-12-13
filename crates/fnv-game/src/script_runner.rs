@@ -329,8 +329,18 @@ impl<'a> Game<'a> {
             Some(bytes) => {
                 let src = std::str::from_utf8(&bytes).map_or_else(|_| fnv_util::text::decode(&bytes), str::to_owned);
                 self.compile_statements(&src, &format!("ScriptRunner\\{path}"), "SR").map(|(unit, warnings)| {
-                    for warning in warnings {
-                        tracing::warn!(script = path, %warning, "script runner: compilation warning");
+                    // The names the compiler added are one line a file (each at debug);
+                    // every other warning its own WARN line.
+                    let added = AddedNames::of(&warnings);
+                    for warning in &warnings {
+                        if AddedNames::is_added(warning) {
+                            tracing::debug!(script = path, %warning, "script runner: compilation warning");
+                        } else {
+                            tracing::warn!(script = path, %warning, "script runner: compilation warning");
+                        }
+                    }
+                    if let Some(summary) = added.summary() {
+                        tracing::info!(script = path, %summary, "script runner: names the compiler added");
                     }
                     unit
                 })
@@ -369,6 +379,59 @@ impl<'a> Game<'a> {
     }
 }
 
+/// The compiler's notes that a file's source used a name it then added: a reference
+/// ("reference added: Form(N) as Name") or a variable ("variable added: name"), as
+/// `Game::compile_statements` words them. script-compiler.md §6 counts them as warnings,
+/// and its 2026-11-17 note calls them informational, not faults of the file
+/// [documented: docs/spec-notes/script-compiler.md]. One log line a file gives their
+/// counts and first names [design: about 5,300 such WARN lines at one 300+ plugin list's
+/// start hid the other warnings, observed in that run's log].
+#[derive(Debug, Default, PartialEq)]
+struct AddedNames<'w> {
+    refs: Vec<&'w str>,
+    vars: Vec<&'w str>,
+}
+
+/// How many names of each kind the line shows [design].
+const ADDED_SHOWN: usize = 3;
+const REF_ADDED: &str = "reference added: ";
+const VAR_ADDED: &str = "variable added: ";
+
+impl<'w> AddedNames<'w> {
+    fn is_added(warning: &str) -> bool {
+        warning.starts_with(REF_ADDED) || warning.starts_with(VAR_ADDED)
+    }
+
+    fn of(warnings: &'w [String]) -> Self {
+        let mut out = Self::default();
+        for w in warnings {
+            if let Some(r) = w.strip_prefix(REF_ADDED) {
+                out.refs.push(r);
+            } else if let Some(v) = w.strip_prefix(VAR_ADDED) {
+                out.vars.push(v);
+            }
+        }
+        out
+    }
+
+    /// "2 references added (Form(20) as player, ...), 1 variable added (x)", the kinds
+    /// with none left out; `None` with neither.
+    fn summary(&self) -> Option<String> {
+        let part = |names: &[&str], one: &str, many: &str| -> Option<String> {
+            if names.is_empty() {
+                return None;
+            }
+            let mut shown = names.iter().take(ADDED_SHOWN).copied().collect::<Vec<_>>().join(", ");
+            if names.len() > ADDED_SHOWN {
+                shown.push_str(", ...");
+            }
+            Some(format!("{} {} added ({shown})", names.len(), if names.len() == 1 { one } else { many }))
+        };
+        let parts: Vec<String> = [part(&self.refs, "reference", "references"), part(&self.vars, "variable", "variables")].into_iter().flatten().collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+}
+
 /// The Script Runner's script function.
 pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVal, String>> {
     match name {
@@ -385,7 +448,36 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
 
 #[cfg(test)]
 mod tests {
-    use super::{Moment, Prefix};
+    use super::{AddedNames, Moment, Prefix};
+
+    #[test]
+    fn added_names_are_one_summary_and_other_warnings_stay_apart() {
+        let warnings: Vec<String> = [
+            "reference added: Form(20) as player",
+            "variable added: iCount",
+            "line too long: 600 characters",
+            "reference added: Form(4660) as MadeUpRef",
+            "variable added: fTimer",
+            "reference added: Form(4661) as OtherRef",
+            "reference added: Form(4662) as FourthRef",
+        ]
+        .map(String::from)
+        .to_vec();
+        let added = AddedNames::of(&warnings);
+        assert_eq!(added.refs, ["Form(20) as player", "Form(4660) as MadeUpRef", "Form(4661) as OtherRef", "Form(4662) as FourthRef"]);
+        assert_eq!(added.vars, ["iCount", "fTimer"]);
+        // Only the added names are folded into the summary; any other warning is its own line.
+        let others: Vec<&String> = warnings.iter().filter(|w| !AddedNames::is_added(w)).collect();
+        assert_eq!(others, ["line too long: 600 characters"]);
+        assert_eq!(
+            added.summary().as_deref(),
+            Some("4 references added (Form(20) as player, Form(4660) as MadeUpRef, Form(4661) as OtherRef, ...), 2 variables added (iCount, fTimer)")
+        );
+        let one = vec!["variable added: x".to_string()];
+        assert_eq!(AddedNames::of(&one).summary().as_deref(), Some("1 variable added (x)"));
+        let none = vec!["line too long: 600 characters".to_string()];
+        assert_eq!(AddedNames::of(&none).summary(), None);
+    }
 
     #[test]
     fn prefixes_and_their_moments() {

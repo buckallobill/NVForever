@@ -389,7 +389,9 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   new run's whole command line. The new run gets none of the old run's test aids
   (`NVF_PLAY_TEST_*`) except `NVF_PLAY_TEST_HANDOFF_EXIT=1` (end once it has taken over
   and its world or main menu is in; smoke `load-handoff`; the smoke runner waits for the
-  processes a launch starts).
+  processes a launch starts) and `NVF_PLAY_TEST_HANDOFF_HOLD=<s>` (once the old run has ended,
+  its main thread stops that long, as on a slow machine; smoke
+  `split-screen-p2-stays-through-load`).
 - **A save that cannot be loaded** [owner 2026-11-01] (made with plugins that cannot be
   loaded now, damaged, of another format; nvforever `start_from_save`): the run opens the
   main menu instead, and once its window is up a message box says the save could not be
@@ -493,12 +495,17 @@ are drawn again). A save the original could have made is never touched [design].
 [design, #4974] Load Game is available from the main and pause menus, including an empty
 save list. Import original game save opens a separate list. It checks the Documents known
 folder and Windows profile/OneDrive Documents fallbacks, and on Linux and macOS it checks
-conventional Steam/Proton, Wine, Lutris and Heroic prefixes. Only the metadata and headers
+conventional Steam/Proton, Wine, Lutris and Heroic prefixes and CrossOver's bottles
+(`~/Library/Application Support/CrossOver/Bottles/*`). Only the metadata and headers
 of readable `.fos` files are used here. Entries are ordered by file modification time
-with the newest first. On Windows with a native window, Browse for save file opens the
-native picker on either page, including for mod-manager profiles and backups. Cancelling
-returns to the same page. Browse shows an unavailable notice on other platforms and in
-headless sessions. The standard-location scan still works on Linux and macOS.
+with the newest first. On Windows and macOS with a native window, Browse for save file
+opens the native picker on either page, including for mod-manager profiles and backups
+(Mod Organizer 2's profile-local saves are not scanned: its folder can be anywhere).
+Cancelling returns to the same page. On macOS the picker is AppKit's open panel as a
+sheet on the game's window (rfd begins it on the main thread from the import worker), so it
+opens in the game's full-screen Space and the game keeps drawing; an application-modal
+panel opened on the desktop's Space instead and left the player there. Browse shows an unavailable notice on other platforms
+and in headless sessions. The standard-location scan still works on Linux and macOS.
 
 On Load Game, the import status wraps within the selected save's thumbnail area.
 Selecting a different save or opening the delete confirmation clears the status and

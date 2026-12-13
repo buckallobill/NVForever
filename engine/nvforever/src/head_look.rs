@@ -20,8 +20,14 @@
 //! - **Forcing a target.** Another system (a conversation, a script's `Look`) inserts
 //!   [`LookOverride`] on the actor's root: that target is looked at whatever its distance
 //!   and direction (the limits of the turn still hold), before the proximity choice.
-//!   [`NoHeadLook`] on the root switches an actor's tracking off (asleep, in a scene), and
+//!   [`NoHeadLook`] on the root switches an actor's tracking off (in a scene), and
 //!   so does its current package's "HeadTracking Off" flag unless a look is forced.
+//! - **Lying down.** An actor whose chest leans past `dialogue_look::LYING_TILT` from
+//!   upright (in bed, on a bedroll, on the ground) tracks nothing, not even a forced
+//!   look: its head eases back to the animation and turns again once it sits or stands
+//!   up. Read from the pose itself each frame, as the conversation turn reads it
+//!   [design, #7071: the rule `dialogue_look.rs` follows since #6134, where a head
+//!   turned in the actor's upright space twisted a sleeping Chet's neck, observed].
 //! - **How.** After `locomotion::drive` has posed the skeleton and before transforms are
 //!   propagated, the head bone and the neck bones right above it that carry nothing else
 //!   (on the human skeleton `Bip01 Neck1`; `Bip01 Neck` carries the shoulders) are
@@ -42,7 +48,7 @@ use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
 use crate::ragdoll::Corpse;
 use bevy::prelude::*;
-use fnv_actor::head_look::{choose, limited_leaning, shares, sided, wrap, yaw_limit, yaw_pitch, Ease, Seen, Target, KEEP_RADIUS};
+use fnv_actor::head_look::{choose, leaning_yaw_limit, limited_leaning, shares, sided, wrap, yaw_limit, yaw_pitch, Ease, Seen, Target, KEEP_RADIUS};
 use fnv_sim::FormId;
 use nvf_play::combat::{is_dead, Combat};
 use nvf_play::player::Player;
@@ -146,6 +152,9 @@ pub struct HeadLook {
     /// Per bone of the chain: the local rotation the animation gave it and the one
     /// written over it last frame ([`animated_rotation`]).
     written: [Option<(Quat, Quat)>; MAX_CHAIN],
+    /// The deepest lean the log has said narrows this actor's turn, radians (a line
+    /// each time it leans 10° deeper).
+    lean_noted: f32,
 }
 
 impl HeadLook {
@@ -275,6 +284,13 @@ pub fn animated_rotation(now: Quat, written: Option<(Quat, Quat)>) -> Quat {
         Some((base, w)) if now.abs_diff_eq(w, 1e-6) => base,
         _ => now,
     }
+}
+
+/// Whether the actor whose chain is posed `pose` lies down: the bone the turn is
+/// measured against leans past `dialogue_look::LYING_TILT` from upright (the module
+/// notes; the same test as `dialogue_look::posture`).
+pub fn lies_down(pose: &ChainPose) -> bool {
+    crate::dialogue_look::chest_tilt(pose.frame) > crate::dialogue_look::LYING_TILT
 }
 
 /// The animated pose of a head chain, rotations in the actor's space.
@@ -453,6 +469,7 @@ fn attach(
             distance: 0.0,
             aim: None,
             written: [None; MAX_CHAIN],
+            lean_noted: 0.0,
         });
     }
 }
@@ -584,6 +601,8 @@ pub(crate) fn track(
         // How far the bone above the neck leans (a seated actor hunches forward): the
         // pitch limits are kept from the level (`limited_leaning`).
         let lean = yaw_pitch((pose.frame * Vec3::Y).to_array()).1;
+        // Lying down: nothing is tracked, and a turned head eases back (the module notes).
+        let active = active && !lies_down(&pose);
 
         // Whom it looks at.
         let mut chosen: Option<(LookAt, Seen)> = None;
@@ -638,6 +657,17 @@ pub(crate) fn track(
                 let yaw = sided(s.yaw, look.side);
                 look.side = Some(yaw);
                 let to = limited_leaning((yaw, s.pitch), h.yaw_limit, lean);
+                let narrowed = leaning_yaw_limit(h.yaw_limit, lean);
+                if narrowed < h.yaw_limit.abs() - 1e-3 && lean.abs() >= look.lean_noted + 10f32.to_radians() {
+                    look.lean_noted = lean.abs();
+                    info!(
+                        "head tracking: {:08X} leans {:.0}° from upright: its head turns at most {:.0}° to the side (of {:.0}°)",
+                        rig.reference,
+                        lean.abs().to_degrees(),
+                        narrowed.to_degrees(),
+                        h.yaw_limit.abs().to_degrees()
+                    );
+                }
                 (wrap(to.0 - from.0), to.1 - from.1)
             }
             None => {
@@ -786,6 +816,22 @@ mod tests {
     fn angles(pose: &ChainPose, locals: &[Quat], k: usize, bind: Quat) -> (f32, f32) {
         let q = locals[..=k].iter().fold(pose.parent, |q, l| q * *l);
         yaw_pitch((pose.frame.inverse() * (q * bind.inverse() * Vec3::Y)).to_array())
+    }
+
+    #[test]
+    fn an_actor_lying_down_tracks_nothing() {
+        // #7071: the chain's parent at its bind pose (upright), leaning as a seated actor
+        // hunches, and turned onto its back in bed or onto its side on the ground.
+        let bind = Quat::from_rotation_z(0.3);
+        let locals = [Quat::IDENTITY; 2];
+        let at = |lean: Quat| ChainPose::new(lean * bind, &locals, bind);
+        assert!(!lies_down(&at(Quat::IDENTITY)));
+        assert!(!lies_down(&at(Quat::from_rotation_x(30f32.to_radians()))));
+        assert!(!lies_down(&at(Quat::from_rotation_x(-50f32.to_radians()))));
+        assert!(lies_down(&at(Quat::from_rotation_x(-90f32.to_radians()))));
+        assert!(lies_down(&at(Quat::from_rotation_y(85f32.to_radians()))));
+        // Only the lean counts, not which way the actor faces.
+        assert!(!lies_down(&at(Quat::from_rotation_z(2.0))));
     }
 
     #[test]

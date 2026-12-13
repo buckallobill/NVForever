@@ -32,11 +32,36 @@ fn poll_navigation(s: &mut Sim<'_>, enabled: bool) {
     }
     s.ai.apply_door_presence(&mut s.game, &mut s.nav);
     s.ai.apply_door_locks(&mut s.game, &mut s.nav);
-    s.ai.apply_obstacles(&s.game, &mut s.nav);
+    s.ai.apply_obstacles(&mut s.game, &mut s.nav);
     assert_eq!(!s.nav.disabled_doors.contains(&DOOR_A), enabled, "door presence");
     assert_eq!(s.nav.door_locks.contains_key(&DOOR_A), enabled, "door lock");
     assert_eq!(s.nav.obstacles[&M3].enabled, enabled, "obstacle presence");
     assert_eq!(s.nav.cut_triangles() > 0, enabled, "obstacle navmesh cuts");
+}
+
+/// An obstacle that cut the navmesh disabled: the packages set aside as out of reach may
+/// be chosen again at once; one enabled (a way closed) leaves them set aside (#7051).
+#[test]
+fn an_obstacle_disabled_brings_back_the_packages_set_aside() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    add_obstacle(&mut s);
+    let actor = FormId(R_TRAVEL);
+    let package = FormId(P_TRAVEL_B);
+    let set_aside = |s: &Sim<'_>| s.game.extra.get(&actor).is_some_and(|e| e.package_blocked.contains_key(&package));
+    s.game.block_package(actor, package, 1.0);
+    assert!(set_aside(&s));
+    // M3 stands enabled in the game: the first poll brings it in and it cuts.
+    assert!(s.ai.apply_obstacles(&mut s.game, &mut s.nav).is_some());
+    assert!(s.nav.cut_triangles() > 0);
+    assert!(set_aside(&s), "a way closed brings nothing back");
+    // A script's Disable: the cut is gone and the package comes back.
+    s.game.world.set_enabled(FormId(M3), false).unwrap();
+    let (changed, again) = s.ai.apply_obstacles(&mut s.game, &mut s.nav).expect("changed");
+    assert_eq!(changed, vec![M3]);
+    assert_eq!(s.nav.cut_triangles(), 0);
+    assert!(again.contains(&actor), "{again:?}");
+    assert!(!set_aside(&s));
 }
 
 #[test]

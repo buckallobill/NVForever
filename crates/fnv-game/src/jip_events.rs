@@ -441,8 +441,9 @@ impl Game<'_> {
                 return true;
             }
             let registrar = registrars.remove(&m.seq);
+            let unit = self.handler_unit("JIP main-loop callback", &m.func);
             self.handler_failed_with_registrar(
-                "JIP main-loop callback".into(),
+                unit,
                 "cannot restore main-loop callback: original function script is unavailable".into(),
                 || Some(m.failure_context()),
                 registrar.as_deref(),
@@ -544,7 +545,7 @@ impl Game<'_> {
             match self.run_function(&h.func, Some(Value::Ref(speaker.0)), vec![arg], None, ctx) {
                 Ok(_) => ran += 1,
                 Err(error) => self.handler_failed_with_registrar(
-                    "JIP dialogtopic handler".into(),
+                    self.handler_unit("JIP dialogtopic handler", &h.func),
                     error,
                     || Some(h.failure_context(Some(speaker), 1)),
                     attempt.registrar.as_deref(),
@@ -566,7 +567,7 @@ impl Game<'_> {
             }
             match self.run_function(&h.func, on.map(|f| Value::Ref(f.0)), args.clone(), None, ctx) {
                 Ok(_) => ran += 1,
-                Err(error) => self.handler_failed_with_registrar(format!("JIP {event} handler"), error,
+                Err(error) => self.handler_failed_with_registrar(self.handler_unit(&format!("JIP {event} handler"), &h.func), error,
                     || Some(h.failure_context(on, args.len())), attempt.registrar.as_deref()),
             }
         }
@@ -1013,7 +1014,7 @@ impl Game<'_> {
             let ctx = RunCtx { self_ref: Some(on), ..RunCtx::default() };
             if let Err(error) = self.run_function_with_seconds(&m.func, Some(Value::Ref(on.0)), Vec::new(), None, (ctx, Some(seconds))) {
                 self.handler_failed_with_registrar(
-                    "JIP main-loop callback".into(),
+                    self.handler_unit("JIP main-loop callback", &m.func),
                     error,
                     || Some(m.failure_context()),
                     registrar.as_deref(),

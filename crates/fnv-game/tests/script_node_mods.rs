@@ -202,6 +202,128 @@ fn a_removal_holds_in_the_player_model_it_was_made_in() {
     });
 }
 
+/// Runtime node lists for `count` made-up forms none of which is drawn, as a large mod
+/// list leaves them (bulk InsertNode calls on base forms and references).
+fn many_undrawn_lists(g: &mut fnv_game::game::Game<'_>, count: u32) {
+    for i in 0..count {
+        g.jippp.nodes.insert(
+            FormId(0x0100_0000 + i),
+            vec![fnv_game::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|^OwnedBulk".into(), plugin: "owned.esp".into() }],
+        );
+    }
+}
+
+#[test]
+fn thousands_of_undrawn_runtime_node_lists_leave_the_mirror_alone() {
+    with_game(|g| {
+        many_undrawn_lists(g, 5000);
+        tell(g, None, &["OwnedRoot"]);
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Added\"");
+        g.scene.take_edits();
+        g.tick();
+        // Every form with a list is watched (a reference among them is told once drawn).
+        assert!(g.scene.is_watched(FormId(0x0100_0000)));
+        assert!(g.scene.is_watched(FormId(0x0100_0000 + 4999)));
+        let watched = g.scene.watched().count();
+        assert!(watched >= 5001, "{watched}");
+        assert_eq!(inserts(&g.scene.take_edits()), 0, "the drawn reference has its node already");
+        for _ in 0..4 {
+            assert_eq!(frame(g), 0, "no form without a tree gets an edit");
+        }
+        assert_eq!(g.scene.watched().count(), watched, "the watched set does not grow per frame");
+        assert!(!g.scene.has_tree(FormId(0x0100_0000), ModelView::Reference), "no tree is made for an undrawn form");
+        assert_eq!(has(g, "OwnedRefA", "Added"), XVal::Num(1.0));
+        assert_eq!(has(g, "OwnedRefA", "OwnedBulk"), XVal::Num(0.0), "another form's list stays its own");
+    });
+}
+
+#[test]
+fn a_reference_drawn_after_its_insert_node_gets_the_node() {
+    // By script: the call watches the reference at once.
+    with_game(|g| {
+        many_undrawn_lists(g, 100);
+        assert_eq!(query(g, "SetFunctionValue (InsertNode OwnedRefB 3 \"OwnedRoot|^Added\")"), XVal::Num(0.0), "not drawn yet");
+        for _ in 0..3 {
+            assert_eq!(frame(g), 0);
+        }
+        assert!(g.scene.is_watched(SECOND), "the engine tells its tree once drawn");
+        g.scene.set_tree(SECOND, tree("OwnedRoot"));
+        assert_eq!(frame(g), 1);
+        assert_eq!(has(g, "OwnedRefB", "Added"), XVal::Num(1.0));
+        assert_eq!(frame(g), 0, "once");
+    });
+    // A list that arrived without a script call (a session's lists after a load, a copy):
+    // watched from the next frame, as before.
+    with_game(|g| {
+        g.jippp.nodes.insert(SECOND, vec![fnv_game::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|Added".into(), plugin: "owned.esp".into() }]);
+        assert!(!g.scene.is_watched(SECOND));
+        g.tick();
+        assert!(g.scene.is_watched(SECOND));
+        g.scene.set_tree(SECOND, tree("OwnedRoot"));
+        assert_eq!(frame(g), 1);
+        assert_eq!(has(g, "OwnedRefB", "Added"), XVal::Num(1.0));
+    });
+}
+
+#[test]
+fn a_model_drawn_anew_gets_the_node_again_among_many_lists() {
+    with_game(|g| {
+        many_undrawn_lists(g, 1000);
+        tell(g, Some(7), &["OwnedRoot"]);
+        query(g, "InsertNode OwnedRefA 3 \"OwnedRoot|Added\"");
+        tell(g, Some(7), &["OwnedRoot", "Added"]);
+        g.scene.take_edits();
+        assert_eq!(frame(g), 0, "shown");
+        tell(g, Some(8), &["OwnedRoot"]);
+        assert_eq!(frame(g), 1, "a new model");
+        g.scene.forget_model(FIRST, ModelView::Reference);
+        assert_eq!(frame(g), 0, "no model");
+        tell(g, None, &["OwnedRoot"]);
+        assert_eq!(frame(g), 1, "drawn again after it was gone");
+    });
+}
+
+#[test]
+fn the_equipped_weapon_replay_holds_still_and_comes_back_with_a_new_player_model() {
+    with_game(|g| {
+        let player = FormId::PLAYER_REF;
+        g.scene.use_separate_player_models();
+        for (view, id) in [(ModelView::ThirdPerson, 3), (ModelView::FirstPerson, 1)] {
+            g.scene.set_identified_model_for(player, view, id, nodes(&["Weapon", "##SightingNode"]));
+        }
+        g.scene.set_model_nodes("opt/lens.nif", nodes(&["LensRoot", "NewIS"]));
+        g.world.add_item(player, RIFLE, 1).unwrap();
+        query(g, "AttachModel OwnedRifle 1 \"opt\\lens.nif\"");
+        query(g, "InsertNode OwnedRifle 3 \"##SightingNode|^##SightHelper\"");
+        many_undrawn_lists(g, 1000);
+        g.world.equip(player, RIFLE).unwrap();
+        g.tick();
+        assert_eq!(has(g, "PlayerREF", "LensRoot"), XVal::Num(1.0));
+        assert_eq!(has(g, "PlayerREF", "##SightHelper"), XVal::Num(1.0));
+        g.scene.take_edits();
+        g.scene.take_attachment_changes();
+        // Nothing changed: no attachment change, no edit.
+        for _ in 0..3 {
+            g.tick();
+            assert!(g.scene.take_attachment_changes().is_empty());
+            assert!(g.scene.take_edits().is_empty());
+        }
+        // The player's third-person model drawn anew (another identity) without them: both
+        // come back.
+        g.scene.set_identified_model_for(player, ModelView::ThirdPerson, 4, nodes(&["Weapon", "##SightingNode"]));
+        g.tick();
+        assert_eq!(has(g, "PlayerREF", "LensRoot"), XVal::Num(1.0), "attached again");
+        assert_eq!(has(g, "PlayerREF", "##SightHelper"), XVal::Num(1.0), "inserted again");
+        assert!(g.scene.take_attachment_changes().is_empty(), "the same weapon: no detach or attach request");
+        // Unequipped: detached (mode 2) once, then quiet.
+        g.world.unequip(player, RIFLE).unwrap();
+        g.tick();
+        assert!(g.scene.take_attachment_changes().iter().any(|c| c.reference == player && c.mode == 2));
+        g.tick();
+        assert!(g.scene.take_attachment_changes().is_empty());
+    });
+}
+
 #[test]
 fn get_point_ray_cast_pos_uses_right_handed_angles_and_writes_endpoint_on_miss() {
     use fnv_game::ray::{with_caster, CastKind, Hit};

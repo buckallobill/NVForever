@@ -27,9 +27,9 @@ name: ci
 on:
   push:
     branches: [main]
-    # Not for docs/ and *.md alone, except a *.md under tools/ (a tool's input; later
+    # Not for docs/ and *.md alone, except tools/*.md and the host notice (later
     # patterns override earlier ones).
-    paths: ["**", "!docs/**", "!**/*.md", "tools/**/*.md"]
+    paths: ["**", "!docs/**", "!**/*.md", "tools/**/*.md", "crates/fnv-codemod/assets/SCRIPT-HOST-NOTICES.md"]
   pull_request:
   workflow_dispatch:
 
@@ -53,20 +53,38 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.changes.outputs.code }}
+      wasm: ${{ steps.changes.outputs.wasm }}
     steps:
       - uses: actions/checkout@v7
         with:
           # A pull request checks out its merge commit; its first parent is the base.
-          fetch-depth: 2
+          fetch-depth: 0
       - name: Which files changed
         id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
         run: |
-          if [ "${{ github.event_name }}" != pull_request ]; then
+          set -euo pipefail
+          if [ "$EVENT_NAME" = pull_request ]; then
+            base=HEAD^1
+          elif [ "$EVENT_NAME" = push ] && [ -n "$BEFORE" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            base="$BEFORE"
+          else
+            base=
+          fi
+          if [ -n "$base" ]; then
+            wasm=$(git diff --no-renames --name-only -z "$base" HEAD | python3 tools/codemod_wasm/changes.py)
+          else
+            wasm=true
+          fi
+          echo "wasm=$wasm" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" != pull_request ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          changed=$(git diff --name-only HEAD^1 HEAD)
+          changed=$(git diff --no-renames --name-only HEAD^1 HEAD)
           # Code: anything but docs/ and *.md, and any *.md under tools/ (a tool's input).
-          if echo "$changed" | grep -qvE '^docs/|\.md$' || echo "$changed" | grep -qE '^tools/.*\.md$'; then
+          if grep -qvE '^docs/|\.md$' <<< "$changed" || grep -qE '^tools/.*\.md$' <<< "$changed"; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "Docs-only pull request: skipping the build (the Python self-tests still run)."
@@ -82,10 +100,41 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
+          targets: wasm32-wasip2
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Core tests
         run: cargo test --workspace --release --locked
+      # The Rust SDK template end to end (#7222 nit 5): build the checked-in
+      # template as a wasm32-wasip2 component on this job's default stable
+      # toolchain, then run its one ignored host test with the component
+      # path supplied. A multi-line step, so the check-list census in
+      # tools/smoke/tests/test_check_lists.py does not count it as a second
+      # copy of the workspace test command above. The template's published
+      # dependency tracks upstream main; bind the build to the SDK in this
+      # checkout instead (its wit-bindgen is pinned =0.64.0 in
+      # crates/nvforever-codemod/Cargo.toml), so the fixture exercises the
+      # head under test, not a stale revision. The ignored test panics when
+      # NVF_RUST_SDK_COMPONENT is unset, the file check below fails the
+      # step first when the build produced no component, and the captured
+      # test output must show exactly that one test passing (cargo --exact
+      # alone would pass with zero tests selected). The template build
+      # passes --target-dir explicitly so its output path does not depend
+      # on any ambient CARGO_TARGET_DIR.
+      - name: Rust SDK template component
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_dir="$RUNNER_TEMP/rust-sdk-template"
+          cp -r templates/codemod-rust-template "$sdk_dir"
+          sed -i "s|git = \"https://github.com/LootJunkieAzza/NVForever\", branch = \"main\"|path = \"$GITHUB_WORKSPACE/crates/nvforever-codemod\"|" "$sdk_dir/Cargo.toml"
+          grep -q "path = \"$GITHUB_WORKSPACE/crates/nvforever-codemod\"" "$sdk_dir/Cargo.toml"
+          cargo build --manifest-path "$sdk_dir/Cargo.toml" --target wasm32-wasip2 --release --target-dir "$sdk_dir/target"
+          component="$sdk_dir/target/wasm32-wasip2/release/my_codemod.wasm"
+          test -f "$component"
+          NVF_RUST_SDK_COMPONENT="$component" cargo test --release --locked -p fnv-codemod --lib -- runtime::script_host_tests::compiled_rust_sdk_template_handles_game_events_and_vm_calls --exact --ignored 2>&1 | tee "$sdk_dir/test.log"
+          grep -Eq "^test runtime::script_host_tests::compiled_rust_sdk_template_handles_game_events_and_vm_calls \.\.\. ok$" "$sdk_dir/test.log"
+          grep -q "test result: ok\. 1 passed" "$sdk_dir/test.log"
       - name: Core clippy
         run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
 
@@ -114,7 +163,7 @@ jobs:
           # (docs/adr/0002-engine-workspace-and-world-rendering.md).
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       # On 2026-12-02, 9 of about 125 runs of this job lost their hosted runner at 57-65
       # minutes ("lost communication with the server"; the log is gone), while green runs
       # take 23-38 (build about 23, tests about 2). The same command on a 4-core, 15 GB
@@ -176,7 +225,7 @@ jobs:
         with:
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
       - name: Game library tests
         run: cargo test --release --locked -p nvforever --lib --timings
@@ -217,7 +266,7 @@ jobs:
         with:
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
       - name: Play library tests
         run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support --timings
@@ -254,7 +303,7 @@ jobs:
         with:
           workspaces: engine -> target
       - name: Linux system libraries for Bevy
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       - name: Engine clippy
         run: cargo clippy --release --locked --all-targets -- -D warnings
         working-directory: engine
@@ -306,6 +355,9 @@ jobs:
           manifest-path: engine/Cargo.toml
           command: check licenses advisories bans sources
 
+      - name: Code Mod Wasm verification self-tests
+        run: python -m unittest discover -s tools/codemod_wasm -v
+
       - name: Lab self-tests
         run: python -m unittest discover -s parity-lab/tests -v
       - name: Capture-tool self-tests
@@ -316,13 +368,60 @@ jobs:
         run: python -m unittest discover -s tools/stress/tests -v
       - name: Profile-campaign self-tests
         run: python -m unittest discover -s tools/profile/tests -v
+      - name: Codemod-tool self-tests
+        run: python -m unittest discover -s tools/codemods/tests -v
       - name: Workflow permissions and action pins
         if: needs.changes.outputs.code == 'true'
         run: python -m unittest discover -s tools/release/tests -v
 
-  # The one required status check: passes when every job above passed or was skipped
+  # This job is skipped only when the exact changed paths cannot affect guest bytes.
+  # It is an optional, independently reported check: it is not part of the required
+  # aggregate below, so a failure here does not fail the required `ci` check (and
+  # the job has no continue-on-error, so its own result stays visible).
+  codemod-wasm:
+    needs: changes
+    if: needs.changes.outputs.wasm == 'true'
+    runs-on: ubuntu-24.04
+    env:
+      WASI_SDK_VERSION: "34.0"
+      WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
+        with:
+          toolchain: "1.100.1"
+          targets: wasm32-wasip2
+      - name: Fetch and verify pinned WASI SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          url="https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-${WASI_SDK_VERSION}-x86_64-linux.tar.gz"
+          curl --fail --location --retry 3 "$url" --output "$RUNNER_TEMP/wasi-sdk.tar.gz"
+          echo "$WASI_SDK_SHA256  $RUNNER_TEMP/wasi-sdk.tar.gz" | sha256sum --check
+          mkdir -p "$RUNNER_TEMP/wasi-sdk"
+          tar -xzf "$RUNNER_TEMP/wasi-sdk.tar.gz" -C "$RUNNER_TEMP/wasi-sdk" --strip-components=1
+          echo "WASI_SDK_PATH=$RUNNER_TEMP/wasi-sdk" >> "$GITHUB_ENV"
+      - name: Build clean guest outputs
+        run: bash tools/codemod_wasm/build.sh
+      - name: Compare tracked bytes and known notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t licenses < <(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/foldhash-0.2.0/LICENSE' -type f)
+          if [ "${#licenses[@]}" -ne 1 ]; then echo "expected exactly one foldhash 0.2.0 license" >&2; exit 1; fi
+          python3 tools/codemod_wasm/verify.py --built "$RUNNER_TEMP/codemod-wasm-output" --foldhash-license "${licenses[0]}" --report "$RUNNER_TEMP/codemod-wasm-output/verification.json"
+      - name: Preserve reviewable build and comparison evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: codemod-wasm-proposed-baseline
+          path: ${{ runner.temp }}/codemod-wasm-output/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # The one required status check: passes when every mandatory job above passed or was skipped
   # (a docs-only pull request skips core, engine and the Windows lint), fails when any failed or was
-  # cancelled.
+  # cancelled. The optional codemod-wasm byte check is deliberately not included.
   ci:
     needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, tools]
     if: always()

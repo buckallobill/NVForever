@@ -28,7 +28,10 @@ no damage off.
   stand reference (at walking pace), or puts it in place at once when it is there, has
   no stand, or has no way there. While a script's use lasts it holds the actor: its
   package's doings, its search and its fight wait (`alert_step` is skipped). When the
-  use is gone, the actor takes up its package again (`AiEvent::WeaponUseOver`).
+  use is gone, the actor takes up its package again (`AiEvent::WeaponUseOver`). Put
+  elsewhere by a script (`Ai::relocate`), or its package changed or taken up afresh, the
+  actor sees its use afresh and walks to its stand again, holding its shots meanwhile
+  (#7057) [design].
 - **In place** the actor turns to its target at the standing turn rate (a package's use
   only out of combat, unless the package has Continue During Combat).
 - **A rooted actor** (`Ai::root`: an Immobile turret, a creature without movement

@@ -94,7 +94,7 @@ original unless it carries a tag.
 | | Up / Down, W / S, mouse wheel | move the selection |
 | | Enter, Space, Activate (E) | pick the selected choice |
 | | left click on a choice (hovering selects it) | picks it |
-| | Tab | says goodbye: picks the offered Goodbye choice; the actor says its goodbye line and the conversation ends when it is over (§1 item 4); at a topic list (the top level) without one, leaves it (#1595); refused at a line's own choices without one; refused when no Goodbye choice is offered |
+| | Tab | says goodbye: picks the offered Goodbye choice; the actor says its goodbye line and the conversation ends when it is over (§1 item 4); at a topic list (the top level) without one that only leaves, leaves it (#1595, #6090); refused at a line's own choices without one that only leaves, so the player chooses and the chosen line's scripts run (#7006: Doc Mitchell's last choices) |
 | Any time | Esc | the pause menu (Resume goes back to the conversation) |
 
 - The original leaves a conversation with Tab [hypothesis: the coordinator's brief of
@@ -179,8 +179,9 @@ a third state beside `Playing` and `Menu`.
   - a topic's Editor ID or hex FormID: that topic's choice;
   - any other text: the choice that reads so, ignoring case; a part of it if exactly one
     choice contains it; quotes force text (`"3"`, `'leave'`);
-  - `leave`: as Tab; `skip`: skips the response being said (taken while the actor
-    speaks).
+  - `leave`: as Tab, breaking off where Tab is refused; `tab`: Tab as the player
+    presses it, refused where the player's is (#7006; the next step then chooses);
+    `skip`: skips the response being said (taken while the actor speaks).
 - When the steps run out, or a step names nothing that is offered (a warning), the aid
   leaves: by the Goodbye choice if one is offered, else by breaking off (this safety net
   exists only in aid-driven runs and does not need the debug switch below).
@@ -831,6 +832,15 @@ there, which could leave the speaker out of the picture.
   turn it and the cursor stays free; there is no timed hold expiry and no free look
   while zoomed [owner decision 2026-11-13, #2254, §8.2]. With `dialogue-look` off the
   zoom still locks, on the face: the actor does not turn, the view does.
+- **The face point is the face as drawn** (2026-12-10) [design, #7007]. `nvforever`
+  `dialogue_look.rs` works it out from the skeleton after the feet are put on the ground
+  (`foot_ik.rs`), which lowers the body of an actor whose root stands over the floor by
+  up to 28 units. Until then the two ran in no set order: Chris Haversam in the REPCONN
+  basement, his root 16 units over the floor, had his face drawn 16 units under the
+  point the view aimed at, its centre about 0.65 of the height from the top and his chest
+  in view [observed: smoke `dialogue-zoom-haversam`, 2026-12-10; player report in #7007].
+  Log at a conversation's end: `dialogue look: the face point given to the view for
+  <actor> was at most <n> units from the face as drawn (<frames> frames)`.
 - **Looking around as the zoom eases out** (after the conversation) is scaled by the zoom
   (`tan(v/2)` against the unzoomed view's), mouse and stick, so the picture moves as far
   as it does unzoomed, and is back to the usual rate as the zoom goes [design].

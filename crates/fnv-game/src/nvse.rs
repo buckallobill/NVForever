@@ -425,7 +425,7 @@ impl Game<'_> {
         if let Some(flags1) = self.weapon_flags1_override(weapon) {
             return flags1 & (1 << 1) != 0;
         }
-        self.world.forms.item(self.unclone(weapon)).and_then(|i| i.weapon_traits.as_ref()).is_some_and(|t| t.automatic)
+        self.world.forms.item(self.unclone(weapon)).as_deref().and_then(|i| i.weapon_traits.as_ref()).is_some_and(|t| t.automatic)
     }
 
     /// Effective weapon `Can't Drop` state (`DNAM/flags1` bit 3), honoring live session

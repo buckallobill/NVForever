@@ -184,7 +184,7 @@ pub const SECTIONS: &[Section] = &[
     // 2026-12-08, #6536].
     // The vanity camera on a key after the holstered camera spot, its three sliders right
     // after it [owner 2026-12-07, #6536].
-    section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
+    section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "aim-down-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
     section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
@@ -193,7 +193,7 @@ pub const SECTIONS: &[Section] = &[
     // Co-op: its switch, its networking (docs/design/coop-networking.md §10), then what only
     // a co-op game uses: the name tags (their switch first, its two distances right after),
     // (the host's lobby choices are rows of the Lobby menu, not here).
-    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far"]),
+    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume"]),
     section("Display", Some("Screen"), &["monitor", "resolution", "hdr-output", "borderless", "split-layout"]),
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen"]),
@@ -346,6 +346,7 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Skip Radio Song",
             "controls:bind:Ping",
             "controls:bind:Emote",
+            "controls:bind:Voice: Push to Talk",
             "controls:bind:Accept",
             "controls:bind:Decline",
             "controls:bind:Toggle Visual Preset",
@@ -358,9 +359,9 @@ pub const SECTIONS: &[Section] = &[
     // Shadow resolution sizes the flashlight's maps too, so it needs no Sun shadows (no NEEDS
     // line) (#2843).
     section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "cloud-shadows", "terrain-shadows", "light-shadows"]),
-    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
+    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
     section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
-    section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "anisotropic", "authored-materials", "authored-reflections", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
+    section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "anisotropic", "authored-materials", "authored-reflections", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
     // NPC diagonal movement beside the other actors' animation rows (#6536).
     section("Graphics", Some("World and Animation"), &["head-tracking", "foot-ik", "npc-diagonal-movement", "sky-clock"]),
     // The owner's own layout of the movement work (tech/movement-inertia, 2026-11-15).
@@ -1143,6 +1144,13 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("name-tag-near", "name-tags", "Needs Player name tags."),
     ("name-tag-far", "name-tags", "Needs Player name tags."),
     ("split-layout", "coop", "Needs Co-op."),
+    // Voice chat (#5224): the switch needs a co-op game, its rows need the switch.
+    ("coop-voice", "coop", "Needs Co-op."),
+    ("coop-voice-input", "coop-voice", "Needs Voice chat."),
+    ("coop-voice-mode", "coop-voice", "Needs Voice chat."),
+    ("coop-voice-threshold", "coop-voice", "Needs Voice chat."),
+    ("coop-voice-mic", "coop-voice", "Needs Voice chat."),
+    ("coop-voice-volume", "coop-voice", "Needs Voice chat."),
     ("volume-music", "music", "Needs Play Music."),
     ("volume-voice", "voice", "Needs Dialogue Voice."),
     ("crosshair-style", "dynamic-crosshair", "Needs Dynamic Crosshair."),
@@ -1179,11 +1187,25 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("grass-distance", "grass", "Needs Grass."),
     // #3322: the terrain parallax draws the authored height maps.
     ("terrain-parallax", "authored-materials", "Needs Authored Materials."),
+    // #7342: the depth of the terrain parallax applies only where the parallax draws, so it
+    // greys as that row does (the game's page also by its own rule, nvforever settings.rs
+    // `parallax_depth_status`).
+    ("terrain-parallax-depth", "authored-materials", "Needs Authored Materials."),
+    ("terrain-parallax-depth", "terrain-parallax", "Needs Terrain Parallax."),
+    // #7403: the contrast of the terrain parallax likewise (nvforever settings.rs uses
+    // `parallax_depth_status` for it too).
+    ("terrain-parallax-contrast", "authored-materials", "Needs Authored Materials."),
+    ("terrain-parallax-contrast", "terrain-parallax", "Needs Terrain Parallax."),
     // #3014: the distant objects stand where the distant LOD's blocks leave gaps.
     ("distant-objects", "distant-lod", "Needs Distant terrain and objects."),
     ("tree-distance", "distant-lod", "Needs Distant terrain and objects."),
     // #2981: the reflections act only on authored materials, so the row greys while they are off.
     ("authored-reflections", "authored-materials", "Needs Authored materials."),
+    // #3009: the ray-traced rows act only with the bounce light (the lamp shadows trace the room
+    // its live updates keep).
+    ("rt-bounce-light-outdoors", "rt-bounce-light", "Needs Ray-traced bounce light."),
+    ("rt-bounce-look", "rt-bounce-light", "Needs Ray-traced bounce light."),
+    ("rt-lamp-shadows", "rt-bounce-light", "Needs Ray-traced bounce light."),
     ("fps-counter-fps", "fps-counter", "Needs the Frame Rate Counter."),
     ("fps-counter-graph", "fps-counter", "Needs the Frame Rate Counter."),
     ("fps-counter-split", "fps-counter", "Needs the Frame Rate Counter."),
@@ -1289,6 +1311,8 @@ pub const SHOWN_WITH: &[(&str, &str, &[&str])] = &[
     ("fsr-library", "upscaler", &["FSR 3.1"]),
     ("anti-aliasing", "upscaler", &["Off"]),
     ("frame-generation-frames", "frame-generation", &["DLSS"]),
+    // Open Mic's threshold only means something in Open Mic (#5224).
+    ("coop-voice-threshold", "coop-voice-mode", &["Open Mic"]),
 ];
 
 /// The Colour list's choices the Red, Green and Blue sliders do not apply under Pip-Boy:
@@ -1319,6 +1343,12 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("difficulty-player-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-npc-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-kill-xp", "difficulty", &["Custom"], "Custom difficulty only."),
+    // #3009: the lamp shadows do not act under Physical lighting yet (its light loop has no
+    // hook of theirs), nor the bounce light outdoors (the physical hook keeps the sky's own light
+    // where the exterior window is bound, so the window is not made there). The look acts in
+    // both: under Physical lighting it sets the bounce's gain.
+    ("rt-bounce-light-outdoors", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
+    ("rt-lamp-shadows", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
     ("dialogue-speaker-side", "dialogue-theme-v1", &["Field Notes", "Retro Console", "Wrist Terminal"], "Available with Field Notes, Retro Console and Wrist Terminal."),
     ("dialogue-device-side-v1", "dialogue-theme-v1", &["Retro Console", "Wrist Terminal"], "Available with Retro Console and Wrist Terminal."),
     ("dialogue-background-opacity-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
@@ -1327,10 +1357,9 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("dialogue-hints-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
     ("coop-router-port", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
     ("coop-relay", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
-    // #5135: the terrain march never runs where anti-tiling applies (engine terrain.rs
-    // `TerrainLayersKey`), so the row greys while it is on (the game's page also says so by
-    // its own rule, nvforever settings.rs `parallax_status`).
-    ("terrain-parallax", "terrain-anti-tiling", &["Off"], "Not with Terrain anti-tiling."),
+    // (#7343: the terrain parallax rows are no longer greyed under Terrain anti-tiling; the
+    // march runs over its taps, engine terrain.wesl `parallax_shift_taps`. #5135 greyed them
+    // while no march ran there.)
     // The presenter cannot run with frame generation (its presenter owns the stand-ins) or
     // latency reduction (whose markers describe the render thread's own present);
     // deferred_present.rs keeps both off whatever the row says. "Off" here is the parent's
@@ -1357,6 +1386,18 @@ pub fn shown_with(key: &str) -> Option<Rule> {
         return Some(Rule { parent: DEVICE_ROW, choices: &[CONTROLLER_DEVICE], why: "" });
     }
     SHOWN_WITH.iter().find(|(k, _, _)| *k == key).map(|(_, parent, choices)| Rule { parent, choices, why: "" })
+}
+
+/// A switch's value as the INI may hold it: `1`/`0`, also true/false, on/off, yes/no, any case,
+/// spaces around it ignored; `None` for anything else. The game (`nvf_play::settings::parse_switch`)
+/// and the launcher (its rules on a switch, [`NEEDS_CHOICE`]) read a switch by it, so a row
+/// written by hand as `true` or `on` is the same switch on both sides.
+pub fn parse_switch(v: &str) -> Option<bool> {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Some(true),
+        "0" | "false" | "off" | "no" => Some(false),
+        _ => None,
+    }
 }
 
 /// The rules that grey row `key` while one does not hold, in the page's order ([`NEEDS`],
@@ -1460,4 +1501,20 @@ pub fn check(sections: &[Section]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_switch_reads_as_the_ini_may_hold_it() {
+        for v in ["1", "true", "On", " YES "] {
+            assert_eq!(super::parse_switch(v), Some(true), "{v:?}");
+        }
+        for v in ["0", "False", " off", "no"] {
+            assert_eq!(super::parse_switch(v), Some(false), "{v:?}");
+        }
+        for v in ["", "2", "Quality", "onn"] {
+            assert_eq!(super::parse_switch(v), None, "{v:?}");
+        }
+    }
 }

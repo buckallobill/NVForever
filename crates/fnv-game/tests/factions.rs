@@ -11,7 +11,7 @@ use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::actor_values as av;
 use fnv_game::awareness::{Cause, State, Timers};
 use fnv_game::detection::{Band, Detection};
-use fnv_game::provocation::Note;
+use fnv_game::provocation::{Grudge, Note, Why};
 use fnv_game::functions::Ctx;
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::templates::Picks;
@@ -106,6 +106,10 @@ const SET_ENEMY: u16 = 0x1078;
 const GET_CURRENT_AI_PACKAGE: u16 = 0x106E;
 const GET_CURRENT_AI_PROCEDURE: u16 = 0x108F;
 const GET_IS_ALERTED: u16 = 0x105B;
+const GET_DEAD_COUNT: u16 = 0x1054;
+const PLACE_AT_ME: u16 = 0x1025;
+const PLACE_LEVELED_ACTOR_AT_ME: u16 = 0x11D1;
+const RESURRECT_ACTOR: u16 = 0x108C;
 
 /// Template flags: Factions (bit 2), AI Data (bit 4) and AI Packages (bit 5).
 const FACTIONS: u16 = 0x4;
@@ -318,6 +322,11 @@ fn rank(g: &mut Game, on: u32, faction: u32) -> f64 {
     call(g, GET_FACTION_RANK, on, &[form(faction)])
 }
 
+/// `GetDeadCount base`.
+fn dead_count(g: &mut Game, base: u32) -> f64 {
+    call(g, GET_DEAD_COUNT, PLAYER, &[form(base)])
+}
+
 #[test]
 fn a_shared_ally_faction_wins_over_an_enemy_one() {
     // #2560: FortVulpesInculta is in VCaesarsLegionFaction (an Ally of itself) and in
@@ -472,6 +481,74 @@ fn a_resurrection_roll_moves_every_group_to_the_new_pick() {
 }
 
 #[test]
+fn a_leveled_spawns_death_counts_under_its_picked_base_and_the_list() {
+    // #7073: GetDeadCount takes an actor base [documented: GECK wiki GetDeadCount]. An
+    // actor placed from a leveled list (PlaceLeveledActorAtMe, PlaceAtMe, or placed in a
+    // cell) counts under the entry picked for it, and under the list as before
+    // [hypothesis].
+    let f = fixture();
+    let mut g = game(&f);
+    let leveled = call(&mut g, PLACE_LEVELED_ACTOR_AT_ME, LEADER_REF, &[form(LIST_WOLF)]) as u32;
+    let placed = call(&mut g, PLACE_AT_ME, LEADER_REF, &[form(LIST_WOLF)]) as u32;
+    for r in [leveled, placed, LIST_REF] {
+        assert_eq!(g.world.peek(FormId(r)).map(|s| s.base), Some(FormId(LIST_WOLF)), "{r:#x}");
+        assert!(g.kill(FormId(r), None), "{r:#x}");
+    }
+    assert_eq!(dead_count(&mut g, WOLF), 3.0);
+    assert_eq!(dead_count(&mut g, LIST_WOLF), 3.0);
+    assert_eq!(dead_count(&mut g, RAT), 0.0);
+    // A co-op guest standing one up again takes its death back under both.
+    g.coop_revive(FormId(leveled));
+    assert_eq!(dead_count(&mut g, WOLF), 2.0);
+    assert_eq!(dead_count(&mut g, LIST_WOLF), 2.0);
+}
+
+#[test]
+fn a_templated_actors_death_counts_under_its_own_base() {
+    // #7073: a concrete actor counts once, under its own base, not its template's
+    // [documented: GECK wiki GetDeadCount notes; hypothesis: read as the record itself],
+    // nor under the entry its template list picks.
+    let f = fixture();
+    let mut g = game(&f);
+    let mixed = MIXED_REFS.start;
+    for r in [MEMBER_REF, SECOND_REF, mixed] {
+        assert!(g.kill(FormId(r), None), "{r:#x}");
+    }
+    assert_eq!(dead_count(&mut g, MEMBER), 1.0);
+    assert_eq!(dead_count(&mut g, SECOND), 1.0);
+    assert_eq!(dead_count(&mut g, LEADER), 0.0);
+    assert_eq!(dead_count(&mut g, SPAWN_MIXED), 1.0);
+    assert_eq!(dead_count(&mut g, WOLF) + dead_count(&mut g, RAT), 0.0);
+    assert_eq!(dead_count(&mut g, LIST_MIXED), 0.0);
+}
+
+#[test]
+fn a_leveled_spawns_death_after_resurrect_actor_counts_the_new_pick() {
+    // #7073: ResurrectActor rolls a leveled spawn's pick again (`roll_seed`); its next
+    // death counts the new pick, the first stays counted once.
+    let f = fixture();
+    let mut g = game(&f);
+    let pick = |seed: FormId| f.data.actor_base(FormId(LIST_MIXED), &mut Picks::new(seed));
+    // A spawn whose first re-roll picks the other entry.
+    let r = (0..32)
+        .map(|_| FormId(call(&mut g, PLACE_LEVELED_ACTOR_AT_ME, LEADER_REF, &[form(LIST_MIXED)]) as u32))
+        .find(|&r| pick(fnv_sim::leveled::roll_seed(r, 1)) != pick(r))
+        .expect("a spawn whose re-roll changes its pick");
+    let picked = |g: &Game| g.template_source(FormId(LIST_MIXED), r, |_| false).map(|(id, _)| id);
+    let first = picked(&g).unwrap();
+    assert!(g.kill(r, None));
+    assert_eq!(dead_count(&mut g, first.0), 1.0);
+    call(&mut g, RESURRECT_ACTOR, r.0, &[]);
+    assert_eq!(g.rolls(r), 1);
+    let second = picked(&g).unwrap();
+    assert_ne!(second, first);
+    assert!(g.kill(r, None));
+    assert_eq!(dead_count(&mut g, first.0), 1.0);
+    assert_eq!(dead_count(&mut g, second.0), 1.0);
+    assert_eq!(dead_count(&mut g, LIST_MIXED), 2.0);
+}
+
+#[test]
 fn the_package_list_comes_from_the_same_source() {
     let f = fixture();
     let g = game(&f);
@@ -545,6 +622,36 @@ fn a_neutral_hit_by_the_player_fights_and_accepts_one_yield() {
     assert!(g.attacked_by(own, player));
     fighting(&mut g, OWN_REF, 0x14);
     assert_eq!(g.player_yields(), 1);
+}
+
+#[test]
+fn a_yield_is_accepted_only_by_actors_the_player_attacked() {
+    // #7065: an actor that attacked the player first, from its aggro radius or an Ambush
+    // package, ignores the yield and keeps fighting; one the player hit, or one helping
+    // it, accepts within fCombatYieldTime.
+    let f = fixture();
+    let mut g = game(&f);
+    let player = FormId::PLAYER_REF;
+    let (own, helper, lurker, ambusher) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(LURKER_REF), FormId(LOAFER_REF));
+    assert!(g.attacked_by(own, player));
+    let since = g.time;
+    g.provocations.grudges.insert((helper, player), Grudge { why: Why::Assist { victim: own }, since });
+    g.provocations.grudges.insert((lurker, player), Grudge { why: Why::Aggro, since });
+    g.provocations.grudges.insert((ambusher, player), Grudge { why: Why::Ambush, since });
+    for r in [OWN_REF, HELPER_REF, LURKER_REF, LOAFER_REF] {
+        fighting(&mut g, r, PLAYER);
+    }
+    g.time += 3.0;
+    g.provocations.take_notes();
+    assert_eq!(g.player_yields(), 2);
+    assert!(!g.provocations.holds(own, player) && !g.provocations.holds(helper, player));
+    assert_eq!(g.awareness.state(own), State::Normal);
+    for actor in [lurker, ambusher] {
+        assert!(g.provocations.holds(actor, player) && g.would_attack(actor, player), "{actor}");
+        assert_eq!(g.awareness.state(actor), State::Combat, "{actor}");
+    }
+    let refused = g.provocations.take_notes().into_iter().filter(|n| matches!(n, Note::Refuses { why: "it did not fight because the player attacked it", .. })).count();
+    assert_eq!(refused, 2);
 }
 
 #[test]
@@ -1061,6 +1168,50 @@ fn a_teammate_reacts_as_if_in_the_player_faction() {
 }
 
 #[test]
+fn a_teammates_stray_hit_counts_as_the_players_friendly_fire() {
+    // #6310: the loafer, the player's teammate, fights the bandit; its stray shots hit the
+    // watchman (of the player's faction) and Own (a rat, neutral to the player and to the
+    // loafer's own factions). Neither turns at the first hit, nor do their kin; the
+    // neutral turns on the teammate only past iFriendHitCombatAllowed (3 by default).
+    let f = fixture();
+    let mut g = game(&f);
+    let (bandit, loafer, own, helper, watchman, player) =
+        (FormId(BANDIT_REF), FormId(LOAFER_REF), FormId(OWN_REF), FormId(HELPER_REF), FormId(WATCHMAN_REF), FormId::PLAYER_REF);
+    g.extra.entry(loafer).or_default().teammate = true;
+    fighting(&mut g, LOAFER_REF, BANDIT_REF);
+    assert!(!g.would_attack(own, player) && !g.would_attack(watchman, player));
+    for _ in 0..3 {
+        g.time += 1.0;
+        assert!(!g.attacked_by(own, loafer), "a stray hit passes");
+        assert!(!g.attacked_by(watchman, loafer));
+    }
+    assert!(!g.would_attack(own, loafer) && !g.would_attack(own, player) && !g.would_attack(helper, loafer));
+    assert!(!g.would_attack(watchman, loafer) && !g.would_attack(watchman, player));
+    let notes = g.provocations.take_notes();
+    assert!(notes.iter().any(|n| matches!(n, Note::Tolerated { actor, by, hits: 3, .. } if *actor == own && *by == loafer)));
+    assert!(!notes.iter().any(|n| matches!(n, Note::Assaulted { .. })));
+    // A fourth hit within fFriendHitTimer is one too many: Own fights the teammate.
+    g.time += 1.0;
+    assert!(g.attacked_by(own, loafer));
+    assert!(g.would_attack(own, loafer) && !g.provocations.holds(own, player));
+    assert!(g.provocations.take_notes().iter().any(|n| matches!(n, Note::Assaulted { actor, hits: 4, .. } if *actor == own)));
+    // A hit meant for its target is no stray: the bandit's grudge stands from the first.
+    let f2 = fixture();
+    let mut g2 = game(&f2);
+    g2.extra.entry(loafer).or_default().teammate = true;
+    fighting(&mut g2, LOAFER_REF, OWN_REF);
+    assert!(g2.attacked_by(own, loafer), "aimed at it");
+    assert!(!g2.attacked_by(bandit, loafer), "already its foe");
+    // The line of fire: the teammate holds fire for both bystanders, not for a foe of the
+    // player's; a non-teammate holds fire only for the player and its comrades.
+    let mut g3 = game(&f2);
+    g3.extra.entry(loafer).or_default().teammate = true;
+    assert!(g3.holds_fire_for(loafer, own) && g3.holds_fire_for(loafer, watchman) && g3.holds_fire_for(loafer, player));
+    assert!(!g3.holds_fire_for(loafer, bandit));
+    assert!(!g3.holds_fire_for(bandit, own) && g3.holds_fire_for(own, helper));
+}
+
+#[test]
 fn a_teammate_takes_up_only_the_fights_within_its_reach() {
     // #3456: a foe of the player's in another space, or in the same one but beyond
     // `ALARM_RADIUS` of both the teammate and the player, gives the teammate no alarm; a
@@ -1102,6 +1253,47 @@ fn a_teammate_takes_up_only_the_fights_within_its_reach() {
     let mut g = game(&f);
     set_up(&mut g, FormId(CELL), [30_500.0, 0.0, 0.0], [30_000.0, 0.0, 0.0]);
     assert_eq!(g.teammates_assist(), 1, "near the teammate");
+}
+
+#[test]
+fn two_teammates_of_unrelated_factions_are_allies() {
+    // #7068: the loafer (an idler) and the helper (a rat) share no faction and no base,
+    // so they are neutral to each other; as the player's teammates they are allies, and a
+    // stray hit of one on the other is let pass. A Frenzied one is no one's ally.
+    use fnv_game::provocation::{ALLY, NEUTRAL};
+    const SET_AV: u16 = 0x100F;
+    let f = fixture();
+    let mut g = game(&f);
+    let (loafer, helper) = (FormId(LOAFER_REF), FormId(HELPER_REF));
+    assert_eq!(g.reaction_to(loafer, helper), NEUTRAL);
+    for r in [loafer, helper] {
+        g.extra.entry(r).or_default().teammate = true;
+    }
+    assert_eq!(g.reaction_to(loafer, helper), ALLY);
+    assert_eq!(g.reaction_to(helper, loafer), ALLY);
+    assert!(g.comrades(loafer, helper));
+    assert!(!g.attacked_by(helper, loafer), "a stray hit by a fellow teammate");
+    call(&mut g, SET_AV, LOAFER_REF, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(3.0))]);
+    assert_eq!(g.reaction_to(loafer, helper), NEUTRAL);
+    assert_eq!(g.reaction_to(helper, loafer), NEUTRAL);
+}
+
+#[test]
+fn a_teammate_takes_up_a_fight_against_another_teammate() {
+    // #7068: the bandit (a raider, the player's enemy) fights the helper, a teammate, and
+    // not yet the player; the loafer, another teammate that perceives the player, gets an
+    // alarm at the bandit, as `Game::fights_the_players_side` counts that fight.
+    let f = fixture();
+    let mut g = game(&f);
+    let (loafer, helper, bandit, player) = (FormId(LOAFER_REF), FormId(HELPER_REF), FormId(BANDIT_REF), FormId::PLAYER_REF);
+    for r in [loafer, helper] {
+        g.extra.entry(r).or_default().teammate = true;
+    }
+    fighting(&mut g, BANDIT_REF, HELPER_REF);
+    g.detection.pairs.insert((loafer, player), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    assert_eq!(g.teammates_assist(), 1);
+    assert!(g.awareness.get(loafer).is_some_and(|a| a.alarms.iter().any(|x| x.owner == bandit && x.cause == Cause::Ally)));
+    assert_eq!(g.teammates_assist(), 0, "once");
 }
 
 #[test]
@@ -1315,6 +1507,29 @@ fn a_cowardly_ally_stays_out_of_fights() {
 }
 
 #[test]
+fn a_frenzied_coward_still_flees_its_check() {
+    // #7033 [observed]: Frenzied (Aggression 3) and Cowardly (Confidence 0), hurt, the
+    // original's NPC ran; Frenzied with a higher confidence fought on. Frenzy stops the
+    // threat-ratio flight only.
+    const SET_AV: u16 = 0x100F;
+    let f = fixture();
+    let mut g = game(&f);
+    let (coward, helper) = (FormId(COWARD_REF), FormId(HELPER_REF));
+    for r in [COWARD_REF, HELPER_REF] {
+        call(&mut g, SET_AV, r, &[ArgValue::Enum(av::AGGRESSION), ArgValue::Value(Value::Num(3.0))]);
+        assert!(g.is_frenzied(FormId(r)));
+    }
+    let check = g.flee_check(coward, 0.0);
+    assert!(check.rating <= 0 && check.flees, "a frenzied coward flees: {check:?}");
+    assert!(!g.flee_check(helper, 0.0).flees, "a frenzied Average fighter does not");
+    // Unhurt, it is not sent off from the fight's start: that is not measured.
+    assert!(!g.always_flees(coward));
+    // Its confidence raised at a flee spot, frenzy keeps it in the fight.
+    g.boost_confidence(coward);
+    assert!(!g.flee_check(coward, 0.0).flees);
+}
+
+#[test]
 fn allies_stay_out_of_a_scripted_fight_the_player_did_not_provoke() {
     // #2520 (`fnv_game::provocation`, "Assistance"): the Silver Rush customer's
     // `startcombat player` drew Jean-Baptiste on the player. A StartCombat on a player the
@@ -1372,6 +1587,60 @@ fn allies_do_not_take_up_a_disabled_actors_scripted_fight() {
     assert!(g.awareness.state(own).in_combat());
     assert_eq!(g.call_allies(), 0);
     assert!(!g.would_attack(helper, player));
+}
+
+#[test]
+fn a_teammate_leaves_a_cowards_scripted_fight_alone() {
+    // #6091: the Silver Rush intro's StartCombat on the player (INFO 0x0012423E), given
+    // to the Cowardly customer, drew
+    // Boone and ED-E on him, then on the Van Graffs who took up his fight. A teammate
+    // leaves alone an actor whose only fight with the player is a StartCombat on a player
+    // it would leave alone, and that flees from every fight; a brave one, or one the
+    // player hit, it still fights.
+    const SET_AV: u16 = 0x100F;
+    let f = fixture();
+    let (own, loafer, player) = (FormId(OWN_REF), FormId(LOAFER_REF), FormId::PLAYER_REF);
+    let confidence = |g: &mut Game, c: f64| call(g, SET_AV, OWN_REF, &[ArgValue::Enum(av::CONFIDENCE), ArgValue::Value(Value::Num(c))]);
+    let mut g = game(&f);
+    only_near(&mut g, &[OWN_REF, LOAFER_REF]);
+    g.extra.entry(loafer).or_default().teammate = true;
+    confidence(&mut g, 0.0);
+    assert!(!g.would_attack(own, player) && !g.would_attack(loafer, own));
+    g.start_combat(own, player);
+    assert!(g.would_attack(own, player) && g.unprovoked_scripted_fight(own, player));
+    assert!(g.harmless_scripted_foe(own));
+    assert!(!g.would_attack(loafer, own), "the coward's scripted fight is left alone");
+    assert_eq!(g.hostility_reason(loafer, own), None);
+    // Its fight is with the player alone: it is not set on the teammate either, so its
+    // allies have no fight against the teammate to take up.
+    assert!(!g.would_attack(own, loafer));
+    // Nor taken up by the teammates' assistance once it has the player as its target.
+    g.observe_threat(own, player, &Detection { value: 50.0, band: Band::Detected, ..Default::default() }, [500.0, 0.0, 0.0]);
+    g.detection.pairs.insert((loafer, player), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    assert_eq!(g.teammates_assist(), 0);
+    // Cornered at its flee spot it turns to fight (its rating raised in this fight): still
+    // a coward a script set on the player (smoke companion-silver-rush-intro-calm).
+    g.awareness.tactics.boosts.insert(own, 1);
+    assert!(!g.always_flees(own) && g.harmless_scripted_foe(own));
+    assert!(!g.would_attack(loafer, own));
+    g.awareness.tactics.boosts.remove(&own);
+    // A brave one a script set on the player is fought (General Oliver, #2794).
+    confidence(&mut g, 2.0);
+    assert!(!g.harmless_scripted_foe(own));
+    assert!(g.would_attack(loafer, own));
+    assert_eq!(g.hostility_reason(loafer, own), Some(fnv_game::awareness::Hostile::DefendsThePlayer));
+    // The coward the player hit (as in unprovoked_scripted_fights_draw_no_allies): the
+    // teammate fights it.
+    let mut g = game(&f);
+    only_near(&mut g, &[OWN_REF, LOAFER_REF]);
+    g.extra.entry(loafer).or_default().teammate = true;
+    confidence(&mut g, 0.0);
+    g.start_combat(own, player);
+    assert!(g.harmless_scripted_foe(own));
+    g.attacked_by(own, player);
+    assert!(g.hurt_by(own, player, [500.0, 0.0, 0.0]));
+    assert!(!g.harmless_scripted_foe(own));
+    assert!(g.would_attack(loafer, own));
 }
 
 #[test]
@@ -2159,6 +2428,38 @@ fn attacking_an_evil_factions_member_alerts_its_members_in_the_area() {
         let mut g = game(&f);
         assert!(g.attacked_by(own, player));
         assert!(!g.would_attack(helper, player));
+    }
+}
+
+/// #7368: a friend or ally of the player in an Evil faction that a script told to ignore
+/// friendly hits (SetIgnoreFriendlyHits 1) ignores the player's hits: no area alert, no
+/// grudge. Without the flag the area alert stands as before (#1538).
+#[test]
+fn ignoring_friendly_hits_skips_an_evil_factions_area_alert() {
+    use fnv_game::crime::faction_flags::EVIL;
+    use fnv_game::provocation::{ALLY, FRIEND};
+    const SET_ALLY: u16 = 0x1079;
+    let player = FormId::PLAYER_REF;
+    let (own, helper) = (FormId(OWN_REF), FormId(HELPER_REF));
+    let mut f = fixture();
+    f.data.faction_flags.insert(FormId(RATS), EVIL);
+    for ignores in [true, false] {
+        let mut g = game(&f);
+        only_near(&mut g, &[OWN_REF, HELPER_REF]);
+        // The rats, an Evil faction here, are the player's faction's allies.
+        let ctx = Ctx { unit: "test".into(), opcode: SET_ALLY, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[form(RATS), form(PLAYER_FACTION), ArgValue::Value(Value::Num(1.0)), ArgValue::Value(Value::Num(1.0))]);
+        assert!(matches!(g.reaction_to(own, player), ALLY | FRIEND), "Own is the player's friend: {}", g.reaction_to(own, player));
+        g.extra.entry(own).or_default().ignore_friendly_hits = ignores;
+        let turned = g.attacked_by(own, player);
+        let notes = g.provocations.take_notes();
+        let alerted = notes.iter().any(|n| matches!(n, Note::AreaAlert { .. }));
+        if ignores {
+            assert!(!turned && !alerted && !g.would_attack(own, player) && !g.would_attack(helper, player), "{notes:?}");
+            assert!(notes.iter().any(|n| matches!(n, Note::Ignored { actor, .. } if *actor == own)), "{notes:?}");
+        } else {
+            assert!(turned && alerted, "{notes:?}");
+        }
     }
 }
 

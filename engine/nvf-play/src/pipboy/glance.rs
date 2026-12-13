@@ -145,6 +145,11 @@ pub struct GlanceFace {
     /// Where the screen's middle lies, in the arm's frame about the eye (x right, y ahead, z up): the point the
     /// turn is made about, so the device turns in place.
     pub centre: [f32; 3],
+    /// The share of the turn `player_body` did not apply in the pose last measured: 1 less the rise's ease,
+    /// 0 once the arm is up. The screen measured while the arm comes up is turned only that much less, so
+    /// [`face_step_within`] measures it as it would be with the whole turn: without it the turn wound up
+    /// while the arm rose and overshot as the ease reached 1, then settled back (#5935).
+    pub lag: f32,
 }
 
 /// The most the live Pip-Boy's arm turns in a frame to face the eye, radians (about 7 degrees: the usual 35 degrees
@@ -163,13 +168,42 @@ pub fn face_step(face: GlanceFace, n: [f32; 3], to_eye: [f32; 3], gain: f32) -> 
 pub fn face_step_within(face: GlanceFace, n: [f32; 3], to_eye: [f32; 3], gain: f32, most: f32) -> (GlanceFace, f32) {
     let heading = |v: [f32; 3]| v[0].atan2(v[2]);
     let elevation = |v: [f32; 3]| v[1].atan2(v[0].hypot(v[2]));
+    // The normal as the whole turn would leave it: a yaw turns it towards a greater heading, a pitch to a
+    // lower elevation, and `lag` of the turn was not applied (#5935).
+    let lag = face.lag.clamp(0.0, 1.0);
+    let (n_heading, n_elevation) = (heading(n) + lag * face.yaw, elevation(n) - lag * face.pitch);
     let dot = (n[0] * to_eye[0] + n[1] * to_eye[1] + n[2] * to_eye[2]) / ((n[0].powi(2) + n[1].powi(2) + n[2].powi(2)).sqrt() * (to_eye[0].powi(2) + to_eye[1].powi(2) + to_eye[2].powi(2)).sqrt()).max(1e-9);
     let angle = dot.clamp(-1.0, 1.0).acos().to_degrees();
     // At most [`FACE_STEP`] a frame: one bad reading (a screen not yet posed) cannot throw the arm out of the view.
     let step = |d: f32| (gain * d).clamp(-most, most);
-    let yaw = (face.yaw + step(heading(to_eye) - heading(n))).clamp(-1.3, 1.3);
-    let pitch = (face.pitch + step(elevation(n) - elevation(to_eye))).clamp(-0.9, 0.9);
-    (GlanceFace { yaw, pitch, centre: face.centre }, angle)
+    let yaw = (face.yaw + step(heading(to_eye) - n_heading)).clamp(-1.3, 1.3);
+    let pitch = (face.pitch + step(n_elevation - elevation(to_eye))).clamp(-0.9, 0.9);
+    (GlanceFace { yaw, pitch, ..face }, angle)
+}
+
+/// Which screens of the arm coming up are measured, degrees [design]: the steepest the screen's normal may point
+/// up or down from the view's level, and the most the screen may be off the ray to the eye. For most of the rise
+/// the clip holds the screen with its back or its edge to the eye, or its normal nearly straight up or down:
+/// there its heading and elevation say nothing of the turn the screen needs (a reading 88 degrees off asked for
+/// a turn of 220 degrees), and measured as the whole turn (`GlanceFace::lag`) such readings set the turn at its
+/// ends, the arm coming up turned 50 to 75 degrees the wrong way. The screen of the arm nearly up reads 35 to 40
+/// degrees off the eye before any turn, which is the turn it needs, well within both
+/// [design: NVForever's smoke pipboy-glance-equip-holds-arm, 2026-12-11, a reading each frame of the rise].
+pub const RISE_READ_STEEPEST: f32 = 60.0;
+/// See [`RISE_READ_STEEPEST`].
+pub const RISE_READ_MOST: f32 = 60.0;
+
+/// One step of the correction while the arm comes up, measured as the whole turn: from a screen that faces the
+/// eye (`n`, the screen's posed normal as measured, either side) within [`RISE_READ_MOST`], its normal within
+/// [`RISE_READ_STEEPEST`] of level, by the share of the rise made (`1 - lag`): the clip still moves the screen
+/// early in the rise, so the readings nearest the end count most. `None` for a reading not taken: the turn found
+/// so far holds.
+pub fn face_rising(face: GlanceFace, n: [f32; 3], to_eye: [f32; 3]) -> Option<(GlanceFace, f32)> {
+    let dot = n[0] * to_eye[0] + n[1] * to_eye[1] + n[2] * to_eye[2];
+    let steep = n[1].atan2(n[0].hypot(n[2])).abs().to_degrees();
+    let gain = 1.0 - face.lag.clamp(0.0, 1.0);
+    let (next, angle) = face_step_within(face, n, to_eye, gain, 1.3);
+    (dot > 0.0 && steep <= RISE_READ_STEEPEST && angle <= RISE_READ_MOST).then_some((next, angle))
 }
 
 pub(super) fn setup(app: &mut App) {
@@ -422,8 +456,57 @@ pub(super) fn hold_controls(pip: Res<PipBoy>, bindings: Res<crate::bindings::Bin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The arm coming up at 60 fps over half a second, its pose turned by the rise's ease of the turn
+    /// (`player_body`), the screen 35 degrees off the eye at the start: the turn rises to its final value
+    /// and does not overshoot it (#5935).
+    #[test]
+    fn the_rising_arm_turns_straight_to_the_eye_without_overshoot() {
+        let (h0, e0) = (0.6_f32, -0.25_f32);
+        let dir = |h: f32, e: f32| [h.sin() * e.cos(), e.sin(), h.cos() * e.cos()];
+        let run = |measure_whole: bool| {
+            let mut face = GlanceFace::default();
+            let (mut most_yaw, mut most_pitch) = (0.0_f32, 0.0_f32);
+            for frame in 0..60 {
+                let ease = (frame as f32 / 30.0).min(1.0);
+                // The pose: the screen's normal turned by `ease` of the turn.
+                let n = dir(h0 + ease * face.yaw, e0 - ease * face.pitch);
+                face.lag = if measure_whole { 1.0 - ease } else { 0.0 };
+                face = match (ease < 1.0, measure_whole) {
+                    (true, true) => face_rising(face, n, [0.0, 0.0, 1.0]).map_or(face, |(f, _)| f),
+                    (true, false) => face_step_within(face, n, [0.0, 0.0, 1.0], 1.0, 1.3).0,
+                    (false, _) => face_step(face, n, [0.0, 0.0, 1.0], 0.35).0,
+                };
+                most_yaw = most_yaw.max(-face.yaw);
+                most_pitch = most_pitch.max(-face.pitch);
+            }
+            (face, most_yaw, most_pitch)
+        };
+        let (face, most_yaw, most_pitch) = run(true);
+        assert!((face.yaw + h0).abs() < 0.01 && (face.pitch - e0).abs() < 0.01, "faces the eye: {face:?}");
+        assert!(most_yaw <= h0 * 1.01 && most_pitch <= -e0 * 1.01, "no overshoot: {most_yaw} {most_pitch}");
+        // As before the fix: the turn winds up while the arm rises.
+        let (_, wound, _) = run(false);
+        assert!(wound > h0 * 1.3, "the old measure overshoots: {wound}");
+    }
     use crate::ItemUsed;
     use fnv_sim::forms::ItemKind;
+
+    /// The screen of the rising arm read with its back or its edge to the eye, or its normal nearly straight up,
+    /// leaves the turn as it is; one that faces the eye is measured as the whole turn, by the share of the rise made.
+    #[test]
+    fn the_rising_arm_reads_only_a_screen_that_faces_the_eye() {
+        let face = GlanceFace { yaw: 0.2, pitch: -0.1, centre: [0.0; 3], lag: 0.5 };
+        let eye = [0.0, 0.0, 1.0];
+        assert_eq!(face_rising(face, [0.3, 0.1, -0.9], eye), None, "its back to the eye");
+        assert_eq!(face_rising(face, [0.0, 0.95, 0.3], eye), None, "its normal nearly straight up");
+        assert_eq!(face_rising(face, [-0.95, 0.0, 0.1], eye), None, "edge-on to the eye");
+        let (next, angle) = face_rising(face, [0.3, 0.0, 0.95], eye).expect("faces the eye");
+        assert!(angle < 20.0 && next != face, "{next:?} {angle}");
+        // Half the rise made: half the step the whole-turn measure asks for.
+        let whole = face_step_within(face, [0.3, 0.0, 0.95], eye, 1.0, 1.3).0;
+        assert!(((next.yaw - face.yaw) * 2.0 - (whole.yaw - face.yaw)).abs() < 1e-5, "{next:?} {whole:?}");
+    }
 
     /// Coming up, the arm is turned all the way at once, wherever it started; in view it turns by a
     /// small step a frame.
@@ -630,7 +713,7 @@ mod tests {
     /// moves the arm at most `FACE_STEP`, so the screen stays in the view; good readings after it bring it back.
     #[test]
     fn one_bad_reading_cannot_throw_the_arm_out_of_the_view() {
-        let settled = GlanceFace { yaw: 0.6, pitch: -0.05, centre: [1.0, 2.0, 3.0] };
+        let settled = GlanceFace { yaw: 0.6, pitch: -0.05, centre: [1.0, 2.0, 3.0], lag: 0.0 };
         // The normal pointing straight back from the eye, the eye far to one side: the worst reading.
         let (next, _) = face_step(settled, [0.0, 0.0, -1.0], [1.0, 0.0, -0.01], 0.35);
         assert!((next.yaw - settled.yaw).abs() <= FACE_STEP + 1e-6, "{next:?}");

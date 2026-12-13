@@ -64,7 +64,7 @@ jobs:
       # The same libraries as the engine job: the launcher's window (eframe) links some.
       - name: Linux system libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       - name: Build fnvtool and the launcher
         run: cargo build --release --locked -p fnvtool -p nvf-launcher
       - uses: actions/upload-artifact@v7
@@ -98,7 +98,7 @@ jobs:
           toolchain: stable
       - name: Linux system libraries for Bevy
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+        run: bash .github/scripts/linux-libs.sh
       - name: Build nvforever and nvf-viewer
         run: cargo build --release --locked -p nvforever -p nvf-viewer
         working-directory: engine

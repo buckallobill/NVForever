@@ -423,6 +423,13 @@ fn the_first_person_arms_wear_a_fist_weapons_only_model() {
     assert!(first_person::wears_weapon_addons_of(&f.actors, &gloves));
     assert!(!first_person::model_is_own_addon(&f.actors, &f.actors.weapons[&FormId(POWER_FIST)]));
     assert!(!first_person::wears_weapon_addons_of(&f.actors, &f.actors.weapons[&FormId(POWER_FIST)]));
+    // Any view's model is judged the same way (the third-person body and NPCs, #6595):
+    // the addon's model, spelt with other case, slashes and a `meshes\` prefix, is it;
+    // the power fist's rigid model and another path are not.
+    assert!(first_person::is_own_addon_model(&f.actors, &gloves, r"meshes\weapons\hand2hand\bladedguantlet.nif"));
+    let fist = &f.actors.weapons[&FormId(POWER_FIST)];
+    assert!(!first_person::is_own_addon_model(&f.actors, fist, fist.model.as_deref().unwrap()));
+    assert!(!first_person::is_own_addon_model(&f.actors, &gloves, "Weapons/Hand2Hand/Other.NIF"));
     let r = Resolver { actors: &f.actors, forms: &f.forms };
     // (the first-person rig's parts, the addons it wears)
     let first = |wearing: &[u32]| {

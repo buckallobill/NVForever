@@ -57,6 +57,7 @@ fn fixture() -> Plugin {
         (0x812, b"IdleChatter\0".as_slice(), 0),
         (0x814, b"PLAYERTHROWGRENADE\0".as_slice(), 0),
         (0x816, b"ObserveCombat\0".as_slice(), 0),
+        (0x818, b"PLAYERINIRONSITES\0".as_slice(), 0),
     ].into_iter().flat_map(|(id, edid, kind): (u32, &[u8], u8)| {
         let topic = record(b"DIAL", FormId(id), &[sub(*b"EDID", edid)]);
         let response = [0u32.to_le_bytes(), 50u32.to_le_bytes(), [0; 4], [1, 0, 0, 0], [0; 4], [0; 4]].concat();
@@ -175,6 +176,27 @@ fn only_awake_sandboxers_comment_on_player_actions_and_combat() {
             assert_eq!(ai.events.iter().any(|e| e.actor == FIRST && matches!(e.event, AiEvent::SpectatorFlee { fighter: SECOND, .. })), sleep.awake());
         });
     }
+}
+
+#[test]
+fn an_actor_in_the_players_iron_sights_comments_once() {
+    with_sandboxers(false, |ai, game| {
+        // FIRST under the crosshair.
+        game.senses.crosshair_far = Some(FIRST);
+        let said = |ai: &mut Ai, game: &mut Game, sights: bool| {
+            game.set_anim_state(FormId::PLAYER_REF, AnimState { iron_sights: sights, ..Default::default() });
+            let mut events = Vec::new();
+            ai.player_actions(game, PLAYER, &mut events);
+            events.iter().any(|(actor, e)| *actor == FIRST && matches!(e, AiEvent::PlayerAction { topic: "PLAYERINIRONSITES", .. }))
+        };
+        // Not aiming: nothing; aiming at it: its line, once while the sights stay on it.
+        assert!(!said(ai, game, false));
+        assert!(said(ai, game, true));
+        assert!(!said(ai, game, true));
+        // Off the sights and back on, within the comment timer: still quiet.
+        assert!(!said(ai, game, false));
+        assert!(!said(ai, game, true));
+    });
 }
 
 #[test]

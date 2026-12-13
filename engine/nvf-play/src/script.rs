@@ -699,12 +699,24 @@ fn land_texture_at(play: &PlayData, world: u32, x: i32, y: i32, p: [f32; 3]) -> 
 }
 
 fn with_ray_caster<R>(phys: &mut PhysState, play: &PlayData, worldspace: u32, f: impl FnOnce() -> R) -> R {
+    with_ray_and_p2b(phys, play, worldspace, &[], None, f)
+}
+
+fn with_ray_and_p2b<R>(
+    phys: &mut PhysState,
+    play: &PlayData,
+    worldspace: u32,
+    p2b_candidates: &[crate::codemod_p2b::SpatialCandidate],
+    p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
+    f: impl FnOnce() -> R,
+) -> R {
     let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| vec![c.key()]).unwrap_or_default(), no_terrain: true, ..Default::default() };
-    let world = std::cell::RefCell::new(&mut phys.world);
+    let phys_cell = std::cell::RefCell::new(phys);
     let caster = |a: [f32; 3], b: [f32; 3], kind: fnv_game::ray::CastKind| {
         let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        let mut w = world.borrow_mut();
+        let mut p = phys_cell.borrow_mut();
+        let w = &mut p.world;
         let hit = match kind {
             fnv_game::ray::CastKind::Scene => w.queries_for_ray(a, d, len, &filter).ray(a, d, len, &filter),
             fnv_game::ray::CastKind::World => {
@@ -740,7 +752,13 @@ fn with_ray_caster<R>(phys: &mut PhysState, play: &PlayData, worldspace: u32, f:
             fnv_game::ray::Hit { distance: h.distance, point: h.point, form, material: h.material }
         })
     };
-    fnv_game::ray::with_caster(&caster, f)
+    let queries = crate::codemod_p2b::ScriptTickPhase2bQueries::new(
+        &phys_cell,
+        p2b_candidates,
+        worldspace,
+        p2b_regions,
+    );
+    crate::codemod_p2b::with_live_phase2b_queries(&queries, || fnv_game::ray::with_caster(&caster, f))
 }
 
 pub(crate) fn with_itr_weapon_events(
@@ -1323,14 +1341,30 @@ impl Runtime {
                 info!("companion wheel: {} is a teammate, but a menu or conversation is open: talked to instead", g.data.name(actor));
             }
             // Asleep in its bed: it wakes and gets up first; the conversation starts
-            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`).
-            if g.asleep(actor) && g.wake_talk.is_none() {
-                g.wake(actor);
+            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`). An actor still
+            // in its bed never talks [design, #7366]: activated again while its wake talk
+            // is pending, the activation is swallowed and the pending talk kept; another
+            // sleeper woken meanwhile takes the one pending talk over, so the first does
+            // not open a conversation later.
+            if g.asleep(actor) {
                 self.skip.insert(i);
-                let request = WakeTalkId::next();
-                self.wake_talk_request = Some(request);
-                g.wake_talk = Some((actor, g.time));
-                info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                let pending = g.wake_talk.is_some_and(|(woken, _)| woken == actor);
+                let request = match self.wake_talk_request.filter(|_| pending) {
+                    Some(request) => {
+                        info!("dialogue: the player talks to {} again, still getting up: it talks once it is up", g.data.name(actor));
+                        request
+                    }
+                    None => {
+                        if !pending {
+                            g.wake(actor);
+                            g.wake_talk = Some((actor, g.time));
+                        }
+                        let request = WakeTalkId::next();
+                        self.wake_talk_request = Some(request);
+                        info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                        request
+                    }
+                };
                 done = Some(ByHand::Woken(request));
                 continue;
             }
@@ -1817,7 +1851,7 @@ struct PlayCtx<'a> {
 impl PlayCtx<'_> {
     fn display(&self, form: FormId) -> String {
         let base = self.sim.base_of(form.0).unwrap_or(form);
-        self.sim.name(base).map(str::to_string).unwrap_or_else(|| self.data.name(form))
+        self.sim.name(base).map(std::borrow::Cow::into_owned).unwrap_or_else(|| self.data.name(form))
     }
 }
 
@@ -2291,6 +2325,7 @@ fn time_multiplier(
     sound: Option<ResMut<crate::audio_out::SoundSpeed>>,
     mut clock: ResMut<Time<Virtual>>,
     mut player_scale: ResMut<PlayerTimeScale>,
+    mod_time: Option<Res<crate::codemod_p2b::TimeScaleLayerState>>,
     (mut told, mut told_turbo): (Local<Option<f32>>, Local<Option<f32>>),
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
@@ -2309,8 +2344,12 @@ fn time_multiplier(
         }
     }
     // A VATS camera shot's Player time multiplier: the player against the world it slows
-    // (`kill_cam::KillCam::player_scale`).
-    let exempt = 1.0 / turbo.max(0.01) * kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0);
+    // (`kill_cam::KillCam::player_scale`), plus any active Code Mods 0.2 time-scale layer
+    // (empty-layer fast path leaves vanilla `sgtm` / Turbo / VATS 100% untouched).
+    let mod_active = mod_time.as_deref().filter(|m| !m.is_empty());
+    let mod_world = mod_active.map_or(1.0, |m| m.effective_world_scale());
+    let mod_player_comp = mod_active.map_or(1.0, |m| m.player_compensation());
+    let exempt = 1.0 / turbo.max(0.01) * kill_cam.as_deref().and_then(|k| k.player_scale()).unwrap_or(1.0) * mod_player_comp;
     if (player_scale.0 - exempt).abs() > 1e-6 {
         player_scale.0 = exempt;
     }
@@ -2320,7 +2359,7 @@ fn time_multiplier(
     // Sounds follow VATS's own sound scale: while targets are chosen, no slower than firing
     // (`VatsMode::sound_scale`, #3784).
     let vats_sound = kill_scale.unwrap_or_else(|| vats.as_deref().map_or(1.0, |v| v.sound_scale()));
-    let others = scale.as_deref().map_or(1.0, |s| s.0.max(0.0)) * wheel.as_deref().map_or(1.0, |w| w.time_scale()) * turbo;
+    let others = scale.as_deref().map_or(1.0, |s| s.0.max(0.0)) * wheel.as_deref().map_or(1.0, |w| w.time_scale()) * turbo * mod_world;
     let engine = others * vats_scale;
     let want = asked * engine;
     if (clock.relative_speed() - want).abs() > 1e-6 {
@@ -2677,6 +2716,57 @@ pub(crate) fn run_scripts(
                     tiles.load(&mut rt.game, &sim.world, code_mods.as_deref());
                     with_world(&mut rt, &mut sim, start_menu_frames);
                     rt.start_frames_before_load = true;
+                    // Phase 2C.1: hydrate `codemod_world_v1` (quests, discovered markers, active effects)
+                    // for loaded mods while keeping uninstalled mods as inert tombstones.
+                    if let Some(b2c1) = code_mods.as_deref().and_then(|l| l.phase2c1_bridge()) {
+                        let active_mods = code_mods
+                            .as_deref()
+                            .map(|l| l.enabled_mod_ids())
+                            .unwrap_or_default();
+                        b2c1.import_world_section(
+                            saved_code_mods.codemod_world_v1.clone(),
+                            &active_mods,
+                        );
+                    }
+                    // Phase 2D: hydrate `codemod_vehicles_v1` (vehicle poses & trunk items).
+                    if let Some(b2d) = code_mods.as_deref().and_then(|l| l.phase2d_bridge()) {
+                        b2d.restore_from_save(saved_code_mods.codemod_vehicles_v1.clone());
+                    }
+                    // Phase 2C: restore `runtime_forms_v1` bindings & inert tombstones BEFORE `World::restore`.
+                    let snap = if let Some(ref rf_section) = saved_code_mods.runtime_forms_v1 {
+                        let active_mods = code_mods
+                            .as_deref()
+                            .map(|l| l.enabled_mod_ids())
+                            .unwrap_or_default();
+                        let (rebind, tombstones) = if let Some(b2c) = code_mods.as_deref().and_then(|l| l.phase2c_bridge()) {
+                            b2c.plan_runtime_forms_restore(rf_section, &active_mods)
+                        } else {
+                            let ts = rf_section
+                                .bindings
+                                .iter()
+                                .filter(|b| fnv_save::is_codemod_runtime_form(b.form_id) && !active_mods.contains(&b.mod_id))
+                                .map(|b| b.form_id)
+                                .collect();
+                            (Default::default(), ts)
+                        };
+                        if !rebind.is_empty() || !tombstones.is_empty() {
+                            match serde_json::to_value(&*snap).ok().and_then(|mut v| {
+                                let rep = fnv_save::rebind_runtime_forms_json(&mut v, &rebind, &tombstones);
+                                info!(
+                                    "load: runtime_forms_v1 restored: {} rebound, {} tombstoned forms, {} refs dropped, {} items dropped",
+                                    rep.rebound_ids, rep.tombstoned_forms, rep.dropped_refs, rep.dropped_items
+                                );
+                                serde_json::from_value(v).ok()
+                            }) {
+                                Some(rebound) => Box::new(rebound),
+                                None => snap,
+                            }
+                        } else {
+                            snap
+                        }
+                    } else {
+                        snap
+                    };
                     // Test aid: `save::read_for_load` lets no save through that fails here.
                     let restore = if std::env::var_os("NVF_PLAY_TEST_LOAD_FAILS_LATE").is_some() { Err("test aid NVF_PLAY_TEST_LOAD_FAILS_LATE".to_string()) } else { rt.restore_save(&mut sim, *snap) };
                     match restore {
@@ -2703,6 +2793,10 @@ pub(crate) fn run_scripts(
                             // restore takes the game's state, lambdas included, from the
                             // save): the game restart's, then the load's after LoadGame.
                             with_world(&mut rt, &mut sim, |rt| {
+                                // Bind Phase 2C to the restored world before starting its guests.
+                                if let Some(b2c) = code_mods.as_deref().and_then(|l| l.phase2c_bridge()) {
+                                    b2c.reset_for_new_session(rt.game.world.instance_id());
+                                }
                                 rt.codemods = crate::codemods::Session::start(
                                     code_mods.as_deref(), saved_code_mods, &mut rt.game,
                                 );
@@ -2746,6 +2840,9 @@ pub(crate) fn run_scripts(
                 if !restored {
                     if code_mods.is_some() {
                         with_world(&mut rt, &mut sim, |rt| {
+                            if let Some(b2c) = code_mods.as_deref().and_then(|l| l.phase2c_bridge()) {
+                                b2c.reset_for_new_session(rt.game.world.instance_id());
+                            }
                             rt.codemods = crate::codemods::Session::start(
                                 code_mods.as_deref(), Default::default(), &mut rt.game,
                             );
@@ -2944,6 +3041,12 @@ pub(crate) fn run_scripts(
     if rt.game.events.is_empty() {
         rt.game.hud.sync_corner_queue(corner.total());
     }
+    let p2b_candidates = if rt.codemods.is_some() {
+        crate::codemod_p2b::collect_spatial_candidates(&sim, &phys, None)
+    } else {
+        Vec::new()
+    };
+    let p2b_data = rt.codemods.is_some().then_some(rt.game.data);
     with_world(rt, &mut sim, |rt| {
         if let Some(mods) = rt.codemods.as_deref_mut() {
             // Refresh gameplay time with the current world. The render-frame counter was
@@ -3023,7 +3126,7 @@ pub(crate) fn run_scripts(
                 "t": secs(rt.started), "gt": rt.game.time}));
         }
         due.clear();
-        with_ray_caster(&mut phys, &play.0, location.world, || {
+        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
             for c in &console {
                 console_out.push(crate::console::run_call(rt, c));
             }
@@ -3066,7 +3169,7 @@ pub(crate) fn run_scripts(
             .chain(phys.npcs.iter().map(|(&r, b)| (FormId(r), b.ch.air_time)))
             .filter(|(_, t)| *t > 0.0)
             .collect();
-        with_ray_caster(&mut phys, &play.0, location.world, || {
+        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
             rt.game.tick();
             if let Some(mods) = rt.codemods.as_deref_mut() {
                 mods.tick(&mut rt.game);
@@ -3261,7 +3364,7 @@ pub(crate) fn run_scripts(
                 if let Some(b) = bindings.as_deref() {
                     note.text = crate::lockpick::help::expand_keys(&note.text, b);
                 }
-                info!("on screen: {}", note.text.trim().replace('\n', " / "));
+                info!("on screen: {}{}", note.text.trim().replace('\n', " / "), note.log_tag());
                 if !note.already_queued {
                     rt.game.notify_corner_message(
                         &note.text,

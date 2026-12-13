@@ -106,9 +106,10 @@
 //!   `dismiss_message_boxes` act on the game's menu as the headless run does. A message
 //!   box no step is waiting for is answered after [`BOX_SECS`] s (headless such a box
 //!   holds nothing up): one with a single button is closed, as a player presses OK; of
-//!   several buttons the last one shown is picked, which is the way on in the boxes
-//!   seen so far (leaving Goodsprings: "Edit Name", "Rebuild Character", "Finished -
-//!   Travel Onward"; the first button there opened the name menu again and again).
+//!   several buttons the way on is picked: for the records in [`EXIT_BUTTONS`] the
+//!   button it names by index (leaving Goodsprings, the character revision box's last:
+//!   its first opened the name menu again and again; the Auto-Doc's first, #5234), else
+//!   a button whose label is a plain exit word ([`EXIT_WORDS`]), else the first shown.
 //!
 //! - **The player is driven like an NPC and acts directly.** It walks the navmesh paths
 //!   the NPCs walk (`fnv_nav`, through doors) on its own movement controls, so the
@@ -147,7 +148,7 @@
 //!   2. a talking activator within [`BESIDE_DOOR`] units: REPCONN's research labs are
 //!      opened by the intercom beside their door (REPCONMidToTopDoorIntercom), which
 //!      has no trigger and answers only the player's own activation (its OnActivate sets
-//!      the flag Chris's "I'm letting you in" greeting is conditioned on, and that
+//!      the flag Chris's greeting that lets the player in (INFO 000CD87E) is conditioned on, and that
 //!      line's end script unlocks the door); no step of the headless chain goes near it;
 //!   3. any other reference within [`BESIDE_DOOR`] whose script has an OnActivate block
 //!      and that is no actor: the button a player would press.
@@ -7833,18 +7834,43 @@ fn held(real: Res<Time<Real>>, mut pilot: ResMut<Pilot>, watch: Option<Res<nvf_p
     exit.write(AppExit::Success);
 }
 
-/// Pick a visible exit or acknowledgement on an unattended message box.
-fn unwaited_box_button(boxed: &fnv_game::game::MessageBox, labels: &[String]) -> Option<Option<i32>> {
+/// The way on out of message boxes whose exit no plain word ([`EXIT_WORDS`]) tells: the
+/// message's Editor ID and the button's index in it (what GetButtonPressed returns)
+/// [observed: the masters' MESG records, read with a script over FalloutNV.esm and the
+/// add-ons, 2026-12-09]. Matched by record, never by the game's words (#6546). Boxes whose
+/// way out is their first button need no entry (the first shown is the fallback); those
+/// below are listed for the trouble they caused or would.
+const EXIT_BUTTONS: &[(&str, usize)] = &[
+    // The Sink's Auto-Doc menu and its implant menu: their last button bought an implant,
+    // and the insufficient-funds box led back to the same menu (#5234).
+    ("NVDLC03HQAutoDocMsg", 0),
+    ("NVDLC03HQAutodocImplantMSG", 0),
+    // The character revision box leaving Goodsprings: its first button opens the name
+    // menu again and again, its last lets the player go on.
+    ("VCG04Message", 2),
+    // Two-button boxes whose second button leaves them as they are.
+    ("NVCCLegionRadioMsg", 1),
+    ("NVDogTagFistUniqueMessage", 1),
+];
+
+/// Plain English words for a way out, NVForever's own list [design], matched whole against
+/// a button's label (trailing `.`, `!`, `?` and case aside). For the boxes no record names
+/// in [`EXIT_BUTTONS`], form-less ones (MessageBoxEx) among them.
+const EXIT_WORDS: &[&str] = &["Cancel", "Done", "No", "Exit", "Leave", "Back", "Close"];
+
+/// Pick a visible exit or acknowledgement on an unattended message box; `editor_id` is the
+/// message record's (none for a form-less box).
+fn unwaited_box_button(boxed: &fnv_game::game::MessageBox, editor_id: Option<&str>, labels: &[String]) -> Option<Option<i32>> {
     if boxed.buttons <= 1 {
         return (!boxed.hidden.contains(&0)).then_some(None);
     }
     let mut visible = (0..boxed.buttons).filter(|b| !boxed.hidden.contains(b));
     let is_exit = |b: &usize| {
-        labels.get(*b).is_some_and(|label| {
-            let label = label.trim().trim_end_matches(['.', '!', '?']).trim_end();
-            ["Do Nothing", "Cancel", "Done", "No", "Exit", "Leave", "Nevermind", "Never Mind", "Back", "Close"]
-                .iter().any(|exit| label.eq_ignore_ascii_case(exit))
-        })
+        editor_id.is_some_and(|e| EXIT_BUTTONS.iter().any(|(id, i)| i == b && id.eq_ignore_ascii_case(e)))
+            || labels.get(*b).is_some_and(|label| {
+                let label = label.trim().trim_end_matches(['.', '!', '?']).trim_end();
+                EXIT_WORDS.iter().any(|exit| label.eq_ignore_ascii_case(exit))
+            })
     };
     let button = visible.clone().find(is_exit).or_else(|| visible.next())?;
     i32::try_from(button).ok().map(Some)
@@ -7859,7 +7885,8 @@ fn answer_unwaited_box(script: &mut ScriptState, hud: &nvf_play::script_hud::Scr
         } else {
             hud.box_view(boxed.message, script).buttons
         };
-        unwaited_box_button(boxed, &labels)?
+        let editor_id = game.data.edid_of.get(&boxed.message).map(String::as_str);
+        unwaited_box_button(boxed, editor_id, &labels)?
     } else {
         None
     };
@@ -7871,24 +7898,42 @@ mod unwaited_box_tests {
     use super::*;
     use fnv_game::game::MessageBox;
 
-    fn pick(labels: &[&str], hidden: &[usize]) -> Option<Option<i32>> {
+    fn pick_in(editor_id: Option<&str>, labels: &[&str], hidden: &[usize]) -> Option<Option<i32>> {
         let boxed = MessageBox {
             message: FormId(1), buttons: labels.len(), pressed: None, owner: None, hidden: hidden.to_vec(),
         };
         let labels: Vec<String> = labels.iter().map(|label| (*label).into()).collect();
-        unwaited_box_button(&boxed, &labels)
+        unwaited_box_button(&boxed, editor_id, &labels)
+    }
+
+    fn pick(labels: &[&str], hidden: &[usize]) -> Option<Option<i32>> {
+        pick_in(None, labels, hidden)
     }
 
     #[test]
-    fn exits_both_auto_doc_menus_instead_of_buying_the_last_implant() {
-        let services = ["Do Nothing.", "Examine", "Heal", "Change appearance", "Other services", "Install Implants."];
-        let implants = ["Do Nothing.", "Install C-13", "Install M-5", "Install Y-3", "Install Y-7 (20,000 caps)"];
-        assert_eq!(pick(&services, &[]), Some(Some(0)));
+    fn a_listed_record_is_left_by_its_own_button_whatever_the_labels() {
+        // Labels of our own: the record and the index decide.
+        let revision = ["Rename", "Start over", "Go on"];
+        assert_eq!(pick_in(Some("VCG04Message"), &revision, &[]), Some(Some(2)));
+        assert_eq!(pick_in(Some("vcg04message"), &revision, &[]), Some(Some(2)), "Editor IDs match in any case");
+        // The same labels on a record not listed: the first button shown.
+        assert_eq!(pick_in(Some("SomeOtherMessage"), &revision, &[]), Some(Some(0)));
+        // The Auto-Doc menus (#5234): their first button, not the last that buys.
+        let implants = ["Step away", "Implant A", "Implant B", "Implant D (lots of caps)"];
+        assert_eq!(pick_in(Some("NVDLC03HQAutodocImplantMSG"), &implants, &[]), Some(Some(0)));
         // If the pilot encounters the insufficient-funds warning, OK reopens the
-        // implant menu. The next automatic answer exits it and then the service menu.
+        // implant menu; the next automatic answer exits it.
         assert_eq!(pick(&["OK"], &[]), Some(None));
-        assert_eq!(pick(&implants, &[]), Some(Some(0)));
-        assert_eq!(pick(&services, &[]), Some(Some(0)));
+        // A listed button hidden by its conditions is not pressed: the first shown instead.
+        assert_eq!(pick_in(Some("VCG04Message"), &revision, &[2]), Some(Some(0)));
+    }
+
+    #[test]
+    fn exit_buttons_name_each_record_once() {
+        for (i, (message, _)) in EXIT_BUTTONS.iter().enumerate() {
+            assert!(!message.is_empty(), "an Editor ID");
+            assert!(EXIT_BUTTONS[i + 1..].iter().all(|(m, _)| !m.eq_ignore_ascii_case(message)), "{message} twice");
+        }
     }
 
     #[test]
@@ -7946,7 +7991,7 @@ End"#,
 
     #[test]
     fn prefers_visible_done_and_ignores_hidden_exits() {
-        assert_eq!(pick(&["Edit Name", "Rebuild Character", "Done"], &[]), Some(Some(2)));
+        assert_eq!(pick(&["Rename", "Start over", "Done"], &[]), Some(Some(2)));
         assert_eq!(pick(&["Cancel", "Service", " Leave. "], &[0]), Some(Some(2)));
         assert_eq!(pick(&["Hidden", "Service", "Another service"], &[0]), Some(Some(1)));
         assert_eq!(pick(&["Cancel", "Done"], &[0, 1]), None);

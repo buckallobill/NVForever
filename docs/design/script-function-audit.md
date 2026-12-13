@@ -214,7 +214,7 @@ what writes it now).
 | GetCurrentTime | 0x1012 | 89/138 | GameHour global | fnv-sim clock | matches |  |
 | GetDayOfWeek | 0x10AA | 24/11 | calendar globals | calendar globals | fixed round 2 (2026-10-17) | Now whole GameDaysPassed mod 7, day 0 a Sunday [observed: setting the calendar globals to 28 February 2284 left it at 5; each day passed moved it]. No 29 February [observed: 28 Feb 2284 + 24 h = 1 March]; the sim clock had Gregorian leap days (fixed). |
 | GetDead | 0x102E | 1120/725 | `extra.dead` | `Game::kill` (KillActor, `combat.rs:356` engine hits, effects), `starts_dead` at new game | matches | Engine hits route through rules `hit`. |
-| GetDeadCount | 0x1054 | 27/444 | `player.dead_count[base]` | `Game::kill` | matches | Templated-actor special case [documented: notes] not modelled; minor. |
+| GetDeadCount | 0x1054 | 27/444 | `player.dead_count[base]` | `Game::kill` | matches | Templated-actor special case [documented: notes] not modelled; minor. A leveled-list spawn's death counts under the list and its picked NPC_/CREA (`Game::dead_count_keys`, #7073) [hypothesis]. |
 | GetDestroyed | 0x10CB | 27/6 | `x.destroyed` | SetDestroyed, `Game::damage_object` stage (combat.rs:484) via engine combat.rs:1783 | matches |  |
 | GetDestructionStage | 0x11D7 | 15/9 | `x.damage` vs DEST stages | DamageObject, engine weapon hits | matches | Stage arithmetic [hypothesis]. |
 | GetDetected | 0x102D | 69/22 | `detection.get(d,t).band` | engine detection.rs (drawn+near) | open | Unmeasured pair = 0; dead detector drops after 1 s (original keeps it [documented: notes]). Player as detector always 0. |

@@ -251,11 +251,9 @@ const MUG: u32 = 0x902;
 fn item_prompt_scene() -> App {
     let mut app = scene(&[]);
     let sim = app.world().resource::<SimState>();
-    let mut forms = FormStore {
-        bases: sim.forms.bases.clone(),
-        sigs: sim.forms.sigs.clone(),
-        ..Default::default()
-    };
+    let mut forms = FormStore::default();
+    forms.bases = sim.forms.bases.clone();
+    forms.sigs = sim.forms.sigs.clone();
     // `RefTable` has private fields (its base-form index): no struct update from here.
     let mut refs = RefTable::default();
     refs.refs = sim.refs.refs.clone();
@@ -473,11 +471,9 @@ fn crosshair_callback_uses_raw_item_when_the_prompt_picker_prefers_a_nearer_box(
 fn crosshair_callbacks_read_first_frame_name_verb_key_and_roll_back_on_suppression() {
     let mut app = scene(&[]);
     let sim = app.world().resource::<SimState>();
-    let mut forms = FormStore {
-        bases: sim.forms.bases.clone(),
-        sigs: sim.forms.sigs.clone(),
-        ..Default::default()
-    };
+    let mut forms = FormStore::default();
+    forms.bases = sim.forms.bases.clone();
+    forms.sigs = sim.forms.sigs.clone();
     let mut refs = RefTable::default();
     for (&id, placed) in sim.refs.refs.iter() {
         refs.refs.insert(id, placed.clone());
@@ -568,11 +564,9 @@ fn activation_prompt_shown_tracks_promoted_door_and_interaction_disabled_targets
     const STATIC_WALL: u32 = 0x999;
     let mut app = scene(&[]);
     let sim = app.world().resource::<SimState>();
-    let mut forms = FormStore {
-        bases: sim.forms.bases.clone(),
-        sigs: sim.forms.sigs.clone(),
-        ..Default::default()
-    };
+    let mut forms = FormStore::default();
+    forms.bases = sim.forms.bases.clone();
+    forms.sigs = sim.forms.sigs.clone();
     let mut refs = RefTable::default();
     for (&id, placed) in sim.refs.refs.iter() {
         refs.refs.insert(id, placed.clone());
@@ -641,4 +635,51 @@ fn activation_prompt_shown_tracks_promoted_door_and_interaction_disabled_targets
     assert_eq!(target(&app), Some((DOOR_REF, Source::Collision)));
     assert_eq!(query(&mut app, "SetFunctionValue (GetCrosshairRef == 0x999)"), XVal::Num(1.0));
     assert_eq!(query(&mut app, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(1.0));
+}
+
+/// Dynamic Interaction Prompts asks GetIsActivationPromptShown inside its OnCrosshairOn
+/// handler (`DIP_HandlerUDF.gek`) and shows its own prompt only when it answers 1. The
+/// answer is the new target's, never the last frame's: a look from nothing to a chest
+/// reads 1, from the chest straight to a static 0, and back to the chest 1.
+#[test]
+fn on_crosshair_on_handlers_read_the_new_targets_prompt_flag() {
+    const STATIC_WALL: u32 = 0x999;
+    let mut app = scene(&[]);
+    let sim = app.world().resource::<SimState>();
+    let mut forms = FormStore::default();
+    forms.bases = sim.forms.bases.clone();
+    forms.sigs = sim.forms.sigs.clone();
+    let mut refs = RefTable::default();
+    for (&id, placed) in sim.refs.refs.iter() {
+        refs.refs.insert(id, placed.clone());
+    }
+    forms.sigs.insert(FormId(STATIC_WALL), *b"STAT");
+    refs.refs.insert(FormId(STATIC_WALL), placed(STATIC_WALL, STATIC_WALL, CELL_EXT));
+    let forms = Box::leak(Box::new(forms));
+    let refs = Box::leak(Box::new(refs));
+    app.insert_resource(SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) });
+    app.insert_resource(ScriptState::over_no_plugins());
+    app.insert_resource(State::new(PlayState::Playing));
+    query(
+        &mut app,
+        r#"SetEventHandler "OnCrosshairOn" (Begin Function {ref looked}
+SetModLocalData "dip.ref" looked
+SetModLocalData "dip.shown" (GetIsActivationPromptShown)
+End)"#,
+    );
+    // 9: the handler has not written the flag yet.
+    let look = |app: &mut App, old: Option<u32>, new: u32| {
+        query(app, r#"SetModLocalData "dip.shown" 9"#);
+        set_ray_target(app, old, Some(new));
+        app.update();
+        assert_eq!(query(app, r#"SetFunctionValue (GetModLocalData "dip.ref")"#), XVal::Ref(new), "OnCrosshairOn ran for 0x{new:X}");
+        query(app, r#"SetFunctionValue (GetModLocalData "dip.shown")"#)
+    };
+
+    // Nothing under the crosshair first: the flag is 0 going in.
+    app.update();
+    assert_eq!(query(&mut app, "SetFunctionValue (GetIsActivationPromptShown)"), XVal::Num(0.0));
+    assert_eq!(look(&mut app, None, CHEST_REF), XVal::Num(1.0), "from nothing to the chest");
+    assert_eq!(look(&mut app, Some(CHEST_REF), STATIC_WALL), XVal::Num(0.0), "from the chest to a static");
+    assert_eq!(look(&mut app, Some(STATIC_WALL), CHEST_REF), XVal::Num(1.0), "from the static back to the chest");
 }

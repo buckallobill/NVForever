@@ -421,7 +421,7 @@ impl Game<'_> {
         }
         let class = match self.actor_class(actor) {
             Some(c) => c,
-            None => weapon_class(self.world.forms.item(held)?),
+            None => weapon_class(&*self.world.forms.item(held)?),
         };
         if let Some(w) = self.best_working_carried(actor, held, distance, Some(class)) {
             self.rearms.too_close_since.remove(&actor);
@@ -462,7 +462,7 @@ impl Game<'_> {
         };
         let mut best: Option<(FormId, f32, Rank)> = None;
         for w in carried {
-            if self.world.forms.item(w).is_none_or(|it| it.kind != ItemKind::Weapon || class.is_some_and(|c| weapon_class(it) != c)) || !self.works_at(actor, w, distance, RANGE_SLACK) {
+            if self.world.forms.item(w).is_none_or(|it| it.kind != ItemKind::Weapon || class.is_some_and(|c| weapon_class(&it) != c)) || !self.works_at(actor, w, distance, RANGE_SLACK) {
                 continue;
             }
             let Some((condition, rank)) = self.best_carried_unit(actor, w) else { continue };

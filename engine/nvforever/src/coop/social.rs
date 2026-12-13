@@ -228,6 +228,30 @@ impl GameRule for Talk {
     }
 }
 
+/// A guest's party-mode request (`nvf_play::coop_party`): table 0, a message that parses, one
+/// the guest sends (its items and its three requests; the host's answers are never a guest's),
+/// and an opened actor a placed one. The reach, who else is talking and the choice are the host's
+/// game's to check (`fnv_game::coop_party`).
+struct Party;
+
+impl GameRule for Party {
+    fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        use nvf_play::coop_party::Msg;
+        if table != 0 {
+            return Verdict::Drop(Reason::Rule("party: not for the host"));
+        }
+        match Msg::decode(blob) {
+            Some(Msg::Open { actor, .. }) => match ctx.forms {
+                Some(forms) if !forms.actor(actor) && actor >> 24 != 0xFF => Verdict::Drop(Reason::Rule("party: not a placed actor")),
+                _ => Verdict::Accept,
+            },
+            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. }) => Verdict::Accept,
+            Some(Msg::Reply { .. }) => Verdict::Drop(Reason::HostOnly),
+            None => Verdict::Drop(Reason::Rule("party: unreadable")),
+        }
+    }
+}
+
 /// A guest's companion request (`nvf_play::coop_companions`): a line or a wheel command, for
 /// the host (table 0), naming a placed actor the host knows. Only a guest's requests are
 /// taken: the party, the offers and the answers are the host's to tell. What the line is, who leads the
@@ -317,6 +341,9 @@ pub(super) fn host_rules(open: Open) -> Actions {
     );
     // The shared blackjack table's asks (`super::tables`).
     super::tables::register(&mut a);
+    // [design: a request is a few messages (its items, then the ask); a talk's picks come a
+    // few seconds apart.]
+    a.register(game::PARTY, Rate { burst: 16.0, per_sec: 8.0 }, Box::new(Party));
     // The co-op matches' asks (`super::matches`).
     super::matches::register(&mut a);
     a
@@ -339,6 +366,15 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names {
         (tables.on, tables.me, tables.host, tables.names) = (on, me, host, names);
     }
+    // The guests' actors in this world, for the host's party-mode reach checks.
+    let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
+    if tables.actors != actors {
+        tables.actors = actors;
+    }
+    let spots: std::collections::HashMap<u8, (u32, [f32; 3])> = if host { coop.peers.iter().filter_map(|(&id, p)| p.newest().map(|s| (id, (super::space_of(s.place), s.feet)))).collect() } else { Default::default() };
+    if tables.spots != spots {
+        tables.spots = spots;
+    }
     if !on {
         tables.actions_out.clear();
         return;
@@ -356,7 +392,9 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
-        if !link.send_reliable(None, item) {
+        // A party-mode answer is for the one guest it names (its items are its own).
+        let to = (host && g == game::PARTY).then(|| u8::try_from(table).ok()).flatten();
+        if !link.send_reliable(to, item) {
             warn!("co-op actions: the stream refused an action of game {g} (full)");
         }
     }
@@ -365,7 +403,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
-            if let Some(item) = a.encode() {
+            // A guest's party-mode request is the host's alone to take.
+            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY) {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);

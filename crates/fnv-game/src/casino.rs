@@ -130,7 +130,30 @@ pub(crate) fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) ->
     if before < 4 && level == 4 && max > 0 {
         g.itr_queue_casino_ban(casino);
     }
+    start_winnings_quest(g, casino);
     Ok(XVal::Num(0.0))
+}
+
+/// The casino's winnings quest (CSNO DATA `casino_winnings_quest`) is started when the
+/// player's winnings level there is 1 or more and the quest is not running (blackjack.md
+/// §4 "The winnings quest"). Its script gives the comp of each level once (its own
+/// `smallfry`, `bigwinner`, `whale` and `banned` flags), and the comp lines' end scripts
+/// stop it, so the next level's comp needs it running again [hypothesis, #7219: no script
+/// in FalloutNV.esm starts the Atomic Wrangler's and Vikki & Vance's winnings quests (not
+/// Start Game Enabled), nor starts any of them again after a comp line's StopQuest
+/// [observed: fnvtool script decompile]; the original's comps at every level are the
+/// observer check 7219-comp-quest-restart]. Returns the quest started.
+pub fn start_winnings_quest(g: &mut Game, casino: FormId) -> Option<FormId> {
+    let level = g.player.casino_levels.get(&casino).copied().unwrap_or(0);
+    if level < 1 {
+        return None;
+    }
+    let quest = g.data.casinos.get(&casino)?.quest?;
+    if g.quest_state(quest).running || !g.start_quest(quest) {
+        return None;
+    }
+    tracing::info!("casino: {} at winnings level {level}: its winnings quest {} starts", g.data.name(casino), g.data.name(quest));
+    Some(quest)
 }
 
 /// Net winnings corresponding to `SetCasinoWinningsLevel casino level`: `level * max / 4`
@@ -153,6 +176,7 @@ pub fn add_earnings(g: &mut Game, casino: FormId, net: i64, max: u32) -> i64 {
     if crossed {
         g.itr_queue_casino_ban(casino);
     }
+    start_winnings_quest(g, casino);
     earnings
 }
 

@@ -128,7 +128,7 @@ impl FailedRowMeasurement {
 /// `MenuPicks`, `ui_pointer` focus, and `mouseoverchange` script handlers synchronized across
 /// side switches, category changes, offers, synthetic `Hover` commands, and empty sides
 /// [design, #6788].
-pub(super) type FocusSyncKey = (Side, usize, fnv_sim::FormId, bool, Option<fnv_sim::FormId>, TileId);
+pub(super) type FocusSyncKey = (Side, usize, fnv_sim::FormId, bool, Option<fnv_sim::FormId>, TileId, u32);
 
 /// The tile menu's state: what input and the writer share.
 #[derive(Resource)]
@@ -242,7 +242,7 @@ impl MenuTiles {
             return;
         };
         let target = row.tile;
-        let key: FocusSyncKey = (m.focus, sel, selected.item, selected.bartered, selected.reference, target);
+        let key: FocusSyncKey = (m.focus, sel, selected.item, selected.bartered, selected.reference, target, m.navigated);
         if self.last_key_focus == Some(key) {
             // Model selection and row contents are unchanged: never pull hardware pointer hover
             // back off empty space or non-row controls (`Exit`, `Accept`, `Take All`) [design, #6788].
@@ -250,7 +250,31 @@ impl MenuTiles {
         }
         let active = game.ui_pointer.active(&game.ui_tree);
         let genuine_pointer_hover = !game.ui_pointer.is_keyed() && active == Some(target);
-        if m.pointer_pick && genuine_pointer_hover {
+        let hovering_non_row_control = !game.ui_pointer.is_keyed()
+            && active
+                .and_then(|t| self.clicked(&game.ui_tree, t))
+                .is_some_and(|what| !matches!(what, MenuTile::Row(..) | MenuTile::Focus(_)));
+        let prev = self.last_key_focus;
+        // A key/pad move of the selection on the same list must put the highlight on the
+        // new row even with the pointer parked on a non-row control [design, #6788, #6969]:
+        // `MenuModel::apply` counts Up/Down/Page/Scroll moves in `navigated` (and only those),
+        // and a selection-only move leaves the previous row in place in the same list. A
+        // category/list change under the pointer (filter arrow, heading, offer) has neither
+        // signal, so its hover is preserved [design, #6918].
+        let key_move = prev.is_some_and(|prev| {
+            prev.6 != m.navigated
+                || prev.0 != m.focus
+                || (prev.1 != sel
+                    && m.lists[m.focus as usize].rows.get(prev.1).is_some_and(|r| {
+                        r.item == prev.2 && r.bartered == prev.3 && r.reference == prev.4
+                    }))
+        });
+        if hovering_non_row_control && !key_move {
+            // Hardware pointer is hovering a non-row control (heading, filter arrow, scrollbar,
+            // `Exit`, `Accept`, `Take All`, etc.) and the change did not come from a key move:
+            // keep `mouseover` and `TileWheelTitle` on that control even when category or row
+            // selection changes underneath it [design, #6918].
+        } else if m.pointer_pick && genuine_pointer_hover {
             // Real hardware pointer already moved `mouseover` onto `target` in `tiles::input::feed`.
             // Only re-notify if a different item slid into that same row slot (for example after offering).
             let replaced_under_cursor = self.last_key_focus.is_some_and(|prev| prev.5 == target);

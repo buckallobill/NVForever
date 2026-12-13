@@ -116,7 +116,7 @@ fn world_ends_talk(g: &Game, loading: bool, apart: Option<f32>, began: f32) -> O
 }
 
 #[allow(clippy::too_many_arguments)]
-fn share(
+pub(crate) fn share(
     time: Res<Time<Real>>,
     mut script: Option<ResMut<ScriptState>>,
     mut tables: Option<ResMut<Tables>>,
@@ -146,7 +146,7 @@ fn share(
         }
         let began = st.began.map_or(0.0, |(_, d)| d);
         if let Some(why) = world_ends_talk(g, loading.as_deref().is_some_and(|l| l.active()), apart, began) {
-            if g.end_dialogue() {
+            if g.break_off_dialogue() {
                 info!("co-op talk: this player's conversation with {actor} ends: {why}");
             }
         }

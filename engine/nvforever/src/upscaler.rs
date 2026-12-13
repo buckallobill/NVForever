@@ -35,6 +35,7 @@
 //! own rules, so they agree. [`follow_request`] then keeps the status.
 
 pub(crate) mod prep;
+pub(crate) mod scale;
 pub(crate) mod sgsr2;
 
 use bevy::camera::Hdr;

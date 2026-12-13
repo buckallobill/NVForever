@@ -111,11 +111,22 @@ impl GameData {
     /// Existing selection with optional runtime actor-list definitions.
     pub fn actor_base_with(&self, mut id: FormId, picks: &mut Picks, lists: &impl Fn(FormId) -> Option<LeveledActorDef>) -> Option<FormId> {
         for _ in 0..MAX_DEPTH {
-            if self.actors.contains_key(&id) {
+            if self.actors.contains_key(&id) || self.runtime_actor(id).is_some() {
                 return Some(id);
             }
             let edited = lists(id);
-            id = picks.pick(id, edited.as_ref().or_else(|| self.leveled_actors.get(&id))?)?;
+            let runtime_entries = self.runtime_leveled_actor_entries(id);
+            let base_list = edited.as_ref().or_else(|| self.leveled_actors.get(&id))?;
+            if runtime_entries.is_empty() {
+                id = picks.pick(id, base_list)?;
+            } else {
+                let mut merged = base_list.clone();
+                for (actor_base, level, count) in runtime_entries {
+                    merged.entries.push((level, actor_base));
+                    merged.counts.push(count);
+                }
+                id = picks.pick(id, &merged)?;
+            }
         }
         None
     }

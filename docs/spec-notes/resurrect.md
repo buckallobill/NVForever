@@ -57,6 +57,11 @@ companion's dialogue quest.
      resurrected keeps the picks it always had; a different seed after each roll). A
      placed leveled list, or a template that is one, may stand for another entry (a man
      or a woman);
+   - when the roll gives a pick with another record or race, the abilities the old
+     pick's record and race gave it (SPLO, aid-items.md §13) leave its spell list and
+     their effects end, and the new pick's join it (#7044) [hypothesis: abilities are not in what the owner saw; as the roll itself, observed: owner 2026-10-17,
+     "generated again"]. A spell list does not keep where an entry came from: an ability
+     a script added stays unless the old pick listed it too, as with a race change;
    - when its carried items come through such a pick (a leveled list on the way of its
      Inventory template chain), the template they come from follows the new pick and the
      items are rolled again with their leveled lists and worn and drawn again

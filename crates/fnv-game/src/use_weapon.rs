@@ -279,7 +279,8 @@ impl Game<'_> {
     /// when it names nobody to shoot.
     pub fn package_weapon_use(&self, actor: FormId, package: FormId) -> Option<WeaponUse> {
         let def = self.package_def(&package).filter(|d| d.ty == PackageType::UseWeapon)?;
-        let linked = || self.world.placed.get(actor).and_then(|r| r.linked);
+        // SetLinkedReference's link first, as for the package's other targets (#7058).
+        let linked = || self.linked_ref(actor);
         let target = match def.target2.map(|t| t.kind) {
             Some(TargetKind::Reference(Some(r))) => r,
             Some(TargetKind::LinkedReference) => linked()?,
@@ -342,6 +343,14 @@ impl Game<'_> {
     pub fn weapon_use_in_place(&mut self, actor: FormId) {
         if let Some(w) = self.weapon_uses.get_mut(&actor) {
             w.in_place = true;
+        }
+    }
+
+    /// The actor is no longer where its weapon use wants it (put elsewhere, it walks to
+    /// its stand again, #7057): it holds its shots until it is there.
+    pub fn weapon_use_out_of_place(&mut self, actor: FormId) {
+        if let Some(w) = self.weapon_uses.get_mut(&actor) {
+            w.in_place = false;
         }
     }
 

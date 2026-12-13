@@ -902,7 +902,7 @@ impl Game<'_> {
             return flags & (1 << 5) != 0;
         }
         matches!(
-            self.world.forms.get(self.unclone(projectile)).map(|b| &b.data),
+            self.world.forms.get(self.unclone(projectile)).as_deref().map(|b| &b.data),
             Some(fnv_sim::forms::BaseData::Projectile { can_be_disabled: true, .. })
         )
     }

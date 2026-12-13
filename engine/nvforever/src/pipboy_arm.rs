@@ -437,7 +437,7 @@ fn put_look(menus: &Handle<NifMaterial>, look: &ScreenLook, materials: &mut Asse
 /// give the shapes their own materials back otherwise, or when the rig was rebuilt. A copy
 /// is made once for each source, and no shared source material is touched.
 /// Returns whether an existing copy changed source [design: this file, #1803].
-fn wear_materials((on, eligible): (bool, impl Fn(Entity) -> bool), announce: bool, image: &Handle<Image>, parts: &mut Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, field: &mut StealthField, materials: &mut Assets<NifMaterial>, swapped: &mut Swapped) -> bool {
+fn wear_materials((on, eligible, projected): (bool, impl Fn(Entity) -> bool, Option<&crate::ui_project::BoundSurfaces>), announce: bool, image: &Handle<Image>, parts: &mut Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, field: &mut StealthField, materials: &mut Assets<NifMaterial>, swapped: &mut Swapped) -> bool {
     let find = |parts: &Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, part: PipBoyPart| parts.iter().find(|(e, p, _)| **p == part && eligible(*e)).map(|(e, _, m)| (e, m.0.clone()));
     let model_screen = find(parts, PipBoyPart::Screen);
     let model_glare = find(parts, PipBoyPart::Glare);
@@ -464,6 +464,9 @@ fn wear_materials((on, eligible): (bool, impl Fn(Entity) -> bool), announce: boo
         if let Some(original) = field.take_original(e, &own, materials) {
             own = original;
             if announce { info!("pipboy: the menus are on the screen drawn plain under the Stealth Boy"); }
+        }
+        if let Some(source) = projected.and_then(|surfaces| surfaces.underlying_material(e, &own)) {
+            own = source;
         }
         let menus = copy_of(&mut swapped.menus, &own, Some(image), materials, |source| menus_material(source, image.clone()));
         if let Ok((_, _, mut m)) = parts.get_mut(e) {
@@ -561,13 +564,14 @@ pub(crate) fn show_screen(
     mut materials: ResMut<Assets<NifMaterial>>,
     mut swapped: Local<Swapped>,
     worn: Option<ResMut<MenusWorn>>,
+    projected: Option<Res<crate::ui_project::BoundSurfaces>>,
 ) {
     let Some(screen) = screen else { return };
     let model_has_screen = parts.iter().any(|(_, p, _)| *p == PipBoyPart::Screen);
     let mask = mask.as_deref().map_or(0, |mask| mask.0);
     let eligible = |e| mask == 0 || !visibility.get(e).ok().and_then(|(_, shape, _, _)| shape).is_some_and(|shape| shape.hidden(mask));
     // [design: this file] Compare Copied.source after resolving any Stealth Boy copy.
-    if wear_materials((screen.on_model, eligible), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
+    if wear_materials((screen.on_model, eligible, projected.as_deref()), pip.warming.is_none(), &screen.image, &mut parts, &mut field, &mut materials, &mut swapped) {
         pip.invalidate_warm();
     }
     if let Some(mut worn) = worn {
@@ -926,8 +930,9 @@ type PointerPoseInputs<'w, 's> = (Query<'w, 's, Ref<'static, GlobalTransform>>, 
 type TouchPointerInput<'w> = (Option<Res<'w,nvf_play::pipboy::PointerPresentationChanged>>, Option<Res<'w,nvf_play::pad::pointer::PadPointer>>, Option<ResMut<'w,nvf_play::pipboy::touch_items::TouchItems>>, Option<Res<'w,nvf_play::ui_pointer::TouchUiCapture>>);
 
 /// The live Pip-Boy's arm is turned until its screen faces the eye (`GlanceFace`): the screen's posed normal
-/// against the ray to the eye, a step each frame, logged now and then. It turns while the arm comes up too, all
-/// the way each frame, so that the screen already faces the eye when the arm is in view.
+/// against the ray to the eye, a step each frame, logged now and then. It turns while the arm comes up too,
+/// measured as the whole turn from the screens that face the eye (`glance::face_rising`, #5935), so that the
+/// screen already faces the eye when the arm is in view.
 ///
 /// Run before the body is posed (`nvf_play::player::BodySet`), on the screen as the last frame's propagation
 /// placed it: that pose was made with the turn as it stands, so each step answers the turn it measured. Read
@@ -972,10 +977,16 @@ fn face_eye(
     match screen_shape.filter(|_| turning && admitted).and_then(|s| Some((s.middle()?, s.normal()))) {
         Some((centre, normal)) if normal.length_squared() > 1e-12 && centre.distance(at.translation()) < FACE_REACH => {
             let to_eye = (at.translation() - centre).normalize_or_zero();
-            let normal = if normal.dot(to_eye) < 0.0 { -normal } else { normal };
             let rot = at.rotation();
             let view = |v: Vec3| [v.dot(rot * Vec3::X), v.dot(rot * Vec3::Y), v.dot(rot * Vec3::Z)];
-            let (mut next, angle) = if up { nvf_play::pipboy::glance::face_step(*face, view(normal), view(to_eye), 0.35) } else { nvf_play::pipboy::glance::face_step_within(*face, view(normal), view(to_eye), 1.0, 1.3) };
+            // Up, either side of the screen is read (the turn brings it round); coming up, only a screen facing
+            // the eye, the rest left as it is (`glance::face_rising`).
+            let (mut next, angle) = if up {
+                let normal = if normal.dot(to_eye) < 0.0 { -normal } else { normal };
+                nvf_play::pipboy::glance::face_step(*face, view(normal), view(to_eye), 0.35)
+            } else {
+                nvf_play::pipboy::glance::face_rising(*face, view(normal), view(to_eye)).unwrap_or((*face, 0.0))
+            };
             // The screen's middle in the arm's frame about the eye: x right, y ahead (the view's -z), z up.
             let c = view(centre - at.translation());
             next.centre = [c[0], -c[2], c[1]];
@@ -1410,7 +1421,7 @@ pub(crate) mod tests {
         app.init_resource::<StealthField>().init_resource::<Assets<NifMaterial>>().init_resource::<Reported>().insert_resource(Announce(true)).insert_resource(On(false, Handle::default())).add_systems(
             Update,
             |on: Res<On>, announce: Res<Announce>, mut reported: ResMut<Reported>, mut parts: Query<(Entity, &PipBoyPart, &mut MeshMaterial3d<NifMaterial>)>, mut field: ResMut<StealthField>, mut materials: ResMut<Assets<NifMaterial>>, mut swapped: Local<Swapped>| {
-                wear_materials((on.0, |_| true), announce.0, &on.1, &mut parts, &mut field, &mut materials, &mut swapped);
+                wear_materials((on.0, |_| true, None), announce.0, &on.1, &mut parts, &mut field, &mut materials, &mut swapped);
                 reported.0 = swapped.reported;
             },
         );
@@ -1574,7 +1585,7 @@ pub(crate) mod tests {
         copy.extension.refract = true;
         let copy = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(copy);
         app.world_mut().get_mut::<MeshMaterial3d<NifMaterial>>(glare).unwrap().0 = copy.clone();
-        app.world_mut().resource_mut::<StealthField>().keep_original(glare, own_glare.clone());
+        app.world_mut().resource_mut::<StealthField>().keep_original(glare, own_glare.clone(), copy.clone());
         app.world_mut().insert_resource(On(true, Handle::default()));
         app.update();
         let materials = app.world().resource::<Assets<NifMaterial>>();

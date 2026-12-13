@@ -760,7 +760,8 @@ pub(crate) mod tests {
         crate::bindings::set_device(app.world_mut(), InputDevice::Controller);
         assert_eq!(*app.world().resource::<PlayerControl>(), PlayerControl {
             orbit: Orbit { held: false, moved: false, ..before.orbit },
-            ready_held: None, aiming: false, trigger: false, ..before
+            // A toggled aim drops too, and waits for Block to be let go (#5952).
+            ready_held: None, aiming: false, aim_held: true, trigger: false, ..before
         });
     }
 

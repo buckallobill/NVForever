@@ -572,7 +572,8 @@ fn open(
             info!("wait menu: refused ({}): {detail}; on screen: {line:?}", if sleep { "sleep" } else { "wait" });
             // A top-left corner message (owner, list 5 item 44).
             if let Some(c) = corner.as_deref_mut() {
-                c.push(line.into());
+                let source = RefusalWords::setting(why, sleep).and_then(crate::script_events::Note::setting_source);
+                c.push(crate::script_events::Note { text: line.into(), source, ..Default::default() });
             }
             stats.turned_down[why as usize] += 1;
             return;

@@ -441,8 +441,18 @@ fn meshes(
         .collect();
     let mut first_person: BTreeMap<String, u64> = BTreeMap::new();
     let mut by_partition = Vec::new();
+    // Models with `Arms…` shapes that keep a sleeve inside a shape named for something else,
+    // beside other pieces: the arms draw that shape's arm partitions alone (#5839).
+    let mut limb_in_other = Vec::new();
     for model in &upper {
         let Ok(part) = load(model) else { continue };
+        if !fnv_actor::first_person::arms_by_partition(part.shape_names.iter().map(String::as_str)) {
+            for (n, bp) in &part.shape_body_parts {
+                if fnv_actor::first_person::limb_in_other_shape(n, bp.iter().copied()) {
+                    limb_in_other.push(json!({"model": model, "shape": n, "body_parts": bp}));
+                }
+            }
+        }
         let kind = if !fnv_actor::first_person::arms_by_partition(part.shape_names.iter().map(String::as_str)) {
             "Arms shapes"
         } else if part.shape_body_parts.iter().any(|(n, bp)| fnv_actor::first_person::partition_arm_shape(n, bp.iter().copied())) {
@@ -458,6 +468,7 @@ fn meshes(
         "schema": "fnv.actor.meshes/1",
         "upper_body_first_person": first_person,
         "upper_body_by_partition": by_partition,
+        "upper_body_limb_in_other_shapes": limb_in_other,
         "pairs": pairs.len(),
         "part_kinds": kinds,
         "armor_models": worn.len(),

@@ -12,14 +12,14 @@
 //! | `object_fell_through` | the engine caught a dropped item (nvf-play phys.rs) or a corpse (ragdoll.rs) that sank through the land (#2753) |
 //! | `gpu_error` | a GPU error stopped the game: out of GPU memory, a lost device (crash.rs `render_error`) |
 //! | `path_failure` | an actor cannot reach the place of its package (residents.rs) |
-//! | `script_loop` | one script has errored [`SCRIPT_ERRORS`] times |
-//! | `missing_asset` | a model, texture, actor file or particles failed to load (nvf-assets guard.rs); a model or actor file a plugin's record names says the `plugin`, and one the base game's own data names and no archive has is not reported (asset_sources.rs, #3045) |
+//! | `script_loop` | one script has errored [`SCRIPT_ERRORS`] times; the event says the first `error`, the `last_error` when it differs (each cut to [`SCRIPT_ERROR_CHARS`]) and the `function` the error names, if it names one ([`named_function`], #6809) |
+//! | `missing_asset` | a model, texture, actor file or particles failed to load (nvf-assets guard.rs); a model or actor file a plugin's record names says the `plugin`, and one the base game's own data names and no archive has is not reported (asset_sources.rs, #3045), nor a texture no archive has that only base-archive meshes named (nvf-assets texture_namers.rs, #6069) |
 //! | `save_trouble` | a save failed to write, or a load fell back to the main menu |
-//! | `audio` | no audio output device; a spoken line without its voice file (not a line with no words, such as `...`) |
+//! | `audio` | no audio output device; a spoken line without the voice file its voice has (not a line with no words, such as `...`, nor one no voice has a file of); names the `line` (#6810) |
 //! | `hitch` | a frame over [`HITCH_MS`] outside a load and the [`HITCH_SETTLE_SECS`] after one, and not with the game away (the window unfocused, covered or minimised, the app suspended, the second after each, or a frame of 30 s or more: `mod.rs` `away_frame`, #3043) |
 //! | `slow_load` | a loading screen up longer than [`SLOW_LOAD_MS`] |
 //! | `player_stuck` | movement held [`STUCK_SECS`] with under [`STUCK_UNITS`] moved, while playing |
-//! | `controls_locked` | [design, #2403] an unchanged dialogue, menu or script control lock for [`CONTROLS_LOCKED_SECS`] with [`CONTROLS_LOCKED_PRESSES`] recent press edges |
+//! | `controls_locked` | [design, #2403] an unchanged dialogue, menu or script control lock for [`CONTROLS_LOCKED_SECS`] with [`CONTROLS_LOCKED_PRESSES`] recent press edges; not the new game's opening holding the controls in Doc Mitchell's house as its data does (controls.rs `opening_lock`, #6071) |
 //! | `memory` | RAM or VRAM in use over [`MEMORY_SHARE`] of the budget (memory_budget.rs), once a game is loaded (not in the `viewer` state at the start, when the RAM in use is other programs') |
 //! | `softlock` | the player is held and nothing in the game moves on to let them go: controls off or restrained with no story event, a conversation with no line and no choice, a line that never ends, a menu that never opens (nvf-play softlock.rs, `fnv_game::softlock`) |
 //!
@@ -47,6 +47,10 @@ pub const STUCK_SECS: f64 = 5.0;
 pub const STUCK_UNITS: f32 = 16.0;
 pub const MEMORY_SHARE: f64 = 0.9;
 pub const SCRIPT_ERRORS: u32 = 100;
+/// [design, #6809] Characters kept of a `script_loop` event's error texts: the reports'
+/// store keeps strings this short when it has to trim an event's detail (NVForever-Data
+/// `shared/anomalies.ts`, 200).
+pub const SCRIPT_ERROR_CHARS: usize = 200;
 pub const RECORDER_SECS: f64 = 60.0;
 const RECORDER_MAX_BYTES: usize = 8 * 1024 * 1024;
 
@@ -119,7 +123,77 @@ struct Recorder {
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 /// Anomalies read from log lines, waiting for the next frame to add where they happened.
 static FROM_LOG: Mutex<Vec<(&'static str, Value)>> = Mutex::new(Vec::new());
-static SCRIPT_ERROR_COUNTS: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
+static SCRIPT_ERROR_COUNTS: Mutex<Option<HashMap<String, ScriptErrors>>> = Mutex::new(None);
+
+/// One script's errors so far this session: how many, and the first one's text.
+#[derive(Default)]
+struct ScriptErrors {
+    n: u32,
+    first: String,
+}
+
+impl ScriptErrors {
+    /// Count one more error; at the [`SCRIPT_ERRORS`]th, the `script_loop` event's detail.
+    fn note(&mut self, unit: &str, error: &str) -> Option<Value> {
+        self.n = self.n.saturating_add(1);
+        if self.n == 1 {
+            self.first = cut_chars(error, SCRIPT_ERROR_CHARS);
+        }
+        if self.n != SCRIPT_ERRORS {
+            return None;
+        }
+        let last = cut_chars(error, SCRIPT_ERROR_CHARS);
+        let function = named_function(error).or_else(|| named_function(&self.first));
+        let mut d = json!({ "script": unit, "errors": SCRIPT_ERRORS, "error": self.first });
+        if last != self.first {
+            d["last_error"] = json!(last);
+        }
+        if let Some(f) = function {
+            d["function"] = json!(cut_chars(&f, SCRIPT_ERROR_CHARS));
+        }
+        Some(d)
+    }
+}
+
+fn cut_chars(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
+/// [design, #6809] The function a script error's text names, if it names one: the
+/// engine's error texts put it in a few known places (fnv-script `VmError`, the
+/// extender functions' own texts, `Game::handler_failed`). `None` for errors of no
+/// function (the step budget, nesting, a type mismatch in an expression).
+pub fn named_function(error: &str) -> Option<String> {
+    let ident = |w: &str| {
+        let w = w.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | '.' | ':' | '(' | ')'));
+        let ok = w.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && w.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        ok.then(|| w.to_string())
+    };
+    // A function named after a phrase that says so.
+    for lead in ["the extender function ", "the JIP LN function "] {
+        if let Some(i) = error.find(lead) {
+            if let Some(f) = error[i + lead.len()..].split_whitespace().next().and_then(ident) {
+                return Some(f);
+            }
+        }
+    }
+    // A function script a handler or `Call` cannot run: the script's name first.
+    for tail in [" is not a function script", " has no Function block"] {
+        if let Some(head) = error.strip_suffix(tail) {
+            return Some(head.rsplit(": ").next().unwrap_or(head).to_string());
+        }
+    }
+    if let Some(op) = error.strip_suffix(" is not in the function table") {
+        return Some(op.to_string());
+    }
+    // "<Function> called on no reference", "<Function> without its argument",
+    // "<Function>: ..." and other texts that start with the function's name: a name in
+    // the scripts' own spelling (a capital after the first letter, or an `ar_`/`sv_`-style
+    // prefix), so that a plain English first word is not taken for one.
+    let f = ident(error.split_whitespace().next()?)?;
+    let named = f.contains('_') || (f.chars().skip(1).any(|c| c.is_ascii_uppercase()) && f.chars().any(|c| c.is_ascii_lowercase()));
+    named.then_some(f)
+}
 
 /// Whose record names each model file (asset_sources.rs), once its thread has listed them.
 static MODEL_SOURCES: std::sync::OnceLock<super::asset_sources::Sources> = std::sync::OnceLock::new();
@@ -160,8 +234,16 @@ pub enum Sourced {
 
 /// Judge one event: only a `missing_asset` for a model or an actor file is looked up.
 /// `sources`: the list when it is made; `listing`: it was asked for; `waited`: seconds
-/// this event has waited for it.
+/// this event has waited for it. A texture no archive holds that only the base game's own
+/// meshes named is the game's own (nvf-assets texture_namers.rs, #6069).
 pub fn sourced(kind: &str, detail: &Value, sources: Option<&super::asset_sources::Sources>, listing: bool, waited: u64) -> Sourced {
+    if kind == "missing_asset" && detail["what"].as_str() == Some("texture") {
+        let file = detail["file"].as_str().unwrap_or("");
+        return match file.split_once(": ") {
+            Some((path, "not in any archive")) if nvf_assets::texture_namers::named_by(path).base_only() => Sourced::GamesOwn("the base game's meshes".into()),
+            _ => Sourced::Plain,
+        };
+    }
     if kind != "missing_asset" || !matches!(detail["what"].as_str(), Some("model" | "actor file")) {
         return Sourced::Plain;
     }
@@ -194,11 +276,10 @@ pub fn on_log(level: &str, target: &str, msg: &str) {
     }
     let found = match classify(level, msg) {
         Some(Found::Now(kind, detail)) => Some((kind, detail)),
-        Some(Found::ScriptError(unit)) => {
+        Some(Found::ScriptError(unit, error)) => {
             let mut m = SCRIPT_ERROR_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-            let n = m.get_or_insert_with(HashMap::new).entry(unit.clone()).or_default();
-            *n += 1;
-            (*n == SCRIPT_ERRORS).then(|| ("script_loop", json!({ "script": unit, "errors": SCRIPT_ERRORS })))
+            let errors = m.get_or_insert_with(HashMap::new).entry(unit.clone()).or_default();
+            errors.note(&unit, &error).map(|d| ("script_loop", d))
         }
         None => None,
     };
@@ -210,7 +291,8 @@ pub fn on_log(level: &str, target: &str, msg: &str) {
 #[derive(Debug, PartialEq)]
 pub enum Found {
     Now(&'static str, Value),
-    ScriptError(String),
+    /// A script error: the unit and the error's text.
+    ScriptError(String, String),
 }
 
 /// What a log line says went wrong, if it is one the detectors know (module table).
@@ -246,8 +328,10 @@ pub fn classify(level: &str, msg: &str) -> Option<Found> {
     }
     if warn {
         if let Some(rest) = msg.strip_prefix("script error in ") {
-            let unit = rest.split(':').next().unwrap_or(rest).trim().to_string();
-            return Some(Found::ScriptError(unit));
+            // "script error in <unit>: <error>" (nvf-play script.rs). A unit's key has no
+            // ": " (a compiled file's path may have a drive's colon).
+            let (unit, error) = rest.split_once(": ").unwrap_or((rest, ""));
+            return Some(Found::ScriptError(unit.trim().to_string(), error.to_string()));
         }
         if let Some((what, file)) = msg.split_once(" not loaded: ").filter(|(w, _)| matches!(*w, "model" | "texture" | "actor file" | "particles")) {
             return Some(Found::Now("missing_asset", json!({ "what": what, "file": cut(file) })));
@@ -374,13 +458,40 @@ impl Detectors {
         self.memory_high = high;
     }
 
-    /// Spoken lines without their file, counted by the voice player.
-    pub fn check_voice(&mut self, s: &mut Summary, here: &Here, t_s: u64, missing: u64) {
+    /// Spoken lines without their file, counted by the voice player; the event names the
+    /// last of them (`line`: speaker, line, voice type and the path tried, #6810).
+    pub fn check_voice(&mut self, s: &mut Summary, here: &Here, t_s: u64, missing: u64, line: Option<&nvf_play::voice::MissingLine>) {
         let before = self.voice_missing.replace(missing);
         if before.is_some_and(|b| missing > b) {
-            self.fire(s, here, t_s, "audio", json!({ "what": "a spoken line without its voice file", "missing_so_far": missing }));
+            let mut detail = json!({ "what": "a spoken line without its voice file", "missing_so_far": missing });
+            if let Some(l) = line {
+                detail["line"] = missing_line(l);
+            }
+            self.fire(s, here, t_s, "audio", detail);
         }
     }
+}
+
+/// A response without its file, for the `audio` event: load-order FormIDs in hex, the
+/// quest's and topic's Editor IDs, the response number, the voice type and the path tried.
+fn missing_line(l: &nvf_play::voice::MissingLine) -> Value {
+    let hex = |f: fnv_sim::FormId| format!("{:08X}", f.0);
+    json!({
+        "speaker": hex(l.speaker),
+        "base": l.base.map(hex),
+        "info": hex(l.info),
+        "quest": l.quest.as_deref().map(cut),
+        "topic": l.topic.as_deref().map(cut),
+        "response": l.response,
+        "voice_type": l.voice_type.as_deref().map(cut),
+        "tried": l.tried.as_deref().map(cut),
+    })
+}
+
+/// A name cut to [`CONTROLS_LOCKED_LABEL_CHARS`] (a mod's Editor IDs and paths are not
+/// bounded).
+fn cut(label: &str) -> String {
+    label.chars().take(CONTROLS_LOCKED_LABEL_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -450,7 +561,7 @@ mod tests {
     fn kind(level: &str, msg: &str) -> Option<&'static str> {
         match classify(level, msg) {
             Some(Found::Now(k, _)) => Some(k),
-            Some(Found::ScriptError(_)) => Some("script_error"),
+            Some(Found::ScriptError(..)) => Some("script_error"),
             None => None,
         }
     }
@@ -483,17 +594,74 @@ mod tests {
         assert_eq!(sourced("missing_asset", &gun, None, true, SOURCES_WAIT_SECS), Sourced::Plain);
         assert_eq!(sourced("missing_asset", &gun, None, false, 0), Sourced::Plain);
         assert_eq!(sourced("missing_asset", &event("texture", "x.dds: gone"), None, true, 0), Sourced::Plain);
+    }
+
+    /// #6069: a texture no archive holds that only base-archive meshes named is not
+    /// reported; one a mod's mesh named is, and so is a base mesh's texture that is broken.
+    #[test]
+    fn a_base_meshs_dangling_texture_is_the_games_own() {
+        let event = |file: &str| json!({ "what": "texture", "file": file });
+        nvf_assets::texture_namers::note(["architecture\\r6069\\memorial_em.dds", "r6069\\broken.dds"], true);
+        nvf_assets::texture_namers::note(["textures\\r6069\\gun_n.dds"], false);
+        let own = Sourced::GamesOwn("the base game's meshes".into());
+        assert_eq!(sourced("missing_asset", &event("textures\\architecture\\r6069\\memorial_em.dds: not in any archive"), None, true, 0), own, "no wait for the model list");
+        assert_eq!(sourced("missing_asset", &event("textures\\r6069\\gun_n.dds: not in any archive"), None, true, 0), Sourced::Plain, "a mod's mesh");
+        assert_eq!(sourced("missing_asset", &event("textures\\r6069\\broken.dds: bad header"), None, true, 0), Sourced::Plain, "in an archive, broken");
+        assert_eq!(sourced("missing_asset", &event("textures\\r6069\\unseen.dds: not in any archive"), None, true, 0), Sourced::Plain, "no mesh seen naming it");
         assert_eq!(kind("WARN", "save: failed: disk full"), Some("save_trouble"));
         assert_eq!(classify("WARN", "softlock: controls_held for 30 s: scripts hold the controls (movement)"), Some(Found::Now("softlock", json!({ "what": "controls_held", "line": "for 30 s: scripts hold the controls (movement)" }))));
         assert_eq!(kind("WARN", "load: C:\\s.nvfsave: bad header; starting again on the main menu"), Some("save_trouble"));
         assert_eq!(kind("WARN", "audio output: no device (gone); sound runs silent until one appears"), Some("audio"));
-        assert_eq!(classify("WARN", "script error in GSScript: bad ref"), Some(Found::ScriptError("GSScript".into())));
+        assert_eq!(classify("WARN", "script error in GSScript: bad ref"), Some(Found::ScriptError("GSScript".into(), "bad ref".into())));
+        assert_eq!(
+            classify("WARN", "script error in compiled file 3 (C:\\mods\\x.txt): GetFoo: no such thing"),
+            Some(Found::ScriptError("compiled file 3 (C:\\mods\\x.txt)".into(), "GetFoo: no such thing".into()))
+        );
         assert_eq!(kind("WARN", "dropped 0xFF000179 fell through the world: collision removed, put back where it was dropped"), Some("object_fell_through"));
         assert_eq!(classify("WARN", "ragdoll: actor 001710BB fell through at (-9617, -96521, 10863), terrain z 11015: back above the ground").map(|f| matches!(f, Found::Now(_, ref d) if d["what"] == "corpse")), Some(true));
         assert_eq!(classify("ERROR", "render: OutOfMemory GPU error, the game stops: "), Some(Found::Now("gpu_error", json!({ "error": "OutOfMemory", "line": "render: OutOfMemory GPU error, the game stops: " }))));
         assert_eq!(kind("WARN", "render: GPU validation error 1 of 20 let through (most likely a broken file): x"), None, "a validation error let through is no stop");
         assert_eq!(kind("INFO", "model not loaded: x"), None, "only warnings count");
         assert_eq!(kind("WARN", "something else"), None);
+    }
+
+    #[test]
+    fn script_loop_says_the_errors_and_the_function() {
+        let unit = "DeadMoney.esm|SCPT 0x01006E8E";
+        let mut e = ScriptErrors::default();
+        for _ in 1..SCRIPT_ERRORS {
+            assert_eq!(e.note(unit, "GetArrayValue of an empty array variable"), None);
+        }
+        let d = e.note(unit, "GetArrayValue of an empty array variable").expect("the 100th error fires");
+        assert_eq!(d, json!({ "script": unit, "errors": SCRIPT_ERRORS, "error": "GetArrayValue of an empty array variable", "function": "GetArrayValue" }));
+        assert_eq!(e.note(unit, "x"), None, "once a session");
+        // A last error that differs is said too; both are cut.
+        let mut e = ScriptErrors::default();
+        e.note(unit, &"a".repeat(500));
+        for _ in 2..SCRIPT_ERRORS {
+            e.note(unit, "step budget of 100000 statements exceeded");
+        }
+        let d = e.note(unit, "SetFoo called on no reference").expect("fires");
+        assert_eq!(d["error"].as_str().map(str::len), Some(SCRIPT_ERROR_CHARS));
+        assert_eq!(d["last_error"], "SetFoo called on no reference");
+        assert_eq!(d["function"], "SetFoo");
+    }
+
+    #[test]
+    fn the_function_an_error_names() {
+        let f = named_function;
+        assert_eq!(f("GetFoo called on no reference").as_deref(), Some("GetFoo"));
+        assert_eq!(f("not built yet: the extender function ar_Foo (task D2)").as_deref(), Some("ar_Foo"));
+        assert_eq!(f("not built yet: the JIP LN function SetOnHitEventHandler (tasks J5-J10)").as_deref(), Some("SetOnHitEventHandler"));
+        assert_eq!(f("opcode 0x1234 is not in the function table").as_deref(), Some("opcode 0x1234"));
+        assert_eq!(f("MyFnScript is not a function script").as_deref(), Some("MyFnScript"));
+        assert_eq!(f("ToNumber could not convert \"x\"").as_deref(), Some("ToNumber"));
+        assert_eq!(f("ar_Map without its argument").as_deref(), Some("ar_Map"));
+        assert_eq!(f("step budget of 100000 statements exceeded"), None);
+        assert_eq!(f("nesting deeper than 64"), None);
+        assert_eq!(f("Add of a string and a number (use $ or #)"), None);
+        assert_eq!(f("malformed expression: x"), None);
+        assert_eq!(f(""), None);
     }
 
     #[test]
@@ -552,5 +720,38 @@ mod tests {
         h.state = "playing";
         d.check_memory(&mut s, &h, 60, Some((30, 8000)), Some(0.96));
         assert_eq!(s.events.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_voice_names_the_line() {
+        use fnv_sim::FormId;
+        let mut d = Detectors::default();
+        let mut s = Summary::default();
+        let h = Here::default();
+        let line = nvf_play::voice::MissingLine {
+            speaker: FormId(0x0010_A1B2),
+            base: Some(FormId(0x0001_2345)),
+            info: FormId(0x0006_789A),
+            quest: Some("VMS16".into()),
+            topic: Some("GREETING".into()),
+            response: Some(1),
+            voice_type: Some("MaleAdult01Default".into()),
+            tried: Some(r"sound\voice\falloutnv.esm\maleadult01default\vms16_greeting_0006789a_1.ogg".into()),
+        };
+        d.check_voice(&mut s, &h, 0, 0, None);
+        assert!(s.events.is_empty(), "the first count is the start");
+        d.check_voice(&mut s, &h, 1, 1, Some(&line));
+        assert_eq!(s.events.len(), 1);
+        let l = &s.events[0]["line"];
+        assert_eq!(l["speaker"], "0010A1B2");
+        assert_eq!(l["base"], "00012345");
+        assert_eq!(l["info"], "0006789A");
+        assert_eq!(l["quest"], "VMS16");
+        assert_eq!(l["topic"], "GREETING");
+        assert_eq!(l["response"], 1);
+        assert_eq!(l["voice_type"], "MaleAdult01Default");
+        assert!(l["tried"].as_str().unwrap().ends_with("_0006789a_1.ogg"));
+        d.check_voice(&mut s, &h, 2, 1, Some(&line));
+        assert_eq!(s.events.len(), 1, "no new line missing");
     }
 }

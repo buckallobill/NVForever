@@ -836,6 +836,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 let l = g.player.casino_levels.entry(c).or_insert(0);
                 *l = (*l).min(3);
             }
+            crate::casino::start_winnings_quest(g, c);
             one
         }
         // ---- challenges ----

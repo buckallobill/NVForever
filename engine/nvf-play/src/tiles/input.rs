@@ -846,8 +846,8 @@ fn amount_under(ui: &fnv_ui::Ui, at: Option<(f64, f64)>, most: i32) -> Option<i3
 
 /// Whether a controller button that went down stood in for a key the hand-built handlers
 /// saw this frame, in the menu `at` (`crate::pad::menu_key_at`).
-fn stood_in(button: GamepadButton, at: crate::pad::MenuAt, just_pressed: &dyn Fn(KeyCode) -> bool) -> bool {
-    crate::pad::menu_key_at(button, at).is_some_and(just_pressed)
+fn stood_in(button: GamepadButton, at: crate::pad::MenuAt, wasd: bool, just_pressed: &dyn Fn(KeyCode) -> bool) -> bool {
+    crate::pad::menu_key_at_with(button, at, wasd).is_some_and(just_pressed)
 }
 
 /// The frame's keys into `input`: the keyboard's, a script's MenuTapKey and the controller's.
@@ -869,7 +869,7 @@ pub(super) fn frame_keys(input: &mut Input, devices: &Devices, game: &mut fnv_ga
     for (button, name) in PAD {
         if devices.pads.iter().any(|g| g.just_pressed(button)) {
             push(input, (false, name));
-            if stood_in(button, pad_menu, &|k| devices.keys.just_pressed(k)) {
+            if stood_in(button, pad_menu, game.tweaks.wasd_as_arrow_keys, &|k| devices.keys.just_pressed(k)) {
                 physical.push(name);
             }
         }
@@ -1289,11 +1289,11 @@ mod tests {
         use super::super::menus::key_click_acts;
         let at = crate::pad::MenuAt { code: Some(crate::script::MENU_CONTAINER), tab: 0 };
         let r_down = |k: KeyCode| k == KeyCode::KeyR;
-        assert!(stood_in(GamepadButton::West, at, &r_down));
+        assert!(stood_in(GamepadButton::West, at, false, &r_down));
         assert!(!key_click_acts(CONTAINER_MENU, "xbuttonx", &["R", "xbuttonx"]));
-        assert!(!stood_in(GamepadButton::West, at, &|_| false));
+        assert!(!stood_in(GamepadButton::West, at, false, &|_| false));
         // Elsewhere X stands for nothing.
-        assert!(!stood_in(GamepadButton::West, crate::pad::MenuAt { code: None, tab: 0 }, &r_down));
+        assert!(!stood_in(GamepadButton::West, crate::pad::MenuAt { code: None, tab: 0 }, false, &r_down));
     }
 
     #[test]
@@ -1303,10 +1303,10 @@ mod tests {
         use super::super::menus::key_click_acts;
         use super::super::repair_services_menu::REPAIR_SERVICES_MENU;
         let at = crate::pad::at_menu(fnv_game::repair::REPAIR_SERVICES_MENU);
-        assert!(stood_in(GamepadButton::West, at, &|key| key == KeyCode::KeyA));
+        assert!(stood_in(GamepadButton::West, at, false, &|key| key == KeyCode::KeyA));
         assert!(!key_click_acts(REPAIR_SERVICES_MENU, "xbuttonx", &["A", "xbuttonx"]));
         // B stands for Esc, which closes it.
-        assert!(stood_in(GamepadButton::East, at, &|key| key == KeyCode::Escape));
+        assert!(stood_in(GamepadButton::East, at, false, &|key| key == KeyCode::Escape));
         assert!(!key_click_acts(REPAIR_SERVICES_MENU, "xbuttonb", &["xbuttonb"]));
     }
 
@@ -1315,11 +1315,16 @@ mod tests {
         use super::super::barter_menu::BARTER_MENU;
         use super::super::menus::key_click_acts;
         let at = crate::pad::MenuAt { code: Some(crate::script::MENU_BARTER), tab: 0 };
-        assert!(stood_in(GamepadButton::West, at, &|key| key == KeyCode::KeyA));
+        assert!(stood_in(GamepadButton::West, at, false, &|key| key == KeyCode::KeyA));
         assert!(!key_click_acts(BARTER_MENU, "xbuttonx", &["A", "xbuttonx"]));
         assert!(!key_click_acts(BARTER_MENU, "A", &["A", "xbuttonx"]));
         assert!(key_click_acts(BARTER_MENU, "xbuttonx", &[]));
         assert!(key_click_acts(BARTER_MENU, "A", &[]));
+        // With WASD as arrow keys X stands for Space, the Accept there (#6522): still one press.
+        assert!(stood_in(GamepadButton::West, at, true, &|key| key == KeyCode::Space));
+        assert!(!stood_in(GamepadButton::West, at, true, &|key| key == KeyCode::KeyA));
+        let recipe = crate::pad::at_menu(fnv_game::crafting::RECIPE_MENU);
+        assert!(stood_in(GamepadButton::West, recipe, true, &|key| key == KeyCode::Space));
     }
 
     #[test]
@@ -1331,20 +1336,20 @@ mod tests {
         use fnv_game::game::menus::TUTORIAL;
         let tutorial = crate::pad::MenuAt { code: Some(TUTORIAL), tab: 0 };
         let a_down = |k: KeyCode| k == KeyCode::KeyA;
-        assert!(stood_in(GamepadButton::RightTrigger2, tutorial, &a_down));
+        assert!(stood_in(GamepadButton::RightTrigger2, tutorial, false, &a_down));
         let physical = ["A", "xbuttonrt"];
         assert!(!key_click_acts(TUTORIAL_MENU, "xbuttonrt", &physical));
         assert!(!key_click_acts(TUTORIAL_MENU, "A", &physical));
         // LT the same, for S.
-        assert!(stood_in(GamepadButton::LeftTrigger2, tutorial, &|k| k == KeyCode::KeyS));
+        assert!(stood_in(GamepadButton::LeftTrigger2, tutorial, false, &|k| k == KeyCode::KeyS));
         assert!(!key_click_acts(TUTORIAL_MENU, "xbuttonlt", &["S", "xbuttonlt"]));
         // Elsewhere the triggers keep the shared Page Up and Page Down.
         let elsewhere = crate::pad::MenuAt { code: None, tab: 0 };
-        assert!(!stood_in(GamepadButton::RightTrigger2, elsewhere, &a_down));
-        assert!(stood_in(GamepadButton::RightTrigger2, elsewhere, &|k| k == KeyCode::PageDown));
+        assert!(!stood_in(GamepadButton::RightTrigger2, elsewhere, false, &a_down));
+        assert!(stood_in(GamepadButton::RightTrigger2, elsewhere, false, &|k| k == KeyCode::PageDown));
         // A controller not working the controls presses no key: the file's binding is then
         // the one press.
-        assert!(!stood_in(GamepadButton::RightTrigger2, tutorial, &|_| false));
+        assert!(!stood_in(GamepadButton::RightTrigger2, tutorial, false, &|_| false));
         assert!(key_click_acts(TUTORIAL_MENU, "xbuttonrt", &[]));
     }
 
@@ -1508,8 +1513,8 @@ mod tests {
         use super::super::menus::key_click_acts;
         use super::super::trait_menu::TRAIT_MENU;
         let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::TRAITS), tab: 0 };
-        assert!(stood_in(GamepadButton::North, at, &|k| k == KeyCode::KeyR));
-        assert!(stood_in(GamepadButton::West, at, &|k| k == KeyCode::KeyA));
+        assert!(stood_in(GamepadButton::North, at, false, &|k| k == KeyCode::KeyR));
+        assert!(stood_in(GamepadButton::West, at, false, &|k| k == KeyCode::KeyA));
         for (key, physical) in [("R", vec!["R"]), ("A", vec!["A"]), ("xbuttony", vec!["R", "xbuttony"]), ("xbuttonx", vec!["A", "xbuttonx"])] {
             assert!(!key_click_acts(TRAIT_MENU, key, &physical), "{key} by hand");
             assert!(key_click_acts(TRAIT_MENU, key, &[]), "{key} by a script or the file");

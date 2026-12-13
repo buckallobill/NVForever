@@ -60,13 +60,13 @@ pub fn row_of(forms: &FormStore, item: u32, count: u16) -> Row {
         at: None,
         name: model::display_name(forms, id),
         count: count as i32,
-        weight: it.and_then(|i| i.weight),
-        value: it.and_then(|i| i.worth()),
-        kind: it.map(|i| i.kind),
+        weight: it.as_ref().and_then(|i| i.weight),
+        value: it.as_ref().and_then(|i| i.worth()),
+        kind: it.as_ref().map(|i| i.kind),
         equipped: false,
         quest: false,
         condition: None,
-        icon: it.and_then(|i| i.icon.clone()),
+        icon: it.as_ref().and_then(|i| i.icon.clone()),
         price: None,
         bartered: false,
         loaded: false,
@@ -125,7 +125,7 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[(u32, u16)], fo
             }
             rows.push(r);
         }
-        rows.retain(|r| m.category[i].holds_item(r.kind, forms.item(r.item)));
+        rows.retain(|r| m.category[i].holds_item(r.kind, forms.item(r.item).as_deref()));
         rows.sort_by(|a, b| (!a.bartered, &a.name, a.item).cmp(&(!b.bartered, &b.name, b.item)));
         let weight = rows.iter().map(|r| r.weight.unwrap_or(0.0) as f64 * r.count as f64).sum();
         let value = rows.iter().map(|r| r.value.unwrap_or(0) as i64 * r.count as i64).sum();

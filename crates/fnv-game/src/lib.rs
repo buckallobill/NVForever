@@ -72,6 +72,8 @@ mod common;
 #[cfg(test)]
 mod faction_modifier_tests;
 #[cfg(test)]
+mod settings_change_tests;
+#[cfg(test)]
 mod extender_ctda_tests;
 #[cfg(test)]
 mod base_functions_tests;
@@ -84,6 +86,7 @@ pub mod coop_prereqs;
 pub mod coop_questlines;
 pub mod coop_uniques;
 pub mod coop_perks;
+pub mod coop_party;
 pub mod coop_story;
 pub mod coop_rewards;
 pub mod coop_kills;

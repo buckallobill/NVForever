@@ -120,8 +120,12 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
         "field-of-view" => Some((0..13).map(|i| format!("{}°", 50 + 5 * i)).collect()),
         "viewmodel-field-of-view" => Some((0..13).map(|i| format!("{}°", 30 + 5 * i)).collect()),
         // The light in the air's strength, 0 % to 200 % in steps of 10 (engine
-        // settings.rs `air_strength_slider`: the stored part is strength / 2).
-        "volumetric-light-strength" => Some((0..21).map(|i| format!("{}%", 10 * i)).collect()),
+        // settings.rs `air_strength_slider`: the stored part is strength / 2), and the terrain
+        // parallax's depth, likewise (`parallax_depth_slider`, #7342).
+        "volumetric-light-strength" | "terrain-parallax-depth" => Some((0..21).map(|i| format!("{}%", 10 * i)).collect()),
+        // The terrain parallax's contrast, 0 % to 100 % in steps of 10 (engine settings.rs
+        // `parallax_contrast_slider`: the stored part is the contrast itself, #7403).
+        "terrain-parallax-contrast" => Some((0..11).map(|i| format!("{}%", 10 * i)).collect()),
         // The Custom difficulty's three: 50-300% in steps of 5 (nvf-play difficulty.rs).
         "difficulty-player-damage" | "difficulty-npc-damage" | "difficulty-kill-xp" => Some((0..51).map(|i| format!("{}%", 50 + 5 * i)).collect()),
         k if colour_of_part(k).is_some() => Some((0..=255).map(|i: u32| i.to_string()).collect()),
@@ -432,6 +436,13 @@ mod tests {
         let strength = steps("volumetric-light-strength").unwrap();
         assert_eq!((strength.len(), strength[0].as_str(), strength[15].as_str(), strength[20].as_str()), (21, "0%", "150%", "200%"));
         assert_eq!(strength[(0.75f64 * 20.0).round() as usize], "150%");
+        assert_eq!(steps("terrain-parallax-depth"), Some(strength), "the terrain parallax's depth: the same steps (#7342)");
+        assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxDepth::shown)") && engine("terrain.rs").contains("pub const PARALLAX_DEPTH_MOST: f32 = 2.0;"));
+        // #7403: the contrast's 11 steps; a stored 0.3 reads 30 %, as the game's page shows it.
+        let contrast = steps("terrain-parallax-contrast").unwrap();
+        assert_eq!((contrast.len(), contrast[0].as_str(), contrast[3].as_str(), contrast[10].as_str()), (11, "0%", "30%", "100%"));
+        assert_eq!(contrast[(0.3f64 * 10.0).round() as usize], "30%");
+        assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxContrast::shown)") && engine("terrain.rs").contains("pub const PARALLAX_CONTRAST_STEPS: f32 = 10.0;"));
         assert_eq!(steps("pipboy-blue").unwrap().len(), 256);
         assert_eq!(colour_of_part("hud-green"), Some("hud-colour"));
         assert_eq!(preset_rgb("blue"), Some([46, 207, 255]));

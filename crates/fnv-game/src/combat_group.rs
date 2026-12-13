@@ -34,7 +34,8 @@
 //! - **NPC against NPC** hits ([`Game::attacked_by_actor`]): a hit by an actor the victim
 //!   would leave alone starts a grudge as the player's hits do (`crate::provocation`),
 //!   except a stray hit between allies or friends, or between two actors both fighting
-//!   someone else (the owner's exception, applied to everyone);
+//!   someone else (the owner's exception, applied to everyone); a stray hit by the
+//!   player's teammate counts as the player's friendly fire (`crate::provocation`, #6310);
 //! - **posts** ([`Post`]): where the engine's combat AI wants a fighter to stand (cover,
 //!   a peek out of it, a flank, a step aside to clear a friend from its line of fire);
 //!   `fnv_ai::alert` walks it there.
@@ -90,6 +91,11 @@ pub enum PostKind {
     /// A melee fighter's dodge, left, right, back or forward of the line to its target,
     /// walked for the style's dodge timer (docs/design/combat-ai.md §17.1).
     Dodge,
+    /// Out of its target's sight and line of fire behind cover, its target out of its
+    /// reach (docs/design/combat-ai.md §24, #5260): the run there, turned the way it goes.
+    Hide,
+    /// Away from a target out of its reach, with nowhere to hide from it (§24).
+    Withdraw,
     /// A run out of a live grenade's blast (§17.7).
     Evade,
 }
@@ -107,10 +113,31 @@ impl PostKind {
             PostKind::Advance => "a bound to cover",
             PostKind::Guard => "a guard place",
             PostKind::Dodge => "a dodge",
+            PostKind::Hide => "a hiding place from a target out of reach",
+            PostKind::Withdraw => "a move away from a target out of reach",
             PostKind::Evade => "a run from a grenade",
         }
     }
 }
+
+/// A fighter's target is out of its reach (docs/design/combat-ai.md §24, #5260) [design:
+/// the original's handling of an unreachable target is not documented]: its chase found
+/// no way to the target, or only a way that ends beyond the distance it attacks from,
+/// twice in a row. It stays so until a way that ends within that distance is found again
+/// (`fnv_ai::alert` looks every [`REACH_PROBE_SECONDS`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutOfReach {
+    pub target: FormId,
+    /// When it was found out of reach (game seconds).
+    pub since: f64,
+    /// When the AI looks for a way to it again (game seconds).
+    pub probe_at: f64,
+}
+
+/// While a fighter's target is out of its reach, a way to it is looked for this often,
+/// seconds [design: the chase's first wait for a way, `fnv_ai::alert::NO_WAY_RETRY_SECONDS`,
+/// without its doubling: a target that comes down is gone for at most this long].
+pub const REACH_PROBE_SECONDS: f64 = 2.0;
 
 /// Where the combat AI wants a fighter to stand, facing its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -253,6 +280,9 @@ pub struct Tactics {
     /// Where the combat AI wants fighters to stand.
     pub posts: BTreeMap<FormId, Post>,
     pub flights: BTreeMap<FormId, Flight>,
+    /// Fighters whose target is out of their reach ([`OutOfReach`], set by the AI's chase,
+    /// `fnv_ai::alert`): the combat AI has them hide instead of closing in (§24).
+    pub out_of_reach: BTreeMap<FormId, OutOfReach>,
     /// Confidence levels gained in this fight.
     pub boosts: BTreeMap<FormId, u8>,
     /// Complete searches each actor has made for each alarm owner.
@@ -261,6 +291,9 @@ pub struct Tactics {
     pub started: BTreeMap<FormId, f64>,
     pub notes: Vec<GroupNote>,
     pub settings: Option<GroupSettings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game
+    /// setting changed since (SetNumericGameSetting, `setgs`) reads them again (#7365).
+    pub settings_generation: u64,
 }
 
 impl Tactics {
@@ -269,6 +302,7 @@ impl Tactics {
         self.strengths.remove(&actor);
         self.posts.remove(&actor);
         self.flights.remove(&actor);
+        self.out_of_reach.remove(&actor);
         self.boosts.remove(&actor);
         self.searched.retain(|(a, _), _| *a != actor);
         self.started.remove(&actor);
@@ -325,6 +359,11 @@ pub struct FleeCheck {
 
 impl Game<'_> {
     pub fn group_settings(&mut self) -> GroupSettings {
+        let generation = self.world.settings_generation();
+        if self.awareness.tactics.settings_generation != generation {
+            self.awareness.tactics.settings_generation = generation;
+            self.awareness.tactics.settings = None;
+        }
         match self.awareness.tactics.settings {
             Some(s) => s,
             None => {
@@ -365,6 +404,20 @@ impl Game<'_> {
         a == b || matches!(self.reaction_to(a, b), ALLY | FRIEND)
     }
 
+    /// Whether `shooter` holds fire with `other` in its line of fire (the engine's combat
+    /// AI): the player, a comrade, or, for the player's teammate, anyone who would not
+    /// attack the player (#6310; `crate::provocation` module notes, "The player's
+    /// teammates' stray hits"); never its own foe.
+    pub fn holds_fire_for(&mut self, shooter: FormId, other: FormId) -> bool {
+        if shooter == other || self.would_attack(shooter, other) {
+            return false;
+        }
+        if other == FormId::PLAYER_REF || self.comrades(shooter, other) {
+            return true;
+        }
+        self.is_teammate(shooter) && !self.is_frenzied(shooter) && !self.would_attack(other, FormId::PLAYER_REF)
+    }
+
     /// `actor`'s combat group (module notes), itself first, then the others by FormID:
     /// every actor in a combat state that is its comrade and has a foe in common with it.
     pub fn combat_group(&self, actor: FormId) -> Vec<FormId> {
@@ -395,7 +448,10 @@ impl Game<'_> {
 
     /// A flee check of `actor` with this fight's confidence `modifier` (module notes;
     /// `crate::combat_style::flees` applies the modifier). Frenzied actors (Aggression 3,
-    /// docs/spec-notes/factions.md §4) never flee [documented: "Frenzied enemies will not flee"].
+    /// docs/spec-notes/factions.md §4) never flee on the threat ratios [documented:
+    /// "Frenzied enemies will not flee"], but a Cowardly one (rating 0 or less) still does
+    /// [observed: #7033, a Frenzied, Cowardly NPC hurt to 20 % ran from 400 to 2,315
+    /// units in procedure 16 (Flee) within 1 s; Frenzied with Confidence 1 to 4 fought on].
     pub fn flee_check(&mut self, actor: FormId, modifier: f64) -> FleeCheck {
         let base = actor_value(self, actor, crate::actor_values::CONFIDENCE).unwrap_or(2.0).round() as i64;
         let rating = (base + self.awareness.tactics.boosts.get(&actor).copied().unwrap_or(0) as i64).min(4);
@@ -406,11 +462,11 @@ impl Game<'_> {
         let by_group = group_ratio.is_some_and(|r| flees(r, threshold, modifier));
         let by_self = !by_group && survival && personal_ratio.is_some_and(|r| flees(r, threshold, modifier));
         // Cowardly, its confidence not raised in this fight: it flees whatever the ratios
-        // (`Game::always_flees`).
+        // (`Game::always_flees`), frenzied or not (#7033).
         let coward = rating <= 0;
         // A child always flees, frenzied or not (`Game::never_fights`).
         let child = self.never_fights(actor);
-        FleeCheck { group_ratio, personal_ratio, threshold, rating, flees: child || (!frenzied && (coward || by_group || by_self)), personal: by_self }
+        FleeCheck { group_ratio, personal_ratio, threshold, rating, flees: child || coward || (!frenzied && (by_group || by_self)), personal: by_self }
     }
 
     /// Whether `actor` flees from every fight from its start, hurt or not: its confidence
@@ -418,7 +474,9 @@ impl Game<'_> {
     /// frenzied [documented: GECK wiki Confidence, "Cowardly … I will always flee from
     /// combat"; hypothesis: from the start, not only once hurt and checked as other
     /// ratings are; a foe with no damage made the ratio infinite, so the Silver Rush
-    /// customer given StartCombat swung at the player instead, #2520].
+    /// customer given StartCombat swung at the player instead, #2520]. A frenzied coward
+    /// is left out here: it is only measured hurt (#7033, where its flee check sends it
+    /// off, [`Game::flee_check`]); whether an unhurt one flees at once is open.
     pub fn always_flees(&mut self, actor: FormId) -> bool {
         let base = actor_value(self, actor, crate::actor_values::CONFIDENCE).unwrap_or(2.0).round() as i64;
         let rating = base + self.awareness.tactics.boosts.get(&actor).copied().unwrap_or(0) as i64;
@@ -701,10 +759,24 @@ impl Game<'_> {
             self.provocations.notes.push(Note::Ignored { actor, by, why: "both were fighting someone else" });
             return false;
         }
+        // A stray hit by the player's teammate counts as the player's friendly fire
+        // (`crate::provocation` module notes, #6310).
+        let (relation, hits) = match self.teammate_stray_allowance(actor, by) {
+            Some((relation, allowed)) => {
+                if self.extra.get(&actor).is_some_and(|e| e.ignore_friendly_hits) {
+                    self.provocations.notes.push(Note::Ignored { actor, by, why: "it ignores friendly hits" });
+                    return false;
+                }
+                match self.count_friendly_hit(actor, by, relation, allowed, true) {
+                    Some(hits) => (relation, hits),
+                    None => return false,
+                }
+            }
+            None => (self.reaction_to(actor, by), 1),
+        };
         let now = self.time;
-        let relation = self.reaction_to(actor, by);
         self.provocations.grudges.insert((actor, by), Grudge { why: Why::Assault, since: now });
-        self.provocations.notes.push(Note::Assaulted { actor, by, relation, hits: 1 });
+        self.provocations.notes.push(Note::Assaulted { actor, by, relation, hits });
         self.detection_bark(actor, Some(by), "Assault");
         true
     }

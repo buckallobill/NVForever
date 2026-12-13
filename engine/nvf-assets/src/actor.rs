@@ -200,6 +200,38 @@ pub struct PreparedPart {
     /// draws such a part as a model playing them on its bone, not as still shapes
     /// (nvforever `actors::spawn_creature`).
     pub plays_itself: bool,
+    /// The material tracks of the file's controllers that run by themselves
+    /// (`model::free_material_tracks`: texture transforms, alpha, emissive colour and
+    /// multiplier), skinned or not, given also to the shapes sharing the driven property
+    /// (`model::share_material_tracks`): the Valence Radii-Accentuator's scrolling ring,
+    /// the Tesla armours' arcs (#6515). Each drawn shape they name carries its own
+    /// ([`OwnMaterialTracks`]) and plays them as placed models play theirs (nvforever
+    /// `actor_materials::pose_own`).
+    pub own_materials: Arc<Vec<crate::anim_play::MaterialTrack>>,
+}
+
+/// On a drawn shape of an actor's part whose model has controllers of its own that drive
+/// the shape's material ([`PreparedPart::own_materials`]): its tracks, each on its own
+/// cycle, and the seconds they have played (nvforever `actor_materials::pose_own`).
+#[derive(Component, Debug, Clone)]
+pub struct OwnMaterialTracks {
+    pub tracks: Arc<Vec<crate::anim_play::MaterialTrack>>,
+    pub clock: f32,
+}
+
+impl OwnMaterialTracks {
+    /// Append the tracks' values at [`Self::clock`] seconds of play, each at its own
+    /// cycle's time ([`crate::anim_play::OwnCycle::time`]; a track without one reads the
+    /// clock as its time), as `(shape, member, value, weight 0)` for nvforever
+    /// `actor_materials`.
+    pub fn values<'a>(&'a self, out: &mut Vec<(&'a str, crate::anim_play::MaterialTarget, [f32; 3], f32)>) {
+        for tr in self.tracks.iter() {
+            let t = tr.cycle.map_or(self.clock, |c| c.time(self.clock));
+            if let Some(v) = tr.values.at(t) {
+                out.push((tr.shape.as_str(), tr.target, v, 0.0));
+            }
+        }
+    }
 }
 
 /// The nodes a held weapon's shots leave from, by either of their names (animation.md §9.9).
@@ -556,6 +588,8 @@ fn decode(data: &GameData, path: &str) -> Result<(NifFile, Vec<u8>, Decoded), St
         let schema = data.schema.clone();
         let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
         let dec = Decoded::new(&file, &bytes, &schema);
+        // Which textures this part names, by its archive (#6069: the reports' missing textures).
+        crate::texture_namers::note_mesh(data, path, &file, &dec);
         Ok((file, bytes, dec))
     })
 }
@@ -1187,7 +1221,28 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
         && (!crate::model::free_material_tracks(&file, &dec).is_empty()
             || !crate::model::free_transform_tracks(&file, &dec).is_empty()
             || !crate::model::free_visibility_tracks(&file, &dec).is_empty());
+    out.own_materials = Arc::new(own_material_tracks(path, &file, &dec, &out.shapes));
     Ok(out)
+}
+
+/// The material tracks of the controllers no sequence drives in a part's file that name
+/// one of its drawn `shapes`, shared with the shapes wearing the same property
+/// ([`PreparedPart::own_materials`]); none when the tracks cannot be played (a broken
+/// file: `Clip::check`).
+fn own_material_tracks(path: &str, file: &NifFile, dec: &Decoded, shapes: &[PartShape]) -> Vec<crate::anim_play::MaterialTrack> {
+    let tracks = crate::model::free_material_tracks(file, dec);
+    if tracks.is_empty() {
+        return tracks;
+    }
+    let names: HashMap<String, String> = shapes.iter().filter_map(|s| s.name.clone()).map(|n| (n.to_ascii_lowercase(), n)).collect();
+    let mut clip = Clip::from_controllers(tracks, Vec::new(), Vec::new());
+    crate::model::share_material_tracks(&mut clip, &crate::model::material_sharers(file, dec), &crate::model::texturing_sharers(file, dec), &names);
+    if let Err(e) = clip.check() {
+        warn!("actor parts: {path}: controllers of its own not played: {e}");
+        return Vec::new();
+    }
+    clip.materials.retain(|t| names.contains_key(&t.shape.to_ascii_lowercase()));
+    clip.materials
 }
 
 /// Read only named BSBound extras attached to skeleton nodes [design, #2535].
@@ -1634,6 +1689,10 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
                 // an actor's nodes by name (nvforever nif_mirror.rs, #2132).
                 if let Some(n) = &s.name {
                     commands.entity(e).insert((ShapeName(n.to_ascii_lowercase()), Name::new(n.clone()), s.stored_look()));
+                    let own: Vec<_> = u.part.own_materials.iter().filter(|t| t.shape.eq_ignore_ascii_case(n)).cloned().collect();
+                    if !own.is_empty() {
+                        commands.entity(e).insert(OwnMaterialTracks { tracks: Arc::new(own), clock: 0.0 });
+                    }
                 }
                 commands.entity(e).insert(limb.clone());
                 if u.no_shadow {

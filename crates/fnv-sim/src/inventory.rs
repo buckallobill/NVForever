@@ -693,14 +693,15 @@ impl Inventory {
 
     /// [`Inventory::totals`] with a carrier's [`WeightRules`].
     pub fn totals_with(&self, forms: &FormStore, hardcore: bool, rules: &WeightRules) -> Totals {
-        self.totals_with_overrides(forms, hardcore, rules, |id| forms.item(id).map(|i| (i, None, i.power_armor)))
+        self.totals_with_overrides(forms, hardcore, rules, |id| forms.item(id).map(|i| { let pa = i.power_armor; (i, None, pa) }))
     }
 
     /// [`Inventory::totals_with`] using a caller-supplied item resolver for runtime
     /// `TempCloneForm` items and live `weight`/`power_armor` overrides.
-    pub fn totals_with_overrides<'a, F>(&self, _forms: &'a FormStore, hardcore: bool, rules: &WeightRules, lookup: F) -> Totals
+    pub fn totals_with_overrides<I, F>(&self, _forms: &FormStore, hardcore: bool, rules: &WeightRules, lookup: F) -> Totals
     where
-        F: Fn(FormId) -> Option<(&'a crate::forms::Item, Option<f32>, bool)>,
+        I: std::ops::Deref<Target = crate::forms::Item>,
+        F: Fn(FormId) -> Option<(I, Option<f32>, bool)>,
     {
         let hardcore = rules.ammo_weight.unwrap_or(hardcore);
         let mut t = Totals::default();

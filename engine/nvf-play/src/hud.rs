@@ -662,7 +662,7 @@ fn gather(
         });
         // The player's tweak names who detects the player [design: docs/design/tweaks.md].
         now.detected_by = tweaks.as_ref().filter(|t| t.detected_by_whom && now.sneak == Some(Sneak::Detected)).map(|t| {
-            let names: Vec<String> = rt.game.player_detectors_for_sneak().into_iter().filter_map(|d| sim.ref_name(Some(&rt.game), d.0).map(str::to_string)).collect();
+            let names: Vec<String> = rt.game.player_detectors_for_sneak().into_iter().filter_map(|d| sim.ref_name(Some(&rt.game), d.0).map(std::borrow::Cow::into_owned)).collect();
             detected_word(&names, t.detected_names as usize)
         });
         (now.health, now.action_points) = with_world(rt, &mut sim, |rt| {

@@ -190,7 +190,7 @@ fn report_news(mut script: Option<ResMut<ScriptState>>, sim: Res<SimState>, mut 
         }
     }
     for n in rt.game.take_knockout_news() {
-        let name = sim.ref_name(Some(&rt.game), n.actor.0).map_or_else(|| n.actor.to_string(), str::to_string);
+        let name = sim.ref_name(Some(&rt.game), n.actor.0).map_or_else(|| n.actor.to_string(), std::borrow::Cow::into_owned);
         match n.what {
             Happened::Up => {
                 stats.got_up += 1;

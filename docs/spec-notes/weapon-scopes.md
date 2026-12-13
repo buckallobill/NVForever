@@ -42,10 +42,18 @@ Holorifle.
 
 - A weapon **is scoped** when it has Has Scope, and, if it has Scope from Mod, a mod
   whose effect is Increase Zoom is on it [documented, §1] (`WeaponStats::scope_model`).
-- The scope's picture is shown once the player aims (Block) a scoped gun and the zoom
-  has reached the weapon's Sight FOV (`AimZoom::blend` 1), in first person
-  (`nvf_play::aim_zoom::Scope`). It goes as soon as the player lets go of Block, or puts
-  the weapon away [hypothesis: at full zoom; the original's timing is not measured].
+- The scope's picture is shown as soon as the player aims (Block) a scoped gun with it
+  drawn and ready, in first person (`nvf_play::aim_zoom::Scope`, `scope_ready`); the
+  zoom to the weapon's Sight FOV (`AimZoom::blend` 0 to 1) runs behind the picture. It
+  goes as soon as the player lets go of Block, or puts the weapon away [hypothesis, #6972:
+  the original's timing is not measured (observer check
+  `docs/handoff/observer-checks/6972-scope-overlay-timing.md`). Up to 2026-12 NVForever
+  showed it only at full zoom, which reads as the plain world zooming and the picture
+  popping in after it; Stewie's Tweaks offers a Scope Delay and a scope zoom rate
+  (`bScopeVisibilityDelay`, `bUseCustomSniperZoomRate`, docs/design/tweaks.md), settings
+  that suggest, unverified, that the scope otherwise shows at once with its zoom still
+  running]. A 3D scope's lens (test, docs/design/scope-3d-lens.md) still waits for the
+  full zoom [design: the gun is drawn rising to the eye meanwhile].
 - **Third person** [design]: no scope picture; the view zooms as before. The original's
   behaviour there is not recorded.
 - While the scope is up the **first-person arms and weapon are hidden** and the

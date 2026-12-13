@@ -711,8 +711,10 @@ pub enum Look {
     Box,
     /// An `image`'s `filename`, read as `source` says, filling its box as `fit` says.
     Picture { name: String, source: Source, fit: Fit },
-    /// At the font's own size, whatever the tile's `zoom` ([`layout::Text::zoom`]).
-    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment },
+    /// At the font's own size, whatever the tile's `zoom` ([`layout::Text::zoom`]), times
+    /// `scale`: 1.0 unless the engine marked the tile for zoom scaling
+    /// (`layout::text_scale`, marked mod tiles only).
+    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment, scale: f32 },
     /// A `nif` tile's model, playing its `animation` (`super::model`), with the whole menu
     /// drawn only. Where it stands in its sequence is read by `super::model::animate`, so
     /// the piece stays the same as it plays.
@@ -858,7 +860,16 @@ pub fn text_lines(font: &Font, number: u8, string: &str, wrap: Option<f64>, alig
 /// ([`text_base`]); none for a piece that is not a text.
 pub fn piece_lines(piece: &Piece, font: &Font) -> Vec<(fnv_font::Line, f32, f32)> {
     match &piece.look {
-        Look::Text { string, font: number, wrap, alignment } => text_lines(font, *number, string, *wrap, *alignment, piece.rect.width),
+        Look::Text { string, font: number, wrap, alignment, scale } => {
+            if !scale.is_finite() || *scale <= 0.0 {
+                return Vec::new();
+            }
+            let units = f64::from(*scale);
+            text_lines(font, *number, string, wrap.map(|w| w / units), *alignment, piece.rect.width / units)
+                .into_iter()
+                .map(|(line, x, base)| (line, x * scale, base * scale))
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -1011,7 +1022,7 @@ fn under(ui: &Ui, id: TileId, of: &[TileId]) -> bool {
     false
 }
 
-fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8) -> Option<Piece> {
+fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8, measure: &layout::Measure<'_>) -> Option<Piece> {
     if !item.visible || item.alpha <= 0.0 {
         return None;
     }
@@ -1035,7 +1046,7 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
             Look::Picture { name: image.filename.trim().to_string(), source, fit }
         }
         Kind::Text(text) if !text.string.is_empty() => {
-            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment }
+            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile, measure) as f32 }
         }
         // A model with the whole menu drawn (T12 leftovers, `super::model`); the mods'
         // nif tiles with the switch off are not drawn, as in T5 [design].
@@ -1100,7 +1111,7 @@ pub(super) fn inventory_search_caret(ui: &Ui, bar: TileId, fonts: &mut FontKit<'
     let (width, height) = measure(font, &text.string, text.wrapwidth);
     item.rect.width = width;
     item.rect.height = height;
-    piece_from_item(ui, &item, true, false, &|_| number)
+    piece_from_item(ui, &item, true, false, &|_| number, &measure)
 }
 
 /// [`pieces`] with an explicit font-ID resolver (`resolve_font`), used when `xfonts`
@@ -1140,7 +1151,7 @@ pub fn pieces_with_fonts(
             continue;
         }
         let strip = matches!(select, Select::Whole { strip: Some(s), .. } if s == item.tile);
-        let Some(piece) = piece_from_item(ui, &item, whole, strip, resolve_font) else { continue };
+        let Some(piece) = piece_from_item(ui, &item, whole, strip, resolve_font, measure) else { continue };
         out.push(piece);
         if let Some(r) = root {
             drawn_roots.insert(r);
@@ -1168,7 +1179,7 @@ pub(crate) fn projected_pieces(
     }
     let mut out = Vec::new();
     for item in layout::layout_isolated(ui, root, measure, t15) {
-        let Some(mut piece) = piece_from_item(ui, &item, true, false, &font_number) else { continue };
+        let Some(mut piece) = piece_from_item(ui, &item, true, false, &font_number, measure) else { continue };
         piece.rect.left -= viewport.x;
         piece.rect.top -= viewport.y;
         if ![piece.rect.left, piece.rect.top, piece.rect.width, piece.rect.height].into_iter().all(f64::is_finite) {
@@ -1637,13 +1648,16 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             })
         }
         Look::Model { .. } => Some(model::spawn(p, node, piece.tile, model?, colour)),
-        Look::Text { string, font, wrap, alignment } => {
+        Look::Text { string, font, wrap, alignment, scale } => {
+            let factor = ctx.text_scale * scale;
+            if !factor.is_finite() || factor < 0.01 {
+                return None;
+            }
             let face = ctx.fonts.faces.get(font)?;
             let id = p
                 .spawn((node, Pickable::IGNORE))
                 .with_children(|t| {
-                    let factor=ctx.text_scale;
-                    let _units=interface::units_at(interface::unit_scale()*factor);
+                    let _units = interface::units_at(interface::unit_scale() * factor);
                     let wrap=wrap.map(|w|w/f64::from(factor));
                     let width=piece.rect.width/f64::from(factor);
                     // A hint on one line names a button: draw its glyph in the name's place
@@ -2888,7 +2902,7 @@ mod tests {
         let hud = interface::hud_rgb().map(|c| f32::from(c) / 255.0);
         assert_eq!(drawn[1].look, Look::Picture { name: "solid.dds".into(), source: Source::Shared, fit: Fit::Stretch });
         assert_eq!(drawn[1].colour[..3], hud);
-        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right });
+        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right, scale: 1.0 });
         assert_eq!(drawn[2].rect, TileRect { left: 75.0, top: 56.0, width: 30.0, height: 20.0 });
         // A parent `<rect>`'s `alpha` is not passed to its children in `HUDMainMenu`
         // (menu-xml.md §3.1.1), so `Words` keeps its own full alpha while `Mod` uses 128/255.
@@ -2965,7 +2979,28 @@ mod tests {
         assert_eq!(names, ["Back", "Clip", "Zero", "Front"]);
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
-        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left });
+        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
+    }
+
+    #[test]
+    fn piece_lines_returns_empty_for_non_positive_or_non_finite_scale() {
+        let (ui, _) = hud();
+        let tile = ui.menu(HUD_MENU).unwrap();
+        let font = crate::interface::plain_font(20.0, 10.0);
+        for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let piece = Piece {
+                tile,
+                look: Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: bad_scale },
+                rect: TileRect { left: 0.0, top: 0.0, width: 100.0, height: 20.0 },
+                clip: None,
+                colour: [1.0; 4],
+                depth: 0.0,
+                tex: None,
+                turn: None,
+                crop: None,
+            };
+            assert!(piece_lines(&piece, &font).is_empty(), "scale={bad_scale}");
+        }
     }
 
     #[test]

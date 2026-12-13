@@ -379,7 +379,7 @@ pub fn panel_line(hotkeys: &Hotkeys, hold: &HotkeyHold, sim: &SimState) -> Optio
         if slot == AMMO_SWAP {
             return Some("Ammo Swap".into());
         }
-        Some(hotkeys.0[slot].map_or_else(|| "Empty".into(), |s| sim.name(FormId(s.item)).unwrap_or("?").to_string()))
+        Some(hotkeys.0[slot].map_or_else(|| "Empty".into(), |s| sim.name(FormId(s.item)).as_deref().unwrap_or("?").to_string()))
     })
 }
 

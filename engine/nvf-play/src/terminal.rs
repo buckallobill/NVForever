@@ -488,6 +488,9 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
         .collect()
 }
 
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TerminalDrawSet;
+
 pub struct TerminalPlugin;
 
 impl Plugin for TerminalPlugin {
@@ -517,7 +520,7 @@ impl Plugin for TerminalPlugin {
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, backdrop, touch::input, (keys, mouse, apply, timers).chain().run_if(in_state(PlayState::Menu)), draw)
+                (run_aid, follow_open, open, backdrop, touch::input, (keys, mouse, apply, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -948,6 +951,14 @@ fn leave(next: &mut NextState<PlayState>, why: &str) {
     next.set(PlayState::Playing);
 }
 
+type TerminalApplyOut<'w> = (
+    MessageWriter<'w, UiSound>,
+    MessageWriter<'w, crate::lockpick::LockOpened>,
+    ResMut<'w, ReadEntries>,
+    Res<'w, MenuRows>,
+    Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn apply(
     mut input: MessageReader<TerminalInput>,
@@ -960,7 +971,7 @@ fn apply(
     mut stats: ResMut<TerminalStats>,
     mut rng: Local<Option<ChaCha8Rng>>,
     touch: Option<Res<touch::TouchState>>,
-    (mut sounds, mut opened, mut read, drawn): (MessageWriter<UiSound>, MessageWriter<crate::lockpick::LockOpened>, ResMut<ReadEntries>, Res<MenuRows>),
+    (mut sounds, mut opened, mut read, drawn, mut p2b_hooks): TerminalApplyOut,
 ) {
     let now = time.elapsed_secs();
     // The hover sound's gap is real time: the menu's pause and the game's speed do not
@@ -1044,6 +1055,9 @@ fn apply(
                         // karma, and the owner's side that sees it turns hostile
                         // (`crate::crime`; the owner, 2026-10-22).
                         opened.write(crate::lockpick::LockOpened { reference: reference.0, owner: None, how: crate::lockpick::OpenedBy::Hacked });
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
+                            q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: true, locked_out: false, guesses: stats.guesses });
+                        }
                         h.ended = Some(now);
                     }
                     Outcome::LockedOut => {
@@ -1052,6 +1066,9 @@ fn apply(
                         stats.locked_out += 1;
                         info!("terminal: >{entered}: wrong word, no attempts left: the terminal is locked for good");
                         rules::hacked(&mut rt.game, reference, false);
+                        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Hack)) {
+                            q.push(crate::codemod_p2b::Phase2bEvent::Hack { reference, granted: false, locked_out: true, guesses: stats.guesses });
+                        }
                         h.ended = Some(now);
                     }
                     Outcome::DudRemoved => {

@@ -104,7 +104,7 @@ impl<'a> Game<'a> {
     /// Whether `actor`, fighting with `cs`, holds an explosive shot that would catch a
     /// bystander (§17.6): not with Ignore Damaging Spectators, nor when its Responsibility
     /// is below iAvoidHurtingNonTargetsResponsibility [documented; the setting is in no
-    /// master: [`AVOID_HURTING_RESPONSIBILITY`], hypothesis].
+    /// master, so [`AVOID_HURTING_RESPONSIBILITY`] is the engine's observed default, #7389].
     pub fn spares_spectators(&mut self, actor: FormId, cs: &CombatStyleDef) -> bool {
         if cs.ignore_damaging_spectators {
             return false;
@@ -114,9 +114,13 @@ impl<'a> Game<'a> {
     }
 }
 
-/// iAvoidHurtingNonTargetsResponsibility where the load order has none (§17.6)
-/// [hypothesis: no master carries it].
-pub const AVOID_HURTING_RESPONSIBILITY: f64 = 30.0;
+/// iAvoidHurtingNonTargetsResponsibility where the load order has none (§17.6). The
+/// setting is in no master, so this is the engine's own default [observed: 2026-12-11,
+/// Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30, unmodified
+/// `FalloutNV.esm`, `GetNumericGameSetting iAvoidHurtingNonTargetsResponsibility` = 50.0;
+/// #7389]. Default actor Responsibility is 50, so an actor with the default Responsibility
+/// holds its fire around bystanders unless it has Ignore Damaging Spectators.
+pub const AVOID_HURTING_RESPONSIBILITY: f64 = 50.0;
 
 /// A number 1–100 from a roll in [0, 1), for "a random number from 1-100" [documented:
 /// Combat Style].
@@ -353,6 +357,64 @@ mod tests {
         let swinging = Opponent { attacking: true, ..calm };
         assert!((melee_attack_chance(&cs, 50.0, true, calm) - 55.0).abs() < 1e-4);
         assert!((melee_attack_chance(&cs, 50.0, false, swinging) - 37.5).abs() < 1e-4);
+    }
+
+    /// iAvoidHurtingNonTargetsResponsibility defaults to the engine's observed 50, not 30
+    /// (#7389): the threshold is what an actor's Responsibility is compared against, so an
+    /// actor at the default Responsibility (50) holds its fire around bystanders and one
+    /// below it does not — under the old 30 default, an actor at 40 would have spared.
+    #[test]
+    fn the_default_avoid_hurting_responsibility_is_fifty() {
+        use crate::common::*;
+        use crate::functions::set_actor_value_current;
+        use crate::game::{Game, GameConfig};
+        use crate::GameData;
+        use fnv_esm::{LoadOrder, Plugin, Schema};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = FunctionTable::load(&path).unwrap();
+
+        // No GMST record in the load order: the engine's default (50) applies.
+        let plugins = vec![Plugin::parse(&tes4(), "Test.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, table.clone(), &catalog, &refs);
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+
+        let p = FormId::PLAYER_REF;
+        let cs = CombatStyleDef::default();
+        // The constant is the engine's observed default, 50 (not the old 30) [#7389].
+        assert_eq!(AVOID_HURTING_RESPONSIBILITY, 50.0);
+        // An actor at the default Responsibility (50) holds its fire around bystanders.
+        set_actor_value_current(&mut g, p, crate::actor_values::RESPONSIBILITY, 50.0).unwrap();
+        assert!(g.spares_spectators(p, &cs), "Responsibility 50 holds its fire under the default 50");
+        // One below it (40) fires freely — the bug was 30, under which 40 would have spared.
+        set_actor_value_current(&mut g, p, crate::actor_values::RESPONSIBILITY, 40.0).unwrap();
+        assert!(!g.spares_spectators(p, &cs), "Responsibility 40 fires freely under the default 50");
+
+        // An explicit GMST record still wins: with the setting at 30, Responsibility 40
+        // spares again (40 >= 30); a runtime change still applies over the record.
+        // The setting's Editor ID starts with `i`, so its GMST DATA is an integer (#7389:
+        // the engine reads iAvoidHurtingNonTargetsResponsibility as 50, an integer).
+        let gmst_rec = record(b"GMST", 0, 0x801, &[sub(b"EDID", z("iAvoidHurtingNonTargetsResponsibility")), sub(b"DATA", 30i32.to_le_bytes().to_vec())]);
+        let with_record = [tes4(), top(b"GMST", &gmst_rec)].concat();
+        let plugins2 = vec![Plugin::parse(&with_record, "Test.esm".into()).unwrap()];
+        let lo2 = LoadOrder::new(&plugins2).unwrap();
+        let forms2 = FormStore::build(&lo2, &schema);
+        let refs2 = RefTable::build(&lo2, &schema);
+        let data2 = GameData::build(&lo2, &schema, table, &catalog, &refs2);
+        let mut g2 = Game::new(&data2, World::new(&forms2, &refs2, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() });
+        set_actor_value_current(&mut g2, p, crate::actor_values::RESPONSIBILITY, 40.0).unwrap();
+        assert!(g2.spares_spectators(p, &cs), "the GMST record (30) still applies over the default");
+        g2.world.change_setting("iAvoidHurtingNonTargetsResponsibility", fnv_sim::settings::Setting::Int(60)).unwrap();
+        set_actor_value_current(&mut g2, p, crate::actor_values::RESPONSIBILITY, 50.0).unwrap();
+        assert!(!g2.spares_spectators(p, &cs), "a runtime change (60) still wins over the record");
     }
 
     #[test]

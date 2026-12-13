@@ -53,6 +53,10 @@
 //!   when its cell is [observed: rs1: Chet killed and raised in the unloaded general
 //!   store, GetDead 0, position unchanged, standing when the player arrived].
 //! - It leaves combat (`Game::stop_combat`) [hypothesis: a new actor starts calm].
+//! - A roll that gives a pick with another record or race swaps the abilities the old
+//!   pick's record and race gave it (SPLO) for the new pick's, their effects with them
+//!   (`Game::regive_pick_abilities`, #7044) [hypothesis: as the roll itself, observed: owner 2026-10-17, "generated
+//!   again"]; an ability a script added stays, unless the old pick listed it too.
 //! - A dead actor's effect shaders played by script stop (`ScriptLooks::stop_all`): a
 //!   plasma or laser death plays its goo or ash until stopped, ending with the body
 //!   dissolved (GooificationEffect's script 0x000C7691: two `PlayMagicShaderVisuals`
@@ -85,6 +89,10 @@ impl Game<'_> {
     /// `actor.ResurrectActor animate` (module notes).
     pub fn resurrect(&mut self, r: FormId, animate: bool) {
         let regenerated = self.is_dead(r);
+        // The abilities its pick gave it, read before the pick is rolled again (#7044).
+        let old_abilities = if regenerated { self.given_pick_abilities(r) } else { Vec::new() };
+        // Back up while dying: its OnDeath never comes [hypothesis] (#7372).
+        self.dying.retain(|d| d.0 != r);
         let e = self.extra.entry(r).or_default();
         e.dead = false;
         e.unconscious = false;
@@ -109,6 +117,8 @@ impl Game<'_> {
         }
         if regenerated {
             e.rolls += 1;
+            // A new pick may bring other movement flags (#7419).
+            self.actor_flags_gen += 1;
         }
         let rolls = e.rolls;
         if was_culled {
@@ -125,6 +135,7 @@ impl Game<'_> {
         if regenerated {
             restocked = self.roll_again(r, rolls);
             self.stop_combat(r);
+            self.regive_pick_abilities(r, &old_abilities);
         }
         self.resurrections.push(Resurrection { actor: r, animate, regenerated, rolls, restocked });
     }

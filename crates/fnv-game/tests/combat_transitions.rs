@@ -331,6 +331,27 @@ fn a_death_line_cut_after_one_cry_ends_early_and_brings_its_answer_forward() {
 }
 
 #[test]
+fn a_dead_actors_scripted_say_is_refused_but_for_the_death_topic() {
+    // #7075: an actor is dead when its OnDeath runs, so a Say there on itself goes through
+    // `Game::say_by_script` with the actor dead. A Death line goes on after its speaker
+    // died, and is said; any other topic's line would be cut the next frame, and is
+    // refused up front.
+    let f = fixture();
+    let mut g = game(&f);
+    let raider = FormId(RAIDER_REF);
+    assert!(g.kill(raider, Some(FormId::PLAYER_REF)));
+    g.speech.clear();
+    let topic = |edid: &str| FormId(TOPICS.iter().find(|t| t.1 == edid).expect("a test topic").0);
+    let from = g.events.len();
+    assert_eq!(g.say_by_script(raider, None, topic("Wake"), false), None);
+    assert!(!g.events[from..].iter().any(|e| matches!(e.kind, fnv_game::trace::EventKind::LineStarted { .. })), "no line starts");
+    let death = line_of(&f, "Death");
+    assert_eq!(g.say_by_script(raider, None, topic("Death"), false), Some(death));
+    g.tick();
+    assert!(g.speech.iter().any(|s| s.speaker == raider && s.info == death), "the Death line goes on");
+}
+
+#[test]
 fn death_responses_wait_for_each_other() {
     // #2156 (owner's playtest 2026-11-11): a DeathResponse was said after every death.
     // One is said, then none for DEATH_RESPONSE_SECONDS, whoever would say it.
@@ -654,6 +675,42 @@ fn an_alarmer_that_heard_an_event_stays_in_its_partys_search_past_the_event_sett
 }
 
 #[test]
+fn an_actor_with_its_ai_off_hears_no_event() {
+    // #7363: SetActorsAI 0, "will not process packages, detection, Havok or animation"
+    // [documented: GECK wiki SetActorsAI]: a shot it would hear leaves it Normal.
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture_with_gmsts(&[]);
+    let mut g = game(&f);
+    let (actor, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
+    let shot = DetectionEvent { owner: player, at: [2000.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet };
+    let heard = Detection { value: -10.0, band: Band::Noticed, ..Detection::default() };
+    g.extra.entry(actor).or_default().ai_off = true;
+    assert!(!g.hear_event(actor, &shot, &heard));
+    g.settle_awareness();
+    assert_eq!(g.awareness.state(actor), State::Normal);
+    // AI back on: it hears it.
+    g.extra.entry(actor).or_default().ai_off = false;
+    assert!(g.hear_event(actor, &shot, &heard));
+    // ToggleActorsAI (`tai`) turns everyone's off.
+    g.toggles.actors_ai_off = true;
+    assert!(!g.hear_event(actor, &shot, &heard));
+}
+
+#[test]
+fn an_events_owner_sneaks_by_its_own_state() {
+    // #7363 [design]: a sneaking NPC's event is measured as sneaking, as the player's is;
+    // the player by its own sneak state (`Game::sneaks` does not answer for it).
+    let f = fixture_with_gmsts(&[]);
+    let mut g = game(&f);
+    let npc = FormId(RAIDER_REF);
+    assert!(g.event_owner_sneaks(FormId::PLAYER_REF, true));
+    assert!(!g.event_owner_sneaks(FormId::PLAYER_REF, false));
+    assert!(!g.event_owner_sneaks(npc, true), "the player's sneaking is not the NPC's");
+    g.extra.entry(npc).or_default().force_sneak = true;
+    assert!(g.event_owner_sneaks(npc, false));
+}
+
+#[test]
 fn alert_quick_drop_reads_gmsts_and_leaves_lost_searches_alone() {
     use fnv_game::awareness::Timers;
     let (actor, player) = (FormId(RAIDER_REF), FormId::PLAYER_REF);
@@ -833,19 +890,47 @@ fn a_kept_combat_target_gives_way_to_a_new_one_death_and_stop_combat_and_itr_com
 }
 
 #[test]
-fn an_alert_actor_that_never_fought_reads_search_and_no_target() {
-    // Alert alone is left as it was until a capture shows what it reads (#2121).
+fn an_alert_actor_that_never_fought_reads_combat_and_no_target() {
+    // A never-detected Alert reads COMBAT 5 / 13, as Combat and Lost do, never SEARCH 36 /
+    // SEARCH_FOR_ATTACKER 29 [observed: #7391's capture, a LvlFiendGun in Caution].
     let f = fixture();
     let mut g = game(&f);
     let raider = FormId(RAIDER_REF);
     g.observe_threat(raider, FormId::PLAYER_REF, &Detection { value: -10.0, band: Band::Noticed, ..Detection::default() }, [800.0, 0.0, 0.0]);
     g.settle_awareness();
     assert_eq!(g.awareness.state(raider), State::Alert);
-    assert_eq!(call(&mut g, GET_CURRENT_AI_PROCEDURE, raider, &[]), 36.0);
-    assert_eq!(call(&mut g, GET_CURRENT_AI_PACKAGE, raider, &[]), 29.0);
+    assert_eq!(call(&mut g, GET_CURRENT_AI_PROCEDURE, raider, &[]), 13.0);
+    assert_eq!(call(&mut g, GET_CURRENT_AI_PACKAGE, raider, &[]), 5.0);
     assert_eq!(target(&mut g, raider), 0.0);
     assert_eq!(call(&mut g, IS_IN_COMBAT, raider, &[]), 1.0);
     assert!(g.draws_weapon(raider) && g.alert_stance(raider), "it still draws its weapon");
+}
+
+/// GetPCDetectionState, as a script reads it.
+fn pc_detection_state(g: &mut Game) -> f64 {
+    match g.run_query("Begin Function { }\nSetFunctionValue (GetPCDetectionState)\nEnd\n", Default::default()).unwrap() {
+        fnv_script::vm::XVal::Num(x) => x,
+        other => panic!("GetPCDetectionState: {other:?}"),
+    }
+}
+
+#[test]
+fn get_pc_detection_state_reads_danger_when_a_friend_detects_the_player_more_surely_than_the_enemy() {
+    // #7052: the watchman (the player's faction, not fighting) is surer of the player than
+    // the raider fighting it; any detector fighting the player makes DANGER (3), not only
+    // the highest one.
+    let f = fixture();
+    let mut g = game(&f);
+    let (raider, watchman, player) = (FormId(RAIDER_REF), FormId(WATCHMAN_REF), FormId::PLAYER_REF);
+    let sure = Detection { value: 50.0, band: Band::Detected, ..Detection::default() };
+    g.detection.record(watchman, player, sure, g.time);
+    assert_eq!(pc_detection_state(&mut g), 2.0, "detected by a friend alone");
+    measured_fight(&mut g, raider, player);
+    g.detection.record(watchman, player, sure, g.time);
+    assert_eq!(g.combat_target_of(raider), Some(player));
+    assert_ne!(g.combat_target_of(watchman), Some(player));
+    assert_eq!(g.detection.highest(player).map(|(who, _)| who), Some(watchman), "the friend scores highest");
+    assert_eq!(pc_detection_state(&mut g), 3.0, "the raider fighting the player is danger");
 }
 
 // ---- targets the engine no longer measures (#3390) ---------------------------------------

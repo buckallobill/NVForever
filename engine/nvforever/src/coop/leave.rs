@@ -90,7 +90,10 @@ pub(super) fn host_ends(
         (_, Some(_)) => "the game quits",
         _ => return,
     };
-    if coop.is_host() {
+    if coop.is_host() && coop.quiet_on_load {
+        info!("co-op: this PC's lobby ends without a goodbye ({why}, for a load): player 2's game waits for the new run's");
+        coop.stop_hosting();
+    } else if coop.is_host() {
         info!("co-op: the host ends the lobby ({why}): the guests are told");
         coop.stop_hosting();
         std::env::set_var(NO_LOBBY_ENV, "1");

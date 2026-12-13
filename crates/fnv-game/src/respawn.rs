@@ -23,6 +23,13 @@
 //!   damage, killer, factions, packages: `RefExtra` dropped). The wiki's "with 0 HP" is not
 //!   copied: it comes back with its full health [design: an actor alive at 0 health has no
 //!   meaning here; the owner checks].
+//!   What its death left goes as with ResurrectActor (`crate::resurrect`, #7044): its
+//!   ash or goo pile is removed and the effect shaders scripts played on its body stop
+//!   [hypothesis: as ResurrectActor's, #6104]. What the dead instance left outside
+//!   `RefExtra` goes too [design, #7044]: its active effects (no finish block runs),
+//!   its combat and awareness state, the yield it forgave, the detections it is in, and
+//!   the script orders it was carrying out (UseWeapon, a walk-up greeting, Look). Crimes
+//!   against the player, quest and script variables and ownership stay.
 //! - The cell's scripted references run their OnReset blocks (`Game::cell_reset_blocks`).
 //! - Respawning containers in the cell go back to their authored contents
 //!   (`fnv_sim::World::attach_cell`, docs/spec-notes/simulation.md §3).
@@ -154,6 +161,36 @@ impl Game<'_> {
         // The script it runs now (its pick's, a SetScript change included), before the
         // pick is made again.
         let before = self.ref_script(r);
+        // What its death left goes as ResurrectActor's does (#6104, #7044): its ash or goo
+        // pile (linked from the extra data dropped below, so first), and the shaders
+        // scripts played on its body. A body its critical stage culled is listed for the
+        // engine to draw again: the residents draw theirs anew, any other keeps its
+        // hidden visuals until told.
+        if self.culled(r) {
+            self.script_looks.critical_changed.push(r);
+        }
+        self.remove_ash_pile(r);
+        if self.script_looks.stop_all(r) {
+            tracing::info!("cell reset: {r}: the effect shaders scripts played on its body stop");
+        }
+        // The dead instance's run-time state kept outside its extra data goes with it as
+        // well (#7044) [design: as `RefExtra`, module notes]. Its active effects end with
+        // no finish block run on the body (what outlived its death: "No Death Dispel"
+        // effects, spells a script added; its record's abilities are given anew); its
+        // fight, the fights scripts ordered and the yield it forgave (crimes against the
+        // player stay, as at an essential's knockout); the detections it is in; and the
+        // script orders it was carrying out (UseWeapon, a StartConversation walk-up, Look).
+        let effects: Vec<u32> = self.effects.iter().filter(|e| e.target == r).map(|e| e.id).collect();
+        for id in effects {
+            self.finish_effect(id, false);
+        }
+        self.clear_essential_knockout_combat(r);
+        self.fighting.remove(&r);
+        self.provocations.forgiven.remove(&r);
+        self.detection.forget(r);
+        self.drop_weapon_use(r);
+        self.walk_up_greets.remove(&r);
+        self.senses.looks.remove(&r);
         self.extra.remove(&r);
         if let Some(p) = self.world.placed.get(r) {
             let (cell, pos, rot) = (p.cell, p.pos, p.rot);

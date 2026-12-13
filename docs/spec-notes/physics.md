@@ -756,7 +756,14 @@ playtest list 5 item 59]. The tumbleweeds roll with the weather's wind: [wind](w
   order the thread finishes in; its tests find the world bit-identical (state digest,
   loaded cells, stats) whether the loader finishes cells forwards or backwards, to loading
   every cell on the main thread, and between two runs [observed: tests in
-  `engine/nvf-play/src/phys/tests.rs`] (docs/design/layer4-play.md §6).
+  `engine/nvf-play/src/phys/tests.rs`] (docs/design/layer4-play.md §6). A panic while a
+  cell is prepared (#6655: one inside parry's BVH refit ended a 0.9.2 run, first on the
+  loader thread, then on the main thread preparing the same cell again [observed: crash
+  report]) skips that cell with a warning: it counts as loaded with nothing in it, on
+  either thread, and the loader thread keeps running. A panic building a smoothed
+  terrain mesh falls back to the LAND grid as stored, so the cell keeps its ground
+  [design; tests `a_panic_preparing_a_cell_skips_it_and_the_loader_lives_6655`,
+  `a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655`].
 - **Snapshots**: `PhysWorld::snapshot` copies the whole world (bodies, colliders, contact
   graph, islands, broad phase); stepping the copy and the original with the same inputs
   stays bit-identical, a character included [implementation evidence: test
@@ -928,8 +935,8 @@ decides what the next query refresh costs.
     that skips it. So the tie ordering is history-dependent, as it was before;
     identical histories still give identical answers. The standalone capsules change
     which arbitrary winner a given history picks.
-  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`,
-    `hitvol_ties_*`) run the same script on both representations
+  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`) run the
+    same script on both representations. As first written, before #1459
     [observed: `cargo test -p fnv-phys --test synthetic hitvol`, 2026-11-03]:
     - 16 tests: 8 scenarios run twice, once exact (`hitvol_diff_*`, every compared
       value to the bit) and once relaxed (`hitvol_ties_*`: distances, points of rays,
@@ -956,6 +963,10 @@ decides what the next query refresh costs.
       2026-11-03].
     - Canonical tie-break (time of impact, then owner): not done; issue #1459. Done
       since, see the next item.
+    - Since #1459 all 8 exact tests pass and none is `#[ignore]`d. A passing exact test
+      implies the relaxed one (it only excuses differences the exact one already
+      rejects), so the relaxed runs, `tied` and its own test were removed (#7295): 8
+      tests, one per scenario, every compared value to the bit.
 - **Canonical tie-break** [design, #1459]. First-hit `ray` and `sweep` now return, of all
   candidates, the one with the smallest time of impact and, among exactly equal times
   (the same f32), the smallest by:
@@ -1201,6 +1212,26 @@ How many fixed steps a second play takes [design: the owner's approved plan,
   buoyancy (rates over `dt`), the drawn height's spring (exact over `dt`), the ragdolls'
   and wrecks' calm rules (seconds), the residents' stuck rule (frame seconds). The step
   counts left (`steps_blocked`, `held_steps`, the status line's) are report tallies.
+- **The landing table's entries last 1/60 s at every rate** (#7152, 2026-12-10)
+  [design]: a step takes the entry whose 1/60 s holds the step's start
+  (`air::landing_index`, floor of seconds × 60). The table was read at the nearest entry
+  (rounded), which at 120 Hz took each entry half a step early and cut the slow-down
+  after a landing (the first two entries, 81 units/s) from 33 ms to 25 ms; at 60 Hz the
+  entry is the step count either way, so nothing changes there.
+- **A jump and a start at 60 and 120 Hz** (#7152, a player report that jumps and starting
+  to move felt heavier at 120) [observed: `nvf-play` tests `player::rate_feel_tests`,
+  through the whole player step with Movement Inertia off and on, drawn at 120 and at 60
+  frames a second]: a standing and a running jump peak at 61.6 units and land after
+  0.85 s at both rates; the feet follow the same heights over time to within 0.01 units
+  and the same distance (with Movement Inertia off exactly, since the landing table fix
+  above, 2.6 units apart before it; on, within 1.3 units, its spring); a start from rest
+  reaches run speed alike. The character is off the ground from the
+  jump's first step at 60, 120, 144 and 160 Hz (not counted as walking off an edge, which
+  would land it early and smooth its drawn height as the ground's). The one difference
+  drawn is the interpolation's: the player is drawn between the last two steps, one step
+  behind, 16.7 ms at 60 and 8.3 ms at 120 [design: `PhysState::draw_alpha`]. Nothing in
+  the physics makes 120 heavier; what the player felt is not found [hypothesis: a
+  frame-paced part of the view or the clips].
 - **What changes with the rate** [observed: `fnvtool phys walk` with the
   `parity-lab/inputs/layer4/move_*.walk.json` scripts scaled to the same seconds at each
   rate, and `character_rules_hold_at_every_physics_rate` in

@@ -166,6 +166,14 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     // [observed: observer batch o37 on #6977;
     // documented: GECK wiki Experience Settings, default 200].
     ("iXPBase", Setting::Int(200)),
+    // The weekdays merchants restock on (0 Sunday): no master defines either
+    // [observed: 2026-12-09, no such string in the six FalloutNV masters]; Ringo's box
+    // restocked on days 0 and 3 modulo 7 [observed: docs/spec-notes/simulation.md §3]
+    // (#7070).
+    // [documented: GECK wiki Merchant Restocking, "iMerchantRespawnDay1 ... Default = 0"].
+    ("iMerchantRespawnDay1", Setting::Int(0)),
+    // [documented: GECK wiki Merchant Restocking, "iMerchantRespawnDay2 ... Default = 3"].
+    ("iMerchantRespawnDay2", Setting::Int(3)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).

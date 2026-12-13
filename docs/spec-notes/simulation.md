@@ -294,6 +294,16 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   simulation still applies the Ringo rule to every merchant container
   (`world::is_merchant_restock_day`) [hypothesis, refuted for Chet], to be revisited
   with a capture that reads Chet's box daily.
+  **The two weekdays are game settings** (#7070): `iMerchantRespawnDay1` and
+  `iMerchantRespawnDay2`, "Day of the week merchants will restock", defaults 0 (Sunday)
+  and 3 (Wednesday); setting both below 0 or above 6 stops restocking [documented: GECK
+  wiki Merchant Restocking]. No master defines either [observed: 2026-12-09], so the
+  engine's built-in defaults give Ringo's days 0 and 3 above. The simulation reads both
+  (`World::merchant_restock_days`, built-in defaults in `settings::builtin_default`), so a
+  plugin or `SetNumericGameSetting` that changes them moves the restock days; a value
+  outside 0..=6 is never a restock day. GetDayOfWeek's numbering (GameDaysPassed modulo 7,
+  0 Sunday) is the weekday they are matched against [hypothesis: the setting's days and
+  GetDayOfWeek's are the same count].
   A merchant box whose base lacks the Respawns flag (Primm, Prospector's Den,
   0x0017409C, base `VLootSackVendorWastelandT2RSPros`; `bl_primm_restock`, both
   substitutes) was emptied and **never refilled in 7 days** of daily reads [observed]; so

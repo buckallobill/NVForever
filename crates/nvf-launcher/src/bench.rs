@@ -288,6 +288,7 @@ pub fn out_dir(benchmarks: &Path, id: &str, suite: Suite) -> PathBuf {
 /// processes share, is read by a thread that passes on the `benchmark…` lines and reads
 /// past the rest, so the pipe never fills.
 pub fn spawn(exe: &Path, args: &[String], mod_layers: &[PathBuf]) -> std::io::Result<(Child, Receiver<String>)> {
+    crate::launch::check_command_line(exe, args, mod_layers, cfg!(windows))?;
     let mut c = Command::new(exe);
     c.args(args);
     for layer in mod_layers {
@@ -958,7 +959,11 @@ mod tests {
         assert!(window.contains("split_once(['x', 'X'])") && window.contains("s.x >= 320 && s.y >= 240 && s.x <= 16384 && s.y <= 16384"));
         assert!(window.contains("Borderless"));
         let play = read("nvf-play/src/settings.rs");
-        assert!(play.contains("pub const SECTION: &str = \"Settings\";") && play.contains("\"1\" | \"true\" | \"on\" | \"yes\" => Some(true)"));
+        // The words a switch reads as on are the layout crate's since the launcher reads them
+        // too (`nvf_settings_layout::parse_switch`); nvf-play hands its own `parse_switch` on to it.
+        let layout = read("../crates/nvf-settings-layout/src/lib.rs");
+        assert!(play.contains("pub const SECTION: &str = \"Settings\";") && play.contains("nvf_settings_layout::parse_switch(v)"));
+        assert!(layout.contains("\"1\" | \"true\" | \"on\" | \"yes\" => Some(true)"));
     }
 
     /// The engine still takes each tier the page offers, under the same name and file, from the

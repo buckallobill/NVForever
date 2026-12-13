@@ -173,6 +173,11 @@ scripts do the work [observed, FalloutNV.esm]:
   Left/Right (A/D) step round the usable buttons; a click, Enter or Space uses one; E, Esc
   or Exit closes [documented: E is the cancel button; design: the rest]. The screenshot's
   small arrow from the hub towards the picked slice is not drawn.
+- With a controller the left stick points at a slice: pushed at least half way, it picks
+  the slice in its direction, as the pointer at that angle would, and the pick stays when
+  it is let go; A uses it, B closes, the D-pad's left and right step round (the shared menu
+  keys, Enter, Esc and the arrows) [design, #7350; how the original takes the stick is not
+  checked] (`companion_wheel::aimed`).
 
 ## 6. Companions sneaking with the player
 
@@ -189,7 +194,7 @@ scripts do the work [observed, FalloutNV.esm]:
 
 ## 7. Not built
 
-- The Xbox controller callouts and the controller's stick on the wheel; the menu's
+- The Xbox controller callouts on the wheel; the menu's
   sounds; the blur behind it; the arrow from the hub.
 - Hardcore's essential teammates, the companions' perks' effects, the Pip-Boy map
   marker for teammates.

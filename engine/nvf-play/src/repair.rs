@@ -314,7 +314,8 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
         let groups: Vec<(FormId, Extra, i32)> = rt.game.world.inventory_mut(FormId::PLAYER_REF).map(|i| i.groups().collect()).unwrap_or_default();
         let mut rows = Vec::new();
         for (item, extra, count) in groups {
-            let Some(BaseData::Item(it)) = forms.get(item).map(|b| &b.data) else { continue };
+            let Some(form) = forms.get(item) else { continue };
+            let BaseData::Item(it) = &form.data else { continue };
             let gear = match it.kind {
                 ItemKind::Weapon => Gear::Weapon,
                 ItemKind::Armor if !it.non_playable => Gear::Armor,

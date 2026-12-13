@@ -155,9 +155,13 @@ pub mod func {
     pub const GET_STAGE: u16 = 0x3A;
     pub const GET_ATTACKED: u16 = 0x3F;
     pub const GET_IS_SEX: u16 = 0x46;
+    /// Answered by the game for the actor (`World`): The Honest Hearts cross-legged sit.
+    pub const GET_IN_FACTION: u16 = 0x47;
     pub const GET_IS_ID: u16 = 0x48;
     pub const GET_RANDOM_PERCENT: u16 = 0x4D;
     pub const GET_IS_ALERTED: u16 = 0x5B;
+    /// Answered by the game for the actor (`World`): The Pitt's work-spot loop.
+    pub const GET_CURRENT_AI_PROCEDURE: u16 = 0x8F;
     pub const GET_SITTING: u16 = 0x9F;
     pub const GET_FURNITURE_MARKER_ID: u16 = 0xA0;
     pub const IS_CURRENT_FURNITURE_REF: u16 = 0xA2;
@@ -240,7 +244,10 @@ impl User {
 /// What the game's state answers for a condition function the user of the furniture
 /// does not decide: the function's index and its first parameter as a form; `None` when
 /// it is not known [observed: Doc Mitchell's own way of getting up from a chair is
-/// chosen by `GetStage` of the opening quest, idles.md §6].
+/// chosen by `GetStage` of the opening quest, idles.md §6]. A game answers it for the
+/// one actor it picks for, so it covers the actor's own state too: its factions
+/// (`GetInFaction`, Honest Hearts' cross-legged sit) and what it is doing
+/// (`GetCurrentAIProcedure`, The Pitt's work-spot loop) [observed: furniture.md §3, #5844].
 pub type World<'a> = &'a dyn Fn(u16, Option<FormId>) -> Option<f32>;
 
 /// A condition with its form parameter resolved against the load order.
@@ -690,9 +697,100 @@ impl Use {
     }
 }
 
+/// Where in its loop (0-1) an actor's stay clip starts when it is put on its furniture
+/// at once, with no getting-on clip to end on the loop's first pose (a cell drawn with
+/// the actor already on it): its own place, from its reference, so that two actors put
+/// on like furniture in the same frame do not play the same loop in step [design: #7148,
+/// the Atomic Wrangler's two barkeepers, both put back on their BarKeep in one frame, leaned
+/// on the bar in lockstep for minutes; whether the original offsets them is observer check
+/// `observer-checks/7148-barkeeper-idles.md`]. The same reference always gets the same
+/// place (a reload looks the same).
+pub fn stay_offset(actor_ref: u32) -> f32 {
+    // A 32-bit mix (every input bit reaches every output bit), so neighbouring
+    // references (0x0010D8E6 and 0x0010D8E8) land far apart.
+    let mut x = actor_ref.wrapping_add(0x9E37_79B9);
+    x = (x ^ (x >> 16)).wrapping_mul(0x85EB_CA6B);
+    x = (x ^ (x >> 13)).wrapping_mul(0xC2B2_AE35);
+    x ^= x >> 16;
+    (x >> 8) as f32 / (1u32 << 24) as f32
+}
+
+/// Where an actor's first pass of its furniture loop starts: the place (0-1) its
+/// getting-on clip starts at, and the place its stay loop starts at once on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopStart {
+    pub get_on_from: f32,
+    pub stay_offset: f32,
+}
+
+/// [`LoopStart`] for actor `actor_ref`: put on at once, the stay loop starts at
+/// [`stay_offset`]; walked up to furniture whose getting-on clip is the loop itself (the
+/// BarKeep's `SpecialIdle_barkeeper03` both ways), the getting-on clip starts there
+/// instead and ends at the loop's beginning, so the loop goes on without a jump; any
+/// other getting-on clip plays whole and the loop starts at its beginning, where that
+/// clip ends [design: #7148, the Garrets walked onto their BarKeep a quarter of a second
+/// apart on a fresh cell load, as near in step as when put back on].
+pub fn loop_start(actor_ref: u32, at_once: bool, get_on_is_loop: bool) -> LoopStart {
+    let o = stay_offset(actor_ref);
+    match (at_once, get_on_is_loop) {
+        (true, _) => LoopStart { get_on_from: 0.0, stay_offset: o },
+        (false, true) => LoopStart { get_on_from: o, stay_offset: 0.0 },
+        (false, false) => LoopStart { get_on_from: 0.0, stay_offset: 0.0 },
+    }
+}
+
+/// The place (0-1) in a stay loop of `len` seconds, `t` seconds after the actor got on,
+/// for a loop started `offset` ([`stay_offset`]) of the way in.
+pub fn stay_phase(t: f32, len: f32, offset: f32) -> f32 {
+    let p = (t.max(0.0) / len.max(1e-3) + offset).fract();
+    if p.is_finite() { p } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_actors_put_on_at_once_start_their_loops_apart() {
+        // The Atomic Wrangler's barkeepers (#7148): neighbouring references.
+        let (a, b) = (stay_offset(0x0010_D8E6), stay_offset(0x0010_D8E8));
+        let apart = (a - b).abs().min(1.0 - (a - b).abs());
+        assert!(apart >= 0.1, "{a} {b}");
+        // The same actor, the same place; always within the loop.
+        assert_eq!(stay_offset(0x0010_D8E6), a);
+        let mut seen = std::collections::BTreeSet::new();
+        for r in 0x0010_D800..0x0010_D900u32 {
+            let o = stay_offset(r);
+            assert!((0.0..1.0).contains(&o));
+            seen.insert((o * 10.0) as u32);
+        }
+        // Spread over the loop, not bunched.
+        assert_eq!(seen.len(), 10);
+    }
+
+    #[test]
+    fn the_first_pass_starts_at_the_actors_place() {
+        let r = 0x0010_D8E6;
+        let o = stay_offset(r);
+        assert_eq!(loop_start(r, true, true), LoopStart { get_on_from: 0.0, stay_offset: o });
+        assert_eq!(loop_start(r, true, false), LoopStart { get_on_from: 0.0, stay_offset: o });
+        // Walked up, the loop as its own getting-on clip: that clip starts at the place.
+        assert_eq!(loop_start(r, false, true), LoopStart { get_on_from: o, stay_offset: 0.0 });
+        // A getting-on clip of its own plays whole.
+        assert_eq!(loop_start(r, false, false), LoopStart { get_on_from: 0.0, stay_offset: 0.0 });
+    }
+
+    #[test]
+    fn the_stay_phase_loops_from_the_offset() {
+        assert_eq!(stay_phase(0.0, 4.0, 0.0), 0.0);
+        assert!((stay_phase(1.0, 4.0, 0.0) - 0.25).abs() < 1e-6);
+        assert!((stay_phase(1.0, 4.0, 0.5) - 0.75).abs() < 1e-6);
+        assert!((stay_phase(3.0, 4.0, 0.5) - 0.25).abs() < 1e-6);
+        // Two actors on the same clip at the same time stay the offset apart.
+        let (a, b) = (stay_phase(7.3, 4.0, 0.1), stay_phase(7.3, 4.0, 0.6));
+        assert!(((a - b).abs() - 0.5).abs() < 1e-5);
+        assert_eq!(stay_phase(1.0, 0.0, f32::NAN), 0.0);
+    }
 
     fn user(state: u8, marker_id: u8) -> User {
         User {
@@ -790,6 +888,42 @@ mod tests {
         assert_eq!(at(0.0).as_deref(), Some("front_exit"));
         // Without a game the stage is not known: the plain exit.
         assert_eq!(clip(&t, &u).as_deref(), Some("front_exit"));
+    }
+
+    /// The add-ons' shapes (#5844): Honest Hearts' cross-legged sit asks `GetInFaction` of
+    /// one faction before the plain floor sit; The Pitt's work-spot loop asks
+    /// `GetCurrentAIProcedure != 50` with `GetSitting == 1`. Both are answered by the game
+    /// for the actor; without one they stay unanswered and the plain clips are taken.
+    #[test]
+    fn the_actors_faction_and_procedure_choose_the_add_on_clips() {
+        let faction = FormId(0x0100_F675);
+        let member = Cond { param1: Some(faction), param1_raw: 0xF675, ..cond(func::GET_IN_FACTION, 0, 1.0) };
+        let nodes = vec![
+            node(1, Some("cross_legged_down"), vec![member.clone()], vec![]),
+            node(2, Some("floor_sit_enter"), vec![], vec![]),
+            node(3, None, vec![cond(func::GET_SITTING, 0, 2.0)], vec![0, 1]),
+            node(4, Some("pitt_work_loop"), vec![cond(func::GET_CURRENT_AI_PROCEDURE, 1, 50.0), cond(func::GET_SITTING, 0, 1.0)], vec![]),
+            node(5, Some("plain_loop"), vec![cond(func::GET_SITTING, 0, 1.0)], vec![]),
+        ];
+        let t = UseIdles { nodes, roots: vec![2, 3, 4] };
+        let game = |in_faction: bool, procedure: f32| {
+            move |f: u16, p: Option<FormId>| match f {
+                func::GET_IN_FACTION => Some(if p == Some(faction) && in_faction { 1.0 } else { 0.0 }),
+                func::GET_CURRENT_AI_PROCEDURE => Some(procedure),
+                _ => None,
+            }
+        };
+        let on = user(state::GETTING_ON, 13);
+        let at = |u: &User, w: World| t.pick_in(u, w).map(|p| p.clip);
+        assert_eq!(at(&on, &game(true, 48.0)).as_deref(), Some("cross_legged_down"));
+        assert_eq!(at(&on, &game(false, 48.0)).as_deref(), Some("floor_sit_enter"));
+        assert_eq!(at(&on, NO_WORLD).as_deref(), Some("floor_sit_enter"));
+        let stay = user(state::LOOP, 13);
+        assert_eq!(at(&stay, &game(false, 48.0)).as_deref(), Some("pitt_work_loop"));
+        assert_eq!(at(&stay, &game(false, 0.0)).as_deref(), Some("pitt_work_loop"));
+        // 50 (CANNIBAL_FEED in the wiki's table) is the one procedure that keeps it out.
+        assert_eq!(at(&stay, &game(false, 50.0)).as_deref(), Some("plain_loop"));
+        assert_eq!(at(&stay, NO_WORLD).as_deref(), Some("plain_loop"));
     }
 
     #[test]

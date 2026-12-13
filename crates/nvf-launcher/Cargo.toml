@@ -15,7 +15,7 @@ default = ["desktop"]
 desktop = [
     "dep:nvf-dlss-files", "dep:uuid", "dep:eframe", "dep:egui_extras", "dep:image",
     "dep:egui_commonmark", "dep:ureq", "dep:sha2", "dep:zip", "dep:tar", "dep:flate2",
-    "dep:rfd", "dep:windows-sys", "dep:winresource", "dep:trash",
+    "dep:rfd", "dep:windows-sys", "dep:winresource", "dep:trash", "dep:bytemuck",
 ]
 mobile = []
 
@@ -51,6 +51,10 @@ eframe = { version = "0.37", default-features = false, features = ["clipboard", 
 # Pictures (the logo, the newest save's thumbnail, news images) through egui's image loader.
 egui_extras = { version = "0.37", default-features = false, features = ["image"], optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"], optional = true }
+# A theme's background picture is decoded into buffers the launcher allocates itself (so a
+# refused allocation is a message, not an abort), 16-bit and float ones viewed as bytes for the
+# decoder (src/theme_picture.rs). Already in the tree through image and egui. MIT/Apache-2.0/Zlib.
+bytemuck = { version = "1", default-features = false, optional = true }
 # The news posts are Markdown (the site's and the release notes). MIT/Apache-2.0.
 egui_commonmark = { version = "0.26", default-features = false, features = ["pulldown_cmark", "load-images"], optional = true }
 # The news: HTTPS through the system's TLS, as the player reports do (engine/nvforever/Cargo.toml).

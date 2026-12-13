@@ -80,6 +80,15 @@ fn release_swapped(time: Res<Time<Real>>, mut swapped: ResMut<Swapped>, mut sinc
     }
 }
 
+/// A drawn shape of the player's own body (either view's rig). Those carry no `RefVisual`,
+/// so a `SwapTexture Player "shape" "texture"` found nothing to draw on: a mod's counters
+/// on the Pip-Boy's arm model stayed empty [observed: a load order whose scripts call
+/// `SwapTexture Player "##PipRadA" …` each update logged no swap for reference 00000014].
+/// Matched by the shape's name alone (`ShapeName`): the player's base has no one model
+/// whose shapes could be compared.
+#[derive(Component)]
+pub(crate) struct PlayerShape;
+
 /// Whether a model's shape name is the shape a swap names: the call's name comes with its
 /// leading `#`s dropped and in lower case (`fnv_game::functions::misc::texture_swap_names`),
 /// the model's keeps them. The end slides swap `"##gs01:0"` on `gs01.nif`, whose shape is
@@ -103,7 +112,7 @@ pub(crate) struct Swapping<'w, 's> {
     models: ModelCtx<'w>,
     swapped: ResMut<'w, Swapped>,
     #[allow(clippy::type_complexity)]
-    drawn: Query<'w, 's, (Entity, &'static RefVisual, Option<&'static MeshMaterial3d<NifMaterial>>, Option<&'static crate::mesh_terrain_blend::BlendShape>, Option<&'static ShapeName>, Option<&'static Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>, Option<&'static nvf_assets::nif_material::HoledCopy>, Option<&'static nvf_assets::nif_material::ProjectedCopy>)>,
+    drawn: Query<'w, 's, (Entity, AnyOf<(&'static RefVisual, &'static PlayerShape)>, Option<&'static MeshMaterial3d<NifMaterial>>, Option<&'static crate::mesh_terrain_blend::BlendShape>, Option<&'static ShapeName>, Option<&'static Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>, Option<&'static nvf_assets::nif_material::HoledCopy>, Option<&'static nvf_assets::nif_material::ProjectedCopy>)>,
     added: Query<'w, 's, Option<&'static RefVisual>, NewSwapTargets>,
 }
 
@@ -111,7 +120,7 @@ pub(crate) struct Swapping<'w, 's> {
 /// and, for the mesh terrain blend's shapes only (test aid; no entity has `BlendShape`
 /// without it), their marker or a restored ordinary material arriving [design, #2661].
 type BlendShapeRef = (With<crate::mesh_terrain_blend::BlendShape>, With<RefVisual>);
-type NewSwapTargets = Or<(Added<RefVisual>, (Added<MeshMaterial3d<NifMaterial>>, BlendShapeRef), (Added<crate::mesh_terrain_blend::BlendShape>, With<RefVisual>))>;
+type NewSwapTargets = Or<(Added<RefVisual>, Added<PlayerShape>, (Added<MeshMaterial3d<NifMaterial>>, BlendShapeRef), (Added<crate::mesh_terrain_blend::BlendShape>, With<RefVisual>))>;
 
 impl Swapping<'_, '_> {
     pub(crate) fn sync(&mut self, swaps: &fnv_game::functions::misc::TextureSwaps, sim: &SimState, world: &WorldData) {
@@ -142,9 +151,11 @@ impl Swapping<'_, '_> {
                     .filter(|s| s.name.as_deref().is_some_and(|n| same_shape(n, shape)))
                     .map(|s| s.material.id())
                     .collect();
-                for (e, rv, mat, blend, name, fading, drawing, holed, projected) in &*drawn {
+                for (e, (rv, _), mat, blend, name, fading, drawing, holed, projected) in &*drawn {
                     let Some(mat) = nvf_assets::nif_surface_blend::source_material(mat, blend) else { continue };
-                    if rv.0 != r.0 {
+                    // A shape of the player's own body has no RefVisual: it is the
+                    // player's (`PlayerShape`).
+                    if rv.map_or(fnv_sim::FormId::PLAYER_REF.0, |rv| rv.0) != r.0 {
                         continue;
                     }
                     // A mesh drawn see-through wears `Fading`'s single copy: the swap goes
@@ -593,6 +604,28 @@ mod tests {
             assert_eq!(app.world().get::<MeshMaterial3d<NifMaterial>>(e).unwrap().0, own, "{order:?}: the release gives back the own material");
             assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&own).unwrap().base.base_color.alpha(), 1.0);
         }
+    }
+
+    /// `SwapTexture Player …` reaches a named shape of the player's own body, which has
+    /// no `RefVisual`, and leaves the body's other shapes alone.
+    #[test]
+    fn a_swap_on_the_player_reaches_the_player_body_shape_of_that_name() {
+        let (mut app, _files, _other, own) = overlap_app();
+        let mut spawn = |name: &str| {
+            app.world_mut().spawn((MeshMaterial3d(own.clone()), super::PlayerShape, Visibility::Inherited, nvf_assets::actor::ShapeName(name.into()))).id()
+        };
+        let counter = spawn("##piprada");
+        let arm = spawn("arm");
+        {
+            let mut swaps = app.world_mut().resource_mut::<Swaps>();
+            swaps.0.by_ref.insert(FormId::PLAYER_REF, vec![("piprada".into(), TEXTURE.into())]);
+            swaps.0.generation += 1;
+        }
+        app.update();
+        app.update();
+        let worn = |app: &App, e| app.world().get::<MeshMaterial3d<NifMaterial>>(e).unwrap().0.id();
+        assert_ne!(worn(&app, counter), own.id(), "the counter's shape wears the swapped copy");
+        assert_eq!(worn(&app, arm), own.id(), "another shape of the body keeps its material");
     }
 
     #[test]

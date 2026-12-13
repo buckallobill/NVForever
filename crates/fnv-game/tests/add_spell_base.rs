@@ -304,15 +304,20 @@ fn remove_spell_excludes_only_target_sibling_without_affecting_other_siblings_or
 }
 
 #[test]
-fn add_spell_propagates_through_template_spells_source() {
+fn add_spell_on_a_templated_base_stays_off_its_template() {
     let f = fixture();
     let mut g = game(&f);
 
+    // The spell lands on the reference's own base: its siblings carry it, the record its
+    // "Actor Effect List" flag names and that record's own references do not (Victor's
+    // face spell, added to Victor, is not every templated Securitron's).
     q(&mut g, "TmplRefA.AddSpell BuffAbility");
     assert_eq!(n(&mut g, "TmplRefA.IsSpellTarget BuffAbility"), 1.0);
     assert_eq!(n(&mut g, "TmplRefB.IsSpellTarget BuffAbility"), 1.0);
-    assert_eq!(n(&mut g, "SourceRef.IsSpellTarget BuffAbility"), 1.0);
-    assert_eq!(n(&mut g, "SourceRef.GetAV DamageThreshold"), 15.0);
+    assert_eq!(n(&mut g, "SourceRef.IsSpellTarget BuffAbility"), 0.0);
+    assert_eq!(n(&mut g, "SourceRef.GetAV DamageThreshold"), 0.0);
+    assert!(!g.forms.base_spells.contains_key(&FormId(SOURCE_NPC)));
+    assert_eq!(g.forms.base_spells.get(&FormId(TEMPLATED_NPC)), Some(&vec![FormId(BUFF_ABILITY)]));
     assert_eq!(
         q(&mut g, "let aSpells := GetBaseSpellListSpells TemplatedNpc\nSetFunctionValue (ar_Size aSpells)"),
         XVal::Num(1.0)
@@ -321,6 +326,11 @@ fn add_spell_propagates_through_template_spells_source() {
     let spawned = spawn_actor(&mut g, "TemplatedNpc");
     g.sync_actor_effects(spawned);
     assert!(g.effects.iter().any(|e| e.target == spawned && e.source == FormId(BUFF_ABILITY)));
+
+    // A spell added to the template record itself reaches the actors that read its list.
+    q(&mut g, "SourceRef.AddSpell ExtraAbility");
+    assert_eq!(n(&mut g, "SourceRef.IsSpellTarget ExtraAbility"), 1.0);
+    assert_eq!(n(&mut g, "TmplRefB.IsSpellTarget ExtraAbility"), 1.0);
 }
 
 #[test]

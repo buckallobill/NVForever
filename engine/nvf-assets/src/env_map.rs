@@ -24,7 +24,13 @@
 //! term on some objects (the other Sarsaparilla bottle): the day strength is open and
 //! deliberately left at 1. L follows the sun
 //! light's fade near the horizon, so around sunrise and sunset the reflection dips
-//! towards the ambient part alone. Window shapes keep #2462's unscaled term by default.
+//! towards the ambient part alone. Blended window shapes (glass panes) keep #2462's
+//! unscaled term by default; a window-flagged shape drawn opaque or alpha-tested (the
+//! diner counter of Vikki and Vance, #6255) takes the rule of the shapes without the flag
+//! ([`EnvAids::light_for`]) [hypothesis: #2462's reason, a bright reflection on a nearly
+//! clear pane, does not hold for an opaque surface, which at full strength in a dim
+//! interior reads as a glow; the original indoors is not captured, observer check
+//! `docs/handoff/observer-checks/6255-window-envmap-opaque-light.md`].
 //!
 //! Debug switches (development aids for comparing frames with the original's, not part
 //! of a release; read once at start; the run stays attended, as with every
@@ -66,7 +72,8 @@
 //!   BSShaderFlags2 bit 15 is set ("Env Map Fade" [documented: GECK wiki "NIF Shader
 //!   Properties"]; the captures showed no difference with the flag). `all` and
 //!   `fade-flag` are rough stand-ins, **not** models of the original. Defaults `scene`
-//!   and `off`.
+//!   and `off`. `LIGHT_WINDOW` names blended window shapes only; a window shape drawn
+//!   opaque or alpha-tested follows `LIGHT` (#6255).
 //! - `NVF_PLAY_DEBUG_ENV_DISTANCE_FADE=1`: reflections fade with distance
 //!   ([`ENV_MAP_LOD1`], [`ENV_MAP_LOD2`]; by the distance from the camera to the shape
 //!   node's origin). Default off [design, #2841]: the fade would change window shapes too
@@ -198,7 +205,7 @@ pub enum EnvBlend {
 pub enum EnvLight {
     /// The scene light ([`scene_light`]); the default for shapes without the window flag.
     Scene,
-    /// Nothing; the default for window shapes (#2462).
+    /// Nothing; the default for blended window shapes (#2462).
     Off,
     /// The fragment's received light (a stand-in).
     All,
@@ -381,9 +388,12 @@ impl EnvAids {
         if window { self.normal_window } else { self.normal }
     }
 
-    /// What scales the reflection of a window shape or another.
-    pub fn light_for(&self, window: bool) -> EnvLight {
-        if window { self.light_window } else { self.light }
+    /// What scales the reflection of a window shape or another; `blended`: whether the
+    /// shape is drawn blended (Blend or Premultiplied). Only a blended window shape, glass,
+    /// takes the window rule (#2462); a window-flagged shape drawn opaque or alpha-tested
+    /// takes the other shapes' rule, the scene light by default (#6255, module docs).
+    pub fn light_for(&self, window: bool, blended: bool) -> EnvLight {
+        if window && blended { self.light_window } else { self.light }
     }
 
     /// The blend rule for a window shape or another.
@@ -440,13 +450,14 @@ pub(crate) fn env_alpha_mode(alpha_mode: AlphaMode, window: Option<bool>, aids: 
 /// - env: x the scale × the strength switch, y the [`MaskMode`], z and w the distances
 ///   of the fade ([`ENV_MAP_LOD1`], [`ENV_MAP_LOD2`]; both 0: no fade);
 /// - env_how: x the [`Axes`] code, y what scales the reflection (0 nothing, 1 the
-///   fragment's received light, 2 the scene light), z 1 for a window shape, w 1 on a
+///   fragment's received light, 2 the scene light; [`EnvAids::light_for`] with `blended`,
+///   whether the shape's final alpha mode is Blend or Premultiplied), z 1 for a window shape, w 1 on a
 ///   reflecting shape read at the shading normal, 2 on one read at the vertex normal ([`EnvNormal`];
 ///   the shader premultiplies a Premultiplied one by it, even where the
 ///   reflection has faded out or its strength is 0).
-pub(crate) fn env_uniforms(env: &ShapeEnv, mask: MaskMode, aids: &EnvAids) -> (Vec4, Vec4) {
+pub(crate) fn env_uniforms(env: &ShapeEnv, mask: MaskMode, blended: bool, aids: &EnvAids) -> (Vec4, Vec4) {
     let (start, end) = if aids.distance_fade { (ENV_MAP_LOD1, ENV_MAP_LOD2) } else { (0.0, 0.0) };
-    let light = match aids.light_for(env.window) {
+    let light = match aids.light_for(env.window, blended) {
         EnvLight::Scene => 2.0,
         EnvLight::Off => 0.0,
         EnvLight::All => 1.0,
@@ -708,25 +719,44 @@ mod tests {
     #[test]
     fn uniforms_carry_the_set_and_the_switches() {
         let d = EnvAids::default();
-        let (e, how) = env_uniforms(&env(true, false), MaskMode::Slot5, &d);
+        let (e, how) = env_uniforms(&env(true, false), MaskMode::Slot5, true, &d);
         assert_eq!(e, Vec4::new(1.2, 1.0, 0.0, 0.0), "no distance fade by default");
         assert_eq!(how, Vec4::new(0.0, 0.0, 1.0, 1.0));
-        let (e, how) = env_uniforms(&env(false, true), MaskMode::Full, &d);
+        let (e, how) = env_uniforms(&env(false, true), MaskMode::Full, false, &d);
         assert_eq!(e, Vec4::new(1.2, 0.0, 0.0, 0.0));
         assert_eq!(how, Vec4::new(4.0, 2.0, 0.0, 2.0), "game axes, the vertex normal, scaled by the scene light by default");
         let a = EnvAids { strength: 2.0, axes: Axes::FlipX, normal: EnvNormal::Mapped, light: EnvLight::FadeFlag, distance_fade: true, ..d };
-        let (e, how) = env_uniforms(&env(false, true), MaskMode::NormalAlpha, &a);
+        let (e, how) = env_uniforms(&env(false, true), MaskMode::NormalAlpha, false, &a);
         assert_eq!(e, Vec4::new(2.4, 2.0, ENV_MAP_LOD1, ENV_MAP_LOD2), "the switch turns the fade on");
         assert_eq!(how, Vec4::new(1.0, 1.0, 0.0, 1.0));
-        let (_, how) = env_uniforms(&env(true, true), MaskMode::Full, &a);
+        let (_, how) = env_uniforms(&env(true, true), MaskMode::Full, true, &a);
         assert_eq!(how, Vec4::new(0.0, 0.0, 1.0, 1.0), "the window orientation and no light: LIGHT names the other set");
-        let (e, how) = env_uniforms(&env(true, false), MaskMode::Full, &EnvAids { strength: 0.0, ..d });
+        let (e, how) = env_uniforms(&env(true, false), MaskMode::Full, true, &EnvAids { strength: 0.0, ..d });
         assert_eq!((e.x, how.w), (0.0, 1.0), "strength 0 still marks the shape, so a premultiplied pane is premultiplied");
-        let (_, how) = env_uniforms(&env(false, false), MaskMode::Full, &a);
+        let (_, how) = env_uniforms(&env(false, false), MaskMode::Full, false, &a);
         assert_eq!(how.y, 0.0, "fade-flag: no light on a shape without bit 15");
         let lit_windows = EnvAids { light_window: EnvLight::Scene, light: EnvLight::Off, ..d };
-        assert_eq!(env_uniforms(&env(true, false), MaskMode::Full, &lit_windows).1.y, 2.0);
-        assert_eq!(env_uniforms(&env(false, false), MaskMode::Full, &lit_windows).1.y, 0.0);
+        assert_eq!(env_uniforms(&env(true, false), MaskMode::Full, true, &lit_windows).1.y, 2.0);
+        assert_eq!(env_uniforms(&env(false, false), MaskMode::Full, false, &lit_windows).1.y, 0.0);
+    }
+
+    /// #6255: a window-flagged shape drawn opaque or alpha-tested (the Vikki and Vance
+    /// diner counter, `dinercounter01.nif`, flags 0x82200181, no blend) is scaled by the
+    /// scene light like a shape without the flag, keeping the window lookup; a blended
+    /// window shape (glass, #2462's Camp McCarran pane) stays unscaled. `LIGHT` decides
+    /// the opaque one, `LIGHT_WINDOW` only the glass.
+    #[test]
+    fn an_opaque_window_shape_is_scaled_by_the_scene_light() {
+        let d = EnvAids::default();
+        let (_, opaque) = env_uniforms(&env(true, false), MaskMode::Slot5, false, &d);
+        assert_eq!(opaque, Vec4::new(0.0, 2.0, 1.0, 1.0), "window lookup and mark, scaled by the scene light");
+        let (_, glass) = env_uniforms(&env(true, false), MaskMode::Slot5, true, &d);
+        assert_eq!(glass.y, 0.0, "glass keeps #2462's unscaled term");
+        assert_eq!(d.light_for(true, false), d.light_for(false, false));
+        assert_eq!(d.light_for(false, true), EnvLight::Scene, "a blended shape without the flag keeps the other rule");
+        let off = EnvAids { light: EnvLight::Off, light_window: EnvLight::Scene, ..d };
+        assert_eq!(env_uniforms(&env(true, false), MaskMode::Full, false, &off).1.y, 0.0, "LIGHT names the opaque window shape");
+        assert_eq!(env_uniforms(&env(true, false), MaskMode::Full, true, &off).1.y, 2.0, "LIGHT_WINDOW names the glass");
     }
 
     /// The default lookups (#4392): another shape reads the cube at the interpolated normal in
@@ -738,7 +768,7 @@ mod tests {
         // Seen from above a floor whose normal map tilts it by 45 degrees.
         let (v, vertex, shading) = (Vec3::Y, Vec3::Y, Vec3::new(0.0, 1.0, 1.0).normalize());
         let at = |window: bool, aids: &EnvAids| {
-            let (_, how) = env_uniforms(&env(window, false), MaskMode::Full, aids);
+            let (_, how) = env_uniforms(&env(window, false), MaskMode::Full, window, aids);
             lookup(v, shading, vertex, how.x, how.w)
         };
         let near = |a: Vec3, b: Vec3| assert!((a - b).length() < 1e-5, "{a} is not {b}");
@@ -769,11 +799,26 @@ mod tests {
     #[test]
     fn describe_names_mask_and_blend() {
         let mut m = crate::nif_material::nif_material(StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() });
-        (m.extension.env, m.extension.env_how) = env_uniforms(&env(false, false), MaskMode::Slot5, &EnvAids::default());
+        (m.extension.env, m.extension.env_how) = env_uniforms(&env(false, false), MaskMode::Slot5, false, &EnvAids::default());
         assert_eq!(describe("textures\\effects\\shinybright_e.dds", &m), "textures\\effects\\shinybright_e.dds, scale 1.20, masked, weighted by alpha, by scene light");
         m.base.alpha_mode = AlphaMode::Opaque;
         m.extension.env.y = 0.0;
         m.extension.env_how.y = 1.0;
         assert_eq!(describe("c_e.dds", &m), "c_e.dds, scale 1.20, no mask, opaque, by received light");
+    }
+
+    /// Non-window environment maps (weapons, armor, props: `env_how.z < 0.5`) apply received-light
+    /// and Fresnel attenuation in both classic and PBR lighting paths, without gating behind
+    /// `NVF_PHYSICAL_PBR`, while window glass (`env_how.z >= 0.5`) remains bright.
+    #[test]
+    fn non_window_env_map_applies_fresnel_and_received_light_in_classic_and_pbr() {
+        let shader = include_str!("nif_material.wesl").replace("\r\n", "\n");
+        let block = "            if surface.env_how.z < 0.5 {";
+        assert_eq!(shader.matches(block).count(), 1, "unconditional non-window Fresnel/received-light guard");
+        assert!(!shader.contains("@if(NVF_PHYSICAL_PBR) if surface.env_how.z < 0.5 {"), "must not be restricted to PBR only");
+        let at = shader.find(block).unwrap();
+        let after = &shader[at..at + 700];
+        assert!(after.contains("let fresnel_w = select(0.18 + 0.82 * pow(1.0 - ndotv, 3.0)"), "moderated Schlick Fresnel floor");
+        assert!(after.contains("reflection *= recv * fresnel_w;"), "applies received-light and Fresnel weight");
     }
 }

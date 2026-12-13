@@ -226,6 +226,9 @@ impl PendingLoad {
         let scripts = crate::script::PendingGame(Box::new(body.game), path.clone(), crate::codemods::Saved {
             records: body.codemods,
             versions: code_mod_versions,
+            runtime_forms_v1: body.runtime_forms_v1,
+            codemod_world_v1: body.codemod_world_v1,
+            codemod_vehicles_v1: body.codemod_vehicles_v1,
         });
         (PendingEngine(body.engine, path, order), scripts)
     }
@@ -843,8 +846,6 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     // A co-op guest's save: its own game, with the character as it is now.
     let (game, engine) = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => {
-            let mut e = solo.engine.clone();
-            (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (engine.third_person, engine.distance, engine.sneak, engine.always_run, engine.flashlight, engine.magazine);
             let h = &solo.header;
             (header.place, header.location, header.weather) = (h.place.clone(), h.location.clone(), h.weather.clone());
             (header.game_year, header.game_month, header.game_day, header.game_hour) = (h.game_year, h.game_month, h.game_day, h.game_hour);
@@ -857,6 +858,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             if !undone.is_empty() {
                 info!("save: the host's story taken off the guest's save: {}", undone.join(", "));
             }
+            let e = guest_engine(&solo.engine, &engine, &mut now.player);
             (solo.game.clone().with_character_of(&now), e)
         }
         None => (game, engine),
@@ -865,6 +867,19 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     header.codemods = codemods.iter().map(|(id, state)| (id.clone(), state.version.clone())).collect();
     let mut body = SaveBody::new(game, engine);
     body.codemods = codemods;
+    body.runtime_forms_v1 = world
+        .get_resource::<crate::codemod_p2c::Phase2cBridge>()
+        .and_then(|b| b.export_runtime_forms_section());
+    body.codemod_world_v1 = world
+        .get_resource::<crate::codemod_p2c1::Phase2c1Bridge>()
+        .and_then(|b| b.export_world_section());
+    body.codemod_vehicles_v1 = world
+        .get_resource::<crate::codemod_p2d::Phase2dBridge>()
+        .and_then(|b| {
+            world
+                .get_resource::<crate::sim::SimState>()
+                .and_then(|sim| b.build_save_section(sim))
+        });
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
@@ -1409,6 +1424,32 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
     e
 }
 
+/// A co-op guest's save's engine part: its own game's (`solo`), with the view and the
+/// weapon as they are now (`live`) and the map markers the character found while visiting
+/// (`now`'s claims: taken out, so its next load does not add them again).
+fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState) -> EngineSnapshot {
+    let mut e = solo.clone();
+    carry_found_markers(&mut e, std::mem::take(&mut now.claims.markers));
+    (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (live.third_person, live.distance, live.sneak, live.always_run, live.flashlight, live.magazine);
+    e
+}
+
+/// The map markers a co-op guest found while visiting go into its own game's found set:
+/// the character's knowledge of the places it has been, so fast travel to them stays when
+/// it comes back to its own game. `solo` is the guest's own engine part; `found` the markers
+/// the guest itself found (`compass::discover`), not the live found set: that one is the
+/// host world's, with every marker the host found (#6221).
+fn carry_found_markers(solo: &mut EngineSnapshot, found: std::collections::BTreeSet<fnv_sim::FormId>) {
+    const KEY: &str = "map_markers_found";
+    let mut all: std::collections::BTreeSet<u32> = solo.extra.get(KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let before = all.len();
+    all.extend(found.iter().map(|f| f.0));
+    if all.len() != before {
+        info!("save: {} map marker(s) found in co-op kept in the guest's own game", all.len() - before);
+        solo.extra.insert(KEY.to_string(), serde_json::to_value(all).unwrap_or_default());
+    }
+}
+
 fn header(world: &World, kind: SaveKind, game: &fnv_game::game::GameSnapshot, engine: &EngineSnapshot) -> SaveHeader {
     let mut h = SaveHeader::new(kind);
     let d = &world.resource::<PlayWorld>().0;
@@ -1579,11 +1620,11 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         let body = serde_json::from_slice(&f.body).map_err(with_path)?;
         return Ok((f.header, checked(body)?, None));
     }
-    let mut raw: serde_json::Value = serde_json::from_slice(&f.body).map_err(with_path)?;
+    let mut split: fnv_save::RemappableSaveBody = serde_json::from_slice(&f.body).map_err(with_path)?;
     // Retired aliases are reserved identities, not plugin-indexed records. This
     // first persistence format supports identical/appended load orders only;
     // refuse before the generic walker can remap or discard their provenance.
-    if raw.get("game").and_then(|g| g.get("retired_scene_bases")).is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
+    if split.game.get("retired_scene_bases").is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty())) {
         return Err(format!("{} contains retired temporary scene identities and cannot be loaded with a reordered or missing plugin list", path.display()));
     }
     // Lambda handles and their saved `ref` tokens all have index FE. The walker keeps
@@ -1592,7 +1633,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // plugin's record. Refuse that case (explicit or legacy positional handles).
     let lambda = fnv_game::game::LAMBDA_BASE;
     if matches!(remap.form(lambda), fnv_save::Remapped::Kept(n) if n != lambda)
-        && raw.get("game").and_then(|g| g.get("lambdas")).and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty())
+        && split.game.get("lambdas").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty())
     {
         return Err(format!("{} contains runtime lambda definitions and cannot be loaded while its plugin at index FE moves", path.display()));
     }
@@ -1602,18 +1643,23 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     }
     let added: Vec<&str> = current.iter().filter(|c| !f.header.plugins.iter().any(|p| p.name.eq_ignore_ascii_case(&c.name))).map(|c| c.name.as_str()).collect();
     let moved = remap.moved().iter().map(|(n, a, b)| format!("{n} {a:02X}->{b:02X}")).collect::<Vec<_>>();
-    // Code-mod storage keys are opaque to the FormID walker, and the RNG word
-    // position can exceed u64. Deserialize these records from the original
-    // bytes so serde_json::Value cannot round their position through f64.
-    let code_mods = if raw.as_object_mut().and_then(|fields| fields.remove("codemods")).is_some() {
-        let original: fnv_save::SaveBody<serde::de::IgnoredAny> = serde_json::from_slice(&f.body).map_err(with_path)?;
-        original.codemods
-    } else {
-        Default::default()
-    };
+    // Code-mod storage keys are opaque to the FormID walker, the RNG word
+    // position can exceed u64, and optional mod sections must stay isolated from
+    // whole-body `serde_json::Value` parsing. Both `codemods` and the optional
+    // sections were decoded/captured directly from `&f.body` above.
+    let (runtime_forms_v1, codemod_world_v1, codemod_vehicles_v1) = split.decode_optional_sections();
+    let code_mods = split.codemods;
+    let mut fields = serde_json::Map::with_capacity(3);
+    fields.insert("format".into(), serde_json::Value::String(split.format));
+    fields.insert("game".into(), split.game);
+    fields.insert("engine".into(), split.engine);
+    let mut raw = serde_json::Value::Object(fields);
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
     let mut body = checked(serde_json::from_value(raw).map_err(with_path)?)?;
     body.codemods = code_mods;
+    body.runtime_forms_v1 = runtime_forms_v1;
+    body.codemod_world_v1 = codemod_world_v1;
+    body.codemod_vehicles_v1 = codemod_vehicles_v1;
     let gone = |id: fnv_sim::FormId| fnv_save::is_gone(id.0);
     let dropped_game = body.game.drop_gone(gone);
     let e = &mut body.engine;
@@ -1673,15 +1719,8 @@ fn replay_claims(world: &mut World) {
             corner.push(l.into());
         }
     }
-    // The map markers found in another player's world (coop-shared-progress.md §2):
-    // found here too, as a save's own are (no notice, no XP).
-    let markers = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()).map(|rt| std::mem::take(&mut rt.game.player.claims.markers)).unwrap_or_default();
-    if !markers.is_empty() {
-        info!("co-op: {} map marker(s) found in co-op are found here too", markers.len());
-        let mut found = world.get_resource::<crate::pipboy::data::DataState>().map(|s| s.discovered().clone()).unwrap_or_default();
-        found.extend(markers.iter().map(|m| m.0));
-        crate::pipboy::data::DataState::restore_discovered(world, found);
-    }
+    // The map markers found in another player's world are not replayed here: the guest's
+    // save already put them in its own found set (`guest_engine`).
 }
 
 #[cfg(test)]
@@ -1699,6 +1738,49 @@ mod lambda_remap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn engine_with_found(ids: &[u32]) -> EngineSnapshot {
+        let mut e = EngineSnapshot::default();
+        e.extra.insert("map_markers_found".into(), serde_json::json!(ids));
+        e
+    }
+
+    fn found_of(e: &EngineSnapshot) -> Vec<u32> {
+        serde_json::from_value(e.extra["map_markers_found"].clone()).unwrap()
+    }
+
+    /// A co-op guest's save keeps the map markers it found while visiting, with those its
+    /// own game already had, so fast travel to them is still there after it leaves.
+    #[test]
+    fn a_guests_save_keeps_the_markers_it_found_while_visiting() {
+        let ids = |v: &[u32]| v.iter().map(|&f| fnv_sim::FormId(f)).collect();
+        let mut solo = engine_with_found(&[0x10, 0x20]);
+        carry_found_markers(&mut solo, ids(&[0x20, 0x30, 0x40]));
+        assert_eq!(found_of(&solo), vec![0x10, 0x20, 0x30, 0x40]);
+        // Nothing found while visiting, or no found set in the guest's own game.
+        let mut same = engine_with_found(&[0x10]);
+        carry_found_markers(&mut same, ids(&[0x10]));
+        assert_eq!(found_of(&same), vec![0x10]);
+        let mut none = EngineSnapshot::default();
+        carry_found_markers(&mut none, ids(&[0x30]));
+        assert_eq!(found_of(&none), vec![0x30]);
+    }
+
+    /// A guest plays the host's world, so the live found set holds every marker the host
+    /// found. Its own save keeps only those the guest itself found while visiting (#6221).
+    #[test]
+    fn a_guests_save_does_not_take_the_hosts_markers() {
+        let solo = engine_with_found(&[0x10]);
+        // Live: the guest's own 0x10 is not in the host's world; 0x20 the host already
+        // knew; 0x30 the guest found while visiting.
+        let live = engine_with_found(&[0x20, 0x30]);
+        let mut now = fnv_game::game::PlayerState::default();
+        now.claims.markers.insert(fnv_sim::FormId(0x30));
+        let e = guest_engine(&solo, &live, &mut now);
+        assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
+        // Carried once: not left in the character for the next load to replay too.
+        assert!(now.claims.markers.is_empty());
+    }
 
     /// A failed save says so in the corner, by kind, with a short reason (#3147).
     #[test]

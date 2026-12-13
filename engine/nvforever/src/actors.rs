@@ -1063,11 +1063,23 @@ pub(crate) fn arm_weapon(
     let stance = world.anims.stance(ctx, skeleton, skel, prefix).filter(|s| !s.no_weapon_node);
     // With the weapon's alternate textures (texture-swaps.md §4).
     let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, false, weapon_mods));
-    let (Some(stance), Some(part)) = (stance, ctx.part_swapped(&fnv_actor::resolve::mesh_path(model), swaps)) else {
+    let path = fnv_actor::resolve::mesh_path(model);
+    // A model that is one of the weapon's own addons, which the body already wears (the
+    // boxing gloves' left glove), is not drawn in the hand as well (#6595): the actor
+    // holds the weapon's stance with nothing under its `Weapon` node.
+    if fnv_actor::first_person::is_own_addon_model(&world.actors, w, model) {
+        let Some(stance) = stance else {
+            stats.weapon_missing += 1;
+            return None;
+        };
+        info!("actor weapons: {reference:08X} {path}: not drawn, its model is one of its own addons the body wears");
+        let skel_parent = skel.parents[stance.weapon_node].unwrap_or(0);
+        return Some(finish_hold(WeaponHold::new(stance, world.weapon_mode == WeaponMode::Drawn, skel_parent), world, reference, player, stats));
+    }
+    let (Some(stance), Some(part)) = (stance, ctx.part_swapped(&path, swaps)) else {
         stats.weapon_missing += 1;
         return None;
     };
-    let path = fnv_actor::resolve::mesh_path(model);
     // The bones its parts hang from, read with the part on its worker thread (#3057).
     let bones = part.upb.clone();
     let held: Vec<&nvf_assets::anim_play::Clip> = [fnv_actor::weapon::EquipClip::Aim, fnv_actor::weapon::EquipClip::Equip].iter().filter_map(|c| stance.clips.get(c)).map(|c| &*c.clip).collect();
@@ -1097,6 +1109,12 @@ pub(crate) fn arm_weapon(
         info!("actor weapons: {reference:08X} {path}: {} shape(s) under parts the aim or draw clip moves", shapes.posed.len());
     }
     hold.parts = shapes.posed;
+    Some(finish_hold(hold, world, reference, player, stats))
+}
+
+/// [`arm_weapon`]'s last steps for weapon hold `hold`: the test aids' clip times, the
+/// clip layers, the count.
+fn finish_hold(mut hold: WeaponHold, world: &ActorWorld, reference: u32, player: &mut nvf_assets::anim_play::BlendPlayer, stats: &mut ActorStats) -> WeaponHold {
     if let Some(period) = world.weapon_test {
         hold.test = Some((period, clip_phase(reference) * 2.0 * period));
     }
@@ -1114,7 +1132,7 @@ pub(crate) fn arm_weapon(
     }
     hold.layers(player);
     stats.armed += 1;
-    Some(hold)
+    hold
 }
 
 #[cfg(test)]

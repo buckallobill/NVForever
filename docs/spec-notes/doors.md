@@ -285,6 +285,32 @@ to the player.
   against that run's log, which is not in hand]. A save from before this fix loads with
   the player enabled again.
 
+## 7. A door a trigger's OnLoad destroys: the Bison Steve elevator (#6249)
+
+- **The data.** The two elevator doors of the Bison Steve Hotel are plain load doors with
+  no lock and no script (base HotelElevatorDoor01, DOOR 0x00061907): BisonLowerElevator
+  (REFR 0x000D702E, in BisonSteve01 0x000D6FAF) and BisonUpperElevator (REFR 0x000D702F,
+  in BisonSteve02 0x000D6FA8). Each floor holds a trigger with GenericDestroyOnLoad
+  (SCPT 0x000D7B47): UpperDestroyTrigger (REFR 0x000D7B4B, linked to 0x000D702F) and
+  LowerDestroyTrigger (REFR 0x000D7BA7, linked to 0x000D702E). Its OnLoad, once
+  (`onceonly`) and only while `GetDisabled` reads 0, calls `linkedref.SetDestroyed 1`.
+  The Elevator Button activators (BisonSteveElevatorButton, SCPT 0x000E3E90;
+  BSUpperButton 0x000E3E9C, BSLowerButton 0x000E3EB0) show BisonElevatorMessage
+  (MESG 0x000E3EB9); its Repair button (a Repair >= 35 condition) runs `Disable 1` on
+  both triggers, `SetDestroyed 0` on both doors, `SetDestroyed 1` on both buttons
+  [observed: `fnvtool esm decode`, `script decompile`, FalloutNV.esm; #6249].
+- **The trap.** `Disable 1` keeps the trigger enabled for the fade hold
+  (`functions::refs::FADE_OUT_HOLD`, 2 s). The far floor's cell has not loaded yet; a
+  player who repairs and rides at once loads it inside the hold, so its trigger's
+  OnLoad reads GetDisabled 0 with `onceonly` 0 and destroys the repaired door again, for
+  good [observed: headless `fnvtool script run`, #6249].
+- **Ours now.** A `Disable 1` hold of a reference whose cell was not loaded ends as its
+  cell loads, before that cell's OnReset and OnLoad blocks (`Game::set_loaded`)
+  [hypothesis: the original fades only what it draws, so a reference in a cell not
+  loaded has no fade to wait for; whether the original's trigger reads GetDisabled 1
+  there is observer check `docs/handoff/observer-checks/6249-bison-steve-elevator.md`].
+  Smoke `bison-steve-elevator-repair` repairs and rides down and up at once.
+
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Load door teleport getters & `SetDoorTeleport` degrees / omitted coords** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_28_load_door_teleport_coords_cell_and_setteleport`: `PROBE|w6d9_28_load_door_teleport_coords_cell_and_setteleport|ext(is=1,lk=1,c=0,r=72.8)|int(is=1,lk=1,c=1)|set(0->1,lk=1,c=1,xyz=100.5:200.2:300.0)|r=90.00|om(lk=1,x=2430.0)`]: confirms `GetTeleportCell` returns null (`0`) on an exterior-bound load door (`0x00103E61`) and the interior cell (`1`) on an interior-to-interior load door (`0x000840AC`), confirms `GetDoorTeleportRot` returns **degrees** (`r=90.00` after `SetDoorTeleport ... 90.0`), and confirms omitted coordinates default to the target reference's position (`om(lk=1,x=2430.0)`).

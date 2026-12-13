@@ -1334,21 +1334,104 @@ fn the_obstacle_stamp_changes_with_the_obstacles_only() {
     assert_ne!(g.obstacles_stamp(), other.obstacles_stamp(), "learnt again");
 }
 
-/// An obstacle placed enabled (with an enable parent, not Initially Disabled) stood there
-/// when the navmesh was made: it never cuts, enabled or not (the Hoover Dam sandbag on
-/// Colonel Moore's way to Kimball's podium, `crate::obstacles`).
+/// A box obstacle over square (5, 1) of a 10 by 3 grid of 100-unit squares (x 490..610,
+/// y 90..210, 90 tall), enabled at the game's start (under an enable parent).
+fn wreck() -> crate::obstacles::Obstacle {
+    crate::obstacles::Obstacle {
+        reference: 0x5B1,
+        space: W,
+        position: [550.0, 150.0, 0.0],
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        bounds: ([-60.0, -60.0, 0.0], [60.0, 60.0, 90.0]),
+        initially_enabled: true,
+    }
+}
+
+/// An obstacle enabled at the game's start, with a hole in the navmesh where it stands,
+/// stood there when the navmesh was made: it never cuts, enabled or not (the Hoover Dam
+/// sandbag on Colonel Moore's way to Kimball's podium, `crate::obstacles`).
 #[test]
-fn an_obstacle_placed_enabled_does_not_cut() {
-    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 1, 100.0, &[], flat), W)]);
-    let placed = crate::obstacles::Obstacle { initially_enabled: true, ..sandbags(0.0, 90.0) };
-    g.set_obstacles(vec![placed], |o| o.initially_enabled);
+fn an_obstacle_placed_enabled_over_a_hole_does_not_cut() {
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 3, 100.0, &[(5, 1)], flat), W)]);
+    g.set_obstacles(vec![wreck()], |o| o.initially_enabled);
     assert_eq!(g.obstacles.len(), 1, "still learnt");
+    let o = &g.obstacles[&0x5B1];
+    assert_eq!(o.cover, 0.0, "the hole is under its middle");
+    assert!(!o.ever_cuts());
     assert_eq!(g.cut_triangles(), 0);
-    let (from, to) = (Place { space: W, pos: [50.0, 50.0, 0.0] }, Place { space: W, pos: [950.0, 50.0, 0.0] });
+    let (from, to) = (Place { space: W, pos: [50.0, 150.0, 0.0] }, Place { space: W, pos: [950.0, 150.0, 0.0] });
     assert!(g.can_reach(from, to, &PathParams::default()));
-    assert!(g.sync_obstacles([(0x5B0, false)]).len() == 1 && g.cut_triangles() == 0);
-    assert!(g.sync_obstacles([(0x5B0, true)]).len() == 1 && g.cut_triangles() == 0);
+    assert!(g.sync_obstacles([(0x5B1, false)]).len() == 1 && g.cut_triangles() == 0);
+    assert!(g.sync_obstacles([(0x5B1, true)]).len() == 1 && g.cut_triangles() == 0);
     assert!(g.can_reach(from, to, &PathParams::default()));
+}
+
+/// An obstacle enabled at the game's start with the navmesh unbroken under it was not
+/// there when the navmesh was made (Lonesome Road's exit-barrier car wrecks, issue #5341):
+/// it cuts while enabled, and the way opens once its enable parent takes it away.
+#[test]
+fn an_obstacle_placed_enabled_over_unbroken_navmesh_cuts() {
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 3, 100.0, &[], flat), W)]);
+    // A wall of three across the corridor at x = 550.
+    let wall: Vec<_> = (0..3).map(|j| crate::obstacles::Obstacle { reference: 0x5B1 + j, position: [550.0, 50.0 + 100.0 * j as f32, 0.0], bounds: ([-60.0, -45.0, 0.0], [60.0, 45.0, 90.0]), ..wreck() }).collect();
+    g.set_obstacles(wall, |o| o.initially_enabled);
+    assert_eq!(g.obstacles.len(), 3);
+    // Each stands on the 3 squares of its row at x 400..700: 30,000 under 120 by 90.
+    assert!(g.obstacles.values().all(|o| o.cover == 1.0 && (o.spread - 30_000.0 / 10_800.0).abs() < 1e-3 && o.ever_cuts() && o.cuts_now()), "{:?}", g.obstacles);
+    let (from, to) = (Place { space: W, pos: [50.0, 150.0, 0.0] }, Place { space: W, pos: [950.0, 150.0, 0.0] });
+    assert!(g.cut_triangles() > 0);
+    assert!(!g.can_reach(from, to, &PathParams::default()), "shut while the wrecks stand");
+    // The warhead is blown up: its children are disabled with it.
+    assert_eq!(g.sync_obstacles([(0x5B1, false), (0x5B2, false), (0x5B3, false)]).len(), 3);
+    assert_eq!(g.cut_triangles(), 0);
+    assert!(g.can_reach(from, to, &PathParams::default()));
+}
+
+/// A small obstacle enabled at the game's start in the middle of triangles far larger
+/// than it (the toxic barrels of the REPCONN basement) is not taken as missing from the
+/// navmesh: the navmesh there is too coarse to have had a hole for it (`MAX_SPREAD`).
+#[test]
+fn a_small_obstacle_placed_enabled_in_large_triangles_does_not_cut() {
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 3, 100.0, &[], flat), W)]);
+    let barrel = crate::obstacles::Obstacle { position: [550.0, 150.0, 0.0], bounds: ([-20.0, -20.0, 0.0], [20.0, 20.0, 90.0]), ..wreck() };
+    g.set_obstacles(vec![barrel], |o| o.initially_enabled);
+    let o = &g.obstacles[&0x5B1];
+    // The two triangles of square (5, 1): 10,000 under 40 by 40.
+    assert_eq!(o.cover, 1.0);
+    assert!((o.spread - 10_000.0 / 1_600.0).abs() < 1e-3, "spread {}", o.spread);
+    assert!(!o.ever_cuts());
+    assert_eq!(g.cut_triangles(), 0);
+    // Initially Disabled, the same barrel cuts when enabled.
+    let off = crate::obstacles::Obstacle { initially_enabled: false, position: [550.0, 150.0, 0.0], bounds: ([-20.0, -20.0, 0.0], [20.0, 20.0, 90.0]), ..wreck() };
+    g.set_obstacles(vec![off], |_| true);
+    assert_eq!(g.cut_triangles(), 2);
+}
+
+/// [`crate::obstacles::Obstacle::cover`]: the share of the sample points over the middle
+/// of its footprint (a quarter as wide and as deep) on the triangles given, rotation and
+/// scale counted; [`crate::obstacles::Obstacle::footprint_area`].
+#[test]
+fn obstacle_cover_counts_the_middle_of_the_footprint() {
+    // Footprint x 490..610, y 90..210; its middle x 535..565, y 135..165.
+    let o = wreck();
+    assert_eq!(o.footprint_area(), 14_400.0);
+    let all = [[[0.0, 0.0, 0.0], [2000.0, 0.0, 0.0], [0.0, 2000.0, 0.0]]];
+    assert_eq!(o.cover(&all), 1.0);
+    assert_eq!(o.cover(&[]), 0.0);
+    // The half x < 550 (two triangles), seen from above.
+    let west = [[[0.0, 0.0, 0.0], [550.0, 0.0, 0.0], [550.0, 400.0, 0.0]], [[0.0, 0.0, 0.0], [550.0, 400.0, 0.0], [0.0, 400.0, 0.0]]];
+    assert_eq!(o.cover(&west), 0.5);
+    // Only outside the middle: x < 530.
+    let edge = [[[0.0, 0.0, 0.0], [530.0, 0.0, 0.0], [530.0, 400.0, 0.0]], [[0.0, 0.0, 0.0], [530.0, 400.0, 0.0], [0.0, 400.0, 0.0]]];
+    assert_eq!(o.cover(&edge), 0.0);
+    // Turned a quarter and doubled: the footprint is x 430..670, y 30..270, its middle
+    // x 520..580; the half x < 550 still holds half the points.
+    let turned = crate::obstacles::Obstacle { rotation: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], scale: 2.0, ..o };
+    assert_eq!(turned.footprint_area(), 57_600.0);
+    assert_eq!(turned.cover(&west), 0.5);
+    let strip = [[[0.0, 0.0, 0.0], [535.0, 0.0, 0.0], [535.0, 400.0, 0.0]], [[0.0, 0.0, 0.0], [535.0, 400.0, 0.0], [0.0, 400.0, 0.0]]];
+    assert_eq!(turned.cover(&strip), 0.25, "the first of four columns, at x 527.5");
 }
 
 /// An obstacle wider than an exterior cell (the bounds of MQ05's landing vertibirds hold

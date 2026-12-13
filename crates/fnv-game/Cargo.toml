@@ -170,3 +170,12 @@ path = "tests/jg8_file_hashes.rs"
 [[test]]
 name = "pp_devkit_data"
 path = "tests/pp_devkit_data.rs"
+
+# yUI plugin version fixtures own and restore process-wide Data read roots.
+[[test]]
+name = "yui_plugin_version"
+path = "tests/yui_plugin_version.rs"
+
+[[test]]
+name = "ui_hud_template_locus"
+path = "tests/ui_hud_template_locus.rs"

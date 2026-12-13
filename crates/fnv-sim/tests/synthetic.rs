@@ -1441,6 +1441,39 @@ fn merchants_restock_at_a_midnight_crossed_by_frames_past_day_1000() {
 }
 
 #[test]
+fn merchants_restock_on_the_weekdays_the_settings_name() {
+    // iMerchantRespawnDay1/2 (#7070): by default 0 and 3 (day 1001 is a Sunday, 7 x 143;
+    // 1002 a Monday); both on Monday, once a week; both outside 0..=6, never.
+    use fnv_sim::settings::Setting;
+    use fnv_sim::world::is_merchant_restock_day;
+    assert!(is_merchant_restock_day(1001, [0, 3]) && is_merchant_restock_day(1004, [0, 3]));
+    assert!(!is_merchant_restock_day(1002, [0, 3]));
+    assert!(is_merchant_restock_day(1002, [1, 1]) && !is_merchant_restock_day(1001, [1, 1]));
+    assert!((990..1010).all(|d| !is_merchant_restock_day(d, [-1, 7])));
+    let f = fixture();
+    let safe = id(SAFE_REF);
+    let restocked = |days: Option<[i32; 2]>, midnight: f32| {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+        if let Some([a, b]) = days {
+            w.change_setting("iMerchantRespawnDay1", Setting::Int(a)).unwrap();
+            w.change_setting("iMerchantRespawnDay2", Setting::Int(b)).unwrap();
+        }
+        // Emptied, so it is materialised and a restock shows.
+        w.unlock(safe).unwrap();
+        w.transfer_all(safe, FormId::PLAYER_REF).unwrap();
+        w.set_global(id(GAME_DAYS_PASSED), midnight - 0.001).unwrap();
+        clock_frames(&mut w, 1.0 / 60.0, 300);
+        w.peek(safe).unwrap().last_restock == Some(midnight)
+    };
+    assert_eq!(World::new(&f.forms, &f.refs, SimConfig::default()).merchant_restock_days(), [0, 3]);
+    assert!(restocked(None, 1001.0));
+    assert!(!restocked(None, 1002.0));
+    assert!(restocked(Some([1, 1]), 1002.0));
+    assert!(!restocked(Some([1, 1]), 1001.0));
+    assert!(!restocked(Some([-1, 7]), 1001.0));
+}
+
+#[test]
 fn condition_and_ownership_travel_with_items() {
     use fnv_sim::inventory::Extra;
     let f = fixture();
@@ -1954,12 +1987,12 @@ fn merchant_restock_days_are_0_and_3_modulo_7() {
     use fnv_sim::world::is_merchant_restock_day;
     // Every day the in-game captures restocked on, and every day they passed over.
     for d in [7, 10, 14, 17, 21, 24, 28] {
-        assert!(is_merchant_restock_day(d), "{d}");
+        assert!(is_merchant_restock_day(d, [0, 3]), "{d}");
     }
     for d in [8, 9, 13, 15, 16, 18, 19, 20, 22, 23, 25, 26, 27] {
-        assert!(!is_merchant_restock_day(d), "{d}");
+        assert!(!is_merchant_restock_day(d, [0, 3]), "{d}");
     }
-    assert!(is_merchant_restock_day(0) && is_merchant_restock_day(-4));
+    assert!(is_merchant_restock_day(0, [0, 3]) && is_merchant_restock_day(-4, [0, 3]));
 }
 
 #[test]
@@ -2296,6 +2329,61 @@ fn an_npc_whose_armour_is_taken_puts_on_the_next_best_it_carries() {
     assert_eq!(changed, vec![(id(HELMET), vec![id(HAT)])]);
     let inv = w.inventory_mut(g).unwrap();
     assert!(inv.is_equipped(id(HELMET)) && !inv.is_equipped(id(HAT)) && inv.is_equipped(id(SUIT)));
+}
+
+#[test]
+fn an_npc_reviewing_its_inventory_passes_over_a_broken_weapon() {
+    // #7054: the review takes the best sound weapon, not a broken one that ranks higher
+    // (the long gun, held in the hands, before the throwing spears), which `World::equip`
+    // refuses, leaving the hands empty.
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let g = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.unequip(g, id(LONG_GUN)).unwrap();
+    assert_eq!(w.remove_item(g, id(LONG_GUN), 1).unwrap(), 1);
+    w.add_item_extra(g, id(LONG_GUN), 1, Extra { condition: Some(0.0), ..Extra::default() }).unwrap();
+    w.add_item(g, id(CAPS), 5).unwrap();
+    assert_eq!(w.review_equipment(g), vec![(id(THROWN_SPEAR), vec![])]);
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(THROWN_SPEAR)) && !inv.is_equipped(id(LONG_GUN)));
+    // One that broke in the hands is put away for a sound one.
+    let g2 = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    assert!(w.inventory_mut(g2).unwrap().map_equipped(id(LONG_GUN), |e| Extra { condition: Some(0.0), ..e }));
+    assert_eq!(w.review_equipment(g2), vec![(id(THROWN_SPEAR), vec![id(LONG_GUN)])]);
+}
+
+#[test]
+fn an_npc_is_not_outfitted_with_a_broken_weapon() {
+    // #7054: the outfitting sets its choice equipped without `World::equip`'s broken
+    // check, so the choice itself skips a 0%-condition weapon, as it skips broken armour.
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let g = w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.unequip(g, id(LONG_GUN)).unwrap();
+    assert_eq!(w.remove_item(g, id(LONG_GUN), 1).unwrap(), 1);
+    w.add_item_extra(g, id(LONG_GUN), 1, Extra { condition: Some(0.0), ..Extra::default() }).unwrap();
+    w.get(g).unwrap().outfitted = false;
+    let before = w.equipment(g).unwrap();
+    assert!(before.contains(&id(THROWN_SPEAR)) && !before.contains(&id(LONG_GUN)), "{before:?}");
+    assert!(w.outfit(g).unwrap());
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(THROWN_SPEAR)) && !inv.is_equipped(id(LONG_GUN)));
+    // With only the broken weapon left to draw, none is taken up.
+    w.unequip(g, id(THROWN_SPEAR)).unwrap();
+    assert_eq!(w.remove_item(g, id(THROWN_SPEAR), 3).unwrap(), 3);
+    w.get(g).unwrap().outfitted = false;
+    assert!(!w.equipment(g).unwrap().contains(&id(LONG_GUN)));
+    assert!(w.outfit(g).unwrap());
+    assert!(!w.inventory_mut(g).unwrap().is_equipped(id(LONG_GUN)));
+    // A sound unit beside the broken one makes it a choice again, the sound unit drawn.
+    w.add_item(g, id(LONG_GUN), 1).unwrap();
+    w.get(g).unwrap().outfitted = false;
+    assert!(w.outfit(g).unwrap());
+    let inv = w.inventory_mut(g).unwrap();
+    assert!(inv.is_equipped(id(LONG_GUN)));
+    assert_eq!(inv.condition_in_use(id(LONG_GUN)), Some(1.0));
 }
 
 #[test]

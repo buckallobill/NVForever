@@ -152,6 +152,56 @@ class BundledFontLicences(unittest.TestCase):
             names = [n for n, _ in tpl.license_texts(pkg)]
             self.assertEqual(names, ["LICENSE-MIT", "fonts/OFL.txt"])
 
+class ScriptHostBundle(unittest.TestCase):
+    """The release file carries the embedded Luau guest's bundle (target inputs and
+    toolchain runtime), self-contained, beside the root/engine packages."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.pkgs = [package(Path(self.tmp.name) / "alpha", "alpha", "MIT", "MIT text of alpha")]
+
+    def test_every_relative_link_in_the_index_resolves(self):
+        index = tpl.SCRIPT_HOST_ASSETS / "SCRIPT-HOST-NOTICES.md"
+        links = re.findall(r"\]\(([^)]+)\)", index.read_text(encoding="utf-8"))
+        self.assertTrue(links)
+        for link in links:
+            with self.subTest(link=link):
+                self.assertTrue((index.parent / link).resolve().exists(), link)
+
+    def test_the_rendered_release_notices_hold_the_guest_texts(self):
+        out, missing = tpl.render(self.pkgs, "rustc 1.0.0 (test)")
+        self.assertEqual(missing, [])
+        self.assertIn("MIT text of alpha", out, "the root/engine packages are retained")
+        self.assertIn("script-host-licenses/luau0-src-0.24.1+luau748-LICENSE", out)
+        for needle in ("Aleksandr Orlenko (luau-src crate)",
+                       "Copyright (c) 2024 Orson Peters", "Doug Lea",
+                       "Optimized by Bruce D. Evans", "lua_LICENSE.txt",
+                       "The Rust Project Contributors", "maybe-dangling 0.1.2",
+                       "lock_api 0.4.14", "parking_lot_core 0.9.12", "log 0.4.35",
+                       "scopeguard 1.2.0", "allocator-api2"):
+            self.assertIn(needle, out)
+        for needle in ("Unlicense OR MIT", "Apache-2.0 WITH LLVM-exception OR Apache-2.0\n  OR MIT",
+                       "Zlib OR MIT OR Apache-2.0", "Unicode-3.0"):
+            self.assertIn(needle.replace("\n  ", " "), out.replace("\n  ", " "))
+        # No claim of complete linked coverage beyond the link-map bounds, and no JS host.
+        self.assertIn("do not by themselves establish the contents", out)
+        self.assertIn("Completeness for", out)
+        self.assertNotIn("js_host.wasm", out)
+        self.assertNotIn("script-host-licenses/quickjs-LICENSE", out)
+
+    def test_each_bundle_file_is_labelled_and_present(self):
+        out, _ = tpl.render(self.pkgs, "rustc 1.0.0 (test)")
+        for label, text in tpl.script_host_bundle():
+            with self.subTest(label=label):
+                self.assertIn(label, out)
+                self.assertIn(text, out)
+
+    def test_referenced_sdk_texts_are_in_the_bundle_under_their_paths(self):
+        labels = {label for label, _ in tpl.script_host_bundle()}
+        self.assertIn("script host (crates/nvforever-codemod/LICENSE-MIT)", labels)
+        self.assertIn("script host (crates/nvforever-codemod/LICENSE-APACHE)", labels)
+
 
 if __name__ == "__main__":
     unittest.main()

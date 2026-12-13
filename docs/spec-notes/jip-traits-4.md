@@ -266,7 +266,8 @@ not decode yet.
   one is no clock, #1297) [hypothesis: a loaded save does not start a new session].
 - `GetPCDetectionState` [documented: -1 n/a, 0 hidden, 1 caution, 2 detected, 3 danger]:
   the highest band any actor has the player in (`detection::Detections::highest`): hidden 0,
-  noticed 1, detected 2, and 3 when that actor's combat target is the player
+  noticed 1, detected 2, and 3 when any actor that has the player in the detected band
+  fights the player, not only the highest one (#7052)
   [observed: jip4, 2 in the `nvftest` save, where Ringo, not hostile, stands near the
   player; hypothesis: 3 in combat, not probed]. With no measure it reads 0. NVForever never reads
   -1, because the function runs only in a game.

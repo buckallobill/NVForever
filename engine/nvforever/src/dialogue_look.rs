@@ -10,7 +10,9 @@
 //! (dialogue-play.md §9).
 //!
 //! - **Head.** The head bone is turned on top of the frame's animation (after
-//!   `locomotion::drive` has posed the skeleton), towards the player's eye, eased in over
+//!   `locomotion::drive` has posed the skeleton and `foot_ik.rs` has lowered the body
+//!   onto the ground under its feet, so the face point given to the view is where the
+//!   face is drawn: #7007), towards the player's eye, eased in over
 //!   [`HEAD_IN_SECONDS`] and out over [`HEAD_OUT_SECONDS`] when the conversation ends.
 //!   Only the animation's slow average head direction is aimed at the eye
 //!   ([`KEEP_SECONDS`]): the talk clips' nods and glances stay on the turned head.
@@ -501,14 +503,52 @@ pub struct DialogueLookPlugin;
 
 impl Plugin for DialogueLookPlugin {
     fn build(&self, app: &mut App) {
-        // After the frame's animation has posed the skeletons, and after the play
-        // systems (the conversation's state is this frame's).
+        // After the frame's animation has posed the skeletons, after the play systems
+        // (the conversation's state is this frame's), and after the feet are put on the
+        // ground: that lowers the body (`foot_ik.rs`), and the face point published
+        // from the skeleton as posed here must be the one drawn (#7007).
         let head_only = nvf_play::dialogue::debug_switch(std::env::var("NVF_PLAY_TEST_TALK_HEAD_ONLY").ok().as_deref());
         if head_only {
             info!("test aid NVF_PLAY_TEST_TALK_HEAD_ONLY: no actor turns its body to the player");
         }
-        app.insert_resource(Looks { head_only, ..default() }).add_systems(Update, turn_speaker.after(crate::locomotion::drive).after(PlaySet::Ui));
+        app.insert_resource(Looks { head_only, ..default() })
+            .add_systems(Update, turn_speaker.after(crate::locomotion::drive).after(PlaySet::Ui).after(crate::foot_ik::place))
+            .add_systems(PostUpdate, measure_face.after(bevy::transform::TransformSystems::Propagate));
     }
+}
+
+/// A conversation's face point against the face as drawn ([`measure_face`]).
+#[derive(Debug, Default)]
+pub struct FaceGap {
+    reference: Option<u32>,
+    name: String,
+    worst: f32,
+    frames: u32,
+}
+
+/// Whether the face point given to the view (`SpeakerFace`, worked out in Update from the
+/// skeleton as posed then) is where the face is drawn: after the frame's transforms are
+/// propagated, the same rule ([`face_point`]) on the head bone as drawn, for a human-style
+/// speaker (a creature's turned head is published with its axes, its drawn one without).
+/// One line per conversation at its end: `dialogue look: the face point given to the view
+/// for … was at most N units from the face as drawn` (#7007: 16 units, the body lowered
+/// onto the floor by the feet after the point was taken).
+fn measure_face(face: Res<SpeakerFace>, sim: Res<SimState>, script: Option<Res<ScriptState>>, actors: Query<&ActorRig>, globals: Query<&GlobalTransform>, mut gap: Local<FaceGap>) {
+    let now = face.0.filter(|(r, _)| sim.refs.get(FormId(*r)).is_some_and(|p| &p.sig == b"ACHR"));
+    if gap.reference.is_some() && gap.reference != now.map(|n| n.0) {
+        if gap.frames > 0 {
+            info!("dialogue look: the face point given to the view for {} was at most {:.1} units from the face as drawn ({} frames)", gap.name, gap.worst, gap.frames);
+        }
+        *gap = FaceGap::default();
+    }
+    let Some((r, point)) = now else { return };
+    if gap.reference.is_none() {
+        let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+        *gap = FaceGap { reference: Some(r), name: game.map_or_else(|| format!("{r:08X}"), |g| g.data.name(FormId(r))), ..default() };
+    }
+    let Some(drawn) = actors.iter().find(|a| a.reference == r).and_then(|rig| drawn_face(rig, true, &globals)) else { return };
+    gap.worst = gap.worst.max(Vec3::from(drawn).distance(Vec3::from(point)));
+    gap.frames += 1;
 }
 
 /// What [`turn_speaker`] reads of an actor.
@@ -958,6 +998,27 @@ pub(crate) fn turn_speaker(
 mod tests {
     use super::*;
     use std::f32::consts::FRAC_PI_2;
+
+    /// The face point is worked out from the skeleton after the feet were put on the
+    /// ground, which lowers the body: before #7007 the two had no order, and an actor
+    /// whose root stood 16 units over the floor (Chris Haversam in the REPCONN basement)
+    /// had its face drawn that much under the point the view aimed at.
+    #[test]
+    fn the_face_point_is_taken_after_the_feet_lower_the_body() {
+        use bevy::ecs::schedule::{NodeId, Schedules, SystemSet};
+        let mut app = App::new();
+        app.add_plugins((DialogueLookPlugin, crate::foot_ik::FootIkPlugin { enabled: true }));
+        let mut update = app.world_mut().resource_mut::<Schedules>().remove(Update).unwrap();
+        update.initialize(app.world_mut()).unwrap();
+        let systems: Vec<_> = update.systems().unwrap().map(|(key, s)| (key, s.name().to_string())).collect();
+        let at = |suffix: &str| systems.iter().position(|(_, n)| n.ends_with(suffix)).unwrap_or_else(|| panic!("no {suffix} in {systems:?}"));
+        let (feet, face) = (at("foot_ik::place"), at("dialogue_look::turn_speaker"));
+        assert!(feet < face, "{systems:?}");
+        // A real dependency, not a coincidental order.
+        let graph = update.graph();
+        let place = graph.system_sets.get_key(crate::foot_ik::place.into_system_set().intern()).unwrap();
+        assert!(graph.dependency().graph().contains_edge(NodeId::Set(place), NodeId::System(systems[face].0)));
+    }
 
     fn close(a: Vec3, b: Vec3) -> bool {
         (a - b).length() < 1e-4

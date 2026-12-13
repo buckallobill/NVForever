@@ -37,6 +37,9 @@ struct Grade {
     // Photo mode's lens blur (bokeh.rs): the aperture (0: off), the focus (game units),
     // the largest disc (a part of the screen height).
     bokeh: vec4<f32>,
+    // Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
+    // y night-vision grade intensity (0..1).
+    codemod: vec4<f32>,
 }
 
 @group(0) @binding(0) var screen: texture_2d<f32>;
@@ -113,6 +116,14 @@ fn radial_amount(uv: vec2<f32>, centre: vec2<f32>) -> f32 {
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let src = textureSample(screen, screen_sampler, in.uv);
     var lin = src.rgb;
+    if grade.codemod.x > 0.0 {
+        let dir = (in.uv - vec2(0.5)) * (0.012 * grade.codemod.x);
+        lin = vec3(
+            scene(in.uv + dir).r,
+            lin.g,
+            scene(in.uv - dir).b,
+        );
+    }
     let double_vision = grade.radial2.w;
     if double_vision > 0.0 || grade.radial.x > 0.0 {
         // The two copies swing between 0.2 and 1 of the strength, as a part of the screen
@@ -144,6 +155,11 @@ fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         c = mix(c, lum * grade.tint.rgb, grade.tint.a);
         c = c * grade.brightness;
         c = mix(vec3(grade.contrast_avg_lum), c, grade.contrast);
+        if grade.codemod.y > 0.0 {
+            let nv_lum = clamp(dot(c, vec3(0.2125, 0.7154, 0.0721)) * 2.2 + 0.08, 0.0, 1.0);
+            let nv_col = vec3(nv_lum * 0.25, nv_lum, nv_lum * 0.35);
+            c = mix(c, nv_col, clamp(grade.codemod.y, 0.0, 1.0));
+        }
         c = clamp(c, vec3(0.0), vec3(1.0));
         if has_excess {
             let le = dot(excess, vec3(0.2125, 0.7154, 0.0721));

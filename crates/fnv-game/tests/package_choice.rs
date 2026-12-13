@@ -130,6 +130,8 @@ const NPC_I: u32 = 0x848;
 const NPC_J: u32 = 0x849;
 const NPC_K: u32 = 0x84A;
 const NPC_L: u32 = 0x84B;
+/// Flagged No Low Level Processing (`ACBS` bit 9).
+const NPC_NLLP: u32 = 0x84C;
 const STAT: u32 = 0x850;
 const CELL: u32 = 0x860;
 const CELL_FAR: u32 = 0x861;
@@ -148,6 +150,8 @@ const REF_I: u32 = 0x87B;
 const REF_J: u32 = 0x87C;
 const REF_K: u32 = 0x87D;
 const REF_L: u32 = 0x87E;
+const REF_NLLP_HERE: u32 = 0x87F;
+const REF_NLLP_FAR: u32 = 0x880;
 
 const TRAVEL: u8 = 6;
 const SLEEP: u8 = 4;
@@ -205,6 +209,16 @@ fn plugin_bytes() -> Vec<u8> {
         npc(NPC_J, "J", &[P_PATROL_COND]),
         npc(NPC_K, "K", &[P_GUARD_REACH, P_DEFAULT]),
         npc(NPC_L, "L", &[P_GUARD_MUST, P_DEFAULT]),
+        record(
+            b"NPC_",
+            NPC_NLLP,
+            &[
+                sub(b"EDID", z("NoLowLevel")),
+                sub(b"ACBS", [0x200u32.to_le_bytes().to_vec(), vec![0; 20]].concat()),
+                sub(b"PKID", P_MORNING.to_le_bytes().to_vec()),
+                sub(b"PKID", P_DEFAULT.to_le_bytes().to_vec()),
+            ],
+        ),
     ]
     .concat();
     let stat = record(b"STAT", STAT, &[sub(b"EDID", z("Marker"))]);
@@ -223,13 +237,14 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACHR", REF_J, "JRef", NPC_J, None),
         placed(b"ACHR", REF_K, "KRef", NPC_K, None),
         placed(b"ACHR", REF_L, "LRef", NPC_L, None),
+        placed(b"ACHR", REF_NLLP_HERE, "NoLowLevelHereRef", NPC_NLLP, None),
     ]
     .concat();
     let cell = |id: u32, edid: &str, refs: &[u8]| {
         let rec = record(b"CELL", id, &[sub(b"EDID", z(edid))]);
         [rec, group(id.to_le_bytes(), 6, &group(id.to_le_bytes(), 9, refs))].concat()
     };
-    let cells = [cell(CELL, "TestCell", &refs), cell(CELL_FAR, "FarCell", &placed(b"ACHR", REF_FAR, "FarRef", NPC_A, None))].concat();
+    let cells = [cell(CELL, "TestCell", &refs), cell(CELL_FAR, "FarCell", &[placed(b"ACHR", REF_FAR, "FarRef", NPC_A, None), placed(b"ACHR", REF_NLLP_FAR, "NoLowLevelFarRef", NPC_NLLP, None)].concat())].concat();
     [
         tes4(),
         top(b"GLOB", &globs),
@@ -335,6 +350,30 @@ fn with_no_valid_package_the_actor_keeps_the_one_it_runs() {
     set(&mut g2, G_HOUR, 23.0);
     assert_eq!(g2.evaluate_package(c), None);
     assert_eq!(g2.current_package(c), None);
+}
+
+#[test]
+fn an_out_of_schedule_package_is_not_kept_after_a_script_moved_the_actor() {
+    // #3041: a night stalker on its 23:00 raid, moved to its holding interior by the
+    // quest's day branch while the raid's condition (StalkersOn) still passes.
+    let f = fixture();
+    let actor = id(REF_I);
+    let night = id(P_NIGHT_COND);
+    let mut g = game(&f, None);
+    set(&mut g, G_SWITCH, 1.0);
+    set(&mut g, G_HOUR, 23.0);
+    assert_eq!(g.evaluate_package(actor), Some(night));
+    // The morning: out of its hours, its condition still passing, the actor keeps it.
+    set(&mut g, G_HOUR, 9.0);
+    assert_eq!(g.check_package(actor, night), PackageCheck::OutOfSchedule);
+    assert_eq!(g.evaluate_package(actor), Some(night));
+    // Moved by a script: the next choice lets it go.
+    g.extra.get_mut(&actor).unwrap().package_relocated = true;
+    assert_eq!(g.evaluate_package(actor), None);
+    assert_eq!(g.current_package(actor), None);
+    // In its hours again it is chosen as before.
+    set(&mut g, G_HOUR, 23.0);
+    assert_eq!(g.evaluate_package(actor), Some(night));
 }
 
 #[test]
@@ -1263,4 +1302,51 @@ fn a_talked_package_is_left_out_until_its_conditions_fail() {
     assert_eq!(g.extra[&actor].talked_package, None);
     set(&mut g, G_SWITCH, 1.0);
     assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
+}
+
+/// An unloaded actor flagged No Low Level Processing (`ACBS` bit 9) neither chooses a
+/// package when asked nor in the periodic choice; an unflagged one does, and so does a
+/// flagged one in a loaded cell (#7417; docs/spec-notes/packages.md §3, "No Low Level
+/// Processing and package choice").
+#[test]
+fn an_unloaded_actor_with_no_low_level_processing_runs_no_package() {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    assert!(f.data.issues.is_empty(), "{:?}", f.data.issues.to_json());
+    let mut g = game(&f, Some(10.0));
+    let (here, far, plain_far) = (id(REF_NLLP_HERE), id(REF_NLLP_FAR), id(REF_FAR));
+    assert!(g.no_low_level_processing(here) && g.no_low_level_processing(far));
+    assert!(!g.no_low_level_processing(plain_far));
+    assert!(g.unloaded_without_low_level(far));
+    assert!(!g.unloaded_without_low_level(here) && !g.unloaded_without_low_level(plain_far));
+    // Asked from a script, the flagged far actor reads 0 for its schedule and its
+    // default package and for GetCurrentAIPackage, and chooses none.
+    set(&mut g, G_HOUR, 9.0);
+    let call = |g: &mut Game, on: FormId, op: u16, args: &[ArgValue]| -> f64 {
+        let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(on), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, args).num()
+    };
+    let (is_current, ai_package) = (0x10A1, 0x106E);
+    let pk = |p: u32| [ArgValue::Value(Value::Ref(p))];
+    assert_eq!(call(&mut g, far, is_current, &pk(P_MORNING)), 0.0);
+    assert_eq!(call(&mut g, far, is_current, &pk(P_DEFAULT)), 0.0);
+    assert_eq!(call(&mut g, far, ai_package, &[]), 0.0);
+    assert!(g.extra.get(&far).is_none_or(|e| e.current_package.is_none()));
+    // The unflagged far actor chooses when asked, as before.
+    assert_eq!(call(&mut g, plain_far, is_current, &pk(P_MORNING)), 1.0);
+    // The periodic choice: the flagged actor in the loaded cell chooses, the far
+    // flagged one does not; the unflagged far actor goes on choosing.
+    g.frames(60 * 11);
+    assert_eq!(g.extra.get(&here).and_then(|e| e.current_package), Some(id(P_MORNING)));
+    assert!(g.extra.get(&far).is_none_or(|e| e.current_package.is_none()));
+    assert_eq!(g.extra[&plain_far].current_package, Some(id(P_MORNING)));
+    // A flagged far actor given a package (EvaluatePackage) is still left out of the
+    // periodic choice while unloaded: its schedule moves on without it.
+    assert_eq!(g.evaluate_package(far), Some(id(P_MORNING)));
+    set(&mut g, G_HOUR, 13.0);
+    g.frames(60 * 11);
+    assert_eq!(g.extra[&far].current_package, Some(id(P_MORNING)));
+    assert_eq!(g.extra[&plain_far].current_package, Some(id(P_DEFAULT)));
+    assert_eq!(g.extra[&here].current_package, Some(id(P_DEFAULT)));
 }

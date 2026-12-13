@@ -439,13 +439,44 @@ fn lerp_heading(a: f32, b: f32, k: f32) -> f32 {
 }
 
 /// What the game being played answers for an idle condition that is not about the
-/// furniture's user: a quest's stage (`GetStage`). `None` without a game, or for any
-/// other function: the idle is then not chosen.
-fn game_value(script: &Option<ResMut<ScriptState>>, function: u16, param: Option<FormId>) -> Option<f32> {
-    let game = &script.as_deref()?.rt.as_ref()?.game;
+/// furniture as the picker sees it: a quest's stage (`GetStage`), and of `actor` itself
+/// whether it is in a faction (`GetInFaction`, Honest Hearts' cross-legged sit) and what
+/// it is doing (`GetCurrentAIProcedure`, The Pitt's work-spot loop) (#5844). The actor's
+/// two are the game's own condition functions, evaluated as any condition list is
+/// ([`Game::eval_conditions`]), so the furniture reads what dialogue and packages read.
+/// `None` without a game, or for any other function: the idle is then not chosen.
+fn game_value(script: &mut Option<ResMut<ScriptState>>, actor: u32, function: u16, param: Option<FormId>) -> Option<f32> {
+    use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+    use fnv_script::vm::{ArgValue, Value};
     match function {
-        furn::func::GET_STAGE => Some(game.quests.get(&param?).map_or(0, |q| q.stage()) as f32),
+        furn::func::GET_STAGE => {
+            let game = &script.as_deref()?.rt.as_ref()?.game;
+            Some(game.quests.get(&param?).map_or(0, |q| q.stage()) as f32)
+        }
+        furn::func::GET_IN_FACTION | furn::func::GET_CURRENT_AI_PROCEDURE => {
+            let game = &mut script.as_deref_mut()?.rt.as_mut()?.game;
+            let params = param.map(|p| ArgValue::Value(Value::Ref(p.0))).into_iter().collect();
+            let c = Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function, params, rhs: Operand::Value(0.0) };
+            game.eval_conditions(&[c], Some(FormId(actor)), None, "furniture idle").first().map(|r| r.value as f32)
+        }
         _ => None,
+    }
+}
+
+/// [`game_value`] for `actor` as the picker's `furn::World`, which is a `Fn`: the game is
+/// borrowed through a cell, as reading an actor's state can update it.
+struct GameAnswers<'a, 'w> {
+    script: std::cell::RefCell<&'a mut Option<ResMut<'w, ScriptState>>>,
+    actor: u32,
+}
+
+impl<'a, 'w> GameAnswers<'a, 'w> {
+    fn new(script: &'a mut Option<ResMut<'w, ScriptState>>, actor: u32) -> Self {
+        GameAnswers { script: std::cell::RefCell::new(script), actor }
+    }
+
+    fn value(&self, function: u16, param: Option<FormId>) -> Option<f32> {
+        game_value(&mut self.script.borrow_mut(), self.actor, function, param)
     }
 }
 
@@ -563,6 +594,8 @@ pub struct OnFurniture {
     /// The actor's parent's place in game space (its own transform is relative to it).
     origin: Vec3,
     stay_left: Option<f32>,
+    /// Where the getting-on clip and the stay loop start (`fnv_actor::furniture::loop_start`).
+    start: furn::LoopStart,
 }
 
 /// Drawn actors not yet told to sit.
@@ -666,7 +699,8 @@ pub fn drive_actors(
         let at = to_game(global.translation());
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
-        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game_value(&script, func, p)).and_then(|p| {
+        let game = GameAnswers::new(&mut script, who.reference);
+        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -712,6 +746,19 @@ pub fn drive_actors(
                 } else {
                     (Stage::Approach(Approach::new(from, Frame { pos: plan.entry.pos, heading: plan.entry.heading })), None)
                 };
+                // The loop's first pass starts at the actor's own place, so two actors
+                // drawn on like furniture together do not lean in step (#7148): put on at
+                // once, the stay loop; walked up to a getting-on clip that is the loop
+                // itself, that clip.
+                let get_on_is_loop = plan.stay.as_ref().is_some_and(|c| c.name.eq_ignore_ascii_case(&plan.get_on.name));
+                let start = furn::loop_start(rig.reference, at_once, get_on_is_loop);
+                if let Some(c) = &plan.stay {
+                    if at_once {
+                        info!("furniture: {:08X} starts its {} loop {:.0}% in (on at once)", rig.reference, c.name, start.stay_offset * 100.0);
+                    } else if get_on_is_loop {
+                        info!("furniture: {:08X} starts its {} loop {:.0}% in (the loop gets it on)", rig.reference, c.name, start.get_on_from * 100.0);
+                    }
+                }
                 // Its body is the furniture's now: a conversation turns only its head.
                 commands.entity(e).remove::<SitRefused>().insert(crate::dialogue_look::BodyHeld).insert(OnFurniture {
                     plan,
@@ -724,6 +771,7 @@ pub fn drive_actors(
                     exit_frame: None,
                     origin,
                     stay_left: sit.stay,
+                    start,
                 });
             }
             Err(why) => {
@@ -767,9 +815,11 @@ pub fn drive_actors(
                     lo.turn = step.turn;
                 }
                 if a.t >= a.len() {
-                    let len = on.get_on.clip.length();
+                    // From the actor's place in it when the clip is the loop (`loop_start`).
+                    let from = on.start.get_on_from;
+                    let len = on.get_on.clip.length() * (1.0 - from);
                     on.stage = Stage::Using(Use::begin(FormId(on.plan.furniture), FormId(on.plan.base), on.plan.entry, len));
-                    on.pose = Some((on.get_on.clone(), 0.0));
+                    on.pose = Some((on.get_on.clone(), from));
                     place(clip_frame);
                     tell_scripts(&mut script, on.who.reference, Some((&on.plan, state::GETTING_ON)));
                 }
@@ -796,9 +846,21 @@ pub fn drive_actors(
                         // An exit clip that does not fit is not played: the actor is off on
                         // the next update, at the entry point, by the way of a seat with no
                         // exit clip.
-                        let clip = f.get_off(&mut ctx, &on.plan, on.who, &|func, p| game_value(&script, func, p)).and_then(|(path, c)| match misfit(rig, &path, &c) {
+                        let game = GameAnswers::new(&mut script, on.who.reference);
+                        let clip = f.get_off(&mut ctx, &on.plan, on.who, &|func, p| game.value(func, p)).and_then(|(path, c)| match misfit(rig, &path, &c) {
                             Some(why) => {
                                 warn!("furniture: {:08X} gets off {:08X} without a clip: {why}", on.who.reference, on.plan.furniture);
+                                None
+                            }
+                            // The furniture's own loop picked as its exit clip (a dealer
+                            // marker's one idle, SpecialIdle_NVBlackJack_DealerCycle) is not
+                            // played as one: a whole deal round would pass before the actor
+                            // stood. It is off at once, as from a seat with no exit clip
+                            // [observed: observer check 7147-wrangler-dealers-stand-at-marker,
+                            // run o38: the Atomic Wrangler's blackjack dealer stands, walks
+                            // about 35 units and sits again within a few seconds; #7147].
+                            None if on.plan.stay.as_ref().is_some_and(|s| s.name.eq_ignore_ascii_case(&c.name)) => {
+                                info!("furniture: {:08X}: its exit clip {} is the loop: off without it", on.who.reference, c.name);
                                 None
                             }
                             None => Some(c),
@@ -825,15 +887,13 @@ pub fn drive_actors(
                 let phase = if usage.clip_len > 0.0 { (usage.t / usage.clip_len).min(0.999) } else { 0.999 };
                 match usage.phase {
                     Phase::GettingOn => {
-                        on.pose = Some((on.get_on.clone(), phase));
+                        let from = on.start.get_on_from;
+                        on.pose = Some((on.get_on.clone(), from + (1.0 - from) * phase));
                         place(Frame { pos: clip_frame.point((on.plan.travel * phase).to_array()), heading: clip_frame.heading });
                     }
                     Phase::On => {
                         on.pose = Some(match &on.stay {
-                            Some(stay) => {
-                                let len = stay.clip.length().max(1e-3);
-                                (stay.clone(), (usage.t / len).fract())
-                            }
+                            Some(stay) => (stay.clone(), furn::stay_phase(usage.t, stay.clip.length(), on.start.stay_offset)),
                             // No loop for this furniture: the getting-on clip's last pose.
                             None => (on.get_on.clone(), 0.999),
                         });
@@ -961,12 +1021,13 @@ pub fn drive_player(
     let who = Who { reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, female: body_state.female().unwrap_or(false) };
     let st = &mut *state_;
     for UseFurniture { reference } in asked.read().copied() {
+        let game = GameAnswers::new(&mut script, who.reference);
         match &mut st.using {
             // Activating the furniture one is on: get up (not under the player's Activate
             // Doesn't Stand Up tweak, docs/design/tweaks.md).
             Some(u) if u.plan.furniture == reference => seat.leave |= !nvf_play::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed),
             Some(_) => {}
-            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game_value(&script, func, p)) {
+            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).
                 Ok(plan) => {
@@ -1037,7 +1098,8 @@ pub fn drive_player(
         }
     }
     if u.usage.phase == Phase::On && u.usage.leave_wanted && u.usage.leave() {
-        let clip = f.get_off(&mut ctx, &u.plan, who, &|func, p| game_value(&script, func, p)).map(|(_, c)| c);
+        let game = GameAnswers::new(&mut script, who.reference);
+        let clip = f.get_off(&mut ctx, &u.plan, who, &|func, p| game.value(func, p)).map(|(_, c)| c);
         u.usage.begin_leaving(clip.as_ref().map_or(0.0, |c| c.length()));
         u.get_off = clip.map(|c| (c.clone(), clip_ends(&c)));
         st.serial += 1;
@@ -1137,6 +1199,43 @@ mod tests {
     use super::*;
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
+    /// The idle picker asks the game about the actor itself (#5844): its factions and its
+    /// procedure come from the game's own condition functions; without a game nothing is
+    /// answered, so the idle is not chosen.
+    #[test]
+    fn the_game_answers_the_actors_faction_and_procedure() {
+        use bevy::ecs::system::RunSystemOnce;
+        const ACTOR: u32 = 0x401;
+        const FACTION: FormId = FormId(0x0200_F675);
+        let mut app = App::new();
+        app.world_mut()
+            .run_system_once(|mut script: Option<ResMut<ScriptState>>| {
+                assert_eq!(game_value(&mut script, ACTOR, furn::func::GET_IN_FACTION, Some(FACTION)), None);
+                assert_eq!(game_value(&mut script, ACTOR, furn::func::GET_CURRENT_AI_PROCEDURE, None), None);
+            })
+            .unwrap();
+        app.insert_resource(ScriptState::over_plugins(&[]));
+        let answers = app
+            .world_mut()
+            .run_system_once(|mut script: Option<ResMut<ScriptState>>| {
+                let ask = |script: &mut Option<ResMut<ScriptState>>| {
+                    (game_value(script, ACTOR, furn::func::GET_IN_FACTION, Some(FACTION)), game_value(script, ACTOR, furn::func::GET_CURRENT_AI_PROCEDURE, None))
+                };
+                let before = ask(&mut script);
+                let game = &mut script.as_deref_mut().unwrap().rt.as_mut().unwrap().game;
+                let ctx = fnv_game::functions::Ctx { unit: "test".into(), opcode: 0x117F, on: Some(FormId(ACTOR)), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+                game.call_function(&ctx, &[fnv_script::vm::ArgValue::Value(fnv_script::vm::Value::Ref(FACTION.0))]);
+                let answers = GameAnswers::new(&mut script, ACTOR);
+                (before, (answers.value(furn::func::GET_IN_FACTION, Some(FACTION)), answers.value(furn::func::GET_IN_FACTION, Some(FormId(0x0200_0001)))))
+            })
+            .unwrap();
+        // Not in the faction, and no package: procedure 0 (never 50, which keeps The
+        // Pitt's work loop out).
+        assert_eq!(answers.0, (Some(0.0), Some(0.0)));
+        // AddToFaction: in it now; another faction still not.
+        assert_eq!(answers.1, (Some(1.0), Some(0.0)));
+    }
+
     mod actor_world_pose {
         use super::*;
         use bevy::ecs::system::RunSystemOnce;
@@ -1195,7 +1294,7 @@ mod tests {
             let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), ENTRY, 0.0);
             let on = OnFurniture {
                 plan, who: Who { reference: ACTOR.0, base: rig.base, female: false }, stage: Stage::Using(usage),
-                pose: None, get_on: bound.clone(), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None,
+                pose: None, get_on: bound.clone(), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
             };
             let parent = app.world_mut().spawn(Transform::from_translation(ORIGIN)).id();
             let entity = app.world_mut().spawn((rig, Transform::default(), ChildOf(parent), on)).id();

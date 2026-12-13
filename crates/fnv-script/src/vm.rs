@@ -236,6 +236,12 @@ pub trait Host {
     /// GetModIndex, by the function's lower-case name) and read `answer`: for a host
     /// that keeps what the load order's scripts look for.
     fn plugin_asked(&mut self, _function: &str, _name: &str, _answer: f64) {}
+    /// Dynamic plugin version override for plugins gated on installed mod data (for example
+    /// `"yUI"` reported at `140.0` only when yUI/ySI files exist in Data, leaving unmodded
+    /// vanilla sessions unchanged) [design].
+    fn dynamic_plugin_version(&self, _name: &str) -> Option<f64> {
+        None
+    }
     /// A script error worth the console's attention: a call that crashes the original
     /// game answers its default value here and says so [decision: the owner, 2026-10-26,
     /// "scripts should never crash the game; log it on the console as a script error"].
@@ -726,7 +732,14 @@ impl<'t, 'h> Vm<'t, 'h> {
                 Token::Num { value, text } => Value::Num(literal(text, *value)),
                 Token::Var { var } => self.host.get_var(var).map_err(VmError::Host)?,
                 Token::Ref { r } => self.host.ref_value(*r).map_err(VmError::Host)?,
-                Token::Call { call } => self.call(call)?,
+                Token::Call { call } => match self.call(call)?.value() {
+                    Ok(value) => value,
+                    Err(error) if !self.opts.strict => {
+                        self.skip(&error);
+                        Value::ZERO
+                    }
+                    Err(error) => return Err(error),
+                },
                 // A failing extended condition counts as false and the script goes on
                 // [observed: probe loops/03, reading past a shrunk list in `if eval` does not
                 // stop the original's script]; strict runs stop.
@@ -868,7 +881,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                 Stmt::Call { call } => {
                     let v = self.call(call)?;
                     if self.capture_last {
-                        self.record_last(XVal::from_value(v));
+                        self.record_last(v);
                     }
                 }
                 // A failing extended statement reports its error and the script carries on
@@ -1068,15 +1081,18 @@ impl<'t, 'h> Vm<'t, 'h> {
         }
     }
 
-    fn call(&mut self, c: &Call) -> Result<Value, VmError> {
+    fn call(&mut self, c: &Call) -> Result<XVal, VmError> {
         self.step()?;
         if self.table.get(c.opcode).is_none() {
+            if let Some(name) = self.table.classic_extender(c.opcode) {
+                return self.call_classic_extender(name.to_owned(), c);
+            }
             let e = VmError::UnknownOpcode(c.opcode);
             if self.opts.strict {
                 return Err(e);
             }
             self.skip(&e);
-            return Ok(Value::ZERO);
+            return Ok(XVal::from_value(Value::ZERO));
         }
         let on = match c.on {
             Some(r) => Some(self.host.ref_value(r).map_err(VmError::Host)?),
@@ -1092,11 +1108,49 @@ impl<'t, 'h> Vm<'t, 'h> {
                         return Err(e);
                     }
                     self.skip(&e);
-                    return Ok(Value::ZERO);
+                    return Ok(XVal::from_value(Value::ZERO));
                 }
             }
         }
-        self.host.call(c.opcode, on, &args).map_err(VmError::Host)
+        self.host.call(c.opcode, on, &args).map(XVal::from_value).map_err(VmError::Host)
+    }
+
+    fn call_classic_extender(&mut self, name: String, c: &Call) -> Result<XVal, VmError> {
+        let Some(args) = c.args.iter().map(classic_extender_arg).collect::<Option<Vec<_>>>() else {
+            let error = VmError::Raw("parameter");
+            if self.opts.strict {
+                return Err(error);
+            }
+            self.skip(&error);
+            return Ok(XVal::from_value(Value::ZERO));
+        };
+        let call = XCall {
+            on: c.on.map(|r| Box::new(XExpr::Ref { r })),
+            func: FuncId::Name(name.clone()),
+            args,
+        };
+        if let Some(r) = c.on {
+            let on = self.host.ref_value(r).map_err(VmError::Host)?;
+            if on.as_form().is_none() {
+                let lname = name.to_ascii_lowercase();
+                self.host.no_reference_call(&lname, Some(on), &call);
+                return Ok(XVal::from_value(Value::ZERO));
+            }
+        }
+        match self.ext_function(&name, &call) {
+            Ok(v) => Ok(v),
+            Err(
+                e @ (VmError::Type(_)
+                | VmError::MissingElement(_)
+                | VmError::NotBuilt(_)
+                | VmError::Expression(_)
+                | VmError::Host(_)),
+            ) if !self.opts.strict => {
+                self.skip(&e);
+                Ok(XVal::from_value(Value::ZERO))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn arg(&mut self, a: &Arg) -> Result<Option<ArgValue>, VmError> {
@@ -1123,6 +1177,18 @@ impl<'t, 'h> Vm<'t, 'h> {
             Arg::Raw(_) => return Ok(None),
         }))
     }
+}
+
+fn classic_extender_arg(arg: &Arg) -> Option<XExpr> {
+    let num = |value: f64| XExpr::Num { value, text: value.to_string() };
+    Some(match arg {
+        Arg::Int(i) => num(*i as f64),
+        Arg::Float(f) => num(*f),
+        Arg::Ref(r) => XExpr::Ref { r: *r },
+        Arg::Var(var) => XExpr::Var { var: *var, form: false },
+        Arg::String(s) => XExpr::Str { s: s.clone() },
+        _ => return None,
+    })
 }
 
 /// A value of the extender's expressions (docs/spec-notes/ext-values.md §1): a number or a
@@ -3661,7 +3727,7 @@ impl Vm<'_, '_> {
             // (`jip::PLUGINS`): reported installed at the version their functions follow.
             "isplugininstalled" | "getpluginversion" => {
                 let p = text(val(self, 0)?).unwrap_or_default();
-                let found = plugin_version(&p);
+                let found = plugin_version(&p).or_else(|| self.host.dynamic_plugin_version(&p));
                 let answer = match (n, found) {
                     ("isplugininstalled", f) => f64::from(u8::from(f.is_some())),
                     (_, Some(v)) => v,

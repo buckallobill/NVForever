@@ -31,6 +31,11 @@ grammar.
 - Lines over 512 characters get a warning [documented: Inline Expression]. The editor's
   behaviour on them is not observed.
 
+- The regression in `tests/compile/quoted_lines.rs` covers the physical line
+  boundary for `SetUIString` (#6746). A later quote cannot repair a missing
+  quote on the call line. The test checks the existing `mismatched_quotes`
+  diagnostic for both LF and CRLF input.
+
 ## 2. Statements (`parse`, `gen`)
 
 | Source | Bytes (scripts.md §2.2) |

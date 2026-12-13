@@ -109,10 +109,15 @@ impl Game<'_> {
         CritEffect::Applied(self.apply_magic_item(target, spell, caster, false))
     }
 
-    /// ResurrectActor of an actor that left a pile: the pile is removed [hypothesis].
+    /// ResurrectActor of an actor that left a pile, or its cell's reset bringing it back:
+    /// the pile is removed, and no longer leads to the living actor's inventory
+    /// [hypothesis] (#7044).
     pub(crate) fn remove_ash_pile(&mut self, actor: FormId) {
         let Some(pile) = self.extra.get_mut(&actor).and_then(|e| e.ash_pile.take()) else { return };
         let _ = self.world.set_deleted(pile, true);
+        if let Some(e) = self.extra.get_mut(&pile) {
+            e.ash_pile_source = None;
+        }
         tracing::info!("ash pile: {pile} removed, {actor} is alive again");
     }
 }

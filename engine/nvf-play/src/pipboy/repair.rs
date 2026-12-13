@@ -212,7 +212,7 @@ impl Offer {
 }
 
 fn gear_of(forms: &FormStore, item: FormId) -> Option<(Gear, Option<String>)> {
-    match forms.get(item).map(|b| &b.data) {
+    match forms.get(item).as_deref().map(|b| &b.data) {
         Some(BaseData::Item(it)) if it.health.is_some_and(|h| h > 0) => match it.kind {
             ItemKind::Weapon => Some((Gear::Weapon, it.icon.clone())),
             ItemKind::Armor if !it.non_playable => Some((Gear::Armor, it.icon.clone())),

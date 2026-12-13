@@ -19,10 +19,16 @@
 //! The Pip-Boy's screen and its glare are the one exception: while the menus are on it
 //! (`pipboy_arm.rs`) they are drawn plain, so the menus can be read and used; the rest of
 //! the arm and the Pip-Boy stay see-through, and both refract again once the Pip-Boy is
-//! down (owner, 2026-10-23) [design].
+//! down (owner, 2026-10-23) [design]. The tab buttons' glows (`StatsGlow`, `ItemsGlow`,
+//! `DataGlow`: `PipBoyPart::Glow`) go with them: while the menus are on the screen they
+//! are drawn plain, so the lit button of the current page keeps its glow, and they refract
+//! again once the Pip-Boy is down (#7151, a player report) [design]. The screen and glare
+//! get their own materials back from `pipboy_arm.rs`, which swaps them for the menus'; the
+//! glows, which nothing else swaps, get theirs back here.
 //!
 //! Log lines: `stealth field: on (Chameleon 75): <n> meshes see-through (refracting,
-//! strength 0.030)` and `stealth field: off`.
+//! strength 0.030)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
+//! are up` and `stealth field: off`.
 
 use crate::limbs::ActorRig;
 use crate::pipboy_arm::PipBoyPart;
@@ -54,7 +60,7 @@ const BLEND_CUT: f32 = 0.5;
 #[derive(Resource, Default)]
 pub struct StealthField {
     pub on: bool,
-    originals: HashMap<Entity, Handle<NifMaterial>>,
+    originals: HashMap<Entity, (Handle<NifMaterial>, Handle<NifMaterial>)>,
 }
 
 pub struct StealthFieldPlugin;
@@ -71,19 +77,47 @@ impl Plugin for StealthFieldPlugin {
 }
 
 impl StealthField {
+    pub(crate) fn wrap(&mut self, e: Entity, handle: &mut Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) -> bool {
+        let Some(copy) = materials.get(&*handle).map(see_through) else { return false };
+        let copy = materials.add(copy);
+        self.originals.insert(e, (std::mem::replace(handle, copy.clone()), copy));
+        true
+    }
+
     /// Give `e` its own material back and stop making it see-through: the material it
     /// had before the field, or `None` when the field had not touched it. The
     /// see-through copy is dropped.
     pub fn take_original(&mut self, e: Entity, current: &Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) -> Option<Handle<NifMaterial>> {
-        let original = self.originals.remove(&e)?;
-        materials.remove(current);
-        Some(original)
+        let (original, copy) = self.originals.remove(&e)?;
+        materials.remove(&copy);
+        (copy == *current).then_some(original)
+    }
+
+    /// If the field wraps this projection, keep its restore target live when the
+    /// projection retires. A foreign swap is never treated as our field copy.
+    pub(crate) fn projection_wrapped(&self, e: Entity, current: &Handle<NifMaterial>, projected: &Handle<NifMaterial>) -> bool {
+        self.originals.get(&e).is_some_and(|(original, copy)| original == projected && copy == current)
+    }
+
+    pub(crate) fn underlying(&self, e: Entity, current: &Handle<NifMaterial>) -> Option<Handle<NifMaterial>> {
+        self.originals.get(&e).filter(|(_, copy)| copy == current).map(|(source, _)| source.clone())
+    }
+
+    pub(crate) fn replace_source(&mut self, e: Entity, expected: &Handle<NifMaterial>, source: &Handle<NifMaterial>, materials: &mut Assets<NifMaterial>) {
+        if let Some((original, copy)) = self.originals.get_mut(&e) {
+            if original == expected {
+                if let Some(replacement) = materials.get(source).map(see_through) {
+                    if let Some(mut field_copy) = materials.get_mut(&*copy) { *field_copy = replacement; }
+                }
+                *original = source.clone();
+            }
+        }
     }
 
     /// As the field does when it makes `e` see-through, for a test of what takes it back.
     #[cfg(test)]
-    pub(crate) fn keep_original(&mut self, e: Entity, original: Handle<NifMaterial>) {
-        self.originals.insert(e, original);
+    pub(crate) fn keep_original(&mut self, e: Entity, original: Handle<NifMaterial>, copy: Handle<NifMaterial>) {
+        self.originals.insert(e, (original, copy));
     }
 }
 
@@ -115,32 +149,69 @@ pub(crate) fn apply(
     // The player's tweak drops the shimmer while the Pip-Boy is up [design: docs/design/tweaks.md].
     let in_pipboy = pip_screen.as_ref().is_some_and(|s| s.on_model) && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.no_stealth_shimmer_in_pipboy);
     let want = chameleon >= 1.0 && !in_pipboy;
+    let menus_on_screen = pip_screen.is_some_and(|s| s.on_model);
+    wear((chameleon, want, menus_on_screen), &body.roots(), &parts, &mut field, &children, &mut meshes, &mut materials);
+}
+
+/// Whether a Pip-Boy part stays plain under the field: the screen, the glare and the tab
+/// buttons' glows, while the menus are on the screen (owner 2026-10-23; #7151) [design].
+fn kept_plain(part: Option<&PipBoyPart>, menus_on_screen: bool) -> bool {
+    menus_on_screen && matches!(part, Some(PipBoyPart::Screen | PipBoyPart::Glare | PipBoyPart::Glow(_)))
+}
+
+/// The field on the player's meshes under `roots` for this frame: `chameleon` the
+/// player's Chameleon, `want` whether the field is on, `menus_on_screen` whether the
+/// Pip-Boy's menus are on its screen.
+fn wear(
+    (chameleon, want, menus_on_screen): (f64, bool, bool),
+    roots: &[Entity],
+    parts: &Query<&PipBoyPart>,
+    field: &mut StealthField,
+    children: &Query<&Children>,
+    meshes: &mut Query<&mut MeshMaterial3d<NifMaterial>>,
+    materials: &mut Assets<NifMaterial>,
+) {
     if want {
         // Every frame: a weapon drawn or an outfit changed brings new meshes.
         let mut fresh = 0;
-        let menus_on_screen = pip_screen.is_some_and(|s| s.on_model);
-        for root in body.roots() {
+        let mut glows_back = 0;
+        for &root in roots {
             for e in children.iter_descendants(root) {
-                if field.originals.contains_key(&e) || (menus_on_screen && matches!(parts.get(e), Ok(PipBoyPart::Screen | PipBoyPart::Glare))) {
+                let part = parts.get(e).ok();
+                if kept_plain(part, menus_on_screen) {
+                    // A glow made see-through before the Pip-Boy came up gets its own
+                    // material back here; the screen and glare get theirs in pipboy_arm.rs.
+                    if matches!(part, Some(PipBoyPart::Glow(_))) {
+                        if let Ok(mut handle) = meshes.get_mut(e) {
+                            let current = handle.0.clone();
+                            if let Some(original) = field.take_original(e, &current, materials) {
+                                handle.0 = original;
+                                glows_back += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if field.originals.contains_key(&e) {
                     continue;
                 }
                 let Ok(mut handle) = meshes.get_mut(e) else { continue };
-                let Some(copy) = materials.get(&handle.0).map(see_through) else { continue };
-                let copy = materials.add(copy);
-                field.originals.insert(e, std::mem::replace(&mut handle.0, copy));
-                fresh += 1;
+                if field.wrap(e, &mut handle.0, &mut *materials) { fresh += 1; }
             }
         }
         if !field.on {
             info!("stealth field: on (Chameleon {chameleon:.0}): {fresh} meshes see-through (refracting, strength {STRENGTH:.3})");
             field.on = true;
         }
+        if glows_back > 0 {
+            info!("stealth field: {glows_back} Pip-Boy button glows drawn plain while the menus are up");
+        }
     } else if field.on {
-        for (e, original) in field.originals.drain() {
+        for (e, (original, copy)) in field.originals.drain() {
             if let Ok(mut handle) = meshes.get_mut(e) {
-                materials.remove(&handle.0);
-                handle.0 = original;
+                if handle.0 == copy { handle.0 = original; }
             }
+            materials.remove(&copy);
         }
         field.on = false;
         info!("stealth field: off");
@@ -992,5 +1063,71 @@ mod tests {
         app.update();
         assert!(app.world().resource::<ActorFields>().0.is_empty());
         assert_eq!(worn(&app, body), original);
+    }
+
+    /// The player's field this frame, for [`player_app`]: (Chameleon, menus on the
+    /// screen) and the body's root.
+    #[derive(Resource)]
+    struct PlayerNow(f64, bool, Entity);
+
+    fn player_app() -> (App, Entity) {
+        let mut app = App::new();
+        let root = app.world_mut().spawn_empty().id();
+        app.init_resource::<StealthField>().init_resource::<Assets<NifMaterial>>().insert_resource(PlayerNow(0.0, false, root)).add_systems(
+            Update,
+            |now: Res<PlayerNow>, parts: Query<&PipBoyPart>, mut field: ResMut<StealthField>, children: Query<&Children>, mut meshes: Query<&mut MeshMaterial3d<NifMaterial>>, mut materials: ResMut<Assets<NifMaterial>>| {
+                wear((now.0, now.0 >= 1.0, now.1), &[now.2], &parts, &mut field, &children, &mut meshes, &mut materials);
+            },
+        );
+        (app, root)
+    }
+
+    /// #7151: the tab buttons' glows, made see-through with the arm while the Pip-Boy is
+    /// down, are drawn plain while the menus are on the screen and refract again once it
+    /// is down; the rest of the arm refracts throughout.
+    #[test]
+    fn pipboy_button_glows_are_drawn_plain_while_the_menus_are_up() {
+        use nvf_play::pipboy::Page;
+        let (mut app, root) = player_app();
+        let (arm, _) = mesh(&mut app, root);
+        let (glow, glow_original) = mesh(&mut app, root);
+        let (other_glow, other_original) = mesh(&mut app, root);
+        app.world_mut().entity_mut(glow).insert(PipBoyPart::Glow(Page::Items));
+        app.world_mut().entity_mut(other_glow).insert(PipBoyPart::Glow(Page::Data));
+        // A Stealth Boy with the Pip-Boy down: everything refracts.
+        app.world_mut().resource_mut::<PlayerNow>().0 = 75.0;
+        app.update();
+        assert!(refracts(&app, arm) && refracts(&app, glow) && refracts(&app, other_glow));
+        let copy = worn(&app, glow);
+        // The Pip-Boy up: the glows wear their own materials, the copies are dropped.
+        app.world_mut().resource_mut::<PlayerNow>().1 = true;
+        app.update();
+        assert_eq!(worn(&app, glow), glow_original);
+        assert_eq!(worn(&app, other_glow), other_original);
+        assert!(!app.world().resource::<Assets<NifMaterial>>().contains(copy.id()));
+        assert!(refracts(&app, arm));
+        // And stay plain while it is up.
+        app.update();
+        assert_eq!(worn(&app, glow), glow_original);
+        // The Pip-Boy down: they refract again.
+        app.world_mut().resource_mut::<PlayerNow>().1 = false;
+        app.update();
+        assert!(refracts(&app, glow) && refracts(&app, other_glow));
+        // The field off: every mesh has its own material back.
+        app.world_mut().resource_mut::<PlayerNow>().0 = 0.0;
+        app.update();
+        assert_eq!(worn(&app, glow), glow_original);
+        assert!(!refracts(&app, arm));
+    }
+
+    #[test]
+    fn only_the_screen_glare_and_glows_stay_plain_and_only_with_the_menus_up() {
+        use nvf_play::pipboy::Page;
+        for part in [PipBoyPart::Screen, PipBoyPart::Glare, PipBoyPart::Glow(Page::Stats)] {
+            assert!(kept_plain(Some(&part), true));
+            assert!(!kept_plain(Some(&part), false));
+        }
+        assert!(!kept_plain(Some(&PipBoyPart::Button(Page::Stats)), true));
+        assert!(!kept_plain(None, true));
     }
 }

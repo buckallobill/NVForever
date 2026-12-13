@@ -661,6 +661,34 @@ pub struct PcmSound {
     looped: bool,
 }
 
+impl PcmSound {
+    /// Compute a 30 Hz normalized RMS amplitude envelope (`0.0..=1.0`) for lip-sync jaw-motion fallback.
+    pub fn pcm_envelope_30hz(&self) -> Vec<f32> {
+        if self.samples.is_empty() || self.rate == 0 || self.channels == 0 {
+            return Vec::new();
+        }
+        let ch = usize::from(self.channels);
+        let frames_per_bin = ((self.rate as usize) / 30).max(1);
+        let total_frames = self.samples.len() / ch;
+        let mut out = Vec::with_capacity((total_frames / frames_per_bin).max(1));
+        let mut i = 0;
+        while i < total_frames {
+            let end = (i + frames_per_bin).min(total_frames);
+            let mut sum_sq = 0.0f32;
+            let mut count = 0usize;
+            for f in i..end {
+                let s = self.samples[f * ch];
+                sum_sq += s * s;
+                count += 1;
+            }
+            let rms = if count > 0 { (sum_sq / count as f32).sqrt() } else { 0.0 };
+            out.push((rms * 3.5).clamp(0.0, 1.0));
+            i = end;
+        }
+        out
+    }
+}
+
 pub struct PcmDecoder {
     sound: PcmSound,
     at: usize,

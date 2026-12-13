@@ -173,3 +173,37 @@ of `while`'s jump; other operators (`-`, `*`, `/`, `%`, `^`, `==`, `!=`, `<=`, `
 operators, `::`, `->`, `#`, unary `-`, box/unbox); more user-function parameter lists.
 The expression probes' compiled scripts in the same plugin cover most of these and can be
 read the same way.
+
+## Classic extender calls in compiled fallback units
+
+[observed: read-only inspection of Megaton Illuminated TTW v7
+(`Megaton Illuminated.esp`) shipped SCPT 0x000808 through the plugin's record
+and NVForever's bytecode decoder; no third-party DLL, PDB, or source consulted]
+The unit has classic calls with a length-prefixed string followed by tagged
+arguments (PrintToConsole, FileExists, AuxiliaryVariableSetFloat,
+EditorIDToFormID), two length-prefixed strings (GetINIFloat), and classic tagged
+or empty arguments (GetGameLoaded, Update3D, GetCellImageSpace,
+SetLightTraitNumeric, SetLightFlag, MoveToCell). Opcode identities are the
+corresponding entries in `schemas/script/command_opcodes.json`. These are
+compiled game-script records.
+
+[hypothesis] The same layout holds for every extender command; [observed] for
+the eleven Megaton calls above.
+
+[design] NVForever chooses to decode classic extender calls with it: the
+opcode catalogue supplies the command name and the function catalogue
+supplies the string positions. Each declared string is length-prefixed. Other
+operands, including additional format arguments, use the classic value tags.
+The decoder preserves the raw payload for commands
+with axis, actor-value, unknown, other, array or variable operands, whose
+classic extender encoding the catalogue does not establish, and
+continues to defer SpawnTempParticle's native layout (`ext-itr.md`, #5737).
+Decoded arguments go to the
+existing named implementations. A classic statement can call an extender that
+returns text. A classic numeric expression still applies vanilla value conversion
+and cannot consume a text result directly.
+Source selection is unchanged. A fallback unit can run its retained bytes even
+when its source names a remote variable absent from the target quest. An
+unresolved explicit receiver keeps its VM error, an empty explicit receiver
+returns zero, and a malformed parameter follows the VM's strict or lenient
+policy. An unresolved remote assignment in the source remains a compile error.

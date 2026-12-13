@@ -376,9 +376,9 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
     if found.is_empty() {
         return;
     }
-    // A co-op guest sharing quest progress keeps what it found for its own save
-    // (coop-shared-progress.md §2).
-    if rt.game.coop_guest && rt.game.coop_joint_on {
+    // A co-op guest keeps what it found for its own save (coop-shared-progress.md §2),
+    // with joint progress on or off: the live found set is the host's (#6221).
+    if rt.game.coop_guest {
         rt.game.player.claims.markers.extend(found.iter().map(|(f, _)| FormId(*f)));
     }
     let mut messages = messages;
@@ -478,7 +478,7 @@ fn gather(
     mut graph: Local<Option<DoorGraph>>,
     mut logged_quest: Local<Option<(usize, usize)>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
-    (mut dead_seen, target, mut door_cache, mut logged_places, mut logged_range, mut quest_door_cache): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>, Local<RangeLogged>, Local<QuestDoorCache>),
+    (mut dead_seen, target, mut door_cache, mut logged_places, mut logged_range, mut quest_door_cache, p2c1, p2c): (Local<DeadSeen>, Option<Res<crate::activate::Target>>, Local<DoorCache>, Local<PlacesLogged>, Local<RangeLogged>, Local<QuestDoorCache>, Option<Res<crate::codemod_p2c1::Phase2c1Bridge>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>),
 ) {
     // The player's tweak leaves hostile actors off the compass [design: docs/design/tweaks.md].
     let hide_foes = tweaks.as_ref().is_some_and(|t| t.hide_enemy_markers);
@@ -595,7 +595,9 @@ fn gather(
                 Default::default()
             };
             let listed: Vec<_> = st.markers_of(loc.world).into_iter().filter(|(form, _, _)| !unmapped.contains(form)).collect();
-            let in_reach = markers_near(&listed, here, range, &|f| sim.present(f));
+            let cm_base = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE;
+            let cm_end = fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END;
+            let in_reach = markers_near(&listed, here, range, &|f| (f >= cm_base && f < cm_end) || sim.present(f));
             let in_range = in_reach.len();
             let mut shown = 0;
             for n in in_reach {
@@ -685,6 +687,40 @@ fn gather(
             let body = (itself && bodies.contains_key(&c.target.0)).then_some(c.target.0);
             let rise = if quest_height { rise_of(pos[2] - feet[2]) } else { 0 };
             found_near.push(Near { mark: Mark::Quest, at: [pos[0], pos[1]], body, rise });
+        }
+        // Phase 2C.1: active Zero-ESP codemod quest objective markers on the HUD compass.
+        if let (Some(b2c1), Some(active_q)) = (p2c1.as_deref(), st.active_quest(None)) {
+            if let Some(cq) = b2c1.quest_by_form(active_q) {
+                for o in cq.objectives.values() {
+                    if o.state != fnv_codemod::phase2c1::ObjectiveState::Active {
+                        continue;
+                    }
+                    let pos_opt = match o.target {
+                        fnv_codemod::phase2c1::ObjectiveTarget::None => None,
+                        fnv_codemod::phase2c1::ObjectiveTarget::WorldPos { worldspace, position } => {
+                            (loc.interior.is_none() && loc.world == worldspace).then_some((position, None))
+                        }
+                        fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
+                            let resolved = p2c.as_deref().map(|b| b.resolve_world_ref(raw_ref)).unwrap_or(raw_ref);
+                            let graph = graph.get_or_insert_with(|| DoorGraph::build(sim.refs));
+                            quest_mark_at(&sim, loc, graph, &mut quest_door_cache.routes, FormId(resolved), false)
+                                .map(|(p, door)| (p, door.is_none().then_some(resolved).filter(|id| bodies.contains_key(id))))
+                        }
+                    };
+                    if let Some((pos, body)) = pos_opt {
+                        if quest_reach > 0.0 && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) > quest_reach {
+                            continue;
+                        }
+                        placed += 1;
+                        if on_compass(offset(heading, here, [pos[0], pos[1]])) {
+                            marks.push(Mark::Quest);
+                            shown += 1;
+                        }
+                        let rise = if quest_height { rise_of(pos[2] - feet[2]) } else { 0 };
+                        found_near.push(Near { mark: Mark::Quest, at: [pos[0], pos[1]], body, rise });
+                    }
+                }
+            }
         }
     }
     // The player's custom map marker, in the player's own place (module notes).

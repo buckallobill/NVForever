@@ -348,7 +348,7 @@ fn mark_all_meshes_for_reextraction(
         }
         RenderMeshInstances::GpuBuilding(ref mut gpu) => {
             meshes_to_reextract.extend(gpu.keys());
-            gpu.clear();
+            gpu.clear_all();
         }
     }
 }
@@ -397,6 +397,8 @@ pub fn check_views_need_specialization(
             Has<NvfSkinAlbedoBindings>,
             // NVForever patch (#6073), physical aerial perspective LUT.
             Has<NvfAerialLutBindings>,
+            // NVForever RT effects.
+            Has<NvfRtEffectsBindings>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -426,6 +428,7 @@ pub fn check_views_need_specialization(
             nvf_rtgi_volume,
             nvf_skin_albedo,
             nvf_aerial_lut, // NVForever patch (#6073)
+            nvf_rt_effects,
         ),
     ) in views.iter_mut()
     {
@@ -510,6 +513,11 @@ pub fn check_views_need_specialization(
         // NVForever patch (#6073), physical aerial perspective LUT: likewise.
         if nvf_aerial_lut {
             view_key |= MeshPipelineKey::NVF_AERIAL_LUT;
+        }
+
+        // NVForever RT effects: as the three above. No shader def follows from the bit.
+        if nvf_rt_effects {
+            view_key |= MeshPipelineKey::NVF_RT_EFFECTS;
         }
 
         if view.invert_culling {
@@ -1273,10 +1281,37 @@ pub enum RenderMeshInstances {
 #[derive(Default, Deref, DerefMut)]
 pub struct RenderMeshInstancesCpu(MainEntityHashMap<RenderMeshInstanceCpu>);
 
+/// Upper bound on `Entity::index()` cached in `RenderMeshInstancesGpu::dense`.
+const DENSE_MESH_INSTANCES_MAX_INDEX: usize = 262_144;
+
+/// Compact dense entry mirroring the hot fields of [`RenderMeshInstanceGpu`] for O(1)
+/// entity-index lookup without probing the multi-megabyte `MainEntityHashMap`.
+struct DenseRenderMeshInstanceEntry {
+    /// Full `Entity::to_bits()` (index + generation) of the live entry, or
+    /// `Entity::PLACEHOLDER.to_bits()` when empty.
+    entity_bits: AtomicU64,
+    shared: RenderMeshInstanceSharedFlatBlob,
+    current_uniform_index: core::sync::atomic::AtomicU32,
+}
+
+impl Default for DenseRenderMeshInstanceEntry {
+    fn default() -> Self {
+        Self {
+            entity_bits: AtomicU64::new(Entity::PLACEHOLDER.to_bits()),
+            shared: RenderMeshInstanceSharedFlatBlob::default(),
+            current_uniform_index: core::sync::atomic::AtomicU32::new(0),
+        }
+    }
+}
+
 /// Information that the render world keeps about each entity that contains a
 /// mesh, when using GPU mesh instance data building.
 #[derive(Default, Deref, DerefMut)]
-pub struct RenderMeshInstancesGpu(MainEntityHashMap<RenderMeshInstanceGpu>);
+pub struct RenderMeshInstancesGpu {
+    #[deref]
+    instances: MainEntityHashMap<RenderMeshInstanceGpu>,
+    dense: Vec<DenseRenderMeshInstanceEntry>,
+}
 
 impl RenderMeshInstances {
     /// Creates a new [`RenderMeshInstances`] instance.
@@ -1354,15 +1389,112 @@ impl RenderMeshInstancesCpu {
 }
 
 impl RenderMeshInstancesGpu {
+    fn clear_all(&mut self) {
+        self.instances.clear();
+        self.dense.clear();
+    }
+
+    #[inline]
+    fn sync_dense(
+        &mut self,
+        entity: MainEntity,
+        shared: &RenderMeshInstanceSharedFlat,
+        current_uniform_index: u32,
+    ) {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if idx < DENSE_MESH_INSTANCES_MAX_INDEX {
+            if idx >= self.dense.len() {
+                self.dense
+                    .resize_with(idx + 1, DenseRenderMeshInstanceEntry::default);
+            }
+            let entry = &self.dense[idx];
+            shared.write_to_blob(&entry.shared);
+            entry
+                .current_uniform_index
+                .store(current_uniform_index, Ordering::Relaxed);
+            entry
+                .entity_bits
+                .store(raw_entity.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    #[inline]
+    fn update_dense_shared_atomic(
+        &self,
+        entity: MainEntity,
+        shared: &RenderMeshInstanceSharedFlat,
+    ) {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if let Some(entry) = self.dense.get(idx)
+            && entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits()
+        {
+            shared.write_to_blob(&entry.shared);
+        }
+    }
+
+    #[inline]
+    fn remove_dense(&mut self, entity: MainEntity) {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if let Some(entry) = self.dense.get(idx)
+            && entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits()
+        {
+            entry
+                .entity_bits
+                .store(Entity::PLACEHOLDER.to_bits(), Ordering::Relaxed);
+        }
+    }
+
     #[inline]
     fn mesh_asset_id(&self, entity: MainEntity) -> Option<AssetId<Mesh>> {
-        self.get(&entity)
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if idx < DENSE_MESH_INSTANCES_MAX_INDEX {
+            let entry = self.dense.get(idx)?;
+            if entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits() {
+                return Some(entry.shared.mesh_asset_id());
+            }
+            return None;
+        }
+        self.instances
+            .get(&entity)
             .map(|render_mesh_instance| render_mesh_instance.mesh_asset_id())
     }
 
     #[inline]
+    fn get_index_and_compare_fields(
+        &self,
+        entity: MainEntity,
+    ) -> Option<(AssetId<Mesh>, MaterialBindGroupIndex, u32, bool)> {
+        let raw_entity: Entity = *entity;
+        let idx = raw_entity.index().index() as usize;
+        if idx < DENSE_MESH_INSTANCES_MAX_INDEX {
+            let entry = self.dense.get(idx)?;
+            if entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits() {
+                return Some((
+                    entry.shared.mesh_asset_id(),
+                    entry.shared.material_bindings_index().group,
+                    entry.current_uniform_index.load(Ordering::Relaxed),
+                    entry.shared.should_batch(),
+                ));
+            }
+            return None;
+        }
+        let mesh_instance = self.instances.get(&entity)?;
+        Some((
+            mesh_instance.mesh_asset_id(),
+            mesh_instance.material_bindings_index().group,
+            mesh_instance.gpu_specific.current_uniform_index(),
+            mesh_instance.should_batch(),
+        ))
+    }
+
+    #[inline]
     fn render_mesh_queue_data(&self, entity: MainEntity) -> Option<RenderMeshQueueData<'_>> {
-        self.get(&entity)
+        self.instances
+            .get(&entity)
             .map(|render_mesh_instance| RenderMeshQueueData {
                 shared: &render_mesh_instance.shared,
                 render_layers: render_mesh_instance.render_layers.clone(),
@@ -1375,8 +1507,16 @@ impl RenderMeshInstancesGpu {
     /// Inserts the given flags into the render mesh instance data for the given
     /// mesh.
     fn insert_mesh_instance_flags(&mut self, entity: MainEntity, flags: RenderMeshInstanceFlags) {
-        if let Some(instance) = self.get_mut(&entity) {
-            instance.set_flags(instance.flags() | flags);
+        if let Some(instance) = self.instances.get_mut(&entity) {
+            let new_flags = instance.flags() | flags;
+            instance.set_flags(new_flags);
+            let raw_entity: Entity = *entity;
+            let idx = raw_entity.index().index() as usize;
+            if let Some(entry) = self.dense.get(idx)
+                && entry.entity_bits.load(Ordering::Relaxed) == raw_entity.to_bits()
+            {
+                entry.shared.set_flags(new_flags);
+            }
         }
     }
 }
@@ -1634,13 +1774,13 @@ impl RenderMeshInstanceGpuPrepared {
     fn update(
         mut self,
         entity: MainEntity,
-        render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
+        render_mesh_instances: &mut RenderMeshInstancesGpu,
         current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
         previous_input_buffer: &PreviousInstanceInputUniformBuffer<PreviousMeshInputUniform>,
     ) -> u32 {
         // Did the last frame contain this entity as well?
         let current_uniform_index;
-        match render_mesh_instances.entry(entity) {
+        match render_mesh_instances.instances.entry(entity) {
             Entry::Occupied(mut occupied_entry) => {
                 // Yes, it did. Replace its entry with the new one.
 
@@ -1689,6 +1829,7 @@ impl RenderMeshInstanceGpuPrepared {
             }
         }
 
+        render_mesh_instances.sync_dense(entity, &self.shared, current_uniform_index);
         current_uniform_index
     }
 }
@@ -1697,11 +1838,12 @@ impl RenderMeshInstanceGpuPrepared {
 /// invisible from the buffer.
 fn remove_mesh_input_uniform(
     entity: MainEntity,
-    render_mesh_instances: &mut MainEntityHashMap<RenderMeshInstanceGpu>,
+    render_mesh_instances: &mut RenderMeshInstancesGpu,
     current_input_buffer: &mut InstanceInputUniformBuffer<MeshInputUniform>,
 ) -> Option<u32> {
     // Remove the uniform data.
-    let removed_render_mesh_instance = render_mesh_instances.remove(&entity)?;
+    render_mesh_instances.remove_dense(entity);
+    let removed_render_mesh_instance = render_mesh_instances.instances.remove(&entity)?;
 
     let removed_uniform_index = removed_render_mesh_instance
         .gpu_specific
@@ -2736,6 +2878,8 @@ pub fn collect_meshes_for_gpu_building(
                                 // only fields that changed are POD fields.
 
                                 prepared.shared.write_to_blob(&render_mesh_instance.shared);
+                                render_mesh_instances
+                                    .update_dense_shared_atomic(entity, &prepared.shared);
 
                                 let current_uniform_index =
                                     render_mesh_instance.gpu_specific.current_uniform_index();
@@ -3043,17 +3187,16 @@ impl GetFullBatchData for MeshPipeline {
             return None;
         };
 
-        let mesh_instance = mesh_instances.get(&main_entity)?;
-        let mesh_asset_id = mesh_instance.mesh_asset_id();
+        let (mesh_asset_id, material_bind_group_index, current_uniform_index, should_batch) =
+            mesh_instances.get_index_and_compare_fields(main_entity)?;
         let mesh_slabs = mesh_allocator.mesh_slabs(&mesh_asset_id)?;
         let maybe_lightmap = lightmaps.render_lightmaps.get(&main_entity);
-        let material_bind_group_index = mesh_instance.material_bindings_index();
 
         Some((
-            NonMaxU32::new(mesh_instance.gpu_specific.current_uniform_index())?,
-            mesh_instance.should_batch().then_some((
+            NonMaxU32::new(current_uniform_index)?,
+            should_batch.then_some((
                 MeshBatchSetCompareData {
-                    material_bind_group_index: material_bind_group_index.group,
+                    material_bind_group_index,
                     mesh_slabs,
                     lightmap_slab: maybe_lightmap.map(|lightmap| lightmap.slab_index.0),
                 },
@@ -3207,12 +3350,16 @@ bitflags::bitflags! {
         // them pushes its own.
         const NVF_RTGI_VOLUME                   = 1 << 30;
         // NVForever skin colour (engine/vendor/README.md): the view has
-        // `NvfSkinAlbedoBindings` (binding 51).
+        // `NvfSkinAlbedoBindings` (bindings 51-52).
         const NVF_SKIN_ALBEDO                   = 1 << 31;
         // NVForever patch (#6073), physical aerial perspective LUT: the view has
         // `NvfAerialLutBindings` (bindings 53-55).
         const NVF_AERIAL_LUT                    = 1 << 32;
-        const LAST_FLAG                         = Self::NVF_AERIAL_LUT.bits();
+        // NVForever RT effects (engine/vendor/README.md): the view has
+        // `NvfRtEffectsBindings` (bindings 58-61). Sets no shader def: a material that
+        // traces pushes its own. Bit 34 by the slot table (#6214); 33 is held for #5963.
+        const NVF_RT_EFFECTS                    = 1 << 34;
+        const LAST_FLAG                         = Self::NVF_RT_EFFECTS.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -5348,5 +5495,70 @@ mod tests {
             // Check for equality.
             assert_eq!(test_zero_positions, reference_zero_positions);
         }
+    }
+
+    #[test]
+    fn dense_gpu_mesh_instances_cache_respects_entity_generation_and_removal() {
+        let mut world = World::default();
+        let e0 = world.spawn_empty().id();
+        let mut e1 = Entity::from_bits(e0.to_bits() ^ (1u64 << 32));
+        if e1.index() != e0.index() {
+            e1 = Entity::from_bits(e0.to_bits() ^ 1u64);
+        }
+        assert_eq!(e0.index(), e1.index());
+        assert_ne!(e0.generation(), e1.generation());
+
+        let m0 = MainEntity::from(e0);
+        let m1 = MainEntity::from(e1);
+        let asset0 = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(11u64));
+        let asset1 = AssetId::<Mesh>::from(bevy_asset::AssetIndex::from_bits(22u64));
+
+        let mut instances = RenderMeshInstancesGpu::default();
+        let mut shared0 = RenderMeshInstanceSharedFlat {
+            asset_id: asset0.into(),
+            material_bindings_index: MaterialBindingId {
+                group: MaterialBindGroupIndex(3),
+                slot: MaterialBindGroupSlot(7),
+            },
+            flags: RenderMeshInstanceFlags::AUTOMATIC_BATCHING,
+            ..Default::default()
+        };
+
+        let entry0 = RenderMeshInstanceGpu {
+            shared: RenderMeshInstanceSharedFlatBlob::default(),
+            gpu_specific: RenderMeshInstanceGpuFlatBlob::default(),
+            render_layers: None,
+        };
+        shared0.write_to_blob(&entry0.shared);
+        RenderMeshInstanceGpuFlat {
+            current_uniform_index: 42,
+        }
+        .write_to_blob(&entry0.gpu_specific);
+        instances.instances.insert(m0, entry0);
+        instances.sync_dense(m0, &shared0, 42);
+
+        assert_eq!(instances.mesh_asset_id(m0), Some(asset0));
+        assert_eq!(instances.mesh_asset_id(m1), None);
+        assert_eq!(
+            instances.get_index_and_compare_fields(m0),
+            Some((asset0, MaterialBindGroupIndex(3), 42, true))
+        );
+        assert_eq!(instances.get_index_and_compare_fields(m1), None);
+
+        // Atomic in-place update changes asset/flags without touching HashMap.
+        shared0.asset_id = asset1.into();
+        shared0.flags = RenderMeshInstanceFlags::empty();
+        instances.update_dense_shared_atomic(m0, &shared0);
+        assert_eq!(instances.mesh_asset_id(m0), Some(asset1));
+        assert_eq!(
+            instances.get_index_and_compare_fields(m0),
+            Some((asset1, MaterialBindGroupIndex(3), 42, false))
+        );
+
+        // Removal clears the dense slot and a stale generation never hits.
+        instances.remove_dense(m0);
+        instances.instances.remove(&m0);
+        assert_eq!(instances.mesh_asset_id(m0), None);
+        assert_eq!(instances.get_index_and_compare_fields(m0), None);
     }
 }

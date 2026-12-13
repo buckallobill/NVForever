@@ -54,6 +54,12 @@ const GHOUL_REF: u32 = 0x501;
 /// A second cell, with a ghoul of its own.
 const OTHER_CELL: u32 = 0x201;
 const OTHER_GHOUL_REF: u32 = 0x502;
+/// A leveled actor list of two picks (#7044): a ghoul with DT_ABILITY of its own (and its
+/// race's GHOUL_RAD), and a human with TOUGHNESS.
+const PICK_GHOUL: u32 = 0x404;
+const PICK_HUMAN: u32 = 0x405;
+const LIST_PICK: u32 = 0x406;
+const LIST_PICK_REF: u32 = 0x504;
 
 const P: FormId = FormId::PLAYER_REF;
 const PERCEPTION: u16 = 6;
@@ -214,10 +220,14 @@ fn plugin_bytes() -> Vec<u8> {
         npc(ROBOT_TEMPLATE, "RobotTemplate", vec![acbs(0), splo(DT_ABILITY), splo(RAD_IMMUNITY), splo(AURA)]),
         npc(GHOUL, "Ghoul", vec![acbs(0), sub(b"RNAM", RACE_GHOUL.to_le_bytes().to_vec())]),
         npc(MUTANT, "Mutant", vec![acbs(0), splo(TOUGHNESS)]),
+        npc(PICK_GHOUL, "PickGhoul", vec![acbs(0), sub(b"RNAM", RACE_GHOUL.to_le_bytes().to_vec()), splo(DT_ABILITY)]),
+        npc(PICK_HUMAN, "PickHuman", vec![acbs(0), sub(b"RNAM", RACE_HUMAN.to_le_bytes().to_vec()), splo(TOUGHNESS)]),
     ]
     .concat();
+    let lvlo = |form: u32| sub(b"LVLO", [1i16.to_le_bytes().to_vec(), vec![0; 2], form.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat());
+    let lists = record(b"LVLN", 0, LIST_PICK, &[sub(b"EDID", z("ListPick")), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), lvlo(PICK_GHOUL), lvlo(PICK_HUMAN)]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
-    let refs = [placed(ROBOT_REF, ROBOT), placed(GHOUL_REF, GHOUL), placed(MUTANT_REF, MUTANT)].concat();
+    let refs = [placed(ROBOT_REF, ROBOT), placed(GHOUL_REF, GHOUL), placed(MUTANT_REF, MUTANT), placed(LIST_PICK_REF, LIST_PICK)].concat();
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs));
     let other = record(b"CELL", 0, OTHER_CELL, &[sub(b"EDID", z("OtherCell"))]);
     let other_children = group(OTHER_CELL.to_le_bytes(), 6, &group(OTHER_CELL.to_le_bytes(), 9, &placed(OTHER_GHOUL_REF, GHOUL)));
@@ -226,6 +236,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"MGEF", &mgefs),
         top(b"RACE", &races),
         top(b"NPC_", &npcs),
+        top(b"LVLN", &lists),
         top(b"SPEL", &spels),
         top(b"PERK", &perks),
         top(b"ENCH", &enchs),
@@ -589,6 +600,48 @@ fn a_race_change_swaps_race_abilities() {
     g.tick();
     assert_eq!(target(&mut g, P, GHOUL_RAD), 0.0);
     assert_eq!(av(&mut g, P, RAD_RESIST), base);
+}
+
+/// #7044: ResurrectActor rolls a dead leveled actor's pick again; when the new pick is the
+/// other record, the old pick's record and race abilities leave it with their effects and
+/// the new pick's come, while an ability a script added stays.
+#[test]
+fn a_resurrection_roll_swaps_the_old_picks_abilities_for_the_new_ones() {
+    let f = fixture();
+    let mut g = game(&f);
+    let r = FormId(LIST_PICK_REF);
+    let ghoul_at = |g: &mut Game, rolls: u32| {
+        g.extra.entry(r).or_default().rolls = rolls;
+        g.record_abilities(r) == [FormId(DT_ABILITY)]
+    };
+    // Rolls that keep the first pick (abilities may have been given at 0 already) and a
+    // next roll that gives the other one.
+    let was_ghoul = ghoul_at(&mut g, 0);
+    let rolls = (0..64).find(|&k| ghoul_at(&mut g, k) == was_ghoul && ghoul_at(&mut g, k + 1) != was_ghoul).expect("a roll that gives the other pick");
+    assert_eq!(ghoul_at(&mut g, rolls), was_ghoul);
+    let (old, new): (&[u32], &[u32]) = if was_ghoul { (&[DT_ABILITY, GHOUL_RAD], &[TOUGHNESS]) } else { (&[TOUGHNESS], &[DT_ABILITY, GHOUL_RAD]) };
+    for &s in old {
+        assert_eq!(target(&mut g, r, s), 1.0, "the first pick's {s:#x}");
+    }
+    call(&mut g, r, ADD_SPELL, &[form(RAD_IMMUNITY)]);
+    assert_eq!(target(&mut g, r, RAD_IMMUNITY), 1.0);
+    g.extra.get_mut(&r).unwrap().dead = true;
+    g.resurrect(r, false);
+    assert_eq!(g.rolls(r), rolls + 1);
+    assert_eq!(ghoul_at(&mut g, rolls + 1), !was_ghoul, "the other pick now");
+    for &s in old {
+        assert!(!g.effects.iter().any(|e| e.target == r && e.source == FormId(s)), "the old pick's {s:#x} ended");
+        assert_eq!(target(&mut g, r, s), 0.0, "the old pick's {s:#x}");
+    }
+    for &s in new {
+        assert_eq!(target(&mut g, r, s), 1.0, "the new pick's {s:#x}");
+    }
+    assert_eq!(target(&mut g, r, RAD_IMMUNITY), 1.0, "a script's AddSpell stays");
+    // Given once: the frames after add and take nothing more.
+    g.tick();
+    for &s in old {
+        assert_eq!(target(&mut g, r, s), 0.0, "the old pick's {s:#x} after a frame");
+    }
 }
 
 /// Saved and restored: abilities are not given twice, worn effects stay tied to their

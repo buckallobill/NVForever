@@ -20,7 +20,11 @@ A reference's InsertNode entries go into each of its drawn models that has the t
 and lacks the node, each frame (`Game::insert_runtime_nodes`): a model drawn after the
 call (a Script Runner file runs at a load before the player's 3D is told) and one drawn
 anew (the player's body rebuilt) get them, once per drawn model [hypothesis: the list's
-nodes are part of the 3D whenever it is built]. On the player one call goes into both
+nodes are part of the 3D whenever it is built]. The frame's pass goes over the forms
+whose 3D the mirror holds (and the player's equipped weapon), not over every list: a load
+order can keep lists for thousands of forms, few of them drawn. Every form with a list is
+watched from the frame after it gets one, so the engine tells its 3D when it is drawn
+and the pass finds it then [design]. On the player one call goes into both
 models, third and first person [hypothesis: B42 True Leaning inserts under `Camera1st`,
 a node of the first-person skeleton only, and names no model; observed: its
 `ln_B42Leaning.txt`].

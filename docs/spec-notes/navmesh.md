@@ -322,6 +322,14 @@ All commands take `<data_dir> <plugins>... --schema <dir>` and print one JSON do
 - `fnvtool nav graph [--space S]` → `fnv.nav.graph/1`: build timings, `stats` (navmeshes,
   triangles, edges by kind, unresolved links, doors), and per space its triangles, number
   of walkable areas, the largest ones and the largest one's share.
+- `fnvtool nav obstacles [--space S]` → `fnv.nav.obstacles/1` (§4c): `covered` and
+  `max_spread` (the limits of the rule for obstacles placed enabled), counts (`obstacles` on the
+  navmesh, `placed_enabled` (not Initially Disabled), `placed_enabled_cutting`,
+  `cutting_at_start`,
+  `triangles_cut_at_start` over the whole graph) and `list`: per obstacle its reference
+  and Editor ID, base, space, position, `initially_disabled`, `enable_parent`
+  (reference, Editor ID, `opposite`), `enabled_at_start` (as the graph learns it),
+  `triangles` under it, `cover`, `spread`, `ever_cuts` and `cuts_at_start`.
 - `fnvtool nav near --at <ref|x,y,z> [--space S] [--radius R]` → `fnv.nav.near/1`: the
   triangles within R (navmesh, index, corners, flags, each edge's kind, target and whether
   its ends are outline vertices, doors, `in_place_doors`: the doors that open in place
@@ -370,18 +378,60 @@ committed].
 
 As built (`fnv_nav::obstacles`): the navmesh, made in the editor, already has holes for
 what is always there, so only references that can be enabled or disabled cut it, and
-only while enabled [hypothesis]; of those, only the ones placed Initially Disabled, as
-one placed enabled stood there when the navmesh was made too [hypothesis; observed
-2026-10-28: the sandbag 0x00168F64, placed enabled under the enable parent
-VMQ03aGrahamRadioREF, has the Hoover Dam deck triangles between Colonel Moore's patrol
-points 0x001377C5 and 0x001377C6 under its bounds; cut, they split the deck and she
-never reached Kimball's podium (smoke `scene-kimball-speech`)]. A reference cuts the triangles under its bounds (OBND,
+only while enabled [hypothesis]; of those, only the ones the navmesh was made without:
+
+- one placed Initially Disabled [hypothesis];
+- not one placed enabled (it has an enable parent and comes and goes with it, whatever
+  state the parent starts in), which stood there when the navmesh was made too
+  [hypothesis; observed 2026-10-28: the sandbag 0x00168F64, placed enabled under the
+  enable parent VMQ03aGrahamRadioREF, has the Hoover Dam deck triangles between Colonel
+  Moore's patrol points 0x001377C5 and 0x001377C6 under its bounds; cut, they split the
+  deck and she never reached Kimball's podium (smoke `scene-kimball-speech`)],
+- unless the navmesh runs unbroken under the middle of its footprint, in triangles
+  fine enough to have had a hole for it [engine choice, issue #5341]: at least
+  `COVERED` (0.9) of a 4 by 4 grid of points over the middle of its placed bounds seen
+  from above (a box a quarter as wide and as deep, same centre) lie on the triangles it
+  would cut (`Obstacle::cover`), and those triangles together are at most `MAX_SPREAD`
+  (4) times its footprint's area (`ObstacleCut::spread`). A navmesh with no hole where
+  the object stands was made for the time it is gone [hypothesis; observed 2026-12-11,
+  `fnvtool nav obstacles`: Lonesome Road's exit-barrier car wrecks `CarStack04`
+  0x04008914 and `Car01HulkBodyStatic` 0x04003EFE in the Divide, placed enabled under
+  the warhead `NVDLC04Road01ExitBarrierWarhead01REF` (0x04008916), whose script
+  `NVDLC04WarheadSCRIPT` runs Disable on itself on its 30th hit with the detonator, so
+  its children go with it; the road's navmesh runs under their middles (cover 1, spread
+  2.4 and 1.1) and the co-op quest pilot's paths ran into them (#5341). The truck
+  `truckarmy02Static` 0x04008912 of the same barrier carries no Obstacle flag and cuts
+  nothing; the wreck `Car03HulkBodyStatic` 0x04008913 there has the navmesh's edge
+  across its middle (cover 0.69) and does not cut either].
+
+Survey [observed 2026-12-11, `fnvtool nav obstacles` over FalloutNV.esm, DeadMoney,
+HonestHearts, OldWorldBlues, LonesomeRoad and GunRunnersArsenal]: 122 come-and-go
+obstacles stand on the navmesh, 15 Initially Disabled, 107 placed enabled; 17 of these
+cut while enabled: 9 Lonesome Road wrecks, 6 Hoover Dam power-station models under
+`vHDPowerPlantDisabler` and 2 rocks under `VHDWestRouteGateMarker` (the 8 at Hoover Dam
+start disabled, their parents placed Initially Disabled; so do 2 of the wrecks, set
+opposite to their enabled parents). The 33 Hoover Dam obstacles placed and
+starting enabled (sandbags, guard rails) cut nothing: none has more than 0.44 of its middle
+on the navmesh but `SandbagStraight` 0x0013BC20 (spread 7.3). The REPCONN basement's toxic
+barrels with their middles on the navmesh lie in triangles 15.7 and 16.3 times their
+footprint; one more barrel and Dead Money's two force-field volumes stand upright in their
+bounds' frame, so the footprint (the bounds' x and y seen from above) is a line and their
+spread has no bound: they cut nothing [engine choice: the footprint is a door's, kept].
+At the start 7 obstacles cut, 63 triangles. The graph learns each obstacle enabled as the
+game starts it: its own flag, or under an enable parent the chain's root as placed, turned
+over by each "opposite of parent" link (`fnv_nav::graph::authored_enabled`, the rule of
+`fnv_sim::World::is_enabled` for references no script has touched); the engine's poll keeps
+it in line after.
+
+A reference cuts the triangles under its bounds (OBND,
 placed, rotated, scaled) seen from above whose heights meet the bounds from 64 under the
 base to 32 under the top [engine choice: a floor near the top is on the object]; a cut
 triangle takes no part in paths (`NavGraph::usable`). The graph learns the obstacles
 when it is built, enabled as placed; the engine brings them in line with the game's
 enabled state every frame (`fnv_ai::Ai::apply_obstacles`) and actors whose way crosses a
-newly cut triangle plan again, as for a navmesh switched off. Log lines: `nav: N
+newly cut triangle plan again, as for a navmesh switched off; a cutting obstacle
+disabled lets the packages set aside as out of reach be chosen again at once, as a door
+unlocked does (#7051) [hypothesis]. Log lines: `nav: N
 obstacles that can be enabled or disabled stand on the navmesh …` at the start, `nav:
 obstacles switched […]` on a change. Not done: the collision-layer condition (fnv-nav
 reads no models), cutting by the shape rather than the bounds.

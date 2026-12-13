@@ -123,7 +123,7 @@ impl Game<'_> {
                 args.clone()
             };
             if let Err(error) = self.run_function(&h.func, None, args, None, RunCtx::default()) {
-                self.handler_failed("JohnnyGuitar event handler".into(), error);
+                self.handler_failed(self.handler_unit(&format!("JohnnyGuitar {ev:?} handler"), &h.func), error);
             }
         }
     }

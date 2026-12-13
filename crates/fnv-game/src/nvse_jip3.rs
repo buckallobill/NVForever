@@ -109,7 +109,7 @@ impl Game<'_> {
             }
             let args = subject.map(|s| vec![XVal::Ref(s.0)]).unwrap_or_default();
             if let Err(error) = self.run_function_with_seconds(&f, None, args, None, (RunCtx::default(), seconds)) {
-                self.handler_failed("JohnnyGuitar event handler".into(), error);
+                self.handler_failed(self.handler_unit(&format!("JohnnyGuitar {ev:?} handler"), &f), error);
             }
         }
     }

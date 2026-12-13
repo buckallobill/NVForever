@@ -634,7 +634,12 @@ impl Game<'_> {
             .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
             .chain(planted)
-            .filter(|&w| self.present(w) && !self.is_dead(w) && !self.extra.get(&w).is_some_and(|e| e.teammate || e.ignore_crime || e.out_cold()))
+            .filter(|&w| {
+                self.present(w)
+                    && !self.is_dead(w)
+                    && !self.has_teammate_flag(w)
+                    && !self.extra.get(&w).is_some_and(|e| e.ignore_crime || e.out_cold())
+            })
             .collect()
     }
 
@@ -647,7 +652,12 @@ impl Game<'_> {
             .iter()
             .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
-            .filter(|&w| self.present(w) && !self.is_dead(w) && self.extra.get(&w).is_some_and(|e| e.ignore_crime && !e.teammate && !e.out_cold()))
+            .filter(|&w| {
+                self.present(w)
+                    && !self.is_dead(w)
+                    && !self.has_teammate_flag(w)
+                    && self.extra.get(&w).is_some_and(|e| e.ignore_crime && !e.out_cold())
+            })
             .collect()
     }
 
@@ -1424,75 +1434,110 @@ pub fn send_trespass_alarm(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     none()
 }
 
+/// How far from the player `SendAssaultAlarm Player <faction>` reaches the faction's
+/// members, game units [observed: observer check 241, Techatticup: the 9 members that
+/// turned stood 145-1,872 units from the player, none of the 8 at 2,038 and more joined;
+/// the value, inside that gap, is the check's "about 1,900": design; that a fixed reach
+/// from the player decides who turns is a hypothesis from that one scene] (#7055).
+pub const ASSAULT_ALARM_REACH: f32 = 1900.0;
+
 /// `[criminal.]SendAssaultAlarm [victim] [faction]`: the victim reacts as to an assault;
-/// with the player (or none) as the victim, a present member of the faction does
-/// [documented: GECK wiki SendAssaultAlarm, "it will pick an NPC in the BigTown faction
-/// to use instead"]. It says Assault "even if … already in combat" [documented: notes].
+/// with the player (or none) as the victim, members of the faction do [documented: GECK
+/// wiki SendAssaultAlarm, "it will pick an NPC in the BigTown faction to use instead"].
+/// It says Assault "even if … already in combat" [documented: notes].
 ///
-/// With a faction given and no member present and alive, nobody is the victim and
-/// nothing happens: the caller is no member, so it is never picked [documented: the
-/// wiki's "an NPC in the … faction"; hypothesis: the original does nothing then,
-/// observer check 241] (#2926: a freed Techatticup hostage's alarm on the Legion turned
-/// the hostage). Only the form without a faction falls back to the calling actor
-/// [design, #2926].
+/// With a faction, every member near the player turns, not one: in a loaded cell, present,
+/// alive, not ignoring crime and within [`ASSAULT_ALARM_REACH`] of the player, placed or
+/// made by PlaceAtMe [observed: observer check 241, 9 of 17 members, all within about
+/// 1,900 units; hypothesis: the same for other factions] (#7055: the first member in
+/// FormID order could stand in an unloaded cell across the map, or ignore crime, and the
+/// members by the player stayed calm). The first of them is the crime's victim and says
+/// Assault; the others turn with it. The combat-group alarm is not relied on to reach
+/// them: it spreads [`crate::combat_group::ALARM_RADIUS`] (9,216 units) from a fighter
+/// in the high process, far past the members check 241 saw stay out, and only once that
+/// fighter starts fighting.
+///
+/// With a faction given and no such member, nobody is the victim and nothing happens:
+/// the caller is no member, so it is never picked [documented: the wiki's "an NPC in the
+/// … faction"; hypothesis: the original does nothing then, observer check 241] (#2926: a
+/// freed Techatticup hostage's alarm on the Legion turned the hostage). Only the form
+/// without a faction falls back to the calling actor [design, #2926].
 pub fn send_assault_alarm(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let named = a.opt_form(0).filter(|&f| f != FormId::PLAYER_REF);
     let caller = ctx.on.or(ctx.self_ref).filter(|&f| f != FormId::PLAYER_REF);
-    let victim = match named {
-        Some(v) => Some(v),
+    let victims = match named {
+        Some(v) => vec![v],
         // A faction parameter is given (it may read as no form: an empty reference).
         None if a.len() > 1 => {
-            let picked = a.opt_form(1).map(|f| faction_member_victim(g, f));
-            match picked {
+            let picked = a.opt_form(1).map(|f| faction_members_near(g, f));
+            match &picked {
                 Some(p) => tracing::info!(
-                    "assault alarm: faction {} from {}: victim {}; {} member(s) present and alive, {} not present, {} dead",
+                    "assault alarm: faction {} from {}: victim {}, {} member(s) turned; {} present and alive ({} away from the player, {} ignoring crime), {} not present, {} dead",
                     p.faction,
                     caller.map_or_else(|| "no caller".to_string(), |c| c.to_string()),
-                    p.victim.map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    p.victims.first().map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    p.victims.len(),
                     p.alive,
+                    p.away,
+                    p.ignoring,
                     p.absent,
                     p.dead
                 ),
                 None => tracing::info!("assault alarm: faction parameter is no form; no victim"),
             }
-            let (victim, alive, absent, dead) = picked.map_or((None, 0, 0, 0), |p| (p.victim, p.alive, p.absent, p.dead));
-            g.emit(crate::trace::EventKind::AssaultAlarm { caller, faction: picked.map(|p| p.faction), victim, alive, absent, dead });
-            victim
+            let (faction, victims, alive, absent, dead) = match picked {
+                Some(p) => (Some(p.faction), p.victims, p.alive, p.absent, p.dead),
+                None => (None, Vec::new(), 0, 0, 0),
+            };
+            g.emit(crate::trace::EventKind::AssaultAlarm { caller, faction, victim: victims.first().copied(), turned: victims.len(), alive, absent, dead });
+            victims
         }
-        None => Some(caller.ok_or("no victim")?),
+        None => vec![caller.ok_or("no victim")?],
     };
-    let Some(victim) = victim else {
+    let Some(&victim) = victims.first() else {
         return none();
     };
     g.count_crime(victim, Kind::Assault);
-    g.mark_crime_enemy(victim);
+    for &v in &victims {
+        g.mark_crime_enemy(v);
+    }
     g.detection_bark(victim, Some(FormId::PLAYER_REF), "Assault");
-    g.crimes.notes.push(Note::Crime { kind: Kind::Assault, victim: Some(victim), seen_by: Vec::new(), hostile: vec![victim] });
+    g.crimes.notes.push(Note::Crime { kind: Kind::Assault, victim: Some(victim), seen_by: Vec::new(), hostile: victims });
     none()
 }
 
-/// The member of a faction SendAssaultAlarm picks, and why the others were not.
-#[derive(Debug, Clone, Copy)]
+/// The members of a faction SendAssaultAlarm turns, and why the others were not.
+#[derive(Debug, Clone)]
 struct FactionPick {
     faction: FormId,
-    /// The first placed actor (FormID order) in the faction, present and alive.
-    victim: Option<FormId>,
-    /// Members present and alive.
+    /// The members turned: present, alive, in a loaded cell within
+    /// [`ASSAULT_ALARM_REACH`] of the player and not ignoring crime; placed ones in
+    /// FormID order, then those made at run time.
+    victims: Vec<FormId>,
+    /// Members present and alive, anywhere.
     alive: usize,
+    /// Of those, the ones in an unloaded cell or out of reach of the player.
+    away: usize,
+    /// Of those, the ones near that ignore crime (IgnoreCrime): they would not turn.
+    ignoring: usize,
     /// Members disabled or deleted.
     absent: usize,
     /// Members present but dead.
     dead: usize,
 }
 
-/// The victim of `SendAssaultAlarm Player <faction>`: the first placed actor in the faction
-/// (rank 0 or more, `faction_rank`) that is present and alive, in FormID order [design:
-/// the order the pick had before #2926].
-fn faction_member_victim(g: &Game, faction: FormId) -> FactionPick {
-    let mut pick = FactionPick { faction, victim: None, alive: 0, absent: 0, dead: 0 };
+/// The victims of `SendAssaultAlarm Player <faction>` (#7055): the actors in the faction
+/// (rank 0 or more, `faction_rank`), placed (FormID order) and made by PlaceAtMe
+/// ([`Game::created_actors`]), that are present, alive, in a loaded cell, within
+/// [`ASSAULT_ALARM_REACH`] of the player and do not ignore crime ([`Game::crime_enemy`]
+/// would never hold for them, so one of them as the victim would turn nobody).
+fn faction_members_near(g: &Game, faction: FormId) -> FactionPick {
+    let mut pick = FactionPick { faction, victims: Vec::new(), alive: 0, away: 0, ignoring: 0, absent: 0, dead: 0 };
+    let player = place_of(g, FormId::PLAYER_REF);
     // `refs` is a BTreeMap: FormID order.
-    for (&r, p) in &g.world.placed.refs {
-        if !matches!(&p.sig, b"ACHR" | b"ACRE") || faction_rank(g, r, faction) < 0 {
+    let placed = g.world.placed.refs.iter().filter(|(_, p)| matches!(&p.sig, b"ACHR" | b"ACRE")).map(|(&r, _)| r);
+    for r in placed.chain(g.created_actors()) {
+        if faction_rank(g, r, faction) < 0 {
             continue;
         }
         if !g.present(r) {
@@ -1501,10 +1546,32 @@ fn faction_member_victim(g: &Game, faction: FormId) -> FactionPick {
             pick.dead += 1;
         } else {
             pick.alive += 1;
-            pick.victim.get_or_insert(r);
+            if !crate::functions::refs::in_loaded_cell(g, r) || !within_reach(g, player, r) {
+                pick.away += 1;
+            } else if g.extra.get(&r).is_some_and(|e| e.ignore_crime) {
+                pick.ignoring += 1;
+            } else {
+                pick.victims.push(r);
+            }
         }
     }
     pick
+}
+
+/// A reference's cell and position.
+fn place_of(g: &Game, r: FormId) -> Option<(Option<FormId>, [f32; 3])> {
+    g.world.peek(r).map(|s| (s.cell, s.pos)).or_else(|| g.world.placed.get(r).map(|p| (p.cell, p.pos)))
+}
+
+/// Whether `r` is in the same space as the player (`player`, [`place_of`]) and within
+/// [`ASSAULT_ALARM_REACH`] of it (straight-line distance, as GetDistance measures).
+fn within_reach(g: &Game, player: Option<(Option<FormId>, [f32; 3])>, r: FormId) -> bool {
+    let (Some((c1, p1)), Some((c2, p2))) = (player, place_of(g, r)) else { return false };
+    let space = |c: Option<FormId>| c.map(|c| g.world.placed.world_of(c).unwrap_or(c));
+    if c1.is_none() || space(c1) != space(c2) {
+        return false;
+    }
+    (0..3).map(|i| (p1[i] - p2[i]).powi(2)).sum::<f32>().sqrt() <= ASSAULT_ALARM_REACH
 }
 
 #[cfg(test)]

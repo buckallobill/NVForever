@@ -159,6 +159,16 @@ struct Heard {
     looping: bool,
 }
 
+/// [`play`]'s per-frame lists, kept across frames so their memory is reused.
+/// Each is cleared before it is filled; none carries anything between frames.
+#[derive(Default)]
+struct PlayScratch {
+    heard: Vec<Heard>,
+    sent: HashMap<u64, Heard>,
+    sent_sorted: Vec<Heard>,
+    sounding: Vec<u64>,
+}
+
 fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
@@ -266,6 +276,7 @@ fn play(
     // Not the loops fading out after a stop: they play their fade out (audio_out).
     sinks: Query<&AudioSink, (With<AmbientSound>, Without<Retiring>)>,
     (mut cover, mut occlusion): (Option<ResMut<SoundCover>>, Option<ResMut<crate::occlusion::Occlusion>>),
+    mut scratch: Local<PlayScratch>,
 ) {
     let cover_now = std::time::Instant::now();
     let (Some(places), Some(mut sfx), Some(player), Some(data)) = (places, sfx, player, data) else {
@@ -339,24 +350,27 @@ fn play(
             amb.near.dedup();
         }
     }
-    let mut heard: Vec<Heard> = amb
-        .near
-        .iter()
-        .map(|&i| &markers[i as usize])
-        .filter(|m| sim.world.is_enabled(FormId(m.ref_id)).unwrap_or(!m.initially_disabled))
-        .map(|m| Heard { key: u64::from(m.ref_id), sound: m.sound, at: m.position, source: false, looping: false })
-        .collect();
-    let mut sent: HashMap<u64, Heard> = HashMap::new();
+    let PlayScratch { heard, sent, sent_sorted, sounding } = &mut *scratch;
+    heard.clear();
+    heard.extend(
+        amb.near
+            .iter()
+            .map(|&i| &markers[i as usize])
+            .filter(|m| sim.world.is_enabled(FormId(m.ref_id)).unwrap_or(!m.initially_disabled))
+            .map(|m| Heard { key: u64::from(m.ref_id), sound: m.sound, at: m.position, source: false, looping: false }),
+    );
+    sent.clear();
     for s in sources.read() {
         sent.insert(s.key, Heard { key: s.key, sound: s.sound.0, at: s.at, source: true, looping: s.looping });
     }
     if settings.play {
-        let mut sent: Vec<Heard> = sent.into_values().collect();
-        sent.sort_by_key(|h| h.key);
-        heard.extend(sent);
+        sent_sorted.clear();
+        sent_sorted.extend(sent.drain().map(|(_, h)| h));
+        sent_sorted.sort_by_key(|h| h.key);
+        heard.append(sent_sorted);
     }
-    let mut sounding: Vec<u64> = Vec::new();
-    for m in heard {
+    sounding.clear();
+    for m in heard.drain(..) {
         let Some(s) = sfx.forms.sounds.get(&FormId(m.sound)) else { continue };
         let dist = distance(m.at, eye);
         let playing = amb.loops.contains_key(&m.key);

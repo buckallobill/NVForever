@@ -452,7 +452,7 @@ were not measured. Every drawn living NPC with a face rig within 700 units of th
   the time back to the middle) and moves in 0.05 s [design];
 - while the actor says a line the `.lip` file drives blinks and eyes instead, and the
   idle face picks up again when the line has eased out; dead actors, actors whose head
-  tracking is switched off (asleep, scenes: `NoHeadLook`) and the test aid's held faces
+  tracking is switched off (scenes: `NoHeadLook`) and the test aid's held faces
   are left alone;
 - the random draws come from a generator of each actor's own, seeded with its
   reference, so a run repeats and other systems' rolls are not shifted;

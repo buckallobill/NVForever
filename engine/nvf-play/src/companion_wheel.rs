@@ -34,6 +34,8 @@
 //! `companion wheel summary: …`.
 
 pub mod touch;
+#[cfg(test)]
+mod pad_tests;
 
 use crate::interface::{amber, at, face, plain_font, set_line, Face, Pictures};
 use crate::pause::AidTime;
@@ -159,6 +161,22 @@ pub fn hit(p: Vec2) -> Result<Option<usize>, ()> {
         a += std::f32::consts::TAU;
     }
     Ok(SLICES.iter().position(|s| (s.from..s.to).contains(&a)))
+}
+
+/// How far the left stick is pushed before it points at a slice (of its full travel, dead
+/// zone taken off) [engineering choice, #7350].
+const STICK_AIM: f32 = 0.5;
+
+/// The slice the left stick `stick` (x right, y up) points at, as the pointer at that angle
+/// halfway across the ring would: `None` while it rests near the middle or points into a
+/// gap between the slices. How the original's wheel takes the stick is not checked
+/// [hypothesis, #7350].
+pub fn aimed(stick: Vec2) -> Option<usize> {
+    if stick.length() < STICK_AIM {
+        return None;
+    }
+    let p = Vec2::new(stick.x, -stick.y).normalize() * ((INNER + OUTER) / 2.0);
+    hit(p).ok().flatten()
 }
 
 /// The next usable button from `from`, stepping `by` (±1) round the wheel.
@@ -328,7 +346,7 @@ fn open(
         (buttons, unavailable)
     });
     let base = sim.base_of(c.0).unwrap_or(c);
-    let name = sim.name(base).map(str::to_string).unwrap_or_else(|| rt.game.data.name(c));
+    let name = sim.name(base).map(std::borrow::Cow::into_owned).unwrap_or_else(|| rt.game.data.name(c));
     info!("companion wheel: open on {} ({}) (MenuMode {}): {}", rt.game.data.name(c), name, fnv_game::companion_wheel::MENU_CODE, describe(&buttons));
     stats.opened += 1;
     screen.0 = Some(Session { companion: c, name, buttons, unavailable, selected: None, exit_hover: false, fresh: true, refreshed: time.elapsed_secs() });
@@ -337,9 +355,13 @@ fn open(
     }
 }
 
-/// The pointer, the keys and clicks.
+/// The pointer, the keys and clicks, and the left stick. A controller's D-pad left and
+/// right, A and B come here as the arrow keys, Enter and Esc (`crate::pad::menu_keys`);
+/// the stick points at a slice ([`aimed`], #7350).
+#[allow(clippy::too_many_arguments)]
 fn keys(
     keys: crate::pad::ActionButtons<KeyCode>,
+    pads: crate::pad::ActionPads,
     mouse: crate::pad::ActionButtons<MouseButton>,
     windows: Query<&Window, With<PrimaryWindow>>,
     exit: Query<&PointerState, (Changed<PointerState>, With<ExitButton>)>,
@@ -374,6 +396,10 @@ fn keys(
             Ok(None) => s.exit_hover = false,
             Err(()) => s.exit_hover = true,
         } }
+    }
+    if let Some(i) = aimed(crate::pad::stick(&pads, true)) {
+        s.selected = Some(i);
+        s.exit_hover = false;
     }
     if (pointer_enabled && exit.iter().any(|i| *i == PointerState::Pressed)) || keys.any_just_pressed([KeyE, Escape]) {
         out.write(WheelInput::Close);

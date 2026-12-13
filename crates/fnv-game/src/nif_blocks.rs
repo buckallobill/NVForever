@@ -168,6 +168,8 @@ pub struct SceneMirror {
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
     player_view: ModelView,
     watched: HashSet<FormId>,
+    /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
+    watched_stamp: u64,
     /// Whether the load order's scripts call a NIF block function
     /// ([`crate::data::GameData::scripts_use_nif_blocks`], or a unit compiled while the
     /// game runs did): the engine then tells the player's tree and those of created
@@ -255,7 +257,22 @@ impl SceneMirror {
         self.attachment_changes.push(AttachmentChange {
             reference: r, view: self.resolve_view(r, view), target: target.into(), model: model.into(), mode, captured,
         });
-        self.watched.insert(r);
+        self.note_watched(r);
+    }
+
+    fn note_watched(&mut self, r: FormId) {
+        if self.watched.insert(r) {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            self.watched_stamp = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A number that differs whenever the watched references differ: 0 with none, else
+    /// one no other mirror or earlier state of this one has had, so the engine can keep
+    /// what it worked out from them between frames (a load order's scripts may watch
+    /// thousands of references that are not drawn) [design].
+    pub fn watched_stamp(&self) -> u64 {
+        self.watched_stamp
     }
 
     /// The references whose trees the engine should tell.
@@ -389,13 +406,48 @@ impl SceneMirror {
     /// Have the engine tell `r`'s trees from now on, before any script asks (the player:
     /// a new game's first script question would otherwise find no tree and read 0).
     pub fn watch(&mut self, r: FormId) {
-        self.watched.insert(r);
+        self.note_watched(r);
     }
 
     /// Whether the engine has told `r`'s tree for `view` (the player's first-person one
     /// with separate player models).
     pub fn has_tree(&self, r: FormId, view: ModelView) -> bool {
         self.trees.contains_key(&(r, self.resolve_view(r, view)))
+    }
+
+    /// The forms the mirror holds a tree of (any model), each once, into `out` (cleared
+    /// first): the drawn ones the runtime node lists are replayed into each frame
+    /// (`Game::insert_runtime_nodes`), a handful where the lists may hold thousands [design].
+    pub(crate) fn drawn_forms_into(&self, out: &mut Vec<FormId>) {
+        out.clear();
+        out.extend(self.trees.keys().map(|(r, _)| *r));
+        out.sort_unstable_by_key(|r| r.0);
+        out.dedup();
+    }
+
+    /// Whether [`SceneMirror::attach_nodes_now`] would change nothing for a model whose
+    /// [`attach_spec`] is `spec` (`None`: not a `.nif`, which it ignores): the model's
+    /// nodes are shown already, or it cannot show them yet and has asked for the file
+    /// already, or there is no tree or target to show them in. Reads only and allocates
+    /// nothing, so the equipped weapon's replay can skip a frame in which nothing changed
+    /// [design].
+    pub(crate) fn attach_settled(&self, r: FormId, view: ModelView, target: &str, spec: Option<&(String, String)>) -> bool {
+        let Some((suffix, path)) = spec else { return true };
+        let Some(nodes) = self.model_nodes.get(path) else { return self.wanted_models.contains(path) };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get(&(r, view)) else { return true };
+        let at = if target.is_empty() { t.iter().position(|n| n.parent.is_none()) } else { find(t, target) };
+        if at.is_none() {
+            return true;
+        }
+        let Some(root) = nodes.iter().find(|n| n.parent.is_none()) else { return true };
+        // `find(t, root + suffix).is_some()` without building the name: `find` matches
+        // exactly or else ignoring ASCII case, so a case-blind match is the same answer.
+        let (a, b) = (root.name.as_bytes(), suffix.as_bytes());
+        t.iter().any(|n| {
+            let n = n.name.as_bytes();
+            n.len() == a.len() + b.len() && n[..a.len()].eq_ignore_ascii_case(a) && n[a.len()..].eq_ignore_ascii_case(b)
+        })
     }
 
     /// The engine tells a watched reference's tree (parents before children).
@@ -477,11 +529,17 @@ impl SceneMirror {
         self.inserted.retain(|(ir, _, _), (_, state)| *ir != r || *state != RuntimeNodeState::Taken);
     }
 
+    /// One model of the reference is gone. The engine calls it every frame for each watched
+    /// reference it does not draw, so without a tree it does no more than one lookup: a
+    /// `Taken` entry is made only in a tree the mirror holds ([`SceneMirror::taken_out`]
+    /// after `tree_for` found the node) and is dropped with that tree here or in
+    /// [`SceneMirror::forget`], so a model with no tree has none to drop [design].
     pub fn forget_model(&mut self, r: FormId, view: ModelView) {
         let view = self.resolve_view(r, view);
-        if self.trees.remove(&(r, view)).is_some() {
-            self.code_mod_transition(r, false);
+        if self.trees.remove(&(r, view)).is_none() {
+            return;
         }
+        self.code_mod_transition(r, false);
         self.inserted.retain(|(ir, iv, _), (_, state)| *ir != r || *iv != view || *state != RuntimeNodeState::Taken);
     }
 
@@ -519,7 +577,7 @@ impl SceneMirror {
     }
 
     fn tree_for(&mut self, r: FormId, view: ModelView) -> Option<&mut Vec<SceneNode>> {
-        self.watched.insert(r);
+        self.note_watched(r);
         let view = self.resolve_view(r, view);
         self.trees.get_mut(&(r, view))
     }
@@ -566,18 +624,24 @@ impl SceneMirror {
     /// two models both: shown in the mirror at once and queued for the engine. A model is
     /// given the node once ([`SceneMirror::inserted`]). Whether any drawn model has
     /// `target`.
+    ///
+    /// The models are looked up by key (the three views, in their declared order), not
+    /// by a scan of every tree, and nothing is allocated for a model that already shows
+    /// the node: `Game::insert_runtime_nodes` calls this each frame
+    /// for every drawn form with runtime nodes [design].
     pub(crate) fn insert_node(&mut self, r: FormId, target: &str, name: &str, as_parent: bool) -> bool {
-        self.watched.insert(r);
-        let mut views: Vec<ModelView> = self.trees.keys().filter(|(t, _)| *t == r).map(|(_, v)| *v).collect();
-        views.sort_by_key(|v| *v as u8);
+        self.note_watched(r);
         let mut any = false;
-        for view in views {
-            let model = self.identified.get(&(r, view)).copied().flatten();
-            let key = (r, view, name.to_ascii_lowercase());
+        for view in [ModelView::Reference, ModelView::ThirdPerson, ModelView::FirstPerson] {
             let Some(t) = self.trees.get_mut(&(r, view)) else { continue };
             let Some(i) = find(t, target) else { continue };
             any = true;
-            if find(t, name).is_some() || self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
+            if find(t, name).is_some() {
+                continue;
+            }
+            let model = self.identified.get(&(r, view)).copied().flatten();
+            let key = (r, view, name.to_ascii_lowercase());
+            if self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
                 continue;
             }
             let node = SceneNode { name: name.to_string(), parent: if as_parent { t[i].parent } else { Some(i) }, translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
@@ -803,7 +867,7 @@ fn model_key(model: &str) -> String {
 }
 
 /// AttachModel's `[*suffix*]path`: the suffix and the [`model_key`] of a `.nif` path.
-fn attach_spec(what: &str) -> Option<(String, String)> {
+pub(crate) fn attach_spec(what: &str) -> Option<(String, String)> {
     let (suffix, path) = match what.strip_prefix('*') {
         Some(rest) => rest.split_once('*')?,
         None => ("", what),

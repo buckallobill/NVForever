@@ -1783,7 +1783,7 @@ fn advance_cloud_atmosphere(
         .as_deref()
         .and_then(|p| p.0.as_ref())
         .map_or(state.amount, |c| c.mean_cover.clamp(0.0, 1.0));
-    let game_hours = f64::from(sky.days_passed) * 24.0 + f64::from(sky.hour);
+    let game_hours = f64::from(sky.days_passed) * 24.0 + f64::from(sky.real_hour());
     state.step(AtmosphereInput {
         real_secs: time.elapsed_secs_f64(),
         dt_secs: time.delta_secs(),

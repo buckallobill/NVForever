@@ -92,3 +92,12 @@ stale/shadowed sources, and `projected_ui::draw` paints each admitted subtree in
 surfaces in `PostUpdate` after `nif_mirror::MirrorSystems` using an owned unlit
 `NifMaterial` copy with ownership-conditional restoration. Native `0x2925` parameter-frame
 decoding and live GPU held-map captures remain separate follow-up gates.
+
+
+[design] When a native wrist screen and a held projection contend for one mesh,
+the native screen owns the material until it closes; the projection may bind again
+while its request remains. The player StealthField keeps its own copy and a live
+restore target across projection binding, image refresh, withdrawal and native
+acquisition, irrespective of which layer was installed first. Foreign swaps are
+not restored over or removed as field-owned copies. This is NVForever ownership
+policy, not an original-game rendering claim.

@@ -16,12 +16,16 @@
 //!
 //! It is a formula on surfaces that are met, not a picture: no ambient occlusion and no shadow is in it. Of no support
 //! the light around is 0, so k is `least` there. `pay` is by the ambient alone, without what stands beside it in S.
+//!
+//! A light of [`Source::Physical`] has no display sum to fit: its volume is the physical loop's light already
+//! ([`PHYSICAL_FITTED`]). Its cell is refused only where no place is reached, no ray meets a lit surface or nothing is
+//! bounced to any; the display sum's own refusals (a negligible ambient, a sum past [`LARGEST`]) are not asked.
 
 use crate::bvh::Ray;
 use crate::failed::{go_on, unavailable, Cancel, Failed, Reason};
 use crate::gather::{own, spiral};
 use crate::grid::{point, Place};
-use crate::light::{lit, LightState, Lights, POWER};
+use crate::light::{lit, LightState, Lights, Source, POWER};
 use crate::parallel::cancellable;
 use crate::reach::{EMISSIONS, MOST_RAYS};
 use crate::solve::{Seeds, SolveConfig, SolvedVolume};
@@ -142,6 +146,11 @@ pub enum Stock {
     /// The display sum on a surface is beyond 1,000,000, or its colour is no number: no constants are made of it.
     NotFinite(Met),
 }
+
+/// The constants of a light of [`Source::Physical`] [design]: none fitted. b 1 and g 1, the rest 0: the light the
+/// display hook would take as the volume's bounce added to all of the ambient, should anything read them; the physical
+/// hook (nvforever rtgi_volume.wesl `nvf_rtgi_physical`) reads none of them.
+pub const PHYSICAL_FITTED: Fitted = Fitted { b: 1.0, g: 1.0, pay: 0.0, capped: false, least: 0.0, pull: 0.0, met: Met { population: Population::Floor, groups: 0, used: 0, with_lit: 0, lit: 0, unlit: 0, missed: 0, backs: 0, unsupported: 0, thin: 0 } };
 
 /// What a fit comes to.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -426,7 +435,8 @@ pub fn fitted(scene: &PreparedScene, light: &LightState, volume: &SolvedVolume, 
     };
     let stock = |why| Ok(FitOutcome::Stock(why));
     let ambient = light.ambient;
-    if ambient.0.iter().all(|c| *c <= NO_AMBIENT) {
+    let physical = light.source == Source::Physical;
+    if !physical && ambient.0.iter().all(|c| *c <= NO_AMBIENT) {
         return stock(Stock::NegligibleAmbient);
     }
     let (from, population) = match &seeds.floor {
@@ -443,11 +453,14 @@ pub fn fitted(scene: &PreparedScene, light: &LightState, volume: &SolvedVolume, 
     if lit().next().is_none() {
         return stock(Stock::NoReceivers(met));
     }
-    if !lit().all(Patch::sound) {
+    if !physical && !lit().all(Patch::sound) {
         return stock(Stock::NotFinite(met));
     }
     if lit().all(|p| p.e == V3::ZERO) {
         return stock(Stock::NoBounce(met));
+    }
+    if physical {
+        return Ok(FitOutcome::Fitted(Fitted { met, ..PHYSICAL_FITTED }));
     }
     let (even, _) = kept(&groups, ambient, config, 1.0, 0.0, cancel)?;
     let (v, capped) = kept(&groups, ambient, config, config.least, pay(ambient, even.b, even.g), cancel)?;
@@ -841,6 +854,21 @@ mod tests {
         assert!(places.len() == s.volume.counts.reached && places.len() == 27 && places.contains(&[-1, 0, 1]) && !places.contains(&[2, 0, 0]));
         let of = Seeds::of(floor());
         assert!(of.points == floor().eyes() && of.floor == Some(floor()) && Seeds::at(of.points).floor.is_none());
+    }
+
+    /// A light of the physical source: no constants fitted (b 1, g 1, the rest 0) where the display sum would refuse
+    /// for a negligible ambient or none at all; refused only where no lit surface is met or nothing is bounced.
+    #[test]
+    fn a_physical_light_is_not_fitted() {
+        let physical = |l: LightState| LightState { source: Source::Physical, ..l };
+        for ambient in [AMBIENT, V3([0.5 / 255.0; 3]), V3::ZERO] {
+            let f = constants(of_room(plain(), &physical(state(ambient, light().lamps)), floor(), &config()).fit);
+            assert_eq!(Fitted { met: PHYSICAL_FITTED.met, ..f }, PHYSICAL_FITTED, "{ambient:?}");
+            assert!(f.met.lit == 160 && f.met.groups == 10, "{f:?}");
+        }
+        let why = |material: Material, light: &LightState| of_room(material, &physical(light.clone()), floor(), &config()).fit;
+        assert!(matches!(why(plain(), &state(AMBIENT, Vec::new())), FitOutcome::Stock(Stock::NoBounce(m)) if m.lit == 160));
+        assert!(matches!(why(Material { unlit: true, ..plain() }, &light()), FitOutcome::Stock(Stock::NoReceivers(_))));
     }
 
     #[test]

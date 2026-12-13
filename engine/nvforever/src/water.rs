@@ -1035,7 +1035,14 @@ pub fn cell_water_center((x, y): (i32, i32), height: f32) -> Vec3 {
 
 /// The sky uses a directional light for the moon too. Only the sun can concentrate
 /// daylight on a submerged receiver, and dark weather supplies less direct light.
+#[cfg(test)]
 pub fn caustic_sun(sky: &SkyState) -> Vec4 {
+    caustic_sun_scaled(sky, 1.0)
+}
+
+/// [`caustic_sun`] scaled by a visual preset's resolved `[lighting] sun` multiplier
+/// (bit-identical at `1.0`) [design, #7524].
+pub fn caustic_sun_scaled(sky: &SkyState, sun_scale: f32) -> Vec4 {
     if sky.interior.is_some() {
         return Vec4::ZERO;
     }
@@ -1043,7 +1050,13 @@ pub fn caustic_sun(sky: &SkyState) -> Vec4 {
     if sun.y <= 0.0 {
         return Vec4::ZERO;
     }
-    let light = Vec3::from_array(sky.color(ColorType::Sunlight)).max_element().clamp(0.0, 1.0);
+    let base = Vec3::from_array(sky.color(ColorType::Sunlight)).max_element().clamp(0.0, 1.0);
+    let light = if sun_scale == 1.0 || !sun_scale.is_finite() {
+        base
+    } else {
+        let (lo, hi) = crate::tone_presets::LIGHTING_SCALE_RANGE;
+        base * sun_scale.clamp(lo, hi)
+    };
     sun.extend(light)
 }
 
@@ -1052,24 +1065,54 @@ pub fn caustic_sun(sky: &SkyState) -> Vec4 {
 /// each write prepares every water material anew.
 const SUN_STEP: f32 = 2.0e-3;
 
-/// Keep the reflected sky in step with the sky dome (weather colours at the current hour;
-/// the fog colour indoors).
-pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics::Graphics>>, cache: Res<WaterCache>, mut materials: ResMut<Assets<WaterMaterial>>) {
+/// Keep the reflected sky in step with the sky dome (weather colours at the current hour,
+/// graded by the active visual preset's `sky` and `sky_saturation` outdoors; the fog colour
+/// indoors) [design, #7524].
+pub fn update_water_sky(
+    sky: Res<SkyState>,
+    graphics: Option<Res<crate::graphics::Graphics>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    cache: Res<WaterCache>,
+    mut materials: ResMut<Assets<WaterMaterial>>,
+    mut last_preset_sun: Local<Option<f32>>,
+) {
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let (preset_sun, preset_sky, preset_sat) = match presets.as_deref() {
+        Some(t) if sky.interior.is_none() => {
+            let v = t.effective_values(in_studio);
+            let l = v.lighting.resolve(false, sky.sun_elevation());
+            (l.sun, l.sky, v.atmosphere.sky_saturation)
+        }
+        _ => (1.0, 1.0, 1.0),
+    };
+    let preset_sun_changed = *last_preset_sun != Some(preset_sun);
+    if preset_sun_changed {
+        *last_preset_sun = Some(preset_sun);
+    }
     let (upper, horizon) = match sky.interior {
         Some(l) => {
             let f = linear(l.fog_color);
             (f, f)
         }
-        // Blended across a weather fade, like the dome.
-        None => (Vec3::from_array(sky.color(ColorType::SkyUpper)), Vec3::from_array(sky.color(ColorType::Horizon))),
+        // Blended across a weather fade and graded by the active visual preset, like the dome.
+        None => (
+            Vec3::from_array(crate::sky::apply_sky_color_preset(sky.color(ColorType::SkyUpper), preset_sky, preset_sat)),
+            Vec3::from_array(crate::sky::apply_sky_color_preset(sky.color(ColorType::Horizon), preset_sky, preset_sat)),
+        ),
     };
     let (upper, horizon) = (upper.extend(1.0), horizon.extend(1.0));
     let effects = graphics.is_some_and(|g| g.water_effects);
-    let sun = if effects { caustic_sun(&sky) } else { Vec4::ZERO };
+    let sun = if effects { caustic_sun_scaled(&sky, preset_sun) } else { Vec4::ZERO };
     for h in cache.materials.values() {
         let stale = materials.get(h).is_some_and(|m| {
             let layers = if effects { m.current_layers } else { m.wind_layers };
-            m.params.sky_upper != upper || m.params.sky_horizon != horizon || !m.params.water_sun.abs_diff_eq(sun, SUN_STEP) || (m.params.water_sun == Vec4::ZERO) != (sun == Vec4::ZERO)
+            let sun_stale = if preset_sun_changed {
+                m.params.water_sun != sun
+            } else {
+                !m.params.water_sun.abs_diff_eq(sun, SUN_STEP) || (m.params.water_sun.w == 0.0) != (sun.w == 0.0)
+            };
+            m.params.sky_upper != upper || m.params.sky_horizon != horizon || sun_stale
                 || m.params.layers != layers || m.params.under_fog.w != f32::from(effects)
         });
         if stale {
@@ -1087,6 +1130,24 @@ pub fn update_water_sky(sky: Res<SkyState>, graphics: Option<Res<crate::graphics
 #[cfg(test)]
 mod wet_tests {
     use super::*;
+
+    #[test]
+    fn caustic_sun_scaled_is_exact_at_one_and_scales_otherwise() {
+        let mut sky = crate::sky::authored_session_sky();
+        sky.climate.sunrise = (5.0, 7.0);
+        sky.climate.sunset = (18.0, 20.0);
+        sky.weather.colors = vec![vec![[220, 200, 180]; 4]; 10];
+        sky.hour = 12.0;
+        let base = caustic_sun(&sky);
+        assert!(base.w > 0.0, "midday exterior sun should light caustics");
+        assert_eq!(caustic_sun_scaled(&sky, 1.0), base);
+        assert_eq!(caustic_sun_scaled(&sky, f32::NAN), base);
+        let half = caustic_sun_scaled(&sky, 0.5);
+        assert_eq!(half.truncate(), base.truncate());
+        assert!((half.w - base.w * 0.5).abs() < 1e-6);
+        let clamped = caustic_sun_scaled(&sky, 9.0);
+        assert!((clamped.w - base.w * 3.0).abs() < 1e-6);
+    }
 
     #[test]
     fn shot_rings_keep_the_latest_entries_and_expire_across_the_shader_clock_wrap() {

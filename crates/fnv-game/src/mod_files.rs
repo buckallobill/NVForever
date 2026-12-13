@@ -305,7 +305,9 @@ fn find_dir(base: &Path, rel: &str) -> Option<PathBuf> {
         p = if direct.is_dir() {
             direct
         } else {
-            std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()).find(|e| e.is_dir() && e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(part)))?
+            // The name first (read with the listing), then whether it is a folder (a
+            // system call): only the entries of that name are asked, the same first match.
+            std::fs::read_dir(&p).ok()?.flatten().map(|e| e.path()).find(|e| e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(part)) && e.is_dir())?
         };
     }
     Some(p)
@@ -428,7 +430,8 @@ fn find_file(base: &Path, rel: &str) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    std::fs::read_dir(&d).ok()?.flatten().map(|e| e.path()).find(|e| e.is_file() && e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
+    // The name first, then whether it is a file (as in `find_dir`).
+    std::fs::read_dir(&d).ok()?.flatten().map(|e| e.path()).find(|e| e.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name)) && e.is_file())
 }
 
 /// A loose Data file's bytes through the read roots (the first that has it), the path's
@@ -2074,23 +2077,13 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
             let p = text(args, 0).unwrap_or_default().replace('/', "\\");
             let folder = num(args, 1, 0.0) != 0.0;
             let r = roots();
-            // The host's index first (a Mod Organizer 2 merge's mod folders are not walked
-            // on disk, `Roots::disk_roots`); then the disk roots, in any case and never
-            // outside the root (`find_dir`, `find_file`).
-            let hosted = if folder { r.hosted() && !host_listing(&r, &p).is_empty() } else { r.lookup.as_ref().is_some_and(|f| f(&p) == 1) };
-            let written_root_data = !folder && g.mod_files.written.contains_key(&format!("<root>\\data\\{}", norm(&p)));
-            let in_game_root_data = r.write.as_ref().and_then(|w| find_dir(&w.join(GAME_ROOT), "Data")).is_some_and(|data_dir| {
-                if folder { find_dir(&data_dir, &p).is_some() } else { find_file(&data_dir, &p).is_some() }
-            });
-            let loose = hosted
-                || (!folder && g.mod_files.written.contains_key(&norm(&p)))
-                || written_root_data
-                || in_game_root_data
-                || (if folder { r.disk_roots() } else { r.disk_roots_for(&p) }).into_iter().any(|root| if folder { find_dir(root, &p).is_some() } else { find_file(root, &p).is_some() });
-            if loose {
+            // The host's answer, asked once (an index lookup): 1 a loose file, 2 in an
+            // archive, 0 none.
+            let host = if folder { 0 } else { r.lookup.as_ref().map_or(0, |f| f(&p)) };
+            if fileexists_loose(&g.mod_files, &r, &p, folder, host) {
                 XVal::Num(1.0)
             } else if !folder {
-                XVal::Num(f64::from(r.lookup.as_ref().map_or(0, |f| f(&p))))
+                XVal::Num(f64::from(host))
             } else {
                 zero
             }
@@ -2121,11 +2114,11 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                 let Some(dir) = find_dir(root, &p) else { continue };
                 if let Ok(rd) = std::fs::read_dir(dir) {
                     for e in rd.flatten() {
-                        if e.path().is_dir() == folders {
-                            let n = e.file_name().to_string_lossy().to_string();
-                            if glob(&filter, &n.to_ascii_lowercase()) && !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) {
-                                names.push(n);
-                            }
+                        // The name's tests first (read with the listing), then whether it
+                        // is a folder (a system call): the same names, fewer calls.
+                        let n = e.file_name().to_string_lossy().to_string();
+                        if glob(&filter, &n.to_ascii_lowercase()) && !names.iter().any(|x| x.eq_ignore_ascii_case(&n)) && e.path().is_dir() == folders {
+                            names.push(n);
                         }
                     }
                 }
@@ -2137,6 +2130,37 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// FileExists's "a loose file (or, with `folder`, a folder) is there": the answers that
+/// need no disk first ([`fileexists_known`]), then the walks of real folders
+/// ([`fileexists_on_disk`]), which run only when nothing before answered. `host` is the
+/// host's answer for the path (`Roots::lookup`, 0 for a folder).
+///
+/// [observed: a 300+ plugin Mod Organizer 2 list's start, FileExists 652 calls in 1.7 s;
+/// design: the GameRoot\Data walk had been made on every call, even when the host's index
+/// had answered.]
+fn fileexists_loose(files: &ModFiles, r: &Roots, p: &str, folder: bool, host: u8) -> bool {
+    fileexists_known(files, r, p, folder, host) || fileexists_on_disk(r, p, folder)
+}
+
+/// The answers without a disk walk: the host's index (a Mod Organizer 2 merge's mod folders
+/// are not walked on disk, `Roots::disk_roots`) and this session's written files (by Data
+/// path, or under the game's folder as `<root>\data\...`).
+fn fileexists_known(files: &ModFiles, r: &Roots, p: &str, folder: bool, host: u8) -> bool {
+    if folder {
+        return r.hosted() && !host_listing(r, p).is_empty();
+    }
+    let key = norm(p);
+    host == 1 || files.written.contains_key(&key) || files.written.contains_key(&format!("<root>\\data\\{key}"))
+}
+
+/// The walks on disk, in any case and never outside the root (`find_dir`, `find_file`):
+/// NVForever's copy of the game's folder (`GameRoot\Data`), then the read roots.
+fn fileexists_on_disk(r: &Roots, p: &str, folder: bool) -> bool {
+    let found = |base: &Path| if folder { find_dir(base, p).is_some() } else { find_file(base, p).is_some() };
+    r.write.as_ref().and_then(|w| find_dir(&w.join(GAME_ROOT), "Data")).is_some_and(|data_dir| found(&data_dir))
+        || (if folder { r.disk_roots() } else { r.disk_roots_for(p) }).into_iter().any(|root| found(root.as_path()))
 }
 
 /// A `*` / `?` file-name pattern.
@@ -2151,6 +2175,113 @@ fn glob(pat: &str, s: &str) -> bool {
         }
     }
     go(pat.as_bytes(), s.as_bytes())
+}
+
+#[cfg(test)]
+mod fileexists_tests {
+    use super::{fileexists_known, fileexists_loose, find_dir, find_file, host_listing, norm, ModFiles, Roots, GAME_ROOT};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// FileExists's loose answer as it was before the cheap sources were asked first
+    /// (every source evaluated, the disk walks eagerly): the oracle the new order must match.
+    fn eager(files: &ModFiles, r: &Roots, p: &str, folder: bool) -> bool {
+        let hosted = if folder { r.hosted() && !host_listing(r, p).is_empty() } else { r.lookup.as_ref().is_some_and(|f| f(p) == 1) };
+        let written_root_data = !folder && files.written.contains_key(&format!("<root>\\data\\{}", norm(p)));
+        let in_game_root_data = r.write.as_ref().and_then(|w| find_dir(&w.join(GAME_ROOT), "Data")).is_some_and(|d| if folder { find_dir(&d, p).is_some() } else { find_file(&d, p).is_some() });
+        hosted
+            || (!folder && files.written.contains_key(&norm(p)))
+            || written_root_data
+            || in_game_root_data
+            || (if folder { r.disk_roots() } else { r.disk_roots_for(p) }).into_iter().any(|root| if folder { find_dir(root, p).is_some() } else { find_file(root, p).is_some() })
+    }
+
+    /// A file at a `\`-separated path under `base` (each part a real folder on any system).
+    fn touch(base: &Path, rel: &str) {
+        let p = rel.split('\\').fold(base.to_path_buf(), |p, part| p.join(part));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+
+    #[test]
+    fn fileexists_answers_as_before_for_each_kind_of_source() {
+        let base = std::env::temp_dir().join(format!("nvf-fileexists-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // A made-up layout: NVForever's layer (also the write root), one hosted mod folder,
+        // the game's Data.
+        let (layer, mod_a, data) = (base.join("layer"), base.join("modA"), base.join("Data"));
+        touch(&layer, "Config\\Layer.ini");
+        touch(&layer, &format!("{GAME_ROOT}\\Data\\NVSE\\RootData.txt"));
+        touch(&mod_a, "Meshes\\Hosted\\a.nif");
+        touch(&mod_a, "TopLevel.esp");
+        touch(&data, "Textures\\Disk\\B.dds");
+        std::fs::create_dir_all(data.join("NVSE").join("Plugins")).unwrap();
+        let r = Roots {
+            read: vec![layer.clone(), mod_a, data],
+            write: Some(layer),
+            hosted_from: Some(1),
+            lookup: Some(Arc::new(|p: &str| match p.to_ascii_lowercase().as_str() {
+                "meshes\\hosted\\a.nif" => 1,
+                "meshes\\in_archive.nif" => 2,
+                _ => 0,
+            })),
+            list: Some(Arc::new(|pre: &str| if pre == "meshes\\hosted" { vec!["meshes\\hosted\\a.nif".to_string()] } else { Vec::new() })),
+            ..Roots::default()
+        };
+        let mut files = ModFiles::default();
+        files.written.insert("config\\written.ini".into(), String::new());
+        files.written.insert("<root>\\data\\config\\rootwritten.ini".into(), String::new());
+
+        let host = |p: &str| r.lookup.as_ref().map_or(0, |f| f(p));
+        let cases = [
+            ("meshes\\hosted\\a.nif", false, true),  // the host's index
+            ("Config\\Written.ini", false, true),     // written this session
+            ("Config\\RootWritten.ini", false, true), // written under the game's folder
+            ("NVSE\\rootdata.txt", false, true),      // NVForever's GameRoot\Data copy
+            ("config\\layer.ini", false, true),       // the layer on disk, any case
+            ("textures\\disk\\b.dds", false, true),   // the game's Data on disk, any case
+            ("toplevel.esp", false, true),            // a top-level file: every read root
+            ("meshes\\in_archive.nif", false, false), // in an archive only: not loose
+            ("meshes\\missing.nif", false, false),    // nowhere
+            ("NVSE", false, false),                   // a folder asked as a file
+            ("nvse\\plugins", true, true),            // a folder on disk
+            ("meshes\\hosted", true, true),           // a folder the host lists
+            ("nvse\\missing", true, false),           // no such folder
+            ("..\\Data", true, false),                // never outside a root
+        ];
+        for (p, folder, want) in cases {
+            let h = if folder { 0 } else { host(p) };
+            assert_eq!(fileexists_loose(&files, &r, p, folder, h), want, "{p} folder={folder}");
+            assert_eq!(eager(&files, &r, p, folder), want, "oracle: {p} folder={folder}");
+        }
+        // The archive answer is kept for the caller (FileExists gives 2).
+        assert_eq!(host("meshes\\in_archive.nif"), 2);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_hosted_or_written_hit_is_answered_before_any_disk_walk() {
+        // Read and write roots that do not exist: the answers come from the host's index
+        // and the session's writes alone (`fileexists_known`), which `fileexists_loose`
+        // asks first and, with `||`, without walking on.
+        let nowhere = PathBuf::from("nvf-no-such-root-for-fileexists");
+        let r = Roots {
+            read: vec![nowhere.join("layer"), nowhere.join("modA"), nowhere.join("Data")],
+            write: Some(nowhere.join("layer")),
+            hosted_from: Some(1),
+            lookup: Some(Arc::new(|_: &str| 0)),
+            list: Some(Arc::new(|pre: &str| if pre == "sound\\hosted" { vec!["sound\\hosted\\x.wav".to_string()] } else { Vec::new() })),
+            ..Roots::default()
+        };
+        let mut files = ModFiles::default();
+        files.written.insert("config\\w.ini".into(), String::new());
+        assert!(fileexists_known(&files, &r, "meshes\\a.nif", false, 1));
+        assert!(fileexists_known(&files, &r, "Config\\W.ini", false, 0));
+        assert!(fileexists_known(&files, &r, "sound\\hosted", true, 0));
+        assert!(!fileexists_known(&files, &r, "meshes\\b.nif", false, 0));
+        assert!(!fileexists_known(&files, &r, "meshes\\b.nif", false, 2));
+        assert!(!fileexists_loose(&files, &r, "meshes\\b.nif", false, 0));
+    }
 }
 
 #[cfg(test)]

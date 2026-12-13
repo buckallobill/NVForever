@@ -740,6 +740,8 @@ pub type DrawMaterial = (
     SetMeshBindGroup<2>,
     SetMaterialBindGroup<MATERIAL_BIND_GROUP_INDEX>,
     DrawMesh,
+    // NVForever RTGI volume: says a watched draw was issued (mesh_view_bindings.rs).
+    NvfRtgiDrawn,
 );
 
 /// Sets the bind group for a given [`Material`] at the configured `I` index.

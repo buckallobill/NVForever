@@ -21,9 +21,10 @@
 //!   the new base. A conversation's zoom (`crate::dialogue_zoom`) lies over the angle and
 //!   is not one.
 //! - **Scopes** (docs/spec-notes/weapon-scopes.md §2): a scoped gun (WEAP Has Scope, or
-//!   Scope from Mod with an Increase Zoom mod on) at full zoom in first person puts its
-//!   scope up ([`Scope`]); nvforever `scope_view.rs` draws the MOD3 picture, the night
-//!   vision and the sway, the arms rig and the crosshair go meanwhile.
+//!   Scope from Mod with an Increase Zoom mod on) aimed in first person puts its scope up
+//!   ([`Scope`]) at the start of the aim, the zoom running behind it (a 3D scope's lens at
+//!   full zoom; [`scope_ready`], #6972); nvforever `scope_view.rs` draws the MOD3
+//!   picture, the night vision and the sway, the arms rig and the crosshair go meanwhile.
 //! - **The look while aiming** [design: owner 2026-11-15]: the Controls tab's Aim
 //!   Sensitivity scales the mouse's and the right stick's turn by the zoom's own eased share
 //!   ([`AimZoom::share`], `crate::player::aim_scale`): the chosen speed at the full zoom
@@ -64,8 +65,8 @@ pub struct AimZoom {
     settled_on: bool,
     /// The full zoom has been reported (smoke tests read the line).
     told: bool,
-    /// How long the zoom has been full, seconds (the Scope Delay tweak).
-    full_for: f32,
+    /// How long the scope could have been up, seconds (the Scope Delay tweak).
+    ready_for: f32,
     /// The wheel's share of a scope's Sight FOV under the Adjustable Scope Zoom tweak
     /// (0: none set, as 1); back to none when the scope goes down.
     scope_zoom: f32,
@@ -120,6 +121,15 @@ fn zoom_share_inv(share: f32) -> f32 {
         }
     }
     0.5 * (lo + hi)
+}
+
+/// A scoped gun's scope may come up at `blend` ([`AimZoom::blend`]): the 2D picture at
+/// once, the zoom to the Sight FOV running behind it, and a 3D scope's lens (the gun
+/// still drawn, rising to the eye) once the zoom is full [hypothesis: the original's
+/// timing is not measured, docs/handoff/observer-checks/6972-scope-overlay-timing.md;
+/// docs/spec-notes/weapon-scopes.md §2].
+pub fn scope_ready(lens_3d: bool, blend: f32) -> bool {
+    !lens_3d || blend >= 1.0
 }
 
 /// The gun in hand is lined up with the eye down its sights (true iron sights, set by
@@ -271,9 +281,31 @@ pub(crate) fn zoom(
         z.sight = Some(vertical_fov(deg));
     }
     z.aimed = sight.is_some();
+    // The scope a scoped gun aimed in first person puts up (docs/spec-notes/weapon-scopes.md
+    // §2, #6972): the picture from the start of the aim with the zoom running behind it (a
+    // 3D scope's lens at the full zoom), down as soon as the aim is let go.
+    let scoped = sight.filter(|_| !control.third_person_view()).and_then(|(w, deg)| {
+        let scope = combat.as_deref()?.player_scope(w, game);
+        let capable = scope.as_ref().is_some_and(|(_, night_vision)| *night_vision);
+        // The player's Night Vision Toggle tweak can switch the scope's night vision off
+        // [design: docs/design/tweaks.md].
+        NIGHT_SCOPE_UP.store(capable, std::sync::atomic::Ordering::Relaxed);
+        let (model, _) = scope?;
+        let wanted = !tweaks.as_ref().is_some_and(|t| t.night_vision_toggle) || night_vision_wanted(tweaks.as_ref().is_some_and(|t| t.night_vision_off_first));
+        Some(Scope { on: true, weapon: Some(w), model: Some(model), night_vision: capable && wanted, sight_fov: deg, lens_3d: lens.on && lens.lens })
+    });
+    // A 3D scope zooms the main view only a little, from the start of the aim.
+    if let Some(s) = &scoped {
+        z.main = if s.lens_3d { LENS_MAIN_SHARE } else { 1.0 };
+    } else if tweaks.as_ref().is_some_and(|t| t.no_sight_zoom) {
+        // The player's tweak: iron sights do not zoom [design: docs/design/tweaks.md].
+        z.main = 0.0;
+    } else if sight.is_some() || z.main == 0.0 {
+        z.main = 1.0;
+    }
     // The player's tweak times a scope's zoom its own way [design: docs/design/tweaks.md]:
     // a share of whichever time the zoom takes (the game's, or Weapon Handling's).
-    let scope_time = if scope.on { tweaks.as_ref().map_or(1.0, |t| t.scope_zoom_time).max(0.1) } else { 1.0 };
+    let scope_time = if scoped.is_some() { tweaks.as_ref().map_or(1.0, |t| t.scope_zoom_time).max(0.1) } else { 1.0 };
     let was = z.blend;
     // With smooth weapon animations the zoom runs along the settling curve over the aim's
     // times; without, straight over ZOOM_SECONDS and eased by `zoomed_fov`.
@@ -308,30 +340,12 @@ pub(crate) fn zoom(
     if !held {
         z.settled_on = settled.is_some();
     }
-    // The scope: up at full zoom in first person, down as soon as the aim is let go.
-    let scoped = sight.filter(|_| !control.third_person_view()).and_then(|(w, deg)| {
-        let scope = combat.as_deref()?.player_scope(w, game);
-        let capable = scope.as_ref().is_some_and(|(_, night_vision)| *night_vision);
-        // The player's Night Vision Toggle tweak can switch the scope's night vision off
-        // [design: docs/design/tweaks.md].
-        NIGHT_SCOPE_UP.store(capable, std::sync::atomic::Ordering::Relaxed);
-        let (model, _) = scope?;
-        let wanted = !tweaks.as_ref().is_some_and(|t| t.night_vision_toggle) || night_vision_wanted(tweaks.as_ref().is_some_and(|t| t.night_vision_off_first));
-        Some(Scope { on: true, weapon: Some(w), model: Some(model), night_vision: capable && wanted, sight_fov: deg, lens_3d: lens.on && lens.lens })
-    });
-    // A 3D scope zooms the main view only a little, from the start of the aim.
-    if let Some(s) = &scoped {
-        z.main = if s.lens_3d { LENS_MAIN_SHARE } else { 1.0 };
-    } else if tweaks.as_ref().is_some_and(|t| t.no_sight_zoom) {
-        // The player's tweak: iron sights do not zoom [design: docs/design/tweaks.md].
-        z.main = 0.0;
-    } else if sight.is_some() || z.main == 0.0 {
-        z.main = 1.0;
-    }
-    // The player's tweak holds the scope back a while after the zoom is full [design: docs/design/tweaks.md].
-    z.full_for = if z.blend >= 1.0 { z.full_for + time.delta_secs().min(0.25) } else { 0.0 };
+    // The player's tweak holds the scope back a while after it would come up [design:
+    // docs/design/tweaks.md].
+    let ready = scoped.as_ref().is_some_and(|s| scope_ready(s.lens_3d, z.blend));
+    z.ready_for = if ready { z.ready_for + time.delta_secs().min(0.25) } else { 0.0 };
     let delay = tweaks.as_ref().map_or(0.0, |t| t.scope_delay_ms) / 1000.0;
-    let scoped = scoped.filter(|_| z.blend >= 1.0 && (delay <= 0.0 || z.full_for >= delay)).unwrap_or_default();
+    let scoped = scoped.filter(|_| ready && (delay <= 0.0 || z.ready_for >= delay)).unwrap_or_default();
     if scoped != *scope {
         if scoped.on && (scope.weapon != scoped.weapon || !scope.on) {
             let edid = combat.as_deref().and_then(|c| c.forms.weapons.get(&scoped.weapon?)).and_then(|ws| ws.edid.clone()).unwrap_or_else(|| "?".into());
@@ -408,6 +422,63 @@ mod tests {
     #[test]
     fn a_lower_sight_fov_zooms_further() {
         assert!(vertical_fov(40.0) < vertical_fov(60.0));
+    }
+
+    /// A scoped gun aimed (Block) in first person, frames of 50 ms.
+    fn scoped_app(lens_3d: bool) -> App {
+        let gun = FormId(7);
+        let mut combat = Combat::for_test_sighted_gun(gun, 35.0);
+        let stats = combat.forms.weapons.get_mut(&gun).unwrap();
+        stats.scope_nif = Some("fixture-scope.nif".into());
+        stats.flags = vec!["Has Scope".into()];
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(PlayState::Playing)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)))
+            .init_resource::<AimZoom>()
+            .init_resource::<Scope>()
+            .insert_resource(Scope3d { on: lens_3d, lens: lens_3d })
+            .insert_resource(combat)
+            .insert_resource(WeaponAnim { ready: true, ..default() })
+            .insert_resource(PlayerControl { weapon_out: true, aiming: true, ..default() })
+            .add_systems(Update, zoom);
+        app.world_mut().spawn((PlayerCamera, Projection::Perspective(PerspectiveProjection { fov: vertical_fov(75.0), ..default() })));
+        app
+    }
+
+    #[test]
+    fn a_scope_comes_up_at_the_start_of_the_aim_and_the_zoom_runs_behind_it() {
+        // #6972: the picture at once, not after the 0.25 s zoom.
+        let mut app = scoped_app(false);
+        app.update();
+        app.update();
+        let blend = app.world().resource::<AimZoom>().blend;
+        assert!(blend > 0.0 && blend < 1.0, "{blend}");
+        assert!(app.world().resource::<Scope>().on);
+        // The zoom goes on to the Sight FOV behind the picture.
+        for _ in 0..10 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<AimZoom>().blend, 1.0);
+        assert!(app.world().resource::<Scope>().on);
+        // Letting go of Block takes it down at once.
+        app.world_mut().resource_mut::<PlayerControl>().aiming = false;
+        app.update();
+        assert!(!app.world().resource::<Scope>().on);
+    }
+
+    #[test]
+    fn a_3d_scope_lens_waits_for_the_full_zoom() {
+        let mut app = scoped_app(true);
+        app.update();
+        app.update();
+        assert!(app.world().resource::<AimZoom>().blend < 1.0);
+        assert!(!app.world().resource::<Scope>().on);
+        for _ in 0..10 {
+            app.update();
+        }
+        assert!(app.world().resource::<Scope>().on);
+        assert!(scope_ready(false, 0.0) && !scope_ready(true, 0.5) && scope_ready(true, 1.0));
     }
 
     #[test]

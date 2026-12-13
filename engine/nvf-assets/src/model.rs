@@ -1157,6 +1157,9 @@ impl TextureSource for Stores<'_> {
     fn alpha_is_opaque(&self, raw_path: &str) -> bool {
         self.textures.alpha_is_opaque(raw_path)
     }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.textures.solid_texels(raw_path)
+    }
     fn resolve(&self, raw_path: &str) -> String {
         self.textures.resolve(raw_path)
     }
@@ -1245,6 +1248,9 @@ impl TextureSource for Deferred {
     }
     fn alpha_is_opaque(&self, raw_path: &str) -> bool {
         self.workers.alpha_is_opaque(raw_path, &self.data)
+    }
+    fn solid_texels(&self, raw_path: &str) -> crate::texture::SolidTexels {
+        self.workers.solid_texels(raw_path, &self.data)
     }
     fn resolve(&self, raw_path: &str) -> String {
         crate::texture::resolved_path(raw_path, |p| self.data.vfs.exists(p))
@@ -1819,6 +1825,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     }
     let dec = Decoded::new(&file, &bytes, &schema);
     timed.decoded();
+    // Which textures this mesh names, by its archive (#6069: the reports' missing textures).
+    crate::texture_namers::note_mesh(&game, path, &file, &dec);
     let objects = scene_objects(&file, &dec);
     let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
     let hidden_self = |b: usize| {
@@ -2147,8 +2155,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
         }
         if material.extension.env.x > 0.0 && material.extension.env_how.z > 0.5 {
             let over = if matches!(material.base.alpha_mode, AlphaMode::Premultiplied) { "over the blend" } else { "added" };
-            // Scaled by light only under a debug switch (env_map.rs `LIGHT_WINDOW`); the
-            // default line stays #2462's.
+            // Glass (blended) is unscaled by default, #2462's line; a window shape drawn
+            // opaque is scaled by the scene light (env_map.rs `EnvAids::light_for`, #6255).
             let light = match material.extension.env_how.y {
                 y if y > 1.5 => ", by scene light",
                 y if y > 0.5 => ", by received light",

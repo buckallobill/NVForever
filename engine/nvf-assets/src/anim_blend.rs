@@ -617,6 +617,11 @@ impl Animator {
         }
     }
 
+    /// The rest pose [`Self::set_rest`] gave `node` (`None`: its bind pose).
+    pub fn rest_pose(&self, node: usize) -> Option<Transform> {
+        self.rest.iter().find(|(n, _)| *n == node).map(|(_, p)| *p)
+    }
+
     /// Give the extra nodes (the weapon's parts) that `clip` drives the pose it leaves
     /// them in at its end as their rest pose, the others their place in their model
     /// (`None`: every extra node its place). For the draw clip while the weapon is in the

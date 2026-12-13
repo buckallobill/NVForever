@@ -1101,9 +1101,15 @@ pub(crate) struct MenuPages<'w> {
     stats: Option<Res<'w, crate::pipboy::stats::StatsView>>,
     items: Option<Res<'w, crate::menu::ActiveMenu>>,
     hotkey: Option<Res<'w, crate::pipboy::hotkey_panel::HotkeyHold>>,
+    tweaks: Option<Res<'w, crate::tweaks::TweakSettings>>,
 }
 
 impl MenuPages<'_> {
+    /// Whether the player's WASD-as-arrow-keys tweak is on ([`menu_buttons_with`]).
+    pub fn wasd(&self) -> bool {
+        self.tweaks.as_ref().is_some_and(|t| t.game.wasd_as_arrow_keys)
+    }
+
     /// Where the menus are, the game's top menu being `code`.
     pub fn at(&self, code: Option<u16>) -> MenuAt {
         if let Some(s) = self.poker.as_ref().and_then(|p| p.0.as_ref()) {
@@ -1126,9 +1132,44 @@ impl MenuPages<'_> {
     }
 }
 
+/// [`menu_buttons`] with the player's WASD-as-arrow-keys tweak (`wasd`,
+/// bUseWASDAsArrowKeys) on: there A is Left in the barter and recipe menus and Space is
+/// their Accept (`crate::menu`, `crate::crafting`), so their X presses Space, not A, or X
+/// would move the focus left and nothing would accept [issue #6522: the player's log, X in
+/// the barter menu giving only `Focus(Player)`]. Every other menu's buttons are as
+/// [`menu_buttons`] has them.
+pub fn menu_buttons_with(at: MenuAt, wasd: bool) -> &'static [(GamepadButton, KeyCode)] {
+    use GamepadButton::{DPadLeft, DPadRight, LeftTrigger2, RightTrigger2, West};
+    use KeyCode::*;
+    match at.code {
+        Some(fnv_game::game::menus::BARTER) if wasd && at.tab != HELP_PAGE => {
+            &[(West, Space), (LeftTrigger2, ArrowLeft), (RightTrigger2, ArrowRight), (DPadLeft, BracketLeft), (DPadRight, BracketRight)]
+        }
+        Some(fnv_game::crafting::RECIPE_MENU) if wasd && at.tab != HELP_PAGE => &[(West, Space)],
+        _ => menu_buttons(at),
+    }
+}
+
+/// The keys a hint names for the Accept of the barter and recipe menus: A, or with the
+/// WASD-as-arrow-keys tweak on (`wasd`) Space, the key that accepts there, then A, whose
+/// button ([`button_for`] in [`menu_buttons`]: X) a controller hint names, the button that
+/// presses Space there ([`menu_buttons_with`]) [design, #6522].
+pub fn accept_keys(wasd: bool) -> &'static [KeyCode] {
+    if wasd { &[KeyCode::Space, KeyCode::KeyA] } else { &[KeyCode::KeyA] }
+}
+
+/// The Accept hint of the barter and recipe menus from the game's string for A (`game`,
+/// `sPCMenuHintA`, [`game_hint`]): with the WASD-as-arrow-keys tweak on and the keyboard's
+/// names, Space's ("[Space]"), since A moves left there [design, #6522: the player saw
+/// A, which did not accept]; a controller's button either way.
+pub fn accept_hint(game: &str, at: MenuAt, wasd: bool) -> String {
+    if wasd { hint(accept_keys(true), at) } else { game_hint(game, accept_keys(false), at) }
+}
+
 /// A menu's own controller buttons: the key each stands in for there. The button each
 /// menu file gives a control [documented: `_xbox_button` of the button tiles, below as
-/// "file"], pressing the key NVForever's hand-built menu answers for that control.
+/// "file"], pressing the key NVForever's hand-built menu answers for that control. With
+/// the WASD-as-arrow-keys tweak, [`menu_buttons_with`].
 pub fn menu_buttons(at: MenuAt) -> &'static [(GamepadButton, KeyCode)] {
     use fnv_game::game::menus;
     use GamepadButton::{DPadLeft, DPadRight, East, LeftTrigger, LeftTrigger2, North, RightTrigger, RightTrigger2, South, West};
@@ -1244,7 +1285,7 @@ pub(crate) fn menu_keys(
         let panel = in_menu && at.code == Some(fnv_game::game::menus::INVENTORY) && at.tab != HELP_PAGE
             && (pages.hotkey.as_ref().is_some_and(|h| h.controller.is_some()) || pads.iter().any(|g| g.just_pressed(GamepadButton::RightTrigger)));
         if !panel {
-            let own = if in_menu { menu_buttons(at) } else { &[] };
+            let own = if in_menu { menu_buttons_with(at, pages.wasd()) } else { &[] };
             let shared = ALWAYS.iter().chain(if in_menu { IN_MENUS.iter() } else { [].iter() }).filter(|(b, _)| !own.iter().any(|(o, _)| o == b));
             for (b, k) in own.iter().chain(shared) {
                 let down = if mk.held.contains(k) { pads.iter().any(|g| g.pressed(*b)) } else { pads.iter().any(|g| g.just_pressed(*b)) };
@@ -1362,7 +1403,12 @@ pub(crate) fn menu_key(button: GamepadButton) -> Option<KeyCode> {
 /// [`menu_keys`] has them ([`menu_buttons`]; the tutorial menu's triggers are its A and S, not
 /// Page Up and Page Down; the container menu's X is its R).
 pub(crate) fn menu_key_at(button: GamepadButton, at: MenuAt) -> Option<KeyCode> {
-    menu_buttons(at).iter().find(|(b, _)| *b == button).map(|(_, k)| *k).or_else(|| menu_key(button))
+    menu_key_at_with(button, at, false)
+}
+
+/// [`menu_key_at`] with the WASD-as-arrow-keys tweak `wasd` ([`menu_buttons_with`]).
+pub(crate) fn menu_key_at_with(button: GamepadButton, at: MenuAt, wasd: bool) -> Option<KeyCode> {
+    menu_buttons_with(at, wasd).iter().find(|(b, _)| *b == button).map(|(_, k)| *k).or_else(|| menu_key(button))
 }
 
 /// Which names the hints and prompts give the controls: the keyboard's keys, or the

@@ -1,6 +1,8 @@
 use super::{guard_write, relative_names, AnchoredDir, Manifest, Path, PathBuf};
 use anyhow::{ensure, Context, Result};
-use fnv_codemod::{read_bounded_handle, MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES};
+use fnv_codemod::{
+    read_bounded_handle, read_script_files, Runtime, MAX_COMPONENT_BYTES, MAX_MANIFEST_BYTES,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -117,21 +119,25 @@ pub(super) fn package(folder: &Path, out: Option<&Path>) -> Result<Value> {
     }
     guard_write(&out, None)?;
 
-    let component = Path::new(&manifest.component);
-    ensure!(
-        component
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wasm"))
-            && !relative_names(component)?.into_iter().any(skipped),
-        "package component must be a .wasm outside target/ and .git/"
-    );
-
     let mut entries = BTreeMap::from([(entry_name(manifest_path)?, manifest_bytes)]);
-    let component_name = entry_name(component)?;
-    entries.insert(
-        component_name.clone(),
-        read(&root, component, MAX_COMPONENT_BYTES)?,
-    );
+    match manifest.runtime {
+        Runtime::Wasm => {
+            let component = Path::new(&manifest.component);
+            ensure!(
+                !relative_names(component)?.into_iter().any(skipped),
+                "package component must be a .wasm outside target/ and .git/"
+            );
+            entries.insert(
+                entry_name(component)?,
+                read(&root, component, MAX_COMPONENT_BYTES)?,
+            );
+        }
+        Runtime::ScriptHost | Runtime::Luau => {
+            for (path, bytes) in read_script_files(&root, &manifest)? {
+                entries.insert(entry_name(Path::new(&path))?, bytes);
+            }
+        }
+    }
     let config = Path::new("config.toml");
     match read(&root, config, MAX_MANIFEST_BYTES) {
         Ok(bytes) => {
@@ -143,7 +149,7 @@ pub(super) fn package(folder: &Path, out: Option<&Path>) -> Result<Value> {
     let mut total = entries.values().map(Vec::len).sum::<usize>();
     for member in list_ui(&root)? {
         let name = entry_name(&member)?;
-        if name == component_name {
+        if entries.contains_key(&name) {
             continue;
         }
         let bytes = read(&root, &member, MAX_PACKAGE_BYTES - total)
@@ -177,7 +183,9 @@ pub(super) fn package(folder: &Path, out: Option<&Path>) -> Result<Value> {
         zip.finish()?;
         Ok(())
     })?;
-    Ok(json!({ "id": manifest.id, "archive": out, "entries": entries.len() }))
+    Ok(
+        json!({ "id": manifest.id, "runtime": manifest.runtime, "archive": out, "entries": entries.len() }),
+    )
 }
 
 #[cfg(test)]

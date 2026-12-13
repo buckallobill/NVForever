@@ -2,8 +2,10 @@
 //! clock, as `NVF_PLAY_TEST_KEYS`): `open`, `close`, `tab=<tone|grading|bloom|post>`,
 //! `pick=<name>`, `set=<key>=<value>` (a preset file's key path, `exposure`,
 //! `grade.shadows.lift`, `post.vignette`; `curve` takes a curve's name), `save`, `revert`,
-//! `duplicate=<name>`, `discard`, `back`. Each asks what the panel's control
-//! asks ([`Intent`]); `open` and `close` are judged as the binding's are.
+//! `name` (Duplicate's name dialog, as the Duplicate button), `duplicate=<name>`, `discard`,
+//! `back`, `hour=<0..24|reset>` (temporary outdoor time-of-day preview override). Each
+//! asks what the panel's control asks ([`Intent`]); `open` and `close` are judged as the
+//! binding's are.
 
 use super::{draft, Intent, PresetEditor, TABS};
 use crate::tone_presets::{PresetCurve, TonePreset};
@@ -44,6 +46,7 @@ fn action(a: &str) -> Result<Intent, String> {
         "revert" => Intent::Revert,
         "discard" => Intent::Discard,
         "back" => Intent::Back,
+        "name" => Intent::AskName,
         "pick" => Intent::Pick(named(arg)?),
         "duplicate" => Intent::Duplicate(named(arg)?),
         "tab" => {
@@ -62,6 +65,19 @@ fn action(a: &str) -> Result<Intent, String> {
                 return Err(format!("no value {key}={value} in the editor"));
             }
             Intent::Set(key.into(), value.into())
+        }
+        "hour" => {
+            let value = named(arg)?;
+            if value.eq_ignore_ascii_case("reset") {
+                Intent::ResetPreviewHour
+            } else {
+                let h = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|h| h.is_finite() && (0.0..=24.0).contains(h))
+                    .ok_or_else(|| format!("bad hour {value:?} (expected 0..=24 or reset)"))?;
+                Intent::PreviewHour { hour: h, log: true }
+            }
         }
         other => return Err(format!("unknown action {other:?}")),
     })
@@ -97,7 +113,7 @@ mod tests {
 
     #[test]
     fn aid_reads_actions() {
-        let (aid, bad) = parse("10:open, 11:pick=Smoke Dusk,12:set=exposure=0.25,12.5:set=curve=agx,13:tab=grading,14:duplicate=My Look,15:save,x:open,16:fly,17:set=nope=1,18:tab=sky,19:pick=");
+        let (aid, bad) = parse("10:open, 11:pick=Smoke Dusk,12:set=exposure=0.25,12.5:set=curve=agx,13:tab=grading,14:duplicate=My Look,14.5:name,15:save,15.2:hour=18.5,15.5:hour=reset,x:open,16:fly,17:set=nope=1,18:tab=sky,19:pick=,20:hour=25");
         assert_eq!(
             aid.0,
             vec![
@@ -107,11 +123,14 @@ mod tests {
                 (12.5, Intent::Set("curve".into(), "agx".into())),
                 (13.0, Intent::Tab(Tab::Grading)),
                 (14.0, Intent::Duplicate("My Look".into())),
+                (14.5, Intent::AskName),
                 (15.0, Intent::Save),
+                (15.2, Intent::PreviewHour { hour: 18.5, log: true }),
+                (15.5, Intent::ResetPreviewHour),
             ]
         );
-        assert_eq!(bad.len(), 5, "{bad:?}");
-        for (b, named) in bad.iter().zip(["x:open", "16:fly", "17:set=nope=1", "18:tab=sky", "19:pick="]) {
+        assert_eq!(bad.len(), 6, "{bad:?}");
+        for (b, named) in bad.iter().zip(["x:open", "16:fly", "17:set=nope=1", "18:tab=sky", "19:pick=", "20:hour=25"]) {
             assert!(b.contains(named), "{b}");
         }
     }

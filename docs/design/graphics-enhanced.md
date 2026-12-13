@@ -711,6 +711,19 @@ setting for every directional light, so the first-person arms' shade light (`pla
 The phase is applied again when a new sun is spawned (a worldspace switch) and when
 something else puts cascades on the sun (`sky::set_shadows`, the settings page).
 
+**Both sides of every NIF shape in the sun's maps** (#7153, [design]): the sun's cascades
+(and the arms' shade light, the other orthographic shadow view) draw NIF shapes without
+face culling; the camera's passes and lamps' maps keep it (`nif_material.rs`
+`shadow_both_sides`). A building shell modelled only from the street has no faces turned
+toward a sun behind it, so with the back faces culled the whole store was missing from the
+maps and only a few ledges cast: at the player report's Freeside spot (FreesideWorld,
+-2946, -3606, 17:40, sun azimuth about 260°) the store
+`architecture\urban\georgetown\gtstorecornerc01.nif` (0x00113508) and its neighbours threw
+two straight bars across a sunlit street instead of shading it [observed 2026-12-10:
+hiding `georgetown` models took the bars away; with both sides drawn the street lies in
+the buildings' shade]. A closed shape casts as before, since its faces toward the sun lie
+nearer the sun than those away. Smoke `freeside-store-shadow` keeps the frame.
+
 ### 3.3 Bloom (`bloom`)
 
 On the tonemapped picture (linear values 0..1): the brightest channel over 0.82 with a soft knee
@@ -1297,6 +1310,17 @@ LOD noise are prior art only; no code was taken from any of them.
   common case (a base and one or two layers) near the ordinary count. With D diffuse-read
   textures, N contributing normal maps and M contributing height references: at most `3*D + 3*N + M`
   reads before faint reads drop [design, #2551].
+- **With Terrain parallax** (#7343; until then the parallax was off under anti-tiling, #5135).
+  The march runs over the taps: taken once at the plain place, each moved by its own
+  rotation x the shift (terrain.wesl `parallax_shift_taps`; docs/spec-notes/pbr-materials.md
+  "Terrain layers: parallax", "With anti-tiling"), with the same steps as the plain march,
+  #6403's grazing attenuation included (the shift faded out as the view's steepness falls
+  from 0.34 to 0.08, the step's divisor held at 0.25). Each of the march's depth reads (at most
+  22 at 100 %, 38 at the depth row's 200 %) and, under Physical lighting, the self-shadow's
+  (6) costs the live taps' count x one height read per height-mapped texture with a share
+  (at most 7), against one each without anti-tiling; the contributing diffuses are read once
+  more at the moved taps (3 x D more). Ground-pass GPU time with both on against each alone:
+  *to be measured* (#7343; table to come).
 - **Measured GPU frame cost.** At 2560x1440, unpaced (`--log-frame-times 8`,
   `--graphics-cycle`), two passes each, one game on the machine, RTX 4070. These
   measurements predate the final depth-based height blend; its combined cost needs
@@ -1334,7 +1358,8 @@ LOD noise are prior art only; no code was taken from any of them.
   logged by the first cell that has such layers, and the separate pipeline with
   `blend=on`); they want
   `terrain anti-tiling pipeline <n> ready: path=folded|separate height=on|off
-  blend=on|off`
+  blend=on|off parallax=on|off` (`parallax=on`: the march over the taps, #7343; smoke
+  `terrain-parallax-anti-tiling`, `terrain-parallax-anti-tiling-ab`)
   (`NVF_PLAY_TEST_PIPELINE_LOG`, pipeline_gate.rs). Picture and frame-cost evidence is
   recorded above; future visual checks should cover both landscape draw paths.
 
@@ -2789,6 +2814,15 @@ culls, extracts and queues every face view every frame.
 - **What casts.**
   - A casting light takes the sun's layers (0, `sky::SHADOW_LAYER`, `sky::BODY_LAYER`), so
     the player's body casts in both views. The first-person arms do not.
+  - **Not the player's body while scripts lock POV** (#6596, `body_casts`). With the
+    POV control off (`DisablePlayerControls`' fourth flag forces first person,
+    docs/spec-notes/controls.md §5.1) the body's layers are left out of every casting
+    light's maps, and every light draws again in full when the lock comes and goes.
+    The slide rooms of Old World Blues, Honest Hearts and Lonesome Road light their
+    screens from a lamp at (2796, 156, 10237), about 100 units behind the viewer's head on
+    the `XMarkerHeading` at (2804, 252) or (2802, 257) [documented: `fnvtool world refs --cell
+    NVDLC03Slideshow` / `NVDLC02SlideShow` / `NVDLC04SlideShow`], so the head and shoulders
+    threw their shadow over the slides (smoke `owb-intro-slides-view`).
   - Everything `NotShadowCaster` stays out, as for the sun.
   - **Light fixtures cast no shadows from their own lights** (`LightFixture`, `skip_fixtures`; the sun's
     they still cast). A playtest (2026-11-18, [design, #3074]): a hanging box lamp in the Goodsprings
@@ -3017,6 +3051,15 @@ measured in game yet.**
   is in are drawn again without it [engineering choice: one rule for every way a thing can
   move, instead of a marker at each place that moves things]. Shown, hidden, new or gone, a
   static shape stays static (a cell loading, Primm's scripted mass enable and disable).
+  A shape with no bounds yet (`NoFrustumCulling` from its first frame: what is spawned under
+  a loading screen, `pipeline_prewarm.rs`, and the player's body on its first-person layers;
+  Bevy's `calculate_bounds` gives it no `Aabb` then) is told the same way, skinned or marked
+  (`moving_caster`); a marked fixture (`LightFixture`) is left out whether it has bounds or
+  not, since only the gap test needs them. Until #6597 every such shape went into the caches [observed: smoke
+  `light-shadows-travel-body` counts about 23,000 such entries under the start's screen and
+  145 under the travel's], which is taken to be how a player's unposed shadow, arms out,
+  stayed on a wall after a travel with an armour change (player report on #6597)
+  [hypothesis: the smoke run's frames did not show the copy on main].
 - **Bookkeeping per face.** `dirty` as before (the sampled map is out of date) and
   `static_dirty` within it (the cache is): a static shape's change, the light's first draw,
   a new texture, a refresh, a finer step, a removal of static shapes and a light chosen
@@ -3040,7 +3083,8 @@ measured in game yet.**
   25 MB a lamp. The start line says `static shadow cache on (<n> MB)`.
 - **Log**: the performance line ends `static cache (on) <s> static redraws (faces) a frame,
   <c> dynamic recomposites a frame, <k> layer copies a frame, <p> faces put back after a
-  static redraw, <d> shapes became dynamic`; the renderer line's events add `static cache
+  static redraw, <d> shapes became dynamic, <u> moving casters without bounds kept out of the
+  cache`; the renderer line's events add `static cache
   draws`, `static cache composites` and `static cache misses` (a composite whose cache layer
   held no map of its light: drawn with the dynamic casters only; expected 0).
 - **Aid** `NVF_LIGHT_SHADOW_STATIC_CACHE=0`: no cache, every face drawn with every caster,
@@ -4014,7 +4058,7 @@ what the feature mostly shows.
 - **Flicker and pulse.** Lights with the flicker flags (flicker, flicker slow) and the pulse
   flags (pulse, pulse slow) get a slow shimmer of up to 15 % (a sine with a phase from the
   reference), slower than the near light's own motion (lights.rs `LightMotion`), which from
-  afar would read as noise.
+  afar would read as noise. Under Physical lighting the motion differs (below).
 - **Doubling with other layers.** A glow source in a cell inside the loaded grid draws
   nothing (its own model or light draws). The full-detail ring and distant objects on other
   branches would draw the real model of a glow static at a distance; then the sprite and the
@@ -4054,7 +4098,7 @@ what the feature mostly shows.
   `distant lights pipeline <n> ready` (pipeline_gate.rs, from a fragment definition the
   material adds, `NVF_DISTANT_LIGHTS`). Smoke: `distant-lights`, `distant-lights-switch`.
   Log lines, only with the row on: `distant lights: on (reach 12 cells, cap 400)` (under
-  Physical lighting `reach 24 cells, cap 600`) when it turns on, `distant lights: off`
+  Physical lighting `reach 24 cells, cap 1400`) when it turns on, `distant lights: off`
   when it is turned off again, and at the exit `distant
   lights summary: <cells> cells listed (<refs> references), <lights> lights, <g> glow
   statics, <a> glow activators, <c> glow collections (<m> glowing models of <k> read), <d>
@@ -4072,8 +4116,9 @@ what the feature mostly shows.
   | Limit | Display-value lighting | Physical lighting |
   |---|---|---|
   | reach (`reach_cells`) | 12 cells (`REACH_CELLS`) | 24 cells |
-  | glows drawn at most (`cap`) | 400 (`CAP`) | 600 |
-  | core peak (`peak`) | 1.0 (`PEAK`) | 1.95 |
+  | glows drawn at most (`cap`) | 400 (`CAP`) | 1,400 |
+  | core peak (`peak`) | 1.0 (`PEAK`) | 4.8 |
+  | least light per pixel of a card widened to the pixel floor (`far_floor`) | 0.85 (`FAR_FLOOR`) | 0.42 (`PHYSICAL_FAR_FLOOR`) |
   | cells a listing job reads (`cells_per_job`) | 32 (`CELLS_PER_JOB`) | 64 |
   | models one scan reads (`models_per_scan`) | 1,024 (`MODELS_PER_SCAN`) | 2,048 |
 
@@ -4082,13 +4127,48 @@ what the feature mostly shows.
   doubled budgets; the fade band stays the reach's last 2 cells (`FADE_CELLS`) and the
   kept lists reach 3 cells beyond it (`KEEP_BEYOND_CELLS`). The shader (`NVF_PHYSICAL_PBR`
   in distant_lights.wesl) adds the glows to the HDR frame as linear light with no
-  display-value sum and no ceiling of 2, so bright cores feed the bloom: the colour is made
-  linear with an exponent of 1.85 (2.2 in the display-value path) and the card's profile
-  multiplies the linear value; from 35,000 to 82,000 units (a smoothstep) cards are drawn
-  up to 2.15 times wider with 0.72 of the light per pixel, and round cards and placed
-  lights' cores and halos fade toward a wider soft spot (e^(-3.2 r^2) (1 - r^2) x 0.65 plus
-  e^(-1.8 r^2) (1 - r^2) x 0.35, by 0.85 of that band), so a far town reads as a soft haze
-  [design]. Its cost is to be measured with the rest of the row's (§3.25).
+  display-value sum and no ceiling of 2, so bright cores feed the bloom: the hue is made
+  linear with an exponent of 2.2 and then scaled by the strength, peak, night share and
+  fades. What else differs from the Display branch, all of it Physical lighting only
+  (#6204; the Display branch draws what it drew before: its code path read against main's, and stills of two towns the same as main's within the difference between two runs of main)
+  [design: fitted by picture]:
+  - *Round cards and placed lights*: a tight core, e^(-k r^2) (1 - r^2) with k 16 (24 for a
+    placed light) easing to 10 (14) from 45,000 to 95,000 units and held so the core stays
+    about 0.7 render pixels in half width, plus a glare skirt (1 - r^2) / (1 + s r^2)^2 whose s runs
+    from 11 on a clear night to 3.8 in haze and whose weight runs from 0.14 to 0.42 (0.72
+    of that for a static's round glow). The haze figure is the weather's (its class, rain
+    and fog distance on the CPU, `sky_overcast`; the physical aerial table's mist and
+    clearness where the view has it) times 0.85, plus up to 0.28 from 18,000 to 95,000
+    units. The card is widened by 1 + 0.30 (22,000 to 82,000 units) + 0.80 x the CPU's
+    weather figure to give the skirt room; a core over a luminance of 1.2 turns toward warm white by up to 0.45. With the
+    aerial table the light reddens with distance (Rayleigh coefficients per channel, kept
+    at the same luminance: the fog alone dims it). A shaft drawn as a shaft has 0.55 of its
+    light.
+  - *Town glow*: lights close together (within 5,500 units, at least 5 of them, their strengths times brightest colour channel summing to 5) get one
+    wide dome above them (`CARD_SKYGLOW`, stronger in haze), and clusters within 2,400
+    units (at least 2, summing to 2) a flat pool at their feet (`CARD_POOL`), from 10,000 and 7,500 units
+    out; at most 32 domes and 48 pools (`synthesize_macro_glows`: by where the lights are,
+    never by a cell's or town's name).
+  - *Brightness per model*: a glowing static takes a strength from its glowing parts' mean
+    brightness, from 0.45 to 2.0 (`model_intensity`; 1.6 at most for a shaft, 1.5 for the
+    lamp at its source), where Display-value lighting gives each 1.
+  - *Placed lights* are drawn 18 units higher (`LOW_LIGHT_LIFT`) so the coarse far ground
+    does not bury a campfire.
+  - *Motion*: a flickering light crackles (two octaves of value noise, up to 1.65 x the
+    shimmer depth) and a warm one dips toward amber with it; a steady light farther than
+    16,000 units twinkles by up to 6.5 % on a clear night; a pulsing light keeps its sine.
+    The clock wraps every 1,200 s and every rate is a whole number of cycles in that time,
+    so nothing jumps at the wrap.
+  - *Against the scene*: where the view has a depth prepass, a card is drawn up to 32
+    units nearer the camera (`WALL_PULL`; 0.35 of the light's own half size and 0.02 of its distance at most) so
+    the wall a lamp hangs on does not cut it, and fades out where the scene is close
+    behind it, over a band held inside that pull (domes and pools over their own wider
+    bands; a pool is pulled up to 160 units). So a lamp more than 32 units behind a
+    surface is never seen through it. Without the prepass nothing is pulled or faded.
+  - *Dusk*: under an overcast sky the glows come on up to 5 degrees of sun elevation
+    earlier (`night_share_with_overcast`).
+
+  Its cost is to be measured with the rest of the row's (§3.25).
 - **Cost**: not measured yet (to be measured on the Goodsprings to Primm route at night,
   #3013): one draw of at most 400 cards, each fragment reading the frame behind once; the
   record listing on a worker, 32 cells a job, and each static model in reach read once for
@@ -4194,9 +4274,27 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     image stays byte for byte what it was, with its own due rule and game-clock interval; the cover
     recomposes on the real clock. With Cloud shadows off no relative image is made or published; with
     this row off nothing of the volume's is made.
-  - *A weather with an active layer whose texture cannot give plain 2D alpha* (an RGB, L8 or 565 cloud
-    texture of a mod, a cube map, a cut-off file, one in no archive: `volume_alpha_ok`, from the DDS
-    header alone) gets no absolute cover at all, also while it is one side of a fade, and is shown flat.
+  - *An active layer whose texture cannot give plain 2D alpha* (an RGB, L8 or 565 cloud texture of a
+    mod, an opaque BC1 file, a cube map, a cut-off file, one in no archive: `volume_alpha_ok`, from the
+    DDS header alone) [design, 2026-12-12]: when every layer naming that texture has a layer of its own
+    weather in front of it (a higher WTHR layer, drawn over it on the dome) whose texture the volume can
+    read, it is a backdrop: it is left out of the cover, the rest of the weather is composed as usual,
+    and its flat layer stays in the main view while the volume draws (`cover_verdict`,
+    `CloudCoverOutput::left_out`, volumetric_clouds.rs `hide_flat_layers`); the volume's proxy sorts
+    after every flat layer, so it draws over the backdrop. The base game's case is the clear night
+    (NVWastelandClearNight: layer 0 `sky\NVWastelandStarfieldSky.dds`, in no archive, under three
+    `sky\alpha.dds` placeholders [observed: fnvtool esm decode and bsa list, 2026-12-12]), which before
+    this rule showed every night flat and made the volume vanish at the start of each evening fade, with
+    the day's clouds still in the sky. The placeholders' alpha is not quite zero: the night's own cover
+    composes to 0.03 [observed: smoke run volumetric-clouds-clear-night, 2026-12-12, `volumetric clouds:
+    on, ... amount 0.03`], above the volume's empty mark, so at full night the volume draws that thin
+    cover where the flat placeholders stood (a nearly clear sky). Six of Lonesome Road's weathers put the opaque BC1
+    overcast on layer 0 under clouds on layer 3, so they now draw the volume over a flat overcast
+    (volumetric-medium.md, Known limits). Any other such layer (one drawn over its weather's readable
+    layers, or a weather with no readable layer of its own) gives no absolute cover at all, also while
+    its weather is one side of a fade, and the weather is shown flat. Cloud shadows' own image keeps a
+    backdrop's alpha (it is still drawn on the sky); the volume's shadows (the light volume, the
+    archetype ground map) come from the cover, without it.
   - **What a mod can change**: the amount (its cloud textures' alpha and the layers' weights), the
     colours (the layers' PNAM colours, the sunlight, the sky's colours and level), the drift (the layers'
     ONAM speeds and the wind). **What it cannot**: where the clouds stand and their shapes (a mod whose
@@ -4768,7 +4866,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     is first drawn.
   - `none (<reason>)` once per reason nothing is drawn (`no cloud cover` until the first composition,
     `a weather without cloud layers`, `indoors`, `a clear sky: the cover is empty`, `the camera is under water`, `a cloud texture without plain
-    2D alpha: the weather is shown flat`, `a weather value the volume cannot use (not a finite number): the
+    2D alpha that is no backdrop: the weather is shown flat`, `a weather value the volume cannot use (not a finite number): the
     weather is shown flat`); `cover <mean> (<weather>)` when the mean moves by a tenth or the weather
     changes; `off`, then `idle, materials released`.
   - `light volume on (<levels>; near 128x128x25 at 500 across, far ...; <MB> MB in R16Float (two sets a
@@ -5044,8 +5142,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
   flash (under Physical lighting the archetype clouds take it, above) and the sun's glare on the clouds (the flat layers drew the glare; the dome still does). Which
   layer is a cloud: every drawn cloud layer (a texture that loaded and a shape). The base game's one
   starfield layer (`sky\NVWastelandStarfieldSky.dds`, the night weather's layer 0) is in no archive and
-  so never drawn (docs/spec-notes/world.md §6), but a mod that ships a starfield on a cloud layer would
-  be taken for cloud; no classifier was invented. The visible shares order the layers by the dome's sort
+  so never drawn (docs/spec-notes/world.md §6); the volume's cover leaves it out as a backdrop (§3.23,
+  the layer rule). A mod that ships a starfield with alpha on a cloud layer would be taken for cloud;
+  one without alpha under its weather's other layers is a backdrop; no classifier was invented. The visible shares order the layers by the dome's sort
   ranks (`2 x layer + set`) alone, while Bevy's transparent sort also takes each shape's bounding-box
   centre, so with some camera pitches two overlapping flat layers can be drawn the other way round than
   the shares assume (a wrong tint and drift share where two opaque layers overlap). The absolute
@@ -5215,6 +5314,10 @@ without a cube and `metal_gain` against the sky's light (nif_material.rs `METAL_
 sky's sharp specular light on un-authored surfaces next to the reflection cube on authored
 ones needs a second specular cube on the view (a second binding beside Bevy's, or the sky's
 specular in the authored materials' own bind group); that is a follow-up.
+The ray-traced bounce light (#3009) acts with the pairing and without it, in the place of the
+sky's diffuse cube's light and of the flat ambient, the reflections left as they are (its
+hook edits only those lines, rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`; rtgi-volume.md "Under
+Physical lighting").
 
 The reflection cube (reflection_sky.rs) is built in display values, as in the display-value
 look: its sun lobe, its ground and its room mix the directional light with the weather's or
@@ -5375,7 +5478,8 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   measured or pictured yet]:
   - *Terrain self-shadow* (terrain.wesl `parallax_self_shadow`): where the terrain parallax
     march runs (Terrain parallax on, docs/spec-notes/pbr-materials.md "Terrain layers:
-    parallax"; Terrain anti-tiling off, §3.13; a layer with a height map),
+    parallax"; with Terrain anti-tiling too since #7343, from the taps the march moved,
+    §3.13; a layer with a height map),
     five steps from the surface toward the brightest directional light over the blended
     layer heights darken the lee side of stones and ruts, down to 0.28 of the sun's light,
     fading in as the sun rises from a tangent-space height of 0.02 to 0.14 and out with the
@@ -5537,8 +5641,8 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 | specular-mask fold (nif_material.wesl, same shapes) | roughness at least `mix(0.94, r, smoothstep(0.10, 0.85, mask))`, the mask the normal map's alpha | [design, #6073] |
 | dielectric reflectance cap (nif_material.wesl, same shapes) | 0.38 (F0 at most about 0.023) | [design, #6073] |
 | specular antialiasing (nif_material.wesl, same shapes; terrain.wesl) | α² + min(0.25 · (\|∂N/∂x\|² + \|∂N/∂y\|²), 0.18), α² held to 0.002-1; roughness held to the unfiltered value up to 0.98 (NIF) or 0.99 (terrain) | [design, #6073] after Kaplanyan and Hill 2016, "Filtering Distributions of Normals for Shading Antialiasing", which the code names; the 0.25 variance scale and the 0.18 cap are not checked against the paper |
-| distant lights' limits (distant_lights.rs `Limits::PHYSICAL`) | reach 24 cells, cap 600, peak 1.95, 64 cells a job, 2,048 models a scan (12, 400, 1.0, 32, 1,024 otherwise) | [design, #6073] §3.22, "Under Physical lighting" |
-| distant lights' far haze (distant_lights.wesl) | 35,000 to 82,000 units: cards up to 2.15 times wider at 0.72 of the light per pixel; linear exponent 1.85 | [design, #6073] fitted by picture |
+| distant lights' limits (distant_lights.rs `Limits::PHYSICAL`) | reach 24 cells, cap 1,400, peak 4.8, far floor 0.42, 64 cells a job, 2,048 models a scan (12, 400, 1.0, 0.85, 32, 1,024 otherwise) | [design, #6073, #6204] §3.22, "Under Physical lighting" |
+| distant lights' core, skirt and town glow (distant_lights.wesl, distant_lights.rs) | core k 16 (24 placed) to 10 (14) over 45,000-95,000 units; skirt s 11 to 3.8 and weight 0.14 to 0.42 by the haze; card room 1 + 0.30 (22,000-82,000 units) + 0.80 x haze; model strength 0.45-2.0; light lift 18 units; pull at most 32 units; linear exponent 2.2 | [design, #6204] fitted by picture; §3.22, "Under Physical lighting" |
 | `MACRO_RADIUS`, `MACRO_STEPS` (ssao.wesl) | 220 units, 8 | [design] about 3 m of architecture |
 | the macro horizon's far steps | §3.1's depth pyramid from 8 pixels out (mip ⌊log₂(reach / 4)⌋), its erosion taps one pyramid texel out on the diagonal | [design: engineering choice, #5170] |
 | `MACRO_FALLOFF_START`, `MACRO_THIN_RISE`, `MACRO_THIN_DECAY` | 0.35, 0.22, 0.55 | [design] |
@@ -5622,12 +5726,14 @@ limit, occlusion culling, and the World and Animation rows.
 | `grass` | grass lit with its own weights on the ambient and sun parts of the display sum (`GrassConfig::light`, the `--grass-light` option, not a record value); it casts no shadow | different: weights (1, 1) and canopy shading: tuft normals that lean with the wind, each plant's tint varied a little, the root darker. It casts for the sun and moon only, into the first cascade only (not for lamps, the flashlight or the arms' shade light). Without Subsurface scattering, backlit translucency and rim sheen come from each directional light not more than a little below the horizon (skipped where `L.y <= -0.05`), each shaded by its cascade shadow, Bevy's contact shadow and, for the outdoor sun, the sun visibility, as in the loop; but the occlusion pass's contact shadow goes on directional light index 0 of a world view (`i == 0u`), where the loop puts it on the key light marked by its flag bit (#6217). With it on, the loop's foliage transmission from every light (lamps too) replaces them, and direct diffuse is ×0.78 (#6127) | grass.rs:115-125, :218, :379, :449, :458-466, :631, :650-654; main.rs:2571; grass.wesl:173-176, :185-191, :221-228, :235-236, :244-293; ssao_lighting/hook.rs:262-265; sky.rs:2446-2448; light_shadow_casters.rs:197, :223; player_body.rs:455; sss/hook.rs:26-34, :152-159, :229-247; nvf-assets nif_material.rs:563-569 |
 | `anisotropic` | 16x in place of 8x on the game's textures; Bevy's default sampler 16x in place of none, set at the start | same | graphics.rs:803; settings.rs:1759; main.rs:2427-2434 |
 | `authored-materials` | pack maps shade surfaces; metallic factor 1 only while the run's reflections switch is on (else 0), held at 0 in any view without a cube | different: metallic factor 1 with Reflections off too (`NVF_PBR_METAL`), with the same hold in a view without a cube and the metal gain in one that has it, which here includes the sky's image-based light | nvf-assets authored.rs:830-832; nif_material.rs:459-461, :1165; nif_material.wesl:134-136, :1369-1374, :1437 |
-| `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; lights/reflection_gate.rs:34-74, :102-129 |
+| `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back. The row's Scene (#6035) adds no capture here and reflects as Sky and room does (scene_cube.rs `run_mode`) | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; lights/reflection_gate.rs:34-74, :102-129 |
 | `terrain-height-blend` | height-based layer blending (§3.12) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:634-642; terrain_weights.wesl); the landscape's own def: terrain.rs:679-683 |
 | `terrain-anti-tiling` | layer anti-tiling (§3.13) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:676-678; nvf-assets terrain_sampling.rs, terrain_sampling.wesl, terrain_pbr.wesl) |
-| `terrain-parallax` | parallax from height maps: an authored set's, or the height map a ground pack keeps in the landscape diffuse's DXT5 alpha (#3486) | different: a self-shadow through the height maps toward the directional light brightest on the GPU (its colour times its illuminance, by luminance); its result (darkest at full occlusion, faded in as that light rises above the surface in tangent space, faded with distance) multiplies `directional_shadow_factor`, so it dims every shadow-casting directional light on that surface; main pass only; the march, under both, never runs with Terrain anti-tiling on (#6127) | terrain.wesl:574-623, :1047-1049; terrain.rs:628, :646-654, :679-683, :819-821; vendor bevy_pbr pbr_functions.wesl:685-694, light.rs:2575 |
+| `terrain-parallax` | parallax from height maps: an authored set's, or the height map a ground pack keeps in the landscape diffuse's DXT5 alpha (#3486) | different: a self-shadow through the height maps toward the directional light brightest on the GPU (its colour times its illuminance, by luminance); its result (darkest at full occlusion, faded in as that light rises above the surface in tangent space, faded with distance) multiplies `directional_shadow_factor`, so it dims every shadow-casting directional light on that surface; main pass only; the march, under both, runs with Terrain anti-tiling on too since #7343, over its taps (`parallax_shift_taps`; it never did before, #6127), and the self-shadow, under Physical lighting, from the moved taps | terrain.wesl:628-679, :687-736, :1121-1142, :1204-1206; terrain.rs:771-790, :808-816; vendor bevy_pbr pbr_functions.wesl:685-694, light.rs:2575 |
+| `terrain-parallax-depth` | multiplies every landscape height map's depth by its factor (0 to 200 %, #7342), above 100 % with the march's scale and most steps grown alike | different: `terrain-parallax`'s self-shadow reads the same scaled values, so below 100 % its shadows shorten and lighten, and above it they reach farther across the ground at the 100 % darkness | terrain.rs:664-667, :882; terrain.wesl:578-627 |
+| `terrain-parallax-contrast` | reads every landscape height the march reads as 1 - (1 - h)^(1 + 2 s), s the row's part (0 to 100 %, #7403; 0 % leaves each height as read, the uniform's `tile.z` 0) | different: `terrain-parallax`'s self-shadow takes its heights from the march's one reader, so it reads the same reshaped heights and follows the reshaped relief (not judged in pictures); height blending is not changed under either | terrain.rs:750, :995-1014; terrain.wesl:469-507, :648, :657 |
 | `mesh-terrain-blend` | meshes blend into the land (§3.14) | same | no `physical_pbr()` in mesh_terrain_blend.rs; no `NVF_PHYSICAL_PBR` in its shader branch (nvf-assets nif_material.wesl:1328-1356) or nif_surface_bindings.wesl |
-| `distant-lights` | glows of far lamps at night, added over the frame behind in display values (held to a ceiling or the frame's own); the view's fog dims them by its transmittance only (§3.22) | different: a longer reach, a higher cap and peak, a larger listing budget; the hue is decoded to linear and the glow added to the HDR frame as linear radiance, with no display-value sum and no ceiling, so it reaches the bloom and Tony McMapface (#6203); far round glows (not shafts drawn as shafts) are drawn wider, dimmer per pixel and softer; fog by transmittance only, but outdoors with the physical aerial table bound the fog call is the table's (the glow material takes the def, see `desert-haze`), so its transmittance (its in-scatter cancels) | distant_lights.rs:195-202, :1089-1120; distant_lights.wesl:108-117, :133-168, :175-184, :224-239, :287-304; physical_aerial_hook.rs:10-21; physical_aerial.wesl:21-41 |
+| `distant-lights` | glows of far lamps at night, added over the frame behind in display values (held to a ceiling or the frame's own); the view's fog dims them by its transmittance only; each glowing model at strength 1, steady lights steady, flicker and pulse a slow sine, cards at their lights and cut by the depth test alone (§3.22) | different: a longer reach, a higher cap and peak, a lower floor for widened cards, a larger listing budget; the hue is decoded to linear and the glow added to the HDR frame as linear radiance, with no display-value sum and no ceiling, so it reaches the bloom and Tony McMapface (#6203). Since #6204, here only: a round glow is a tight core with a glare skirt that widens with the weather's haze; with the aerial table it reddens with distance; lights close together get a wide town dome and a pool on the ground; a glowing model's strength follows its own brightness (0.45 to 2.0); placed lights are drawn 18 units higher; flickering lights crackle and dip toward amber and far steady ones twinkle; where the view has a depth prepass a card is drawn up to 32 units nearer the camera and fades where the scene is close behind it; under an overcast sky the glows come on earlier at dusk. Fog by transmittance only, but outdoors with the physical aerial table bound the fog call is the table's (the glow material takes the def, see `desert-haze`), so its transmittance (its in-scatter cancels) | distant_lights.rs `Limits::PHYSICAL`, `static_source`, `resolve`, `synthesize_macro_glows`, `glow_mesh_with_macros`, `night_share_with_overcast`; distant_lights.wesl `@if(NVF_PHYSICAL_PBR)` in `vertex` and `fragment`, `fragment_turbidity`; nvf-assets model_glow.rs `model_intensity`; physical_aerial_hook.rs:10-21; physical_aerial.wesl:21-41 |
 | `hdr-output` | the clip's HDR form (`GAME_HDR`) keeps light above 1 once the window's surface is HDR; the expansion pass maps it towards the peak | different: neither `GAME_HDR` nor the clip is installed; the view keeps Tony McMapface (or a visual preset's curve, AgX or Blender Filmic, see `tonemap-preset`). The expansion pass still runs, with no branch on lighting: its first step still stretches the picture's top, above the knee, towards the peak; its second step, for light above 1, gets only what passes after the tonemapper add over 1 (such as the own Bloom), since the curve maps into 0..1 (all three curves are read from lookup tables; the tables' range from their design, not read here) | lights.rs:75, :238-255, :259-261, :267-270, :280-284; tone_presets.rs:124-133; hdr.rs:369-375; hdr_expand.wesl:82-105; vendor bevy_core_pipeline tonemapping.wesl:90-93, :214-216, :222-226, :412-420 |
 | `upscaler`, `upscaler-quality`, `dlss-model`, `fsr-library` | temporal upscaling before bloom and the tonemapper | same (the view is HDR under both) | graphics.rs:1135-1138, :1208-1210; fsr.rs:170-173; dlss/mod.rs:907-911; no `physical_pbr()` in upscaler.rs, upscaler/, fsr.rs, dlss/ |
 | `anti-aliasing` | multisampling, FXAA, SMAA or own TAA; none while an upscaler runs | same, except that multisampling turns Subsurface scattering's screen-space skin pass off (§3.26) | graphics.rs:1144, :1227-1231, :1262-1271; taa.rs:108; no `physical_pbr()` in taa.rs, taa.wesl; sss/screen.rs:334-337; nvf-assets nif_material.rs:522-540 |
@@ -5668,6 +5774,66 @@ Community Shaders code was read or used (the clean-room rule of #1503).
   one-dimensional passes sized by depth [documented: Jimenez, Sundstedt and Gutierrez
   2009, "Screen-Space Perceptual Rendering of Human Skin"; Jimenez et al. 2015,
   "Separable Subsurface Scattering"] (`sss/screen.rs`, `sss_screen.wesl`).
+  *The fog and the split* (#6854): the pass draws the blurred diffuse share times the
+  skin's post-scatter colour plus the specular light, so the fog cannot go on the diffuse
+  share the skin's fragments draw. It did until #6854 (found by reading the code, not yet
+  pictured): the fog's colour came back multiplied by the skin's and the highlights went
+  unfogged, so fogged faces and hands would stand out darker and skin-tinted [hypothesis].
+  Now the material's post-lighting step, on a fragment carrying the skin's mark, fogs the
+  whole colour (diffuse share × post-scatter colour + specular) and the specular light
+  alone, each as every other surface is fogged (fog.rs, with the haze and the aerial
+  perspective); the diffuse share leaves as max(fogged whole − fogged specular, 0) over
+  the post-scatter colour (the clamp a guard: the whole colour is never below its specular
+  light, and a fog that keeps the order of colours keeps it so), and the specular buffer
+  holds the fogged specular light (sss.wesl `nvf_skin_split_fogged`). What the pass then
+  draws [design; the arithmetic in sss/screen.rs tests
+  `the_skin_split_fogs_the_recombined_colour_once`,
+  `display_fog_under_the_blur_is_the_blur_of_the_fogged_colours` and
+  `display_fog_under_the_blur_with_a_changing_skin_colour_takes_either_sign`]: where the
+  blur leaves the light as drawn (always once the kernel's 8 mm spans under half a pixel,
+  sss_screen.wesl `px_per_mm`: beyond about 700 units of view depth at 720 lines drawn and
+  the default `--fov 75` [design: computed from the code, sss/screen.rs `prepare`'s focal
+  length over `MM_PER_UNIT`, not measured]), the fogged whole colour, up to the 8-bit
+  post-scatter colour (binding 51 keeps its square root in 8 bits). Under the blur each
+  tap's share comes fogged, the fog applied before the blur, so the pixel is the blur of
+  the fogged colours, not the fog of the blurred colour. The two are the same, for any
+  blur, under a fog affine in the colour (colour × T + L, T the same over the few
+  millimetres the blur reaches): the game's fog blended in linear light, which is the
+  interiors' (sky.rs `apply_cell_fog_scaled` hands fog.rs `falloff` display = false for an
+  interior cell's fog, true for the weather's fog outdoors [documented: sky.rs]), and the
+  Physical aerial perspective LUT (physical_aerial.wesl `nvf_apply_physical_aerial`,
+  colour × transmittance + in-scatter). Under Physical lighting, which the split needs,
+  that LUT takes the game fog's place outdoors whenever it is made (physical_aerial.rs
+  `update_physical_aerial`: not indoors, an atmospheric fog, the LUT ready;
+  physical_aerial_hook.rs compiles its call in place of the game fog's) [hypothesis: read
+  from the code; the run below shows the stills, not which fog drew them], so the split's
+  skin is normally fogged exactly indoors and out. The fog blended in display values
+  (fog.rs `GAME_FOG`, outdoors where the LUT is not there) is concave in the colour. Where
+  the skin's post-scatter colour and specular light are the same across the kernel, the
+  blurred skin there comes out darker than the fog of the blurred colour, never brighter,
+  by the gap between them: fog share 0.3, fog display value 0.75, two taps at half weight
+  with whole colours 0.01 and 1 and no specular light give 0.460 against 0.513, about 10 %
+  darker in linear light, and a 2:1 step between the taps under 1 %. Where the
+  post-scatter colour (or the specular light) changes between taps the error takes either
+  sign: each tap carries (fogged whole − fogged specular) over its own post-scatter
+  colour, its diffuse share times the fog's slope from its specular light, steeper on
+  darker skin, and the pass multiplies the blur by the centre's colour, so a bright centre
+  tapping darker skin (a mole, the lips) comes out brighter: the same fog, diffuse share 1
+  and no specular light at both taps, post-scatter colour 0.6 at the centre tapping 0.2 at
+  half weight, give 0.674 against 0.579, about 16 % brighter, and the other way round
+  0.250 against 0.281, about 11 % darker. The desert haze and the display-value aerial
+  perspective blend in display values too and should behave alike [hypothesis: the
+  aerial's sun lobe not worked through]. The hairline shade still multiplies the finished
+  pixel, its fog included, as before. No smoke scenario covers the linear interior fog:
+  `physical-skin-fog-screen` and `physical-skin-fog` stand outdoors under a weather
+  FalloutNV.esm carries (DLC01PittWthrBasic01), used only for its thick near fog (23 % at
+  1,000 units; under the dust storm's 1 % their stills showed no difference [observed]),
+  by the code under the aerial perspective LUT [hypothesis]. Run on 2026-12-10 (RTX 5070
+  Ti, 1280x720) with Sunny turned to the camera, at 600 units, inside the blur's reach,
+  upstream main drew her face and arms darker than her fogged armour and this change draws
+  them fogged like the rest, up to 23 to 26 of 255 levels apart on the skin [observed].
+  Without the split (multisampling, `NVF_SSSS=0`, Subsurface scattering off) the
+  material's step is the one line it was and none of this compiles.
 - **Skin, revision of 2026-11-26** (experimental, the owner to tune by eye; the numbers
   are starting values from the owner's skin research notes, [hypothesis] unless the table
   says otherwise): the shadow is read on skin and hair to 30° past the terminator (the
@@ -6301,8 +6467,14 @@ No re-cut into smaller slices; #6471 (the re-cut plan) closes as not needed.
   curve and amount, whether the combined local look is the Enhanced one, how a light is
   split among spread lamps) gets its own issue and is refined after landing.
 - The stack moves to the slots free after #6125 and #6128 (engine/vendor/README.md's slot
-  table); the design call on #4985 (main's reflection pairing in place of its gated
-  Physical hook) is made before the first of the four leaves draft.
+  table). The design call on #4985 is made: under Physical lighting the bounce light follows
+  main's reflection pairing (#5367) in place of its gated Physical hook. Its physical hook
+  is the one without a gate in every run, and the pairing, where the run makes it, comes
+  after the hook and edits only the specular block [design: spooknik, 2026-12-10].
+- Outdoor bounce light is opt-in: the row Bounce light outdoors (`rt-bounce-light-outdoors`)
+  is off in every preset and stays off when a player turns on Ray-traced bounce light, until
+  they turn it on themselves [design: owner decision 2026-12-11 on #4992: outdoor bounce light
+  is opt-in].
 
 ### 8.3 Lighting hooks move into vendored conditional blocks (#6219), right after the stack
 
@@ -6373,7 +6545,8 @@ comparison, is #7061.
 
 1. Wanted. The existing row "Reflections on authored materials" becomes a choice (Off /
    Sky and room / Scene) instead of gaining a second row: one cube fits a view.
-2. Sun shadows are left out of the capture in the first pull request, with a picture pair;
+2. Sun shadows are left out of the capture in the first pull request; the picture pair (Scene
+   against Sky and room, a metal surface in the sun) follows it and is not part of it;
    the main camera's cascades are shared only if the pictures show the difference matters.
 3. The refresh distance of 256 units is a constant [design]; it becomes a quality step
    only if a measurement on an integrated GPU shows the capture's cost matters.

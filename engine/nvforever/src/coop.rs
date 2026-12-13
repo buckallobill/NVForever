@@ -188,6 +188,7 @@ mod story;
 mod syncing;
 mod tables;
 mod matches;
+pub(crate) mod voice;
 
 pub use connect::set_load_order;
 pub use leave::HoldLeave;
@@ -277,6 +278,8 @@ pub struct CoopPlugin(pub Config);
 pub(crate) struct Coop {
     /// None while no lobby is open or joined.
     link: Option<Link>,
+    /// Voice frames taken from other players, waiting for `voice::pump`.
+    voice_heard: Vec<nvf_coop::voice::VoiceFrame>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
     /// ([`Coop::host_local`]).
     local: Option<(u16, u64)>,
@@ -307,6 +310,9 @@ pub(crate) struct Coop {
     /// and whether this run handed the lobby to the run a load starts ([`connect::hand_over`]).
     secret: Option<String>,
     handed_off: bool,
+    /// A lobby for this PC only (split screen's) whose run a load is restarting: its link
+    /// ends without a goodbye ([`hand_over_on_load`]).
+    quiet_on_load: bool,
     /// The lobby browser ([`browse`]): the host's choices, the password typed to join, the
     /// Browse tab's request, its list and when it last asked, a report on its way (and its
     /// code) and the last one's answer, the favourite hosts, the host's place for its
@@ -327,6 +333,9 @@ pub(crate) struct Coop {
     place_at: f32,
     listing_sent: Option<(bool, String, String, bool)>,
     joining: Joining,
+    /// A failed join's reason not yet shown in the world ([`Coop::fail`],
+    /// [`tell_failed_join`]).
+    untold_failure: Option<String>,
     finding_since: Option<f32>,
     /// The host's checks were given the load order and the world's rules.
     forms_set: bool,
@@ -451,6 +460,7 @@ impl Coop {
     fn new(name: String) -> Coop {
         Coop {
             link: None,
+            voice_heard: Vec::new(),
             local: None,
             name,
             peers: BTreeMap::new(),
@@ -468,6 +478,7 @@ impl Coop {
             awaiting_host: false,
             secret: None,
             handed_off: false,
+            quiet_on_load: false,
             host_options: HostOptions::default(),
             join_password: String::new(),
             joined_code: None,
@@ -482,6 +493,7 @@ impl Coop {
             place_at: f32::NEG_INFINITY,
             listing_sent: None,
             joining: Joining::Idle,
+            untold_failure: None,
             finding_since: None,
             forms_set: false,
             rules_set: false,
@@ -575,6 +587,8 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::coop_voice::VoiceOut>()
+            .add_message::<nvf_play::coop_voice::VoiceIn>()
             .add_plugins(nvf_play::coop_progress::CoopProgressPlugin)
             .add_systems(
                 PostStartup,
@@ -595,7 +609,7 @@ impl Plugin for CoopPlugin {
                     lobby,
                     send,
                     take_events,
-                    (social::pump, matches::near, matches::mirror_extra).chain(),
+                    (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
                     share_doors,
                     social_mates,
                     share_npcs,
@@ -614,8 +628,9 @@ impl Plugin for CoopPlugin {
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
-            .add_systems(Update, (track_place, hand_over_on_load))
+            .add_systems(Update, (track_place, hand_over_on_load, tell_failed_join.after(connect::poll).after(take_events)))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
+            .add_systems(Update, replication::mines_out.after(nvf_play::PlaySet::Activation))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)))
             .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)))
             .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate))
@@ -1070,7 +1085,17 @@ impl Coop {
     /// A join that did not happen: what the join screen says (in the chosen language where it has a line), logged too.
     fn fail(&mut self, why: &str) {
         info!("co-op: not joined: {why}");
-        self.joining = Joining::Failed(fnv_util::words::tr_str(why).to_string());
+        let shown = fnv_util::words::tr_str(why).to_string();
+        self.untold_failure = Some(shown.clone());
+        self.joining = Joining::Failed(shown);
+    }
+
+    /// The reason of a join that failed since the last call, to show in the world when the
+    /// lobby screen is not open (`screen_open`): its Join and Browse pages show
+    /// [`Joining::Failed`] themselves. A join a load restarted fails while the player is
+    /// in the world, so before, its reason reached the log only (#6312) [design].
+    fn failure_to_tell(&mut self, screen_open: bool) -> Option<String> {
+        self.untold_failure.take().filter(|_| !screen_open)
     }
 
     fn stop_joining(&mut self) {
@@ -1447,9 +1472,40 @@ fn track_place(world: &mut World) {
 
 /// A load restarts the game (`crate::handoff`): a host hands its lobby to the new run
 /// ([`connect::hand_over`]); when the new run fails and this one stays, it hosts again.
+/// A join that failed while the lobby screen is not open (a join a load restarted, from
+/// the world) says why in the corner, with the join screen's words (#6312).
+fn tell_failed_join(mut coop: ResMut<Coop>, screen: Option<Res<nvf_play::lobby::LobbyScreen>>, mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>) {
+    if coop.untold_failure.is_none() {
+        return;
+    }
+    let open = screen.is_some_and(|s| s.is_open());
+    if let (Some(why), Some(c)) = (coop.failure_to_tell(open), corner.as_mut()) {
+        info!("co-op: the join's failure shown in the world: {why}");
+        c.push(why.into());
+    }
+}
+
 fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>) {
     let Some(h) = handoff else { return };
     let coop = &mut *coop;
+    // Split screen's lobby, for this PC only, is not handed over: the new run opens it
+    // again itself (`crate::split`) on another port, which player 2's game follows. This
+    // run keeps it open until it ends, then goes without a goodbye, so player 2's game
+    // waits for the new run (the host lost, then back) instead of taking the lobby for
+    // ended and going to its main menu (#7090).
+    if coop.local_only() {
+        // Set as the load starts (`loading` is told only then), kept until this run is no
+        // longer leaving: it ends, or the new run failed and it stays.
+        let quiet = h.leaving() && (h.loading() || coop.quiet_on_load);
+        if quiet != coop.quiet_on_load {
+            coop.quiet_on_load = quiet;
+            if let Some(link) = coop.link.as_mut() {
+                link.set_quiet(quiet);
+            }
+            info!("{}", if quiet { "co-op: a load restarts the game: this PC's lobby ends without a goodbye, for the new run to open again" } else { "co-op: the new run did not take over: this PC's lobby says goodbye again when it ends" });
+        }
+        return;
+    }
     if h.leaving() && h.loading() && coop.is_host() && !coop.local_only() && !coop.handed_off {
         connect::hand_over(coop);
     } else if h.leaving() && h.loading() && coop.is_guest() && !coop.handed_off {
@@ -2385,6 +2441,13 @@ fn take_events(
                     }
                 }
                 coop.doors_in.push((id, reference, open));
+            }
+            // A voice frame (`voice`): a guest's goes on to the others once the guard took it.
+            Event::Voice(f) => {
+                if is_host {
+                    voice::relay(coop, &f);
+                }
+                coop.voice_heard.push(f);
             }
             Event::Scene(v) => coop.scene.heard = Some((v, now)),
             Event::Clock(c) => {
@@ -4526,7 +4589,7 @@ fn downed_body(
 
 /// Where a reference is in this game's world, as [`net::NpcState::space`] tells it: its
 /// interior cell, or the worldspace of its exterior cell; 0 when it has no cell.
-fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
+pub(crate) fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
     let cell = world.peek(r).and_then(|s| s.cell).or_else(|| world.placed.get(r).and_then(|p| p.cell));
     cell.map_or(0, |c| world.placed.world_of(c).map_or(c.0, |w| w.0))
 }
@@ -4823,6 +4886,33 @@ mod tests {
         assert!(reach.is_ok());
         assert!(coop.link.as_ref().is_some_and(Link::is_host), "{:?}", coop.note);
         assert!(!coop.online_pending && coop.reaching.is_some(), "LAN only: an address code");
+    }
+
+    /// #6312: a join a load restarted, refused by the host (another version) while the
+    /// player is in the world, says why in the corner, once, with the join screen's words;
+    /// with the lobby screen open its page shows it instead.
+    #[test]
+    fn a_failed_join_from_the_world_says_why_on_screen() {
+        let why = "The host runs another version of NVForever (9.9.9): update both games to the same one.";
+        let mut coop = Coop::new("Courier".into());
+        let mut notes = Vec::new();
+        connect::online_event(&mut coop, nvf_coop::online::OnlineEvent::Failed(why.into()), &mut notes);
+        assert_eq!(coop.joining, Joining::Failed(why.into()));
+        assert_eq!(coop.failure_to_tell(false).as_deref(), Some(why));
+        assert_eq!(coop.failure_to_tell(false), None, "told once");
+        // The lobby screen open: its Join page shows it.
+        connect::online_event(&mut coop, nvf_coop::online::OnlineEvent::Failed(why.into()), &mut notes);
+        assert_eq!(coop.failure_to_tell(true), None);
+        assert_eq!(coop.failure_to_tell(false), None, "not told later either");
+        // The system: a join that failed as the game started (a carried join) reaches the corner.
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        app.add_plugins(CoopPlugin(Config { host: None, join: Some("anything".into()), name: "Courier".into() }));
+        app.init_resource::<nvf_play::corner_messages::CornerMessages>();
+        app.world_mut().run_system_once(tell_failed_join).unwrap();
+        assert_eq!(app.world().resource::<nvf_play::corner_messages::CornerMessages>().waiting(), 1);
+        app.world_mut().run_system_once(tell_failed_join).unwrap();
+        assert_eq!(app.world().resource::<nvf_play::corner_messages::CornerMessages>().waiting(), 1, "once");
     }
 
     #[test]

@@ -222,6 +222,17 @@ fn creature_data_and_models() {
         q(&mut g, &format!("SetCreatureDamage {v} TestCreature"));
         assert_eq!(n(&mut g, "GetCreatureDamage TestCreature"), want, "{v}");
     }
+    // SetCreatureReach (ShowOff) reaches combat's attack too, and GetCreatureReach agrees
+    // (#7063).
+    assert_eq!(g.creature_attack(FormId(CREA)).map(|a| a.1), Some(Some(96.0)), "the record's RNAM");
+    assert_eq!(n(&mut g, "SetCreatureReach 150 TestCreature"), 1.0);
+    assert_eq!(n(&mut g, "GetCreatureReach TestCreature"), 150.0);
+    assert_eq!(g.creature_attack(FormId(CREA)).map(|a| a.1), Some(Some(150.0)));
+    // 0 is kept as 0 here; the engine's creature reach falls back to its default for it
+    // [hypothesis].
+    assert_eq!(n(&mut g, "SetCreatureReach 0 TestCreature"), 1.0);
+    assert_eq!(n(&mut g, "GetCreatureReach TestCreature"), 0.0);
+    assert_eq!(g.creature_attack(FormId(CREA)).map(|a| a.1), Some(Some(0.0)));
     q(&mut g, "SetCreatureSoundsTemplate TestCreature");
     assert_eq!(n(&mut g, "GetCreatureSoundsTemplate TestCreature"), 0.0, "left out clears it");
     // The model list [documented: CreatureHasModel, case-insensitive].

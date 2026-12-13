@@ -254,6 +254,28 @@ change the AP cost [hypothesis].
   the player's spent AP comes back at `fActionPointsRestoreRate` (0.06, FalloutNV.esm) ×
   the AP maximum per game second: a full bar of 92 AP in ≈ 17 s. Nothing regenerated AP
   before this (nothing spent it). Not while marking or firing.
+  Nor while a menu, a conversation or a loading screen holds game logic (the Pip-Boy, a
+  container, barter; `crate::pause::game_logic_held`): under `--menu-pause living` the
+  virtual clock runs in those menus, which hold the runtime's active effects, radiation
+  and needs (`Game::tick`), so the AP waits with them; logged `vats mode: AP regeneration
+  held … / goes on at <n> of <max> AP (<spent> spent)` when AP is spent [design: issue
+  #7009; the original's menus stopped script time and the world clock, layer5-captures.md
+  §10.1 [observed]].
+  The original holds them the same way [observed: capture job `o38b_pipboy_hold_7009`,
+  2026-12-11, save `nvfairport`, outdoors, not in Hardcore, one sample a frame]:
+  - **AP**: 60 AP spent, the Pip-Boy opened on its Stats page (`GetActiveMenuMode` 1003)
+    for 10 real seconds: the AP read 25.92 in every sample in the menu, and went on from
+    there once it closed. The first frame after closing gave +1.80 AP, about six frames'
+    worth (+0.30 a frame after that); a first run gave +1.95 [observed: `o38a`]. Nothing
+    is owed for the time in the menu.
+  - **Health regeneration** (Rad Child at rads 450, Health damaged by 300): Health stood at
+    600.0 for 10 s while a message box (`GetActiveMenuMode` 1001) was up, and the first
+    frame after it closed gave +0.13, the usual +0.25 a frame after that: no catch-up.
+    That run's menu was the message box, not the Pip-Boy [observed].
+  - **A chem's timer**: Jet (+15 AP, duration 240) lasted 240 real seconds with no menu,
+    and 271 s with the Pip-Boy up for about 31 s of them: the effect's clock stood
+    still in the Pip-Boy (14,362 frames from the cast to the end without the menu, 14,329
+    from closing the Pip-Boy to the end with it) [observed].
 
 ### 7.3 The pure rules
 

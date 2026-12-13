@@ -315,6 +315,58 @@ pub struct Prepared {
     pub times: LoadTimes,
 }
 
+impl Prepared {
+    /// A cell with nothing to insert: no terrain, no references.
+    pub fn skipped(cell: PhysCell) -> Prepared {
+        Prepared { cell, surface: None, terrain: None, refs: Vec::new(), times: LoadTimes::default() }
+    }
+}
+
+/// Run `prepare` (a cell's preparation); a panic in it skips the cell instead of ending
+/// the game (#6655: a panic inside the physics library while a cell was prepared stopped
+/// the loader thread, and the same cell prepared again on the main thread ended the run).
+/// The skipped cell counts as loaded with nothing in it, so it is not asked for again
+/// until it unloads; the warning names it.
+pub fn guarded_cell(cell: PhysCell, prepare: impl FnOnce() -> Prepared) -> Prepared {
+    nvf_assets::guard::guarded(|| Ok(prepare())).unwrap_or_else(|e| {
+        bevy::log::warn!("physics cell {cell:?} not prepared ({e}): skipped, it has no collision until it loads again");
+        Prepared::skipped(cell)
+    })
+}
+
+/// The terrain collider of an exterior cell on `surface`, built by `build`. A panic while
+/// building it on a smoothed surface (#6655) falls back to the LAND grid as stored
+/// (`stored`, the centre cell's heights: a mesh of another size, far fewer triangles), so
+/// the cell keeps its ground; a panic on that too leaves the cell without terrain. Returns
+/// the surface the collider was built on with it, logged when it is not `surface`.
+pub(super) fn terrain_guarded(
+    cell: PhysCell,
+    surface: Surface,
+    stored: Option<&[f32]>,
+    build: impl Fn(&Surface) -> PreparedTerrain,
+) -> (Option<Surface>, Option<PreparedTerrain>) {
+    let first = nvf_assets::guard::guarded(|| Ok(build(&surface)));
+    let e = match first {
+        Ok(t) => return (Some(surface), Some(t)),
+        Err(e) => e,
+    };
+    let fallback = stored.filter(|_| surface.side() != fnv_world::land::SIDE).map(Surface::stored);
+    let Some(fallback) = fallback else {
+        bevy::log::warn!("physics cell {cell:?}: terrain collider not built ({e}); the cell has no ground");
+        return (None, None);
+    };
+    match nvf_assets::guard::guarded(|| Ok(build(&fallback))) {
+        Ok(t) => {
+            bevy::log::warn!("physics cell {cell:?}: terrain collider not built on the smoothed surface ({e}); built on the LAND grid as stored");
+            (Some(fallback), Some(t))
+        }
+        Err(e2) => {
+            bevy::log::warn!("physics cell {cell:?}: terrain collider not built ({e}; as stored: {e2}); the cell has no ground");
+            (None, None)
+        }
+    }
+}
+
 /// Queue the whole support ring before waiting for it. Return results in the original
 /// order so the caller can keep Rapier's cell and body insertion order.
 pub(super) fn arrival(work: Vec<super::loader::Work>) -> impl Iterator<Item = Prepared> {
@@ -336,9 +388,9 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
         let heights = load_heights(d.lo, d.schema, &ids, job.surface.is_smoothed());
         times.records += ms_since(t);
         let t = Instant::now();
-        out.surface = Surface::new(&block_of(&heights), job.surface);
-        if let Some(s) = &out.surface {
-            out.terrain = Some(PreparedTerrain::from_surface(&src.params, (x, y), s));
+        if let Some(s) = Surface::new(&block_of(&heights), job.surface) {
+            (out.surface, out.terrain) =
+                terrain_guarded(job.cell, s, heights[1][1].as_deref(), |s| PreparedTerrain::from_surface(&src.params, (x, y), s));
         }
         times.shapes += ms_since(t);
     }
@@ -404,10 +456,17 @@ pub(super) fn join_jointed_item(base_sig: Option<[u8; 4]>, objects: &mut Vec<Col
 /// §5.1): its collision objects put where the drawing puts their nodes
 /// (`nvforever::clutter_pose`), entry k on object k's node under its parent, the other nodes
 /// as in the file. The same count rule as the drawing (`fnv_world::xrgd::matching`, so a
-/// skeleton part copied with a whole skeleton's `XRGD` poses from the first entries).
-/// `false` (objects untouched) when the entries do not fit.
+/// skeleton part copied with a whole skeleton's `XRGD` poses from the first entries, and
+/// a lone body on the mesh root from its first, issue #6068). A body on the mesh root
+/// keeps the reference's place (`NodeTree::pose_objects`). `false` (objects untouched)
+/// when the entries do not fit, or when every body is on the root (nothing to move: the
+/// file's own pose, as the drawing's `clutter_pose::drawn` leaves it).
 pub(super) fn pose_stored(tree: &NodeTree, bones: &[fnv_world::xrgd::Bone], objects: &mut [CollisionObject]) -> bool {
-    let Ok(n) = fnv_world::xrgd::matching(bones.len(), objects.len()) else { return false };
+    if objects.iter().all(|o| tree.is_root(o.node_block)) {
+        return false;
+    }
+    let lone_on_root = matches!(objects, [one] if tree.is_root(one.node_block));
+    let Ok(n) = fnv_world::xrgd::matching(bones.len(), objects.len(), lone_on_root) else { return false };
     let bones = &bones[..n];
     if !bones.iter().all(|b| b.position.iter().chain(&b.angles).all(|v| v.is_finite())) {
         return false;

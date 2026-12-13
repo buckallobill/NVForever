@@ -605,7 +605,7 @@ fn open(
     };
     let def = rt.game.data.casinos.get(&r.casino).cloned();
     let chip = fnv_game::casino::chip(&rt.game, r.casino);
-    let chip_name = chip.and_then(|c| sim.name(c).map(str::to_string)).unwrap_or_else(|| tr("chip").into());
+    let chip_name = chip.and_then(|c| sim.name(c).map(std::borrow::Cow::into_owned)).unwrap_or_else(|| tr("chip").into());
     let max_winnings = if r.max_winnings > 0 { r.max_winnings } else { def.as_ref().map_or(0, |d| d.max_winnings) };
     let now = time.elapsed_secs();
     let (opening, chips) = with_world(rt, &mut sim, |rt| {

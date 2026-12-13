@@ -1637,6 +1637,35 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   own value changes. Following that same `Ui::write_changed` pattern for
   `HUDMainMenu/Info` and `ReticleCenter` coordinates preserves startup and runtime script
   relocations without needing per-frame script re-writes.
+- [hypothesis] **The prompt flag before the crosshair events**: DIP's OnCrosshairOn handler
+  (`DIP_HandlerUDF.gek`) draws its prompt only when `GetIsActivationPromptShown` is 1 (or
+  the target is the one it last prompted for), so the original must have the flag for
+  the new target when the event runs. `activate::find_target` therefore sets
+  `senses.activation_prompt_shown` for this frame's target first and only then publishes
+  the crosshair reference (OnCrosshairOff/On). Before, the handler read the last frame's
+  flag: a look from nothing to a door read 0 and DIP's prompt never showed. Test:
+  `activate::tests::crosshair_prompt_tests::on_crosshair_on_handlers_read_the_new_targets_prompt_flag`.
+
+### 14.13 The meter-wrapper `NO_ORIGIN` gate (#7015)
+
+- **Stock shape** [documented: installed `Fallout - Misc.bsa`, sha256
+  `61A2FDCFF07EDA5A19CEEA6BB9CF661B250D36A231818E33D3D23BE94F9299C2`,
+  `menus/prefabs/hudtemplates.xml` extracted with `fnvtool`]: the stock
+  `template_meter` root is an `<image>`; both compass group rect templates
+  (`compass_icon_group`, `compass_npc_icon_group`) explicitly set
+  `<locus>1</locus>` with authored `y` 5. NVForever's runtime copies set
+  `y` 30 for the icon groups and 10 for the NPC group [observed: §14.4].
+  The installed Vanilla UI Plus meter template instead wraps
+  `<image name="meter">` in a `<rect name="meter">` that omits `<locus>`,
+  whose child copies the wrapper's parent `x`/`y` (zero DLL/source consulted).
+- **[design, #7014] Narrow NVForever policy:** only a `template_meter`
+  subtree whose rect wrapper omits `<locus>` and whose child copies the
+  wrapper's parent `x` and `y` receives `NO_ORIGIN`, so HUD additive layout
+  does not double-apply the wrapper. Explicit-locus rects keep their
+  authored behaviour, and every other copied rect — compass groups
+  included — is untouched. The HUD mod-overlay rule in `menu-xml.md`
+  §3.1.2 is unchanged. No claim is made about the original's omitted-locus
+  semantics; a native A/B fixture would be needed for that.
 
 ## 15. The grenade indicator (2026-11-13, #1891)
 

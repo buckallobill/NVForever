@@ -509,7 +509,8 @@ pub(crate) mod tests {
             shapes: vec![shape(Some(1), Affine3A::from_translation(Vec3::new(45.0, 0.0, 69.0))), shape(None, Affine3A::IDENTITY)],
             ..Default::default()
         };
-        let bodies = || Some(Arc::new(vec![Some("Torso".to_string()), Some("Head".to_string())]));
+        let named = clutter_pose::BodyNode::named;
+        let bodies = || Some(Arc::new(vec![named("Torso"), named("Head")]));
         let d = |id: u32| dormant.iter().find(|d| d.placement.form_id == id).unwrap();
 
         let posed = stored_pose(&play, d(POSED), &model, bodies).expect("posed from its XRGD");
@@ -525,7 +526,11 @@ pub(crate) mod tests {
         assert!(stored_pose(&play, d(NOT_POSABLE), &model, unread).is_none());
         assert_eq!(clutter_pose::shape_transform(None, &model.shapes[0]), model.shapes[0].transform);
         // Entries that do not fit the bodies: refused, the file's own pose.
-        let three = || Some(Arc::new(vec![Some("Torso".to_string()), Some("Head".to_string()), Some("Head".to_string())]));
+        let three = || Some(Arc::new(vec![named("Torso"), named("Head"), named("Head")]));
         assert!(stored_pose(&play, d(POSED), &model, three).is_none());
+        // A lone body on the model's root (issue #6068): accepted, but nothing moves, so it
+        // is drawn as the file has it.
+        let root = || Some(Arc::new(vec![clutter_pose::BodyNode::Root]));
+        assert!(stored_pose(&play, d(POSED), &model, root).is_none());
     }
 }

@@ -10,7 +10,15 @@ const ARRIVAL: u32 = 0x911;
 const FEET: [f32; 3] = [5000.0, 0.0, 16.0];
 const WORLD: u32 = 1;
 
+const RELINKED: u32 = 0x912;
+const RELINKED_FEET: [f32; 3] = [6000.0, 0.0, 16.0];
+
 fn scenario(handler: Option<&str>) -> (usize, usize, [f32; 3], Option<FormId>, f32, Vec<String>) {
+    scenario_relinked(handler, false)
+}
+
+/// `relink`: a script's SetLinkedReference moved the marker's link to `RELINKED`.
+fn scenario_relinked(handler: Option<&str>, relink: bool) -> (usize, usize, [f32; 3], Option<FormId>, f32, Vec<String>) {
     let mut refs = fnv_sim::RefTable::default();
     refs.cell_world.insert(TO, FormId(WORLD));
     let mut target = placed(MARKER, 0x10);
@@ -20,6 +28,10 @@ fn scenario(handler: Option<&str>) -> (usize, usize, [f32; 3], Option<FormId>, f
     arrival.pos = FEET;
     refs.refs.insert(target.id, target);
     refs.refs.insert(arrival.id, arrival);
+    let mut relinked = placed(RELINKED, 0x810);
+    relinked.cell = Some(TO);
+    relinked.pos = RELINKED_FEET;
+    refs.refs.insert(relinked.id, relinked);
     let refs = Box::leak(Box::new(refs));
     let mut forms = fnv_sim::FormStore::default();
     let base_sim = crate::sim::test_world::sim(Vec::new(), Vec::new());
@@ -37,6 +49,9 @@ fn scenario(handler: Option<&str>) -> (usize, usize, [f32; 3], Option<FormId>, f
     player.grounded = true;
     phys.player = Some(player);
     let mut script = ScriptState::over_no_plugins();
+    if relink {
+        script.rt.as_mut().unwrap().game.jip2.links.insert(FormId(MARKER), FormId(RELINKED));
+    }
     if let Some(line) = handler {
         script.rt.as_mut().unwrap().game.run_source(&format!(r#"SetEventHandler "ITR:OnPreFastTravel" (begin function {{ref rPlayer, ref rMarker, ref rWorld, float fDistance}}
 PrintC "%i|%i|%i|%g" rPlayer rMarker rWorld fDistance
@@ -95,4 +110,12 @@ fn itr_pre_fast_travel_void_and_nonzero_match_the_no_listener_trip() {
         assert_eq!((result.0, result.1, result.2, result.3, result.4), (travels, accepted, pos, cell, hour));
         assert_eq!(result.5, ["00000014|0000F811|00000001|5000"]);
     }
+}
+
+/// A marker whose link a script moved with SetLinkedReference sends the player (and the
+/// teammates brought beside them) to the new link, not the record's (#7058).
+#[test]
+fn fast_travel_arrives_at_set_linked_reference_link() {
+    let (travels, accepted, pos, cell, _, _) = scenario_relinked(None, true);
+    assert_eq!((travels, accepted, pos, cell), (1, 1, RELINKED_FEET, Some(TO)));
 }

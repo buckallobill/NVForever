@@ -311,8 +311,13 @@ pub struct VoiceState {
     /// Sounds started so far.
     pub started: u64,
     /// Responses that started without a file, leaving out the silent ones ([`silent_text`]:
-    /// no words to say, so no file is expected; the reports' `audio` anomaly reads this).
+    /// no words to say, so no file is expected) and those no voice has a file of
+    /// ([`VoiceBank::recorded`]); the reports' `audio` anomaly reads this.
     pub missing: u64,
+    /// Responses that started with no file in any voice (never recorded, #6810).
+    pub unrecorded: u64,
+    /// The last of those responses (the reports' `audio` anomaly names it, #6810).
+    pub last_missing: Option<MissingLine>,
     /// Responses that started out of the player's hearing (no sound, no subtitle).
     pub unheard: u64,
     /// Responses played through the voice filter ([`crate::voice_filter`]).
@@ -323,6 +328,45 @@ pub struct VoiceState {
     pub one_cry: u64,
     /// Picks the cry (seeded from the clock on first use).
     rng: Option<SplitMix>,
+}
+
+/// A response said without its file: what the path was built from and the path tried
+/// (the reports' `audio` anomaly, #6810). FormIDs are load-order ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingLine {
+    /// The reference saying it.
+    pub speaker: FormId,
+    /// The base form whose voice it speaks with.
+    pub base: Option<FormId>,
+    pub info: FormId,
+    /// Editor IDs of the line's quest and topic.
+    pub quest: Option<String>,
+    pub topic: Option<String>,
+    /// The response number (the file name's last part).
+    pub response: Option<u8>,
+    /// The voice type's Editor ID (its folder).
+    pub voice_type: Option<String>,
+    /// The first path looked for (`.ogg`); `None` when no path could be built (no voice
+    /// type, or the line's quest or topic has no Editor ID).
+    pub tried: Option<String>,
+}
+
+impl MissingLine {
+    /// Response `k` (record order) of `info` said by `speaker` with voice type `voice_type`.
+    pub fn new(index: &fnv_voice::VoiceIndex, speaker: FormId, base: Option<FormId>, info: FormId, k: usize, voice_type: Option<u32>) -> MissingLine {
+        let line = index.lines.get(&info.0);
+        let edid = |f: Option<u32>| f.and_then(|f| index.edids.get(&f)).cloned();
+        MissingLine {
+            speaker,
+            base,
+            info,
+            quest: edid(line.and_then(|l| l.quest)),
+            topic: edid(line.and_then(|l| l.topic)),
+            response: line.and_then(|l| l.responses.get(k)).map(|r| r.number),
+            voice_type: voice_type.and_then(|v| index.voice_types.get(&v)).cloned(),
+            tried: voice_type.and_then(|v| index.paths(info.0, k, v).into_iter().next()),
+        }
+    }
 }
 
 /// Marks the audio entity of a line.
@@ -803,12 +847,22 @@ fn play(
             }
             None => {
                 let text = g.data.infos.get(&s.info).and_then(|d| d.responses.get(k)).map_or("", |r| r.text.as_str());
-                st.missing += u64::from(!silent_text(text));
                 if let Some(why) = &out_of_hearing {
                     info!("voice: {who} line {} response {number} is out of hearing ({why}): no subtitle", g.data.name(s.info));
                 }
-                let voice = own_voice.map(|v| v.0).or_else(|| base.and_then(|b| bank.index.voice_of(b.0))).and_then(|v| bank.index.voice_types.get(&v));
-                info!("voice: no file for {who} line {} response {number} (voice type {})", g.data.name(s.info), voice.map_or("none", |v| v.as_str()));
+                let vt = own_voice.map(|v| v.0).or_else(|| base.and_then(|b| bank.index.voice_of(b.0)));
+                let line = MissingLine::new(&bank.index, s.speaker, base, s.info, k, vt);
+                if !bank.recorded(s.info.0, k) {
+                    // No voice has a file of it: never recorded, nothing to find (#6810).
+                    st.unrecorded += 1;
+                    info!("voice: {who} line {} response {number} has no recording in any voice (said silent, for its text's length)", g.data.name(s.info));
+                } else {
+                    info!("voice: no file for {who} line {} response {number} (voice type {}; tried {})", g.data.name(s.info), line.voice_type.as_deref().unwrap_or("none"), line.tried.as_deref().unwrap_or("no path"));
+                    if !silent_text(text) {
+                        st.missing += 1;
+                        st.last_missing = Some(line);
+                    }
+                }
                 (None, fitted)
             }
         };
@@ -859,8 +913,8 @@ impl Plugin for VoicePlugin {
 fn report(mut exit: MessageReader<AppExit>, state: Res<VoiceState>) {
     if exit.read().next().is_some() {
         info!(
-            "voice summary: {} responses started with a file, {} without one, {} started out of the player's hearing (silent, no subtitle while out of it), {} through the voice filter, {} through the room's reverb, {} long generic death files cut to one cry",
-            state.started, state.missing, state.unheard, state.filtered, state.reverbed, state.one_cry
+            "voice summary: {} responses started with a file, {} without one, {} started out of the player's hearing (silent, no subtitle while out of it), {} through the voice filter, {} through the room's reverb, {} long generic death files cut to one cry, {} with no recording in any voice",
+            state.started, state.missing, state.unheard, state.filtered, state.reverbed, state.one_cry, state.unrecorded
         );
     }
 }
@@ -993,5 +1047,21 @@ mod tests {
         assert_eq!(step(Some((line, 0, 3.0, (first, true))), line, 0, 3.0, (second, true)), Step::Start(0));
         assert_eq!(step(Some((line, 1, 1.0, (first, true))), line, 1, 1.0, (second, true)), Step::Start(1));
         assert_eq!(step(Some((line, 0, 3.0, (actor, false))), line, 0, 3.0, (actor, true)), Step::Start(0));
+    }
+
+    #[test]
+    fn a_missing_line_names_what_its_path_is_built_from() {
+        let mut ix = fnv_voice::VoiceIndex { plugins: vec!["FalloutNV.esm".into()], ..Default::default() };
+        ix.lines.insert(0x0006_789A, fnv_voice::Line { quest: Some(1), topic: Some(2), speaker: None, responses: vec![fnv_voice::Response { number: 3, ..Default::default() }] });
+        ix.edids.insert(1, "VMS16".into());
+        ix.edids.insert(2, "GREETING".into());
+        ix.voice_types.insert(7, "MaleAdult01Default".into());
+        let l = MissingLine::new(&ix, FormId(0x10), Some(FormId(0x20)), FormId(0x0006_789A), 0, Some(7));
+        assert_eq!((l.quest.as_deref(), l.topic.as_deref(), l.response), (Some("VMS16"), Some("GREETING"), Some(3)));
+        assert_eq!(l.voice_type.as_deref(), Some("MaleAdult01Default"));
+        assert_eq!(l.tried.as_deref(), Some(r"sound\voice\falloutnv.esm\maleadult01default\vms16_greeting_0006789a_3.ogg"));
+        // No voice type: nothing to try.
+        let l = MissingLine::new(&ix, FormId(0x10), None, FormId(0x0006_789A), 0, None);
+        assert_eq!((l.voice_type, l.tried), (None, None));
     }
 }

@@ -39,6 +39,75 @@ pub(crate) fn hook(
     }
 }
 
+/// Run Phase 2B.1 `on-pre-damage` across all subscribed API 0.2 mods in
+/// deterministic load order. Returns `None` when no mod subscribes or when
+/// called re-entrantly (leaving vanilla damage untouched).
+pub(crate) fn run_pre_damage(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    event: &fnv_codemod::phase2b1::PreDamageEvent,
+) -> Option<fnv_codemod::phase2b1::FoldedDamageDecision> {
+    let host = rt.codemods.as_ref().and_then(|s| s.host.clone())?;
+    let mut guard = host.try_lock().ok()?;
+    if !guard.has_pre_damage_subscribers() {
+        return None;
+    }
+    crate::script::with_world(rt, sim, |rt| guard.run_pre_damage(Some(&mut rt.game), event))
+}
+
+pub(crate) fn run_dialogue_choice(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    owner_mod_id: &str,
+    event: &fnv_codemod::phase2c::DialogueChoiceEvent,
+) -> Option<fnv_codemod::phase2c::DialogueResponse> {
+    let host = rt.codemods.as_ref().and_then(|s| s.host.clone())?;
+    let mut guard = host.try_lock().ok()?;
+    crate::script::with_world(rt, sim, |rt| {
+        guard.run_dialogue_choice(owner_mod_id, Some(&mut rt.game), event)
+    })
+}
+
+pub(crate) fn dispatch_custom_activate(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    owner_mod_id: String,
+    target: u32,
+    actor: u32,
+) {
+    let Some(host) = rt.codemods.as_ref().and_then(|s| s.host.clone()) else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    let event = fnv_codemod::phase2b::EventV02::CustomActivate {
+        owner_mod_id: Some(owner_mod_id),
+        target,
+        actor,
+    };
+    crate::script::with_world(rt, sim, |rt| {
+        guard.dispatch_event_v02(Some(&mut rt.game), event);
+    });
+}
+
+/// Dispatch any Phase 2B/2C.1 `EventV02` to loaded API 0.2 mods.
+pub(crate) fn dispatch_event_v02(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    event: fnv_codemod::phase2b::EventV02,
+) {
+    let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    crate::script::with_world(rt, sim, |rt| {
+        guard.dispatch_event_v02(Some(&mut rt.game), event);
+    });
+}
+
 mod preferences;
 mod ui_xml;
 pub(crate) use preferences::display as config_value_text;
@@ -50,6 +119,9 @@ type Records = BTreeMap<String, CodeModSaveState>;
 pub(crate) struct Saved {
     pub records: Records,
     pub versions: Vec<(String, String)>,
+    pub runtime_forms_v1: Option<fnv_save::RuntimeFormsSection>,
+    pub codemod_world_v1: Option<fnv_save::CodemodWorldSection>,
+    pub codemod_vehicles_v1: Option<fnv_save::CodemodVehiclesSection>,
 }
 
 /// Startup plan made using the same mounted Data and plugins as the game.
@@ -66,6 +138,12 @@ pub struct Launch {
     plugins: Vec<String>,
     schemas: BTreeMap<String, fnv_codemod::ConfigSchema>,
     visual: Option<Arc<dyn host_api::VisualHost>>,
+    phase2a: Option<crate::codemod_p2a::Phase2aBridge>,
+    phase2b: Option<crate::codemod_p2b::Phase2bBridge>,
+    phase2b1: Option<crate::codemod_p2b1::Phase2b1Bridge>,
+    phase2c: Option<crate::codemod_p2c::Phase2cBridge>,
+    phase2c1: Option<crate::codemod_p2c1::Phase2c1Bridge>,
+    phase2d: Option<crate::codemod_p2d::Phase2dBridge>,
 }
 
 impl Launch {
@@ -161,6 +239,12 @@ impl Launch {
             plugins: plugins.to_vec(),
             schemas,
             visual: None,
+            phase2a: None,
+            phase2b: None,
+            phase2b1: None,
+            phase2c: None,
+            phase2c1: None,
+            phase2d: None,
         };
         launch.resolve();
         Some(launch)
@@ -183,6 +267,55 @@ impl Launch {
     /// The engine supplies the render adapter before the play session starts.
     pub fn set_visual_host(&mut self, visual: Arc<dyn host_api::VisualHost>) {
         self.visual = Some(visual);
+    }
+
+    /// Attach the shared Phase 2A (`weather-sky`, `vfx-render`, `audio-3d`) bridge
+    /// before the play session starts, registering every discovered package root.
+    pub fn set_phase2a_bridge(&mut self, bridge: crate::codemod_p2a::Phase2aBridge) {
+        for (id, package) in &self.discovery.packages {
+            bridge.register_package_root(id.clone(), package.folder().to_path_buf());
+        }
+        self.phase2a = Some(bridge);
+    }
+
+    /// Attach the shared Phase 2B (`physics-movement`, `input-camera`, `animations`,
+    /// `spatial-query`, `events-v02`) bridge before the play session starts.
+    pub fn set_phase2b_bridge(&mut self, bridge: crate::codemod_p2b::Phase2bBridge) {
+        self.phase2b = Some(bridge);
+    }
+
+    /// Attach the shared Phase 2B.1 (`hud-overlay`, `combat-pipeline`) bridge
+    /// before the play session starts.
+    pub fn set_phase2b1_bridge(&mut self, bridge: crate::codemod_p2b1::Phase2b1Bridge) {
+        self.phase2b1 = Some(bridge);
+    }
+
+    pub fn set_phase2c_bridge(&mut self, bridge: crate::codemod_p2c::Phase2cBridge) {
+        self.phase2c = Some(bridge);
+    }
+
+    pub fn set_phase2c1_bridge(&mut self, bridge: crate::codemod_p2c1::Phase2c1Bridge) {
+        self.phase2c1 = Some(bridge);
+    }
+
+    pub(crate) fn phase2c1_bridge(&self) -> Option<&crate::codemod_p2c1::Phase2c1Bridge> {
+        self.phase2c1.as_ref()
+    }
+
+    pub fn set_phase2d_bridge(&mut self, bridge: crate::codemod_p2d::Phase2dBridge) {
+        self.phase2d = Some(bridge);
+    }
+
+    pub(crate) fn phase2d_bridge(&self) -> Option<&crate::codemod_p2d::Phase2dBridge> {
+        self.phase2d.as_ref()
+    }
+
+    pub(crate) fn phase2c_bridge(&self) -> Option<&crate::codemod_p2c::Phase2cBridge> {
+        self.phase2c.as_ref()
+    }
+
+    pub(crate) fn enabled_mod_ids(&self) -> std::collections::BTreeSet<String> {
+        self.plan.order.iter().cloned().collect()
     }
 
     fn resolve(&mut self) {
@@ -347,6 +480,78 @@ pub(crate) fn change_config(
     Ok(())
 }
 
+/// Apply a selection without restarting guests that remain enabled [design, #6714].
+/// If the new plan cannot preserve store order, defer it until the next load.
+/// Bevy run condition: `true` only while an active Code Mods host is loaded in the
+/// current session. Keeps stock gameplay (`codemods == None`) from running per-frame
+/// code-mod bridge systems.
+pub fn host_active(script: Option<Res<crate::script::ScriptState>>) -> bool {
+    script.is_some_and(|s| {
+        s.rt.as_ref()
+            .is_some_and(|rt| rt.codemods.as_ref().is_some_and(|c| c.host.is_some()))
+    })
+}
+
+/// Same as [`host_active`] in live play, while allowing isolated unit-test Bevy apps
+/// that construct a plugin without [`crate::script::ScriptState`] to still step.
+pub(crate) fn host_active_or_standalone(script: Option<Res<crate::script::ScriptState>>) -> bool {
+    script.is_none_or(|s| {
+        s.rt.as_ref()
+            .is_some_and(|rt| rt.codemods.as_ref().is_some_and(|c| c.host.is_some()))
+    })
+}
+
+pub(crate) fn sync_live_session(world: &mut World) -> bool {
+    if !world.contains_resource::<crate::sim::SimState>() || !world.contains_resource::<Launch>() {
+        return false;
+    }
+    let mut applied = false;
+    world.resource_scope(|world, launch: Mut<Launch>| {
+        world.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
+            if let Some(rt) = world.get_resource_mut::<crate::script::ScriptState>()
+                .and_then(|state| state.into_inner().rt.as_mut())
+            {
+                crate::script::with_world(rt, &mut sim, |rt| {
+                    if let Some(session) = rt.codemods.as_mut().filter(|s| s.host.is_some()) {
+                        let host = session.host.as_ref().unwrap().clone();
+                        let result = host
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .sync_plan_in_game(
+                                &launch.discovery,
+                                &launch.plan,
+                                Some(&launch.vfs),
+                                &mut rt.game,
+                            );
+                        if let Some(failed) = result {
+                            for (id, status) in &mut session.status {
+                                status.state = if let Some(reason) = failed.get(id) {
+                                    PlannedState::Faulted(reason.clone())
+                                } else if let Some(reason) = launch.plan.disabled.get(id) {
+                                    PlannedState::Disabled(reason.clone())
+                                } else {
+                                    PlannedState::Enabled
+                                };
+                            }
+                            applied = true;
+                        }
+                    } else {
+                        let records = rt.codemods.as_ref().map_or_else(Records::default, |old| old.snapshot());
+                        rt.codemods = None;
+                        rt.game.set_code_mod_runtime(None);
+                        rt.codemods = Session::start(Some(&launch), Saved { records, ..Saved::default() }, &mut rt.game);
+                        if let Some(session) = &rt.codemods {
+                            session.game_loaded(&mut rt.game);
+                        }
+                        applied = true;
+                    }
+                });
+            }
+        });
+    });
+    applied
+}
+
 /// The current play session's host, for the engine's render stage.
 pub fn visual_host(script: &crate::script::ScriptState) -> Option<Arc<Mutex<Host>>> {
     script.rt.as_ref()?.codemods.as_deref()?.host.clone()
@@ -369,6 +574,16 @@ pub(crate) struct Session {
     status: BTreeMap<String, ModStatus>,
     dev: Option<(String, PinnedPackage)>,
     engine_frame: Option<u32>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(host) = self.host.take() {
+            if let Ok(mut guard) = host.lock() {
+                guard.shutdown();
+            }
+        }
+    }
 }
 
 impl Session {
@@ -417,6 +632,30 @@ impl Session {
                     Ok(mut host) => {
                         if let Some(adapter) = &launch.visual {
                             host.set_visual_host(Arc::clone(adapter))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase2a {
+                            host.set_phase2a_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase2b {
+                            host.set_phase2b_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase2b1 {
+                            host.set_phase2b1_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase2c {
+                            host.set_phase2c_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase2c1 {
+                            host.set_phase2c1_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase2d {
+                            host.set_phase2d_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
                         host.begin_frame(game_time(game, &game.world));

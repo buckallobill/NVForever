@@ -156,6 +156,20 @@ on screen).
 3. **Fatigue at zero**: whenever an actor's Fatigue is lowered (DamageAV, a fatigue
    effect) and its current Fatigue is 0 or less, it is knocked out (cause fatigue) and
    says its KOed line [documented: §1 Stats Tab and KOed].
+3a. **No Knockdowns and Immobile spare a fatigue or paralysis knockout** (#7393): an
+   actor whose own record has No Knockdowns (ACBS bit 26, never a template's) and a
+   creature flagged Immobile (bit 23) are not knocked out when their Fatigue drops to 0
+   or less, and a Paralysis effect does not lay them down (magic-archetypes.md §2); the
+   same refusal as a knockdown's (§5.2 rule 2; `Game::knockout_flags_allow`). In an
+   unmodified FNV 1.4.0.525 (with xNVSE 6.4.9 and JIP LN 57.30 to read the values), four
+   spawned actors had `DamageAV Fatigue 500` (Fatigue −30), then `RestoreAV Fatigue 500`
+   and `SetAV Paralysis 1`: `GSSettlerAAM` (no flag) read GetKnockedState 1 from the
+   frame after the damage through the paralysis; `CrTurret01` (0x0007B235, Immobile),
+   `VHDNCRTurret01` (0x0013920F, both) and `NVCRTumbleweed` (0x0016938D, No Knockdowns)
+   read 0 through both phases [observed: #7393's 2026-12-11 capture]. An essential
+   brought to zero health is knocked out whatever these flags (rule 1 unchanged)
+   [hypothesis: an essential flagged No Knockdowns was not captured]; the player's
+   paralysis is unchanged (§5.4).
 4. **Fatigue returns** by `FATIGUE_RETURN` = 10 points a second of game time for every
    actor whose Fatigue is damaged [design: no setting in the data, §1].
 5. **Getting up** [owner rules 2026-10-17]:
@@ -223,6 +237,20 @@ on screen).
   npc-behaviour-compare.md §16.5].
 - An actor unconscious by SetUnconscious detects no one (`Game::detect`;
   perk-activation.md §2) [hypothesis].
+- A knocked-out NPC (any cause, a knockdown or paralysis too) detects no one either,
+  from the tick it goes down until it is up (#7361) [design]. The engine stops measuring
+  a body on the ground (it is ragdolled as a corpse), so without this its last readings
+  stood for up to 1 s: the sneak word kept [DETECTED], GetDetected read 1 and sneak
+  criticals were refused. `Game::knock` hides what it detected in place
+  (`Game::forget_detected_by`, as SetUnconscious does) rather than removing the pairs
+  (`Detections::forget_detector`, as a death does): a knockout ends, the pair keeps its
+  sight for GetLineOfSight, GetDetectionLevel reads 1 (unseen) not 0 (lost), and the
+  queries (GetDetected, GetDetectedActors, GetDetectingActors, the sneak detectors) need
+  no knockout check of their own, since they read the Detected band. `Game::detect`
+  holds a knocked-out detector's measurements at Hidden, so one taken while it lies or
+  gets up changes nothing; once the knockout is over its next measurement decides.
+  Other actors' detections of the body are kept. The player, only ever knocked down or
+  paralysed, keeps its own detections [design].
 - Crime witnesses, aggression (`aggro.rs`) and the AI's movement (`fnv-ai` carry.rs)
   treat a knocked-out actor as they treat SetUnconscious's.
 - Dialogue: `Game::start_dialogue` refuses a knocked-out or SetUnconscious actor; the
@@ -297,7 +325,8 @@ Code: `crates/fnv-game/src/unconscious.rs` (`Game::push_actor_away`, `Game::knoc
    §5.5; an explosion's is assumed the same]. No KOed or Wake line, no corner message, no fatigue or health
    restored [design: a knockdown is no unconsciousness].
 2. Refused (nothing happens) for dead actors, actors whose own record has No Knockdowns,
-   and Immobile creatures [documented: §5.1], and for the player on furniture or in a
+   and Immobile creatures [documented: §5.1] (a fatigue or paralysis knockout too, §2
+   rule 3a), and for the player on furniture or in a
    conversation [design]; the player is knocked down otherwise (§5.4).
 3. **Order**: an essential knockout replaces a fatigue one, and either replaces a
    knockdown (its time starts again); a knockdown never replaces a knockout. Knocked again

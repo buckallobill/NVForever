@@ -298,7 +298,8 @@ is saved: the partner remains the source. Existing snapshots keep their format.
 
 [hypothesis, #2538: not tested in capture run15b_a] A key, pick or script `Unlock`
 through either side unlocks that one source lock. `Lock` on the lockless side creates
-its own lock, as on any door. An own lock always wins, even when unlocked or keyless;
+its own lock, as on any door. A package's lock-doors flag locks the source lock
+instead, keeping its level and key (#7050). An own lock always wins, even when unlocked or keyless;
 two locks on a pair remain independent. Broken-lock and Infiltrator second-try state
 also use the source reference. Only one XTEL hop is followed; an empty pair or a
 missing partner gives no lock [design, #2538: bounded lookup].

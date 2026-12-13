@@ -116,7 +116,10 @@ fn invalid_callables_are_identified_without_stopping_a_valid_neighbor() {
         assert_eq!(game.jip_event("hit", Some(FormId::PLAYER_REF), vec![]), 1);
     });
     assert_eq!(game.ui_tree.get_float("HUDMainMenu/Probe/_calls"), Some(2.0));
-    assert_eq!(errors(&game), vec![("JIP hit handler", "an unknown lambda"); 4]);
+    // Each error names the handler and the function it runs (#6809); the newest first.
+    let (unit_a, unit_b) = (format!("JIP hit handler (0x{bad_a:08X})"), format!("JIP hit handler (0x{bad_b:08X})"));
+    let units = [unit_b.as_str(), unit_a.as_str(), unit_b.as_str(), unit_a.as_str()];
+    assert_eq!(errors(&game), units.iter().map(|u| (*u, "an unknown lambda")).collect::<Vec<_>>());
     let captured = warnings.0.lock().unwrap();
     assert_eq!(captured.len(), 4, "unknown lambda keeps its ordinary reporting frequency");
     for pair in captured.as_chunks::<2>().0 {
@@ -124,7 +127,8 @@ fn invalid_callables_are_identified_without_stopping_a_valid_neighbor() {
         assert!(pair[1]["handler_context"].contains(&format!("registration=2 callable=ref:0x{bad_a:08X}")));
         assert!(pair[0]["handler_context"].contains("receiver=0x00000014 args=0 filters(total=1)=[ref:0x00000000]"));
         assert_eq!(pair[0]["frame"], "0");
-        assert_eq!(pair[0]["unit"], "JIP hit handler");
+        assert_eq!(pair[0]["unit"], unit_b);
+        assert_eq!(pair[1]["unit"], unit_a);
         assert_eq!(pair[0]["error"], "an unknown lambda");
     }
     for func in registrations { assert_retained(&mut game, func, vec![XVal::Ref(0)]); }
@@ -150,7 +154,7 @@ fn changing_context_does_not_bypass_unusable_error_dedup_or_skip_neighbors() {
     assert_eq!(game.ui_tree.get_float("HUDMainMenu/Probe/_calls"), Some(3.0));
     let errors = errors(&game);
     assert_eq!(errors.len(), 1);
-    assert_eq!(errors[0].0, "JIP hit handler");
+    assert_eq!(errors[0].0, "JIP hit handler (0x00000000)");
     assert_eq!(errors[0].1, "0x00000000 is not a function script");
     let captured = warnings.0.lock().unwrap();
     assert_eq!(captured.len(), 1, "original kind/error key also gates contextual warnings");
@@ -171,7 +175,13 @@ fn actual_failure_context_bounds_unicode_strings_and_filters_without_reading_arr
     tracing::subscriber::with_default(subscriber, || {
         assert_eq!(game.jip_event("hit", Some(FormId::PLAYER_REF), vec![]), 0);
     });
-    assert_eq!(errors(&game), vec![("JIP hit handler", "Call needs a function script or a lambda")]);
+    let errors = errors(&game);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].1, "Call needs a function script or a lambda");
+    // The code mod function's name is cut and escaped in the unit (#6809).
+    let unit = errors[0].0;
+    assert!(unit.starts_with("JIP hit handler (code mod function \\n\\r\\t\\0"), "{unit}");
+    assert!(!unit.contains(['\n', '\r', '\t', '\0']) && unit.chars().count() < 400, "{unit}");
     let captured = warnings.0.lock().unwrap();
     assert_eq!(captured.len(), 1);
     let context = &captured[0]["handler_context"];

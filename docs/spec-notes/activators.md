@@ -545,7 +545,7 @@ controller type, with the models, bases and references whose sequences have one:
   cycle count went up past the end; the bear trap's sound played twice).
 - Seen in a run [observed in NVForever, 2026-10-11]: the player at (-68124, -17000) by the
   trap `0x00165495`, `trapbearskillreq01` set to 0 by the test aid, the trap activated
-  at 15 s and button 1 picked at 15.1 s: "You have disarmed the trap.", "playgroup:
+  at 15 s and button 1 picked at 15.1 s: the disarmed message, "playgroup:
   0x00165495 plays Forward (once, 0.10 s), flag 1", "passes the sound key TRPBearFire of
   Forward at 0.033 s", and the sound `sound\fx\trp\bear\fire\trp_bear_fire_01.wav` played
   at 217 units; "1 object group sounds" in the anim sounds summary.

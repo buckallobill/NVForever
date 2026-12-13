@@ -1243,6 +1243,7 @@ fn draw(
         } else if let Some(s) = hotkeys.0[*slot] {
             let name = sim
                 .name(fnv_sim::FormId(s.item))
+                .as_deref()
                 .unwrap_or("Unknown")
                 .chars()
                 .take(24)

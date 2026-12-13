@@ -445,6 +445,7 @@ mod shared_table_tests {
         ("hardcore", "Gameplay"),
         ("lip-sync", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
+        ("aim-down-sights", "Gameplay"),
         ("scope-3d", "Gameplay"),
         ("button-style", "Controller"),
         ("aim-assist", "Controller"),
@@ -543,6 +544,8 @@ mod shared_table_tests {
         ("terrain-height-blend", "Graphics"),
         ("terrain-anti-tiling", "Graphics"),
         ("terrain-parallax", "Graphics"),
+        ("terrain-parallax-depth", "Graphics"),
+        ("terrain-parallax-contrast", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
         ("occlusion-culling", "Graphics"),
         ("full-detail", "Graphics"),
@@ -558,6 +561,10 @@ mod shared_table_tests {
         ("physical-pbr", "Graphics"),
         ("subsurface-scattering", "Graphics"),
         ("ssgi", "Graphics"),
+        ("rt-bounce-light", "Graphics"),
+        ("rt-bounce-light-outdoors", "Graphics"),
+        ("rt-bounce-look", "Graphics"),
+        ("rt-lamp-shadows", "Graphics"),
         ("tonemap-preset", "Graphics"),
         ("distant-lights", "Graphics"),
         ("volumetric-light", "Graphics"),
@@ -586,6 +593,12 @@ mod shared_table_tests {
         ("name-tags", "Gameplay"),
         ("name-tag-near", "Gameplay"),
         ("name-tag-far", "Gameplay"),
+        ("coop-voice", "Gameplay"),
+        ("coop-voice-input", "Gameplay"),
+        ("coop-voice-mode", "Gameplay"),
+        ("coop-voice-threshold", "Gameplay"),
+        ("coop-voice-mic", "Gameplay"),
+        ("coop-voice-volume", "Gameplay"),
         // The co-op connection rows (nvforever `coop/net_settings.rs`).
         ("coop-connection", "Gameplay"),
         ("coop-router-port", "Gameplay"),
@@ -881,8 +894,25 @@ mod shared_table_tests {
         assert_eq!(at("authored-reflections"), "Graphics > Detail and Distance", "right after Authored materials (#2981 reflections)");
         assert_eq!(at("mesh-terrain-blend"), "Graphics > Detail and Distance", "beside the terrain rows (#2661)");
         assert_eq!(at("terrain-parallax"), "Graphics > Detail and Distance", "after terrain anti-tiling (#3322)");
-        assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "terrain-anti-tiling"], "it draws the authored height maps, and never marches under anti-tiling (#5135)");
-        assert!(needs("terrain-parallax").iter().any(|r| r.parent == "terrain-anti-tiling" && r.choices == ["Off"]), "greyed while anti-tiling is on");
+        assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials"], "it draws the authored height maps (#3322)");
+        for key in ["terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast"] {
+            assert!(!needs(key).iter().any(|r| r.parent == "terrain-anti-tiling"), "{key}: not greyed under anti-tiling: the march runs over its taps (#7343; #5135 greyed it)");
+        }
+        assert_eq!(at("terrain-parallax-depth"), "Graphics > Detail and Distance", "right after Terrain parallax (#7342)");
+        let detail = nvf_settings_layout::SECTIONS.iter().find(|s| s.keys.contains(&"terrain-parallax")).unwrap().keys;
+        assert_eq!(detail.iter().position(|k| *k == "terrain-parallax-depth"), detail.iter().position(|k| *k == "terrain-parallax").map(|i| i + 1));
+        assert_eq!(
+            needs("terrain-parallax-depth"),
+            vec![
+                Rule { parent: "authored-materials", choices: &[], why: "Needs Authored Materials." },
+                Rule { parent: "terrain-parallax", choices: &[], why: "Needs Terrain Parallax." },
+            ],
+            "greyed whenever Terrain parallax is greyed or off"
+        );
+        // #7403: the contrast right after the depth, greyed by the depth row's rules.
+        assert_eq!(at("terrain-parallax-contrast"), "Graphics > Detail and Distance", "right after Terrain parallax depth (#7403)");
+        assert_eq!(detail.iter().position(|k| *k == "terrain-parallax-contrast"), detail.iter().position(|k| *k == "terrain-parallax-depth").map(|i| i + 1));
+        assert_eq!(needs("terrain-parallax-contrast"), needs("terrain-parallax-depth"), "greyed exactly as the depth row is");
         assert_eq!(at("cloud-shadows"), "Graphics > Shadows", "after Longer sun shadows (#2670)");
         assert_eq!(at("terrain-shadows"), "Graphics > Shadows", "after Cloud shadows (#2671)");
         assert_eq!(at("light-shadows"), "Graphics > Shadows", "after Terrain shadows (light_shadows.rs)");
@@ -904,6 +934,15 @@ mod shared_table_tests {
         // Sun shafts have no shared rule: whether Volumetric light replaces them depends on its
         // strength (nvforever settings.rs `shafts_status`, the game's page alone).
         assert_eq!(needs("light-shafts"), vec![]);
+        // #3009's ray-traced rows: the last three need the bounce light; the outdoors row and the
+        // lamp shadows need Physical lighting off as well, the look does not (it sets the
+        // bounce's gain there).
+        let bounce = Rule { parent: "rt-bounce-light", choices: &[], why: "Needs Ray-traced bounce light." };
+        let not_physical = Rule { parent: "physical-pbr", choices: &["Off"], why: "Not with Physical lighting yet." };
+        assert_eq!(needs("rt-bounce-light"), vec![]);
+        assert_eq!(needs("rt-bounce-light-outdoors"), vec![bounce, not_physical], "the window is not made under Physical lighting");
+        assert_eq!(needs("rt-bounce-look"), vec![bounce], "the look acts under Physical lighting");
+        assert_eq!(needs("rt-lamp-shadows"), vec![bounce, not_physical]);
         assert_eq!(l.control_placement("bind:Jump").unwrap().path(), "Controls > Movement");
         assert_eq!(l.control_placement("bind:Sprint").unwrap().path(), "Controls > Movement", "beside the movement controls (#3000)");
         // Sprint is not greyed under the Global Toggle, as its Advanced Movement neighbours

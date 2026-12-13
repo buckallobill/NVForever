@@ -29,7 +29,7 @@ use crate::combat_group::ALARM_RADIUS;
 use crate::detection::Band;
 use crate::functions::{Args, Ctx};
 use crate::game::Game;
-use crate::package::{PackageType, TargetKind};
+use crate::package::{PackageDef, PackageType};
 use crate::provocation::Note;
 
 /// Companion Nerve per point of the player's Charisma ([`Game::companion_nerve`]).
@@ -50,9 +50,9 @@ pub const BESIDE: f32 = 160.0;
 pub const FOLLOW_REACH: f32 = 4096.0;
 
 impl Game<'_> {
-    /// Whether `r` is the player's teammate now (SetPlayerTeammate 1, alive).
+    /// Whether `r` is the player's teammate now (SetPlayerTeammate 1 or mod companion, alive).
     pub fn is_teammate(&self, r: FormId) -> bool {
-        r != FormId::PLAYER_REF && self.extra.get(&r).is_some_and(|e| e.teammate && !e.dead)
+        self.has_teammate_flag(r) && !self.extra.get(&r).is_some_and(|e| e.dead)
     }
 
     /// Whether `actor` resolves to an `NPC_` record (including placed `LVLN` leveled NPCs,
@@ -82,7 +82,21 @@ impl Game<'_> {
 
     /// The player's teammates, sorted by FormID.
     pub fn teammates(&self) -> Vec<FormId> {
-        let mut out: Vec<FormId> = self.extra.iter().filter(|(r, e)| e.teammate && !e.dead && **r != FormId::PLAYER_REF).map(|(r, _)| *r).collect();
+        let mut out: Vec<FormId> = self
+            .extra
+            .iter()
+            .filter(|(r, e)| {
+                !e.dead
+                    && **r != FormId::PLAYER_REF
+                    && (e.teammate || self.companions.mod_companions.contains_key(*r))
+            })
+            .map(|(r, _)| *r)
+            .collect();
+        for &r in self.companions.mod_companions.keys() {
+            if r != FormId::PLAYER_REF && !self.extra.contains_key(&r) {
+                out.push(r);
+            }
+        }
         out.sort_unstable();
         out
     }
@@ -90,9 +104,15 @@ impl Game<'_> {
     /// Whether `actor`'s current package is a Follow or Accompany package with the player
     /// as its target (a companion that is not told to wait).
     pub fn follows_player(&mut self, actor: FormId) -> bool {
-        self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| {
-            matches!(d.ty, PackageType::Follow | PackageType::Accompany) && matches!(d.target.map(|t| t.kind), Some(TargetKind::Reference(Some(r))) if r == FormId::PLAYER_REF)
-        })
+        self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| self.package_def_follows_player(actor, d))
+    }
+
+    /// Whether `def`, run by `actor`, is a Follow or Accompany package whose target is the
+    /// player: named, or `actor`'s linked reference when that is the player
+    /// ([`Game::package_target`], as [`Game::followers_of`] and the AI's follow read it,
+    /// #7369).
+    pub(crate) fn package_def_follows_player(&self, actor: FormId, def: &PackageDef) -> bool {
+        matches!(def.ty, PackageType::Follow | PackageType::Accompany) && self.package_target(actor, def) == Some(FormId::PLAYER_REF)
     }
 
     /// Living, present actors whose currently chosen package is `Follow` or `Accompany`
@@ -127,10 +147,20 @@ impl Game<'_> {
         self.is_teammate(actor) || self.package_follows_player(actor)
     }
 
-    /// Whether a teammate was told to wait: its current package is a Guard package (the
-    /// companions' Wait packages are, chosen by their `Waiting` variable) [hypothesis].
+    /// Whether a teammate was told to wait, any of:
+    /// - its current package is a Guard package (the companions' Wait packages are, chosen
+    ///   by their `Waiting` variable) [hypothesis];
+    /// - its script's `Waiting` variable is set, whatever package it runs: od_03's Boone,
+    ///   on his PATROL package with `Waiting` 1, stayed behind at a load door, and came
+    ///   through it with `Waiting` 0 [observed: owner-decision-captures.md §7,
+    ///   npc-behaviour-compare.md §13; hypothesis: that the variable is what kept him]
+    ///   (#7370);
+    /// - it waits after the script function Wait ([`Game::waits`]) [documented: GECK wiki
+    ///   Wait; design: a paused follower is not brought along] (#7370).
     pub fn told_to_wait(&mut self, actor: FormId) -> bool {
-        self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard)
+        // Chosen first, so `waits` compares the wait with the package now current.
+        let guard = self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard);
+        guard || self.waits(actor) || self.ref_var_named(actor, crate::companion_wheel::var::WAITING).is_some_and(|v| v != 0.0)
     }
 
     /// The player has just changed cells (a load door, MoveTo, fast travel), from `from`
@@ -142,7 +172,7 @@ impl Game<'_> {
     /// PATROL package, not following, through a door and by MoveTo, and left him behind
     /// with `Waiting` 1 (od_03 and the `followers` campaign, owner-decision-captures.md §7,
     /// npc-behaviour-compare.md §13); hypothesis: that waiting is what kept him, read here
-    /// as a Guard package; owner decision 2026-10-23: an actor on a Follow package that is
+    /// by [`Game::told_to_wait`], and a follower paused by Wait stays too (#7370); owner decision 2026-10-23: an actor on a Follow package that is
     /// not a teammate (Deputy Beagle in the Primm hotel) comes along at once too, not on
     /// foot through the door seconds later]. They go to [`Game::teleported`] like a MoveTo
     /// and to [`Game::brought_along`] for the log. Returns them.
@@ -156,11 +186,12 @@ impl Game<'_> {
             let candidates: Vec<FormId> = self
                 .extra
                 .iter()
-                .filter(|(r, e)| **r != FormId::PLAYER_REF && e.current_package.is_some() && !e.dead && !e.teammate && !self.coop_led(**r))
+                .filter(|(r, e)| **r != FormId::PLAYER_REF && e.current_package.is_some() && !e.dead && !self.has_teammate_flag(**r) && !self.coop_led(**r))
                 .map(|(r, _)| *r)
                 .collect();
             for r in candidates {
-                if self.present(r) && self.follows_player(r) && self.was_near(r, from_cell, from_pos) {
+                // `follows_player` chooses the package first, so `waits` reads it (#7370).
+                if self.present(r) && self.follows_player(r) && !self.waits(r) && self.was_near(r, from_cell, from_pos) {
                     who.push(r);
                 }
             }
@@ -273,8 +304,8 @@ impl Game<'_> {
     }
 
     /// The player's teammates take up the player's fights: a teammate that perceives the
-    /// player (band Detected) gets an alarm at each actor that has the player on its
-    /// target list and that it has neither on its own list nor as an alarm already, so it
+    /// player (band Detected) gets an alarm at each actor that has the player or another
+    /// teammate on its target list (#7068) and that it has neither on its own list nor as an alarm already, so it
     /// goes Alert and fights once it detects that actor (`Game::would_attack`: whoever
     /// fights the player is a teammate's enemy) [documented: a teammate acts "as if he is
     /// in the player faction for the purposes of combat"; design: the alarm, as for an
@@ -309,9 +340,12 @@ impl Game<'_> {
             .actors
             .iter()
             .filter(|(id, a)| {
+                // A foe of another teammate's counts as one of the player's, as in
+                // `Game::fights_the_players_side` (#7068).
                 a.state.in_combat()
                     && (a.targets.contains_key(&FormId::PLAYER_REF)
-                        || self.coop_actors.keys().any(|p| a.targets.contains_key(p)))
+                        || self.coop_actors.keys().any(|p| a.targets.contains_key(p))
+                        || a.targets.keys().any(|t| self.is_teammate(*t)))
                     && self.present(**id)
                     && !self.is_teammate(**id)
             })

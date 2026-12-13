@@ -161,7 +161,7 @@ with three tabs; Back closes it to the pause menu. The Co-op screen has no Lobby
 - **Progression**: a guest's own switch, Quest Sync (and its Questlines): whether the host's quest progress
   also counts in the guest's own save (`quest-sync`; a guest in a lobby with a character has it as the Quest
   Sync button, the same answer). It does nothing for the host of an open lobby and is greyed there. The rest
-  of Progression is the host's (party mode lands here as a host row of its own, which does not need the
+  of Progression is the host's (party mode is on the Social tab, as a host row of its own, which does not need the
   guest's switch).
 - **Social**: **Emotes** (the wheel's eight slots, a slot then its emote, each player's own, kept in their
   home: `crate::emotes::EmoteSlots`; the list scrolls with the cursor (Up/Down, Page Up/Down, Home/End,

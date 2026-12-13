@@ -4,36 +4,61 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// A folder sitting in `mods/` that is part of a mod, not a mod itself.
+/// A folder at the top of the mods folder that is not a mod: an asset or installer folder, a
+/// folder the game writes, a separator's (`fnv_install::plugins::not_a_mod_folder`).
 pub fn is_tool_dir(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "meshes" | "textures" | "meta" | "fomod" | "optional" | "docs" | "source" | "__macosx"
-    )
+    fnv_install::plugins::not_a_mod_folder(name)
 }
 
-/// Higher number is lower in the list, and that mod wins a loose-file overwrite.
-pub fn priority(index: usize, len: usize) -> usize {
-    len.saturating_sub(index)
+/// A mod's priority as the Priority column shows it: 0 at the top, one more per mod down the
+/// list. A higher number sits lower and wins a loose-file overwrite (the page's rows are lowest
+/// priority first). [design] To read the same as MO2's column, where the top mod is 0 and the
+/// number grows downward [hypothesis: as MO2's public guides show it; to confirm on a running
+/// MO2].
+pub fn priority(index: usize) -> usize {
+    index
 }
 
-/// What a folder holds, for the line under its name.
+/// Where a new mod goes in a list of `rows` rows: under the row `below`, or at the bottom (the
+/// highest priority) when `below` is `None` or past the end.
+pub fn new_mod_position(rows: usize, below: Option<usize>) -> usize {
+    below.map_or(rows, |i| i.saturating_add(1).min(rows))
+}
+
+/// The folders a mod puts below `Data` whose files the game (or a script extender) reads loose
+/// [design: the installer's list, used for "does this hold game files" and "where is the mod's
+/// root"]. It is wider than the engine's file-system list: `config`, `uio` and `plugins` are
+/// taken to hold files the extenders read [hypothesis].
+pub const DATA_FOLDERS: &[&str] = &[
+    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
+];
+
+/// `name` is one of [`DATA_FOLDERS`], without regard to case.
+pub fn is_data_folder(name: &str) -> bool {
+    DATA_FOLDERS.iter().any(|n| n.eq_ignore_ascii_case(name))
+}
+
+/// A plugin or an archive: a file the game loads from the top of `Data`.
+pub fn is_plugin_or_archive(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
+}
+
+/// What a folder holds, for the line under its name. `files` are Data-relative keys
+/// (`mod_file_keys`). A folder holds game files when it has a plugin or an archive, or a file
+/// below one of [`DATA_FOLDERS`]; a sound-only, interface-only or NVSE-only mod is not "no game
+/// files".
 pub fn folder_kind(files: &[String]) -> &'static str {
     if files.is_empty() {
         return "empty";
     }
-    let plugin = files.iter().any(|f| {
-        let n = f.rsplit(['/', '\\']).next().unwrap_or(f);
-        let n = n.to_ascii_lowercase();
-        n.ends_with(".esm") || n.ends_with(".esp")
+    let game = files.iter().any(|f| {
+        let mut parts = f.split(['/', '\\']);
+        let first = parts.next().unwrap_or(f);
+        let last = f.rsplit(['/', '\\']).next().unwrap_or(f);
+        is_plugin_or_archive(last) || (parts.next().is_some() && is_data_folder(first))
     });
-    let mesh = files.iter().any(|f| f.to_ascii_lowercase().contains("meshes/"));
-    let texture = files.iter().any(|f| f.to_ascii_lowercase().contains("textures/"));
-    if !plugin && !mesh && !texture {
-        "no game files"
-    } else {
-        ""
-    }
+    if game { "" } else { "no game files" }
 }
 
 /// What a mod's folder holds for the game: `data` for files the game reads below `Data`,
@@ -389,6 +414,134 @@ pub fn append_log(path: &Path, line: &str) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A list and its lock side file with the mod `from` renamed `to`, written back in MO2's form
+/// (`modlist_text`) and the side file's (`locks_text`); `None` when the list does not hold
+/// `from`. `rows` is the list as read (lowest priority first). Order, on/off, locks and the
+/// separators' colours and folds are kept. [design]
+pub fn rename_in_list(mut rows: Vec<fnv_install::mod_order::ModLine>, locks: &str, from: &str, to: &str) -> Option<(String, String)> {
+    fnv_install::mod_order::apply_side_file(&mut rows, locks);
+    if !rows.iter().any(|r| !r.separator && r.name.eq_ignore_ascii_case(from)) {
+        return None;
+    }
+    // A line already naming `to` is stale (a mod of that name removed while this list was
+    // closed): it goes, so the list does not name the renamed mod twice.
+    rows.retain(|r| r.separator || !r.name.eq_ignore_ascii_case(to));
+    let mut hit = false;
+    for row in rows.iter_mut().filter(|r| !r.separator && r.name.eq_ignore_ascii_case(from)) {
+        row.name = to.to_string();
+        hit = true;
+    }
+    hit.then(|| (fnv_install::mod_order::modlist_text(&rows), fnv_install::mod_order::locks_text(&rows)))
+}
+
+/// Moves a mod's launcher-side folder (`mod-meta/<from>`: its note, install source and
+/// installer choices) to `mod-meta/<to>`. One already at `<to>`, left by a mod removed earlier,
+/// goes into `recycle` first. Nothing to move is not an error. [design]
+pub fn move_mod_meta(meta: &Path, recycle: &Path, from: &str, to: &str) -> Result<(), String> {
+    let src = meta.join(from);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let dest = meta.join(to);
+    if dest.exists() {
+        std::fs::create_dir_all(recycle).map_err(|e| format!("{}: {e}", recycle.display()))?;
+        let mut aside = recycle.join(format!("mod-meta {to}"));
+        if aside.exists() {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            aside = recycle.join(format!("mod-meta {to} {stamp}"));
+        }
+        std::fs::rename(&dest, &aside).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    std::fs::rename(&src, &dest).map_err(|e| format!("{}: {e}", src.display()))
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::{move_mod_meta, rename_in_list};
+    use fnv_install::mod_order::{read_mod_order, read_modlist};
+
+    #[test]
+    fn a_rename_keeps_the_order_the_locks_and_the_separators() {
+        let list = "+Top\r\n-Armour_separator\r\n+Old Name\r\n-Off Mod\r\n";
+        let locks = "Old Name\r\nsep:Armour\t#FF0000\t1\r\n";
+        let (list2, locks2) = rename_in_list(read_modlist(list), locks, "old name", "New Name").unwrap();
+        assert_eq!(list2, "+Top\r\n-Armour_separator\r\n+New Name\r\n-Off Mod\r\n");
+        assert_eq!(locks2, "New Name\r\nsep:Armour\t#FF0000\t1\r\n");
+        // The home's mod-order.txt is read the same way and written in the same form.
+        assert!(rename_in_list(read_mod_order(list), "", "Old Name", "New Name").is_some());
+        // A stale line under the new name goes; the renamed mod keeps its own place and state.
+        let stale = "+New Name\r\n+Old Name\r\n";
+        let (list3, _) = rename_in_list(read_modlist(stale), "", "Old Name", "New Name").unwrap();
+        assert_eq!(list3, "+New Name\r\n");
+        // A list without the mod is left alone.
+        assert!(rename_in_list(read_modlist(list), locks, "Elsewhere", "New Name").is_none());
+    }
+
+    #[test]
+    fn the_mod_meta_folder_follows_and_a_stale_one_goes_to_recycle() {
+        let t = std::env::temp_dir().join(format!("nvf-rename-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (meta, recycle) = (t.join("mod-meta"), t.join("recycle"));
+        std::fs::create_dir_all(meta.join("Old")).unwrap();
+        std::fs::write(meta.join("Old").join("source.txt"), "C:/downloads/old.7z\n\n2026").unwrap();
+        std::fs::create_dir_all(meta.join("New")).unwrap();
+        std::fs::write(meta.join("New").join("note.txt"), "left by a removed mod").unwrap();
+        move_mod_meta(&meta, &recycle, "Old", "New").unwrap();
+        assert!(!meta.join("Old").exists());
+        assert_eq!(std::fs::read_to_string(meta.join("New").join("source.txt")).unwrap(), "C:/downloads/old.7z\n\n2026");
+        assert_eq!(std::fs::read_to_string(recycle.join("mod-meta New").join("note.txt")).unwrap(), "left by a removed mod");
+        // A mod with no launcher-side folder: nothing to do.
+        move_mod_meta(&meta, &recycle, "Never", "Other").unwrap();
+        std::fs::remove_dir_all(&t).ok();
+    }
+}
+
+/// Each plugin's mod index, in list order: its place among the plugins that load (on, and not
+/// `left_out`: missing, unreadable or left out for its masters), counted from 0, which is the first byte of the form IDs it adds.
+/// `None` for a plugin that does not load, and for one past the 255th: 0xFE is the last index a
+/// plugin can get, since IDs starting FF are the forms made at run time (the mod index is a
+/// loaded form ID's top byte: docs/spec-notes/esm.md "FormIDs and load order",
+/// ext-forms.md §3; loading more than 255 plugins is #1758). `active` and `left_out` are the
+/// same length as the list.
+pub fn load_indices(active: &[bool], left_out: &[bool]) -> Vec<Option<u8>> {
+    let mut next: usize = 0;
+    active
+        .iter()
+        .enumerate()
+        .map(|(i, &on)| {
+            if !on || left_out.get(i).copied().unwrap_or(false) {
+                return None;
+            }
+            let here = next;
+            next += 1;
+            u8::try_from(here).ok().filter(|&b| b <= 0xFE)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod load_index_tests {
+    use super::load_indices;
+
+    #[test]
+    fn only_plugins_that_load_take_an_index() {
+        let active = [true, false, true, true];
+        let left_out = [false, false, true, false];
+        // The off plugin and the one left out for its masters have none; the others count on.
+        assert_eq!(load_indices(&active, &left_out), [Some(0), None, None, Some(1)]);
+    }
+
+    #[test]
+    fn past_the_last_index_there_is_none() {
+        let active = vec![true; 257];
+        let left_out = vec![false; 257];
+        let got = load_indices(&active, &left_out);
+        assert_eq!(got[254], Some(0xFE));
+        assert_eq!(got[255], None);
+        assert_eq!(got[256], None);
+    }
+}
+
 #[cfg(test)]
 mod master_check_tests {
     use super::{check_masters, plugins_left_out, MasterCheck, MasterProblem};
@@ -468,12 +621,30 @@ mod tests {
         assert!(is_tool_dir("fomod"));
         assert!(is_tool_dir("meta"));
         assert!(!is_tool_dir("A World of Pain"));
+        // Folders the game writes at the top of the mods folder, and a separator's folder.
+        assert!(is_tool_dir("Config"));
+        assert!(is_tool_dir("GameRoot"));
+        assert!(is_tool_dir("NVSE"));
+        assert!(is_tool_dir("Weapons_separator"));
     }
 
     #[test]
     fn the_bottom_mod_has_the_higher_priority() {
-        assert_eq!(priority(0, 3), 3);
-        assert_eq!(priority(2, 3), 1);
+        // The rows are lowest priority first, so the top one (index 0) shows 0 and the bottom
+        // one, which wins, shows the highest number. This test asserted the reverse before
+        // (priority(0, 3) == 3), which put the highest number on the row that loses.
+        assert_eq!(priority(0), 0);
+        assert_eq!(priority(2), 2);
+        assert!(priority(2) > priority(0));
+    }
+
+    #[test]
+    fn a_new_mod_goes_under_its_row_or_to_the_bottom() {
+        assert_eq!(new_mod_position(3, None), 3);
+        assert_eq!(new_mod_position(3, Some(0)), 1);
+        assert_eq!(new_mod_position(3, Some(2)), 3);
+        assert_eq!(new_mod_position(3, Some(9)), 3);
+        assert_eq!(new_mod_position(0, None), 0);
     }
 
     #[test]
@@ -481,6 +652,14 @@ mod tests {
         assert_eq!(folder_kind(&[]), "empty");
         assert_eq!(folder_kind(&["readme.txt".into()]), "no game files");
         assert_eq!(folder_kind(&["meshes/a.nif".into()]), "");
+        // Mods with no plugin, mesh or texture still hold game files.
+        assert_eq!(folder_kind(&["sound/fx/gun.wav".into()]), "");
+        assert_eq!(folder_kind(&["menus/prefabs/a.xml".into()]), "");
+        assert_eq!(folder_kind(&["nvse/plugins/thing.dll".into()]), "");
+        assert_eq!(folder_kind(&["Archive - Main.bsa".into()]), "");
+        // A readme in a folder named like one, or a loose file with such a name, does not.
+        assert_eq!(folder_kind(&["docs/readme.txt".into(), "sound".into()]), "no game files");
+        assert_eq!(folder_kind(&["fomod/moduleconfig.xml".into()]), "no game files");
     }
 
     #[test]
