@@ -648,7 +648,13 @@ pub fn part_uses(a: &Appearance, world: &ActorWorld, ctx: &mut ActorCtx, stats: 
         // The Pip-Boy light's glow shows only with the light on, which is not built, and
         // outfits hold a left sleeve for wearing a Pip-Boy and one for not (actors.md §1.2).
         hidden_shapes.extend(part.shapes.iter().filter_map(|s| s.name.clone().filter(|n| fnv_actor::mesh::hidden_for_pipboy(n, pipboy))));
-        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, by_ancestor: false, no_shadow: is_internal_head_part(&p.role) }));
+        let cloth_skeleton = (p.role == "armor"
+            && world.actors.armors.get(&p.form).is_some_and(|armor| armor.slots & fnv_actor::resolve::slot::UPPER_BODY != 0)
+            && crate::cloth::reviewed_path(&part.path)
+            && meshes.iter().all(Option::is_none))
+            .then(|| ctx.skeleton(&a.skeleton))
+            .flatten();
+        uses.push((pi, PartUse { meshes, part, materials, layers, hidden_shapes, by_ancestor: false, no_shadow: is_internal_head_part(&p.role), cloth_skeleton }));
     }
     uses
 }
@@ -865,7 +871,7 @@ pub fn spawn_creature_body(
         }
         let materials = part.shapes.iter().map(|s| s.material.clone()).collect();
         let meshes = vec![None; part.shapes.len()];
-        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: true, no_shadow: false });
+        uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: true, no_shadow: false, cloth_skeleton: None });
     }
     // The creature's base scale (BNAM) on top of the reference's [hypothesis, §10.1].
     drop(parts_span);

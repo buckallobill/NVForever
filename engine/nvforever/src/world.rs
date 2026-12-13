@@ -3043,6 +3043,10 @@ pub fn spawn_model(
         if !scenery {
             commands.entity(e).insert(crate::codemod_visual::ModelExtras::placed(r, &model.extra_data));
         }
+        let ordinary_draw = !scenery && !p.imposter && !billboard && stages.is_none() && posed.is_none();
+        if let Some(candidate) = nvf_assets::model::PlacedClothCandidate::new(&model, index, parent).filter(|_| ordinary_draw) {
+            commands.entity(e).insert(candidate);
+        }
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if s.external_emittance && !scenery && !billboard && posed.is_none()
             && crate::room_beam_census::enabled()
@@ -3124,7 +3128,7 @@ fn shape_census(c: &crate::mesh_terrain_blend::BlendCensus, index: usize, s: &nv
 }
 
 /// The shapes drawn while the blend was off: no census yet, the ordinary material on.
-type Untracked<'w, 's> = Query<'w, 's, (Entity, &'static RefVisual, &'static Mesh3d, &'static MeshMaterial3d<NifMaterial>, &'static ChildOf), Without<crate::mesh_terrain_blend::BlendCensus>>;
+type Untracked<'w, 's> = Query<'w, 's, (Entity, &'static RefVisual, &'static Mesh3d, &'static MeshMaterial3d<NifMaterial>, &'static ChildOf, Option<&'static crate::cloth::ClothRig>), Without<crate::mesh_terrain_blend::BlendCensus>>;
 
 /// [design] The blend turned on while cells were drawn (#2661, the settings row): the
 /// census and selection of every STAT and SCOL shape already drawn directly under a cell
@@ -3149,9 +3153,10 @@ pub(crate) fn blend_backfill(
         return;
     }
     let mut by_ref = HashMap::<u32, Vec<_>>::new();
-    for (e, r, mesh, material, parent) in &shapes {
+    for (e, r, mesh, material, parent, cloth) in &shapes {
         if cells.contains(parent.parent()) {
-            by_ref.entry(r.0).or_default().push((e, &mesh.0, &material.0));
+            let source = cloth.and_then(|rig| rig.placed_source(mesh)).unwrap_or(&mesh.0);
+            by_ref.entry(r.0).or_default().push((e, source, &material.0));
         }
     }
     let (mut tracked, mut convertible) = (0, 0);

@@ -3147,14 +3147,14 @@ fn limb_in_other(name: &str, partitions: &[Partition]) -> bool {
 /// The arms (body parts 3–6) that the shapes of `u` drawn in first person by their names, or
 /// whole as sleeves ([`arm_only`]), sleeve rather than only cuff
 /// ([`first_person::sleeve_weighted`], #5839).
-fn sleeved_limbs(u: &PartUse, meshes: &Assets<Mesh>) -> Vec<u16> {
+fn sleeved_limbs(u: &PartUse) -> Vec<u16> {
     let mut out = Vec::new();
     for (si, s) in u.part.shapes.iter().enumerate() {
         let Some(name) = s.name.as_deref() else { continue };
         if s.cap || !(is_first_person_shape(name) || arm_only(name, &s.partitions)) {
             continue;
         }
-        let cpu = part_mesh(u, si, meshes);
+        let cpu = part_mesh(u, si);
         let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
         for p in s.partitions.iter().filter(|p| !p.cap && first_person::is_arm_limb_part(p.body_part)) {
             if !out.contains(&p.body_part) && first_person::sleeve_weighted(partition_top_bones(cpu, p, bones)) {
@@ -3233,8 +3233,8 @@ fn shape_arm_partitions(cpu: &Mesh, s: &PartShape) -> Vec<bool> {
     arm_partitions(cpu, &s.partitions, s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice()))
 }
 
-fn part_mesh<'a>(u: &'a PartUse, index: usize, meshes: &'a Assets<Mesh>) -> &'a Mesh {
-    u.meshes.get(index).and_then(|h| h.as_ref()).and_then(|h| meshes.get(h)).unwrap_or(&u.part.shapes[index].cpu)
+fn part_mesh(u: &PartUse, index: usize) -> &Mesh {
+    u.meshes.get(index).and_then(Option::as_ref).map_or(&*u.part.shapes[index].cpu, |(_, cpu)| &**cpu)
 }
 
 /// Split mixed arm shapes of worn armour into two draws on the body skeleton.
@@ -3244,7 +3244,7 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     if !armour || show != Some(Show::Arms) {
         return arms;
     }
-    let sleeved = sleeved_limbs(u, meshes);
+    let sleeved = sleeved_limbs(u);
     for (si, arm) in arms.iter_mut().enumerate() {
         let s = &u.part.shapes[si];
         // A sleeve by its partitions alone (#5442) is the first-person rig's, whole.
@@ -3258,7 +3258,7 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
         if limb.is_none() && (s.cap || !s.name.as_deref().is_some_and(|n| mixed_arm_shape(n, &s.partitions))) {
             continue;
         }
-        let cpu = part_mesh(u, si, meshes);
+        let cpu = part_mesh(u, si);
         let is_arm = limb.unwrap_or_else(|| shape_arm_partitions(cpu, s));
         let arm_mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, true);
         let body_mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, false);
@@ -3268,13 +3268,14 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
         }
         let mut arm_shape = s.clone();
         arm_shape.partitions = Arc::new(arm_parts);
-        arm_shape.mesh = meshes.add(arm_mesh);
+        arm_shape.mesh = meshes.add(arm_mesh.clone());
         let shapes = &mut Arc::make_mut(&mut u.part).shapes;
         shapes[si].partitions = Arc::new(body_parts);
-        shapes[si].mesh = meshes.add(body_mesh);
+        shapes[si].mesh = meshes.add(body_mesh.clone());
+        let arm_handle = arm_shape.mesh.clone();
         shapes.push(arm_shape);
-        u.meshes[si] = None;
-        u.meshes.push(None);
+        u.meshes[si] = Some((shapes[si].mesh.clone(), Arc::new(body_mesh)));
+        u.meshes.push(Some((arm_handle, Arc::new(arm_mesh))));
         u.materials.push(u.materials[si].clone());
         *arm = false;
     }
@@ -3381,6 +3382,11 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     if stats.parts_missing > 0 {
         warn!("player {view:?} rig: {} parts not loaded", stats.parts_missing);
     }
+    if view == View::First {
+        for (_, usage) in &mut uses {
+            usage.cloth_skeleton = None;
+        }
+    }
     if let Some(shows) = shows {
         // Upper-body models show their `Arms` shapes and the worn forearm sleeve.
         // Use just the arm partitions when a named armour shape mixes arm and body
@@ -3389,7 +3395,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
             if shows[*i] == Show::Arms {
                 let p = &a.parts[*i];
                 let by_partition = first_person::arms_by_partition(u.part.shapes.iter().filter_map(|s| s.name.as_deref()));
-                let sleeved = if by_partition { Vec::new() } else { sleeved_limbs(u, &ctx.models.meshes) };
+                let sleeved = if by_partition { Vec::new() } else { sleeved_limbs(u) };
                 let mut cut: Vec<String> = Vec::new();
                 for (si, s) in u.part.shapes.iter().enumerate() {
                     let Some(name) = s.name.as_deref() else { continue };
@@ -3411,7 +3417,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
                     if s.cap || !use_partitions {
                         continue;
                     }
-                    let cpu = part_mesh(u, si, &ctx.models.meshes);
+                    let cpu = part_mesh(u, si);
                     let was_limb = limb.is_some();
                     let is_arm: Vec<bool> = if by_partition {
                         s.partitions.iter().map(|p| !p.cap && first_person::is_arm_body_part(p.body_part)).collect()
@@ -3429,7 +3435,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
                         info!("player First rig part {} {}: {name}'s body part(s) {by_weight:?} weighted to the arms: drawn as arms", p.form, p.model);
                     }
                     let mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, true);
-                    u.meshes[si] = Some(ctx.models.meshes.add(mesh));
+                    u.meshes[si] = Some((ctx.models.meshes.add(mesh.clone()), Arc::new(mesh)));
                     cut.push(name.to_string());
                 }
                 if by_partition {

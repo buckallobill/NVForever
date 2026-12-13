@@ -54,7 +54,7 @@ pub struct PreparedShape {
     /// down times this.
     pub node: Option<usize>,
     pub own: Affine3A,
-    /// CPU copy of the mesh, kept only for models loaded with
+    /// CPU copy of the mesh, kept for reviewed cloth models and models loaded with
     /// [`ModelCtx::model_with_cpu`]. GPU meshes are render-world only: once uploaded,
     /// their vertex data can no longer be read from the main world.
     pub cpu: Option<Arc<Mesh>>,
@@ -78,6 +78,8 @@ pub struct PreparedShape {
 
 #[derive(Debug, Clone, Default)]
 pub struct PreparedModel {
+    /// Reviewed support for ordinary reference draws, after source admission.
+    pub placed_cloth: Option<PlacedCloth>,
     /// Typed extras from the source NIF, shared between prepared variants.
     pub extra_data: Arc<crate::NifExtraData>,
     /// Source graph for `model_for_attachment`, from that same cached decode.
@@ -116,6 +118,61 @@ pub struct PreparedModel {
     /// the blast throws them. Its rig is built too, so that the bodies can move its nodes
     /// once they fall (nvforever `wrecks.rs`).
     pub loose: bool,
+}
+
+/// Reviewed supports for ordinary, unskinned reference draws.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PlacedCloth {
+    Tent,
+    Banner,
+    Flag,
+}
+
+const PLACED: &[(&str, PlacedCloth)] = &[
+    (r"meshes\architecture\wasteland\tents\tentsidenv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentsidealtnv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentcornernv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentcorneraltnv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentdoor01nv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentdoor02nv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentdoor03nv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentdoor01altnv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentdoor02altnv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\wasteland\tents\tentdoor03altnv.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\bittersprings\nv_bs-refugee-tent.nif", PlacedCloth::Tent),
+    (r"meshes\clutter\hiddenvalley\bosbanner.nif", PlacedCloth::Banner),
+    (r"meshes\clutter\flags\nv_ncr_flag_static.nif", PlacedCloth::Flag),
+];
+
+/// Whether the resolved mesh comes from the base mesh archive.
+pub fn base_mesh(data: &GameData, path: &str) -> bool {
+    data.vfs.source_of(path).is_some_and(|source| source.eq_ignore_ascii_case("Fallout - Meshes.bsa"))
+}
+
+fn static_cloth_source<'a>(blocks: impl IntoIterator<Item = &'a str>, has_skin: bool) -> bool {
+    !has_skin && !blocks.into_iter().any(|kind| {
+        kind.ends_with("SkinInstance") || kind.ends_with("Controller")
+            || matches!(kind, "NiControllerManager" | "NiControllerSequence")
+    })
+}
+
+/// The regular draw owns the candidate and any joints built for it.
+#[derive(Component)]
+pub struct PlacedClothCandidate {
+    pub model: Arc<PreparedModel>,
+    pub shape: usize,
+    pub cell: Entity,
+    pub kind: PlacedCloth,
+}
+
+impl PlacedClothCandidate {
+    pub fn new(model: &Arc<PreparedModel>, shape: usize, cell: Entity) -> Option<Self> {
+        let kind = model.placed_cloth?;
+        if model.rig.is_some() || model.particles || model.shapes.get(shape)?.cpu.is_none() {
+            return None;
+        }
+        Some(Self { model: model.clone(), shape, cell, kind })
+    }
 }
 
 /// An active standalone NiLightDimmerController and its target's rest values.
@@ -1834,7 +1891,17 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
 
+    let placed_cloth = PLACED.iter().find(|(reviewed, _)| *reviewed == path)
+        .filter(|_| base_mesh(&game, path))
+        .filter(|_| {
+            let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| {
+                !dec.blocks[o.block].as_ref().is_ok_and(|s| s.block_ref("skin_instance").is_none())
+            });
+            static_cloth_source(file.blocks.iter().map(|b| b.type_name.as_str()), has_skin)
+        })
+        .map(|&(_, kind)| kind);
     let mut out = PreparedModel {
+        placed_cloth,
         extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
         ..default()
     };
@@ -2180,7 +2247,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             out.skinned += 1;
         }
         let material = sink.material(material);
-        let cpu = keep_cpu.then(|| Arc::new(mesh.clone()));
+        let cpu = (keep_cpu || placed_cloth.is_some()).then(|| Arc::new(mesh.clone()));
         // Ranges into the mesh's triangles: only when `build_mesh` kept every one.
         let drawn = mesh.indices().map_or(0, |i| i.len() / 3);
         let segments = segment_triangles(shape, tris).filter(|_| drawn == tris).unwrap_or_default();
@@ -2272,6 +2339,15 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    #[test]
+    fn placed_cloth_leaves_authored_skin_and_animation_alone() {
+        assert!(static_cloth_source(["BSFadeNode", "NiTriStrips", "NiTextKeyExtraData"], false));
+        assert!(!static_cloth_source(["NiTriStrips"], true));
+        for kind in ["NiSkinInstance", "BSDismemberSkinInstance", "NiControllerManager", "NiControllerSequence", "NiGeomMorpherController"] {
+            assert!(!static_cloth_source(["NiTriStrips", kind], false), "{kind}");
+        }
+    }
 
     fn quad(z: f32, flip: bool) -> Mesh {
         let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());

@@ -304,6 +304,7 @@ fn cape_with(
         part: Arc::new(part),
         materials: Vec::new(),
         meshes: Vec::new(),
+        cloth_skeleton: None,
         hidden_shapes: Vec::new(),
         by_ancestor: false,
         no_shadow: false,

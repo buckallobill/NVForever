@@ -39,7 +39,7 @@ use crate::nif_material::NifMaterial;
 use crate::model::ModelSink;
 use crate::nif_spawn::{affine, is_editor_marker, shaded_model, shape_material_reusing_tangents, shape_material_with, shape_props, to_bevy, AdmittedShape, NumericRejections, Props};
 use crate::tangents::Tangents;
-use bevy::asset::RenderAssetUsages;
+use bevy::asset::{AssetId, RenderAssetUsages};
 use bevy::camera::visibility::DynamicSkinnedMeshBounds;
 use bevy::math::Affine3A;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
@@ -112,6 +112,8 @@ pub struct PartShape {
     /// (`fnv_nif::scene::geometry_order`): what a record's alternate textures name it by
     /// besides its name (docs/spec-notes/texture-swaps.md §2).
     pub geometry_index: usize,
+    /// The rendered skin's inverse binds in palette order.
+    pub inverse_binds: Option<Arc<Vec<Mat4>>>,
 }
 
 impl PartShape {
@@ -170,6 +172,8 @@ pub fn skin_normal_map(skin: bool, texture: &str, exists: impl Fn(&str) -> bool)
 
 #[derive(Debug, Clone, Default)]
 pub struct PreparedPart {
+    /// VFS-normalized model path.
+    pub path: String,
     pub shapes: Vec<PartShape>,
     /// Skin joints and their ancestors by NIF block index, in the part's local space.
     pub skin_nodes: Arc<HashMap<usize, PreparedSkinNode>>,
@@ -535,8 +539,10 @@ pub struct PartUse {
     /// own beside the first (the blended layer of a hair model over its solid core,
     /// `nif_spawn::hair_model_layer`); empty or `None`: drawn once.
     pub layers: Vec<Option<Handle<NifMaterial>>>,
-    /// Per shape, a replacement mesh (e.g. FaceGen-morphed), or `None` for the prepared one.
-    pub meshes: Vec<Option<Handle<Mesh>>>,
+    /// Per shape, a replacement render mesh and its CPU copy, or `None` for the prepared one.
+    pub meshes: Vec<Option<(Handle<Mesh>, Arc<Mesh>)>>,
+    /// Present for a worn part eligible for native cloth inspection.
+    pub cloth_skeleton: Option<Arc<PreparedSkeleton>>,
     /// Shape names not to draw (e.g. the hair's `Hat` shape when no headgear is worn).
     pub hidden_shapes: Vec<String>,
     /// Attach unskinned shapes by their ancestors' names (creatures) instead of the
@@ -1000,6 +1006,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
     let mut out = PreparedPart {
+        path: fnv_vfs::normalize(path),
         extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),
         ..default()
     };
@@ -1122,6 +1129,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             info!("actor parts: {path}: shape {:?} hides {caps} cap partitions beside {} drawn", o.name.as_deref().unwrap_or(""), partitions.len() - caps);
         }
         let mut skin_blocks = Vec::new();
+        let mut inverse_binds = None;
         let skin = skin.and_then(|mut skin| {
             let names: Option<Vec<String>> = skin.bones.iter().map(|b| by_block.get(b).and_then(|o| o.name.clone())).collect();
             let names = names?;
@@ -1151,6 +1159,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             }
             skin_blocks = std::mem::take(&mut skin.bones);
             let binds = skin.insert_into(&mut mesh);
+            inverse_binds = Some(Arc::new(binds.clone()));
             Some((sink.bindposes(binds.into()), names))
         });
         let mesh = if skin.is_some() {
@@ -1177,6 +1186,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
             ancestors,
             own,
             geometry_index: order.get(&o.block).copied().unwrap_or(usize::MAX),
+            inverse_binds,
         });
     }
     out.skin_nodes = Arc::new(skin_nodes);
@@ -1444,6 +1454,18 @@ pub fn spawn_actor(commands: &mut Commands, parent: Entity, transform: Transform
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
 pub struct ShapeName(pub String);
 
+/// Worn part, skeleton attachment, and the CPU mesh for this draw.
+#[derive(Component)]
+pub struct ClothCandidate {
+    pub part: Arc<PreparedPart>,
+    pub shape: usize,
+    pub skel: Arc<PreparedSkeleton>,
+    pub nodes: Arc<Vec<Entity>>,
+    pub cpu: Arc<Mesh>,
+    pub source: AssetId<Mesh>,
+    pub skeleton_attachment: bool,
+}
+
 /// Spawn every part's shapes on the skeleton nodes of `out` (an actor spawned already:
 /// [`spawn_actor`], or parts put on later, as armour taken off shows the body), adding
 /// them to its `drawn`, `part_of` (indices into `parts`) and `shape_of`.
@@ -1555,6 +1577,7 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
     // The part nodes spawned so far ([`creature_rigid_chain`]), by part and the way down
     // to them, so that a part's shapes under one node share it.
     let mut chains: HashMap<(usize, Vec<Option<String>>), Entity> = HashMap::new();
+    let mut cloth_nodes = None;
     for (pi, u) in parts.iter().enumerate() {
         let mut skin_attachment = SkinAttachment::default();
         let bone = skel.by_name.get(u.part.attach_bone()).copied();
@@ -1575,7 +1598,19 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
                 None => vec![u.part.attach_bone().to_string()],
             };
             let limb = LimbShape { cap: s.cap, partitions: s.partitions.clone(), cpu: s.cpu.clone(), bones, binds: s.skin.as_ref().map(|(b, _)| b.clone()) };
-            let mesh = u.meshes.get(i).cloned().flatten().unwrap_or_else(|| s.mesh.clone());
+            let replacement = u.meshes.get(i).and_then(Option::as_ref);
+            let mesh = replacement.map_or(&s.mesh, |(handle, _)| handle);
+            let cloth_cpu = u.cloth_skeleton.as_ref().map(|skel| {
+                let cpu = if let Some((_, cpu)) = replacement {
+                    cpu.clone()
+                } else if s.partitions.iter().any(|p| p.cap) {
+                    Arc::new(dismember_mesh(&s.cpu, &s.partitions, |p| !p.cap))
+                } else {
+                    s.cpu.clone()
+                };
+                let shared = cloth_nodes.get_or_insert_with(|| Arc::new(nodes.clone()));
+                (skel, Arc::clone(shared), cpu)
+            });
             let material = u.materials.get(i).cloned().unwrap_or_else(|| s.material.clone());
             if matches!((&s.skin, &joints), (Some(_), None)) {
                 out.unbound += 1;
@@ -1636,6 +1671,17 @@ pub fn spawn_parts(commands: &mut Commands, skel: &PreparedSkeleton, parts: &[Pa
                 // an actor's nodes by name (nvforever nif_mirror.rs, #2132).
                 if let Some(n) = &s.name {
                     commands.entity(e).insert((ShapeName(n.to_ascii_lowercase()), Name::new(n.clone()), s.stored_look()));
+                }
+                if let Some((skel, nodes, cpu)) = &cloth_cpu {
+                    commands.entity(e).insert(ClothCandidate {
+                        part: u.part.clone(),
+                        shape: i,
+                        skel: Arc::clone(skel),
+                        nodes: nodes.clone(),
+                        cpu: cpu.clone(),
+                        source: mesh.id(),
+                        skeleton_attachment: joints.is_some() && !uses_extra,
+                    });
                 }
                 commands.entity(e).insert(limb.clone());
                 if u.no_shadow {
@@ -1700,7 +1746,7 @@ mod tests {
             name: Some("fixture cap".into()), mesh: Handle::default(), material: Handle::default(),
             props: Props::default(), cpu: Arc::new(mesh), skin: None, skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY, cap: false, partitions: Arc::default(),
-            ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0,
+            ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0, inverse_binds: None,
         }
     }
 
@@ -1717,6 +1763,75 @@ mod tests {
     }
 
     #[test]
+    fn cloth_candidate_keeps_the_cpu_copy_for_this_draw() {
+        let mut prepared = head_shape(vec![[0.0, 0.0, 0.0]]);
+        prepared.name = Some("synthetic panel".into());
+        let part = Arc::new(PreparedPart { shapes: vec![prepared], ..default() });
+        let skel = Arc::new(PreparedSkeleton {
+            locals: vec![Transform::IDENTITY],
+            parents: vec![None],
+            bind_world: vec![Affine3A::IDENTITY],
+            ..default()
+        });
+        let check = |meshes, z| {
+            let usage = PartUse {
+                part: part.clone(),
+                materials: Vec::new(),
+                layers: Vec::new(),
+                meshes,
+                hidden_shapes: Vec::new(),
+                by_ancestor: false,
+                no_shadow: false,
+                cloth_skeleton: Some(skel.clone()),
+            };
+            let mut app = App::new();
+            let root = app.world_mut().spawn_empty().id();
+            let out = spawn_actor(&mut app.world_mut().commands(), root, Transform::IDENTITY, &skel, &[usage]);
+            app.world_mut().flush();
+            let candidate = app.world().get::<ClothCandidate>(out.drawn[0]).unwrap();
+            let Some(VertexAttributeValues::Float32x3(positions)) = candidate.cpu.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!("positions") };
+            assert_eq!(positions[0][2], z);
+        };
+        check(Vec::new(), 0.0);
+        let morphed = head_shape(vec![[0.0, 0.0, 5.0]]);
+        check(vec![Some((morphed.mesh, morphed.cpu))], 5.0);
+    }
+
+    #[test]
+    fn cloth_candidate_keeps_the_drawn_partition_indices() {
+        let mut shape = head_shape(vec![[0.0, 0.0, 0.0]; 6]);
+        let mut cpu = (*shape.cpu).clone();
+        cpu.insert_indices(Indices::U32(vec![0, 1, 2, 3, 4, 5]));
+        shape.cpu = Arc::new(cpu);
+        shape.partitions = Arc::new(vec![
+            Partition { body_part: 0, cap: false, indices: vec![0, 1, 2] },
+            Partition { body_part: 1, cap: true, indices: vec![3, 4, 5] },
+        ]);
+        let skel = Arc::new(PreparedSkeleton {
+            locals: vec![Transform::IDENTITY],
+            parents: vec![None],
+            bind_world: vec![Affine3A::IDENTITY],
+            ..default()
+        });
+        let usage = PartUse {
+            part: Arc::new(PreparedPart { shapes: vec![shape], ..default() }),
+            materials: Vec::new(),
+            layers: Vec::new(),
+            meshes: Vec::new(),
+            hidden_shapes: Vec::new(),
+            by_ancestor: false,
+            no_shadow: false,
+            cloth_skeleton: Some(skel.clone()),
+        };
+        let mut app = App::new();
+        let root = app.world_mut().spawn_empty().id();
+        let out = spawn_actor(&mut app.world_mut().commands(), root, Transform::IDENTITY, &skel, &[usage]);
+        app.world_mut().flush();
+        let candidate = app.world().get::<ClothCandidate>(out.drawn[0]).unwrap();
+        assert_eq!(candidate.cpu.indices().unwrap().iter().collect::<Vec<_>>(), [0, 1, 2]);
+    }
+
+    #[test]
     fn bone_local_rigid_headgear_follows_spawn_equip_and_head_turns() {
         let skel = rotated_head();
         let rigid = head_shape(vec![[10.0, -2.0, -3.0], [16.0, 2.0, 3.0], [13.0, 0.0, 0.0]]);
@@ -1724,7 +1839,7 @@ mod tests {
         skinned.skin = Some((Handle::default(), vec![DEFAULT_RIGID_BONE.into()]));
         let part = PartUse {
             part: Arc::new(PreparedPart { shapes: vec![rigid, skinned], ..Default::default() }),
-            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: false, no_shadow: false,
+            materials: Vec::new(), meshes: Vec::new(), cloth_skeleton: None, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: false, no_shadow: false,
         };
         let mut app = App::new();
         app.add_plugins(bevy::transform::TransformPlugin);
@@ -1784,7 +1899,7 @@ mod tests {
         for root in [Affine3A::IDENTITY, Affine3A::from_scale_rotation_translation(Vec3::splat(1.1), Quat::from_rotation_z(0.2), Vec3::X * 0.4)] {
             let part_use = |shapes| PartUse {
                 part: Arc::new(PreparedPart { shapes, root, ..Default::default() }),
-                materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: false, no_shadow: false,
+                materials: Vec::new(), meshes: Vec::new(), cloth_skeleton: None, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: false, no_shadow: false,
             };
             let parts = [part_use(vec![cap.clone(), badge.clone()]), part_use(vec![joined.clone()])];
             let mut app = App::new();
@@ -2032,7 +2147,7 @@ mod tests {
             partitions: Arc::default(),
             ancestors,
             own,
-            geometry_index: 0,
+            geometry_index: 0, inverse_binds: None,
         };
         let mut part = PreparedPart::default();
         // Screen01 (not a bone) under the part's copy of Bip01 Head: hangs from the head
@@ -2077,7 +2192,7 @@ mod tests {
             partitions: Arc::default(),
             ancestors,
             own,
-            geometry_index: 0,
+            geometry_index: 0, inverse_binds: None,
         };
         let product = |b: usize, chain: &[(Option<String>, Affine3A)], local: Affine3A| (b, chain.iter().fold(Affine3A::IDENTITY, |acc, (_, t)| acc * *t) * local);
         let close = |a: Affine3A, b: Affine3A| Mat4::from(a).abs_diff_eq(Mat4::from(b), 1e-4);
@@ -2143,7 +2258,7 @@ mod tests {
             partitions: Arc::default(),
             ancestors: Vec::new(),
             own: Affine3A::IDENTITY,
-            geometry_index: 0,
+            geometry_index: 0, inverse_binds: None,
         };
         let (b, local) = creature_rigid_attach(&skel, &part, &shape);
         assert_eq!(b, 1);
@@ -2223,7 +2338,7 @@ mod tests {
         let shape = head_shape(vec![[10.0, -2.0, -3.0], [16.0, 2.0, 3.0], [13.0, 0.0, 0.0]]);
         let part_use = |no_shadow| PartUse {
             part: Arc::new(PreparedPart { shapes: vec![shape.clone()], ..Default::default() }),
-            materials: Vec::new(), meshes: Vec::new(), layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: false, no_shadow,
+            materials: Vec::new(), meshes: Vec::new(), cloth_skeleton: None, layers: Vec::new(), hidden_shapes: Vec::new(), by_ancestor: false, no_shadow,
         };
         let mut app = App::new();
         let parent = app.world_mut().spawn(Transform::IDENTITY).id();

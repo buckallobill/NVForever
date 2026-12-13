@@ -281,10 +281,15 @@ pub(crate) fn sync(
                             // Shapes below a billboard node under an entity for it that
                             // turns to the camera, as render streaming draws them (#2549).
                             let mut boards = nvf_assets::model::BakedBillboards::default();
-                            for s in &model.shapes {
+                            for (index, s) in model.shapes.iter().enumerate() {
                                 let shape = clutter_pose::shape_transform(posed.as_ref(), s);
                                 let (parent, shape) = posed.is_none().then(|| boards.place(&mut commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
                                 let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
+                                let ordinary_exterior = matches!(cell, RenderCell::Exterior { .. }) && parent == root && posed.is_none()
+                                    && s.node.and_then(|n| nvf_assets::model::damage_stages_of(&model.nodes, n)).is_none();
+                                if let Some(candidate) = nvf_assets::model::PlacedClothCandidate::new(&model, index, cell_e).filter(|_| ordinary_exterior) {
+                                    commands.entity(e).insert(candidate);
+                                }
                                 if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
                                     commands.entity(e).insert(WantsEmittance(x));
                                 }
