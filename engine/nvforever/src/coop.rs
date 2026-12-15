@@ -3622,7 +3622,7 @@ fn follow_npcs(
         }
         let lying = g.knockout(id).is_some_and(|k| k.lying());
         let mut since = stray.get(&r).copied();
-        let step = knockdown_step(s.has(npc_flag::KNOCKED), lying, knocked.contains(&r), &mut since, now);
+        let step = knock_follow(coop.host_disabled.contains(&r), s.has(npc_flag::KNOCKED), lying, knocked.contains(&r), &mut since, now);
         match since {
             Some(at) => stray.insert(r, at),
             None => stray.remove(&r),
@@ -3720,6 +3720,22 @@ enum KnockStep {
     /// It lies here, not tracked as the host's, and the host's flag has been absent for
     /// [`STRAY_KNOCKDOWN_GRACE`]: get it up.
     ClearStray,
+}
+
+/// [`knockdown_step`] for an NPC the host may have disabled (`disabled`): nothing is done
+/// with the knockdown of one the host disabled. Its knockdown here ended at the disable
+/// ([`end_disabled_knockdowns`]), and the host goes on sending it as knocked down while it
+/// stays unconscious ([`linger_flags`]), so following that flag laid it down again every
+/// snapshot and ended it again at once. Enabled again, it takes the host's state once:
+/// down if still unconscious there, else standing, with no get-up clip (no knockdown is
+/// left here to get up from) [documented: GECK wiki Disable, Enable; observed: pair run
+/// mt6488stray6, 26 lay-downs and ends in the 4 s between the disable and SetUnconscious 0].
+fn knock_follow(disabled: bool, host: bool, lying: bool, ours: bool, since: &mut Option<f32>, now: f32) -> KnockStep {
+    if disabled {
+        *since = None;
+        return KnockStep::Keep;
+    }
+    knockdown_step(host, lying, ours, since, now)
 }
 
 /// A guest's remote NPC's knockdown follows only the host's flag: `host` is the flag,
@@ -4782,6 +4798,38 @@ mod tests {
         assert!(!g.extra[&FormId(SUNNY)].unconscious);
         assert!(g.knockout(FormId(OTHER)).is_some_and(|k| k.lying() && k.rising.is_none()), "the one still drawn lies on");
         assert!(end_disabled_knockdowns(&mut g, &disabled).is_empty(), "once");
+    }
+
+    /// Disabled by the host while it lies (pair run mt6488stray6): the host's knocked-down
+    /// snapshots lay nothing down here again while it stays disabled, and on the enable the
+    /// host's state is taken once: down while still unconscious there, else standing.
+    #[test]
+    fn a_disabled_knockdown_is_not_laid_down_again_until_the_enable() {
+        let (mut knocked, mut since) = (false, None);
+        let mut lying = false;
+        let mut downs = 0;
+        // Disabled and still unconscious on the host: its flag says knocked down each snapshot.
+        for i in 0..26 {
+            let step = knock_follow(true, true, lying, knocked, &mut since, 45.0 + i as f32 * 0.15);
+            assert_eq!(step, KnockStep::Keep, "snapshot {i}: no lay-down while disabled");
+        }
+        // Enabled again while still unconscious there: laid down once, then kept.
+        for t in [53.0, 53.1, 53.2, 54.0] {
+            match knock_follow(false, true, lying, knocked, &mut since, t) {
+                KnockStep::LieDown => {
+                    downs += 1;
+                    (lying, knocked) = (true, true);
+                }
+                step => assert_eq!(step, KnockStep::Keep),
+            }
+        }
+        assert_eq!(downs, 1, "one lay-down at the enable");
+        // Enabled after SetUnconscious 0 on the host: nothing lies here, nothing gets up.
+        let (mut since2, mut steps) = (None, Vec::new());
+        for t in [53.0, 53.5, 55.0] {
+            steps.push(knock_follow(false, false, false, false, &mut since2, t));
+        }
+        assert_eq!(steps, vec![KnockStep::Keep; 3], "standing, with no get-up");
     }
 
     /// One the host stops drawing while it lies is sent as knocked down for the linger,
