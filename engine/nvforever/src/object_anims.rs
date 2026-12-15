@@ -549,10 +549,20 @@ type PosedRig = (&'static Playing, AnyOf<(&'static nvf_play::RefVisual, &'static
 pub fn publish_poses(poses: Option<ResMut<nvf_play::phys::ObjectPoses>>, rigs: Query<PosedRig, Without<nvf_play::DrawOnly>>) {
     let Some(mut poses) = poses else { return };
     let poses = &mut poses.playing;
+    let started = crate::anim_probe::on().then(std::time::Instant::now);
     poses.clear();
+    let mut bytes = 0u64;
     for (p, (visual, group)) in &rigs {
         let Some(r) = group.map(|g| g.form_id).or(visual.map(|v| v.0)) else { continue };
+        bytes += p.name.len() as u64;
         poses.insert(r, (p.name.clone(), p.sequence_time() - p.start));
+    }
+    if let Some(t) = started {
+        use crate::anim_probe::{add, K};
+        add(K::PoseNs, t.elapsed().as_nanos() as u64);
+        add(K::PosePublishes, 1);
+        add(K::PoseRigs, poses.len() as u64);
+        add(K::PoseNameBytes, bytes);
     }
 }
 

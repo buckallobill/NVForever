@@ -234,7 +234,7 @@ order against a restrained target stays (#7362).
 GetDetectionValue read -100 for a detector in combat without line of sight.
 These captures did not time detection loss or the search after breaking sight.
 
-[design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak` uses the
+[design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak` uses the
 cleared Searchlight Airport runway at hour 12 with god mode. The player sneaks from
 2 s and stands still. Fighter GoodspringsSettler01Ref (00104F03) and watcher
 GoodspringsSettler03Ref (00104F0A) have Perception 5 and Assistance 0; the watcher

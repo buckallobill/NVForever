@@ -393,6 +393,27 @@ fn flash_envelope(t: f32) -> f32 {
     primary.max(secondary)
 }
 
+fn precip_style(kind: PrecipitationKind) -> (f32, f32, bool, f32, f32) {
+    match kind {
+        PrecipitationKind::Rain => (2.0, 24.0, true, 0.40, 0.85),
+        PrecipitationKind::Snow => (8.0, 8.0, false, 0.45, 0.90),
+        PrecipitationKind::Ash => (10.0, 10.0, false, 0.35, 0.65),
+        PrecipitationKind::Sandstorm => (110.0, 68.0, false, 0.22, 0.72),
+        PrecipitationKind::RadStorm => (3.0, 28.0, true, 0.42, 0.90),
+        PrecipitationKind::None => (1.0, 1.0, false, 0.0, 1.0),
+    }
+}
+
+fn precip_base_color(spec: PrecipitationSpec) -> Color {
+    let (_, _, _, base_alpha, tint_scale) = precip_style(spec.kind);
+    Color::LinearRgba(LinearRgba::new(
+        (spec.tint.r * tint_scale).clamp(0.0, 1.0),
+        (spec.tint.g * tint_scale * 0.88).clamp(0.0, 1.0),
+        (spec.tint.b * tint_scale * 0.72).clamp(0.0, 1.0),
+        base_alpha,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sync_and_fold(
     mut commands: Commands,
@@ -408,6 +429,8 @@ pub fn sync_and_fold(
     mut point_lights: Query<&mut PointLight>,
     underwater: Option<Res<crate::underwater::CameraSubmerged>>,
 ) {
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::WxNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::WxPasses, 1);
     let dt = time.delta_secs().clamp(0.0, 0.25);
 
     if let Some(bridge) = bridge.as_deref() {
@@ -551,6 +574,23 @@ pub fn sync_and_fold(
         })
     };
 
+    if crate::codemod_probe::on() {
+        crate::codemod_probe::add(crate::codemod_probe::K::WxLayers, state.layers.len() as u64);
+        if next_override.is_some() {
+            crate::codemod_probe::add(crate::codemod_probe::K::WxOverride, 1);
+        }
+        if previous != next_override {
+            crate::codemod_probe::add(crate::codemod_probe::K::WxRefresh, 1);
+            // Only the cloud phase differs: the same override with last frame's phase.
+            if let (Some(p), Some(n)) = (&previous, &next_override) {
+                let mut p = (**p).clone();
+                p.cloud_phase = n.cloud_phase;
+                if p == **n {
+                    crate::codemod_probe::add(crate::codemod_probe::K::WxPhaseOnly, 1);
+                }
+            }
+        }
+    }
     if previous != next_override {
         sky.refresh();
     }
@@ -573,14 +613,7 @@ pub fn sync_and_fold(
             for e in state.precip_entities.drain(..) {
                 commands.entity(e).try_despawn();
             }
-            let (w, h, use_streak, base_alpha, tint_scale) = match spec.kind {
-                PrecipitationKind::Rain => (2.0, 24.0, true, 0.40, 0.85),
-                PrecipitationKind::Snow => (8.0, 8.0, false, 0.45, 0.90),
-                PrecipitationKind::Ash => (10.0, 10.0, false, 0.35, 0.65),
-                PrecipitationKind::Sandstorm => (110.0, 68.0, false, 0.22, 0.72),
-                PrecipitationKind::RadStorm => (3.0, 28.0, true, 0.42, 0.90),
-                PrecipitationKind::None => (1.0, 1.0, false, 0.0, 1.0),
-            };
+            let (w, h, use_streak, _, _) = precip_style(spec.kind);
             let tex = if use_streak {
                 state
                     .streak_tex
@@ -594,12 +627,7 @@ pub fn sync_and_fold(
             };
             let mesh = meshes.add(Rectangle::new(w, h));
             let mat = materials.add(StandardMaterial {
-                base_color: Color::LinearRgba(LinearRgba::new(
-                    (spec.tint.r * tint_scale).clamp(0.0, 1.0),
-                    (spec.tint.g * tint_scale * 0.88).clamp(0.0, 1.0),
-                    (spec.tint.b * tint_scale * 0.72).clamp(0.0, 1.0),
-                    base_alpha,
-                )),
+                base_color: precip_base_color(spec),
                 base_color_texture: Some(tex),
                 emissive: LinearRgba::BLACK,
                 alpha_mode: AlphaMode::Blend,
@@ -637,6 +665,13 @@ pub fn sync_and_fold(
                     ))
                     .id();
                 state.precip_entities.push(entity);
+            }
+        } else if let Some(handle) = state.precip_material.as_ref() {
+            let next_color = precip_base_color(spec);
+            if materials.get(handle).is_some_and(|m| m.base_color != next_color) {
+                if let Some(mut mat) = materials.get_mut(handle) {
+                    mat.base_color = next_color;
+                }
             }
         }
         if let Ok(cam_gt) = cam.single() {
@@ -931,5 +966,69 @@ mod tests {
         let folded =
             fold_weather_layers(&layers, VanillaWeatherBase::default(), 0.0, [0.0; 3]).unwrap();
         assert_eq!(folded.fog_end, Some(2400.0));
+    }
+
+    #[test]
+    fn replacing_precip_tint_at_same_kind_and_count_updates_active_material() {
+        use nvf_play::codemod_p2a::fnv_codemod::phase2a::Phase2aHost;
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<CodemodWeather>()
+            .init_resource::<SkyState>()
+            .insert_resource(Phase2aBridge::default())
+            .add_systems(Update, sync_and_fold);
+
+        let o = owner("tint-mod", 1);
+        let name = LayerName::new("precip").unwrap();
+        let meta = LayerMeta {
+            name: name.clone(),
+            priority: 5,
+            weight: 1.0,
+            mode: BlendMode::Override,
+        };
+        let push = |app: &mut App, density: f32, tint: Rgb| {
+            let bridge = app.world().resource::<Phase2aBridge>();
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SetWeatherLayer {
+                owner: o.clone(),
+                load_ordinal: 0,
+                spec: meta.clone(),
+                patch: Box::new(WeatherLayerPatch {
+                    precipitation: Some(PrecipitationSpec {
+                        kind: PrecipitationKind::Rain,
+                        density,
+                        speed: 1.0,
+                        tint,
+                    }),
+                    ..default()
+                }),
+            }));
+            app.update();
+        };
+        let mat_color = |app: &App| {
+            let handle = app.world().resource::<CodemodWeather>().precip_material.clone().unwrap();
+            app.world().resource::<Assets<StandardMaterial>>().get(&handle).unwrap().base_color
+        };
+
+        // Initial red precipitation at density 0.5.
+        push(&mut app, 0.5, Rgb::new(1.0, 0.0, 0.0));
+        let initial_entities = app.world().resource::<CodemodWeather>().precip_entities.clone();
+        assert!(!initial_entities.is_empty());
+        let red_color = mat_color(&app).to_linear();
+        assert!(red_color.red > 0.5 && red_color.blue == 0.0);
+
+        // Replace with blue tint at identical kind and density (particle count unchanged).
+        push(&mut app, 0.5, Rgb::new(0.0, 0.0, 1.0));
+        assert_eq!(app.world().resource::<CodemodWeather>().precip_entities, initial_entities, "particles are reused");
+        let updated_blue = mat_color(&app);
+
+        // Force a count-changing rebuild with the same blue tint and compare exact RGB.
+        push(&mut app, 1.0, Rgb::new(0.0, 0.0, 1.0));
+        assert_ne!(app.world().resource::<CodemodWeather>().precip_entities.len(), initial_entities.len());
+        let rebuilt_blue = mat_color(&app);
+        assert_eq!(updated_blue, rebuilt_blue, "in-place tint update must match a full rebuild");
     }
 }

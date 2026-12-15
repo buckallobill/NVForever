@@ -42,7 +42,10 @@ come from MO2; its code does not. Only this page changes.
   numbers it [hypothesis: to confirm on a running MO2]); a higher number sits lower and wins. A locked mod or a mod with a problem gets
   an icon, and the details are in its tooltip. Separators are written as MO2's
   `Name_separator`. They can collapse, and dragging one moves its group with it. Dragging
-  works only while the list is in priority order.
+  works only while the list is in priority order. The right-click menu of any row can
+  also collapse or expand every separator at once, the ones a filter hides too; whether
+  each one is collapsed is kept in the lock file beside the list (`mod-locks.txt`, or a
+  profile's `locks.txt`), not in the list itself.
 - **Search.** The search box matches name, type, tag and note. A filter list beside it
   picks All, On, Off, Conflicts or Has plugin.
 - **Tabs.**

@@ -12,6 +12,7 @@
 
 #[cfg(feature = "contained-fs")]
 pub mod anchored;
+pub mod data_setup;
 
 use fnv_bsa::{Archive, ArchiveFile, BsaError, FileRecord, FolderRecord, Header, StoredBlock};
 use std::collections::HashMap;
@@ -127,6 +128,21 @@ pub fn archive_list_overridden() -> bool {
     ARCHIVE_LIST.get().is_some()
 }
 
+/// Whether the archive `name` (a file name, or a path whose last part is one) is one the game
+/// itself ships: an archive of [`DEFAULT_ARCHIVE_LIST`], `Update.bsa`, or one a master of
+/// [`DEFAULT_PLUGINS`] owns by the plugin-archive naming rule (`DeadMoney - Main.bsa`). Any other
+/// archive is a mod's. The base list set by [`set_archive_list`] is not consulted: a mod setup
+/// can add its own archives there (#1142). An archive a mod names after a base master
+/// (`FalloutNV - MyHud.bsa`) counts as the game's [design, #7903: the masters' own stems are
+/// all that is known without the run's load order].
+pub fn is_game_archive(name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if file.eq_ignore_ascii_case("Update.bsa") || DEFAULT_ARCHIVE_LIST.iter().any(|a| a.eq_ignore_ascii_case(file)) {
+        return true;
+    }
+    plugin_stems(&DEFAULT_PLUGINS).iter().any(|stem| plugin_archive_piece(stem, file).is_some())
+}
+
 /// Archive names of a comma-separated list (`SArchiveList` style), trimmed, empty items
 /// dropped.
 pub fn parse_archive_list(list: &str) -> Vec<String> {
@@ -208,6 +224,17 @@ pub fn normal_map_beside(texture: &str) -> Option<String> {
     Some(format!("{}_n{}", &texture[..dot], &texture[dot..]))
 }
 
+/// What kind of source a file is read from ([`Vfs::source_kind`], [`Vfs::read_range`]): a
+/// loose file, an archive entry stored as it is, or one stored compressed (a zlib stream,
+/// which a part of the file cannot be read from without inflating the whole:
+/// docs/spec-notes/bsa.md).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SourceKind {
+    Loose,
+    Stored,
+    Compressed,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Location {
     Archive { archive: usize, folder: usize, file: usize },
@@ -266,6 +293,24 @@ impl MountedArchive {
         Ok(prefix)
     }
 
+    /// The decoded bytes `[offset, offset + len)` of `record` ([`Archive::read_range`]), read
+    /// as [`Self::read_stored`] reads; counted in [`read_stats`] by the bytes read from the
+    /// archive when it succeeds.
+    fn read_range(&self, record: &FileRecord, offset: u64, len: usize) -> Result<fnv_bsa::RangeRead, BsaError> {
+        let asked = std::time::Instant::now();
+        #[cfg(any(windows, unix))]
+        let (got, read) = (asked, self.file.read_range_at(&self.header, self.file_len, record, offset, len));
+        #[cfg(not(any(windows, unix)))]
+        let (got, read) = {
+            let mut reader = self.reader.lock().unwrap_or_else(|p| p.into_inner());
+            let got = std::time::Instant::now();
+            (got, reader.read_range(record, offset, len))
+        };
+        let read = read?;
+        count_read(read.read as usize, got - asked, got.elapsed());
+        Ok(read)
+    }
+
     fn reopen(&self) -> Result<Archive, BsaError> {
         let mut reader = self.file.reopen(&self.path)?;
         if reader.header != self.header || reader.file_len() != self.file_len {
@@ -293,6 +338,12 @@ pub struct Vfs {
     /// The highest archive copy of each loose path that also sits in an archive, which
     /// the loose file hides from [`Vfs::read`] ([`Vfs::read_archived`], #975).
     under_loose: HashMap<String, Location>,
+    /// The archived files whose stored names cannot give their path, by the folder and
+    /// file hashes of their path ([`fnv_bsa::Archive::hash_only`]): an archive written
+    /// without its name tables, or with names that disagree with their hashes. A path
+    /// [`Vfs::index`] does not have is looked for here; one it has from a lower source is
+    /// replaced by a higher archive's copy here (#6139). Empty with the shipped archives.
+    by_hash: HashMap<(u64, u64), Location>,
     /// Archives and folders that could not be read, with why: skipped, not fatal (a
     /// broken mod must not stop the game). Kept so a caller whose log is not up yet can
     /// report them later.
@@ -474,6 +525,7 @@ impl Vfs {
             loose_sorted: Mutex::new(None),
             loose_roots: Vec::new(),
             under_loose: HashMap::new(),
+            by_hash: HashMap::new(),
             skipped: Vec::new(),
             broken: Vec::new(),
         };
@@ -498,8 +550,29 @@ impl Vfs {
             // the same text as normalising `Entry::path`, which builds the decoded folder,
             // the decoded name and the joined path before the normalised copy (#3127).
             // Folders and files go in the order `Archive::entries` gives them.
+            // An archive without folder or file names has no path to index by name: every
+            // file of it is found by its hashes alone, as a file whose names disagree with
+            // its hashes is found by them too (#6139).
+            let named = a.names_present();
+            for &(folder, file) in &a.hash_only {
+                let f = &a.folders[folder];
+                vfs.by_hash.insert((f.hash, f.files[file].hash), Location::Archive { archive: ai, folder, file });
+            }
+            if !a.hash_only.is_empty() {
+                let why = if named { "their names do not match the hashes stored with them" } else { "the archive stores no file or folder names" };
+                tracing::warn!(
+                    archive = %name,
+                    files = a.hash_only.len(),
+                    "archive: {} of its {} files are found by hash only: {why}. A tool that rewrote it (a BSA decompressor) may have left it so; if files it should hold are missing in game, reinstall it or redo that step",
+                    a.hash_only.len(),
+                    a.header.file_count,
+                );
+            }
             let mut prefix = String::new();
             for (folder_index, folder) in a.folders.iter().enumerate() {
+                if !named {
+                    break;
+                }
                 prefix.clear();
                 push_normalized(&mut prefix, &folder.decoded_name());
                 for (file_index, record) in folder.files.iter().enumerate() {
@@ -755,6 +828,13 @@ impl Vfs {
         self.archives.iter().find(|archive| archive.name.eq_ignore_ascii_case(name)).map(|archive| archive.path.as_path())
     }
 
+    /// How many files the mounted archive `name` lists (matched without case); `None` when
+    /// it is not mounted. A run logs it for the base archives, so a log shows an archive
+    /// that a tool rewrote with fewer files than the game's own (#7951).
+    pub fn archive_file_count(&self, name: &str) -> Option<usize> {
+        self.archives.iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.folders.iter().map(|f| f.files.len()).sum())
+    }
+
     /// The game's `Data` folder (its top-level files, `Credits.txt`, are not in the asset
     /// namespace).
     pub fn data_dir(&self) -> &Path {
@@ -771,14 +851,59 @@ impl Vfs {
         &self.broken
     }
 
+    /// Where the file at `key` (normalised) is read from: by its path ([`Vfs::index`]), or
+    /// by its hashes from an archive whose names cannot give it ([`Vfs::by_hash`]), the
+    /// higher source of the two. A loose file is above every archive.
+    fn locate(&self, key: &str) -> Option<Location> {
+        let named = self.index.get(key).copied();
+        if self.by_hash.is_empty() || matches!(named, Some(Location::Loose)) {
+            return named;
+        }
+        let hashed = fnv_bsa::path_hashes(key).and_then(|h| self.by_hash.get(&h).copied());
+        match (named, hashed) {
+            (Some(Location::Archive { archive: a, .. }), Some(h @ Location::Archive { archive: b, .. })) if b > a => Some(h),
+            (None, h) => h,
+            (n, _) => n,
+        }
+    }
+
+    /// The highest archive copy of `key`, also when a loose file hides it.
+    fn locate_archived(&self, key: &str) -> Option<Location> {
+        match self.locate(key)? {
+            Location::Loose => {
+                let under = self.under_loose.get(key).copied();
+                let hashed = fnv_bsa::path_hashes(key).and_then(|h| self.by_hash.get(&h).copied());
+                match (under, hashed) {
+                    (Some(Location::Archive { archive: a, .. }), Some(h @ Location::Archive { archive: b, .. })) if b > a => Some(h),
+                    (None, h) => h,
+                    (u, _) => u,
+                }
+            }
+            at => Some(at),
+        }
+    }
+
     pub fn exists(&self, path: &str) -> bool {
-        self.index.contains_key(&*normalize_cow(path))
+        self.locate(&normalize_cow(path)).is_some()
+    }
+
+    /// The archive that should hold `path` and does not: the highest mounted archive with a
+    /// folder of the path's folder hash, when no source has the file. A base archive that
+    /// holds a folder the game reads from but lacks a file in it was damaged or cut down
+    /// (#6139); `None` when the file is found or no archive has its folder.
+    pub fn archive_lacking(&self, path: &str) -> Option<&str> {
+        let key = normalize_cow(path);
+        if self.locate(&key).is_some() {
+            return None;
+        }
+        let (folder, _) = fnv_bsa::path_hashes(&key)?;
+        self.archives.iter().rev().find(|a| a.folders.iter().any(|f| f.hash == folder)).map(|a| a.name.as_str())
     }
 
     /// Which source provides `path`: an archive name, or `"loose"`.
     pub fn source_of(&self, path: &str) -> Option<&str> {
-        match self.index.get(&*normalize_cow(path))? {
-            Location::Archive { archive, .. } => Some(&self.archives[*archive].name),
+        match self.locate(&normalize_cow(path))? {
+            Location::Archive { archive, .. } => Some(&self.archives[archive].name),
             Location::Loose => Some("loose"),
         }
     }
@@ -796,17 +921,17 @@ impl Vfs {
     /// Decoded contents of `path`, or `None` when no source has it.
     pub fn read(&self, path: &str) -> Option<std::io::Result<Vec<u8>>> {
         let key = normalize_cow(path);
-        Some(self.read_at(&key, *self.index.get(&*key)?))
+        Some(self.read_at(&key, self.locate(&key)?))
     }
 
     /// Read up to `limit` decoded bytes from the winning source for `path`.
     pub fn read_prefix(&self, path: &str, limit: usize) -> Result<Vec<u8>, VfsError> {
         let key = normalize_cow(path);
-        let at = self.index.get(&*key).ok_or_else(|| {
+        let at = self.locate(&key).ok_or_else(|| {
             VfsError::Io(PathBuf::from(path), io::ErrorKind::NotFound.into())
         })?;
         let asked = std::time::Instant::now();
-        match *at {
+        match at {
             Location::Loose => {
                 let path = &self.loose[&*key];
                 let mut bytes = Vec::new();
@@ -823,6 +948,55 @@ impl Vfs {
         }
     }
 
+    /// What kind of source the winning copy of `path` is ([`SourceKind`]), from the index
+    /// and the archive's records: nothing is read. `None` when no source has it.
+    pub fn source_kind(&self, path: &str) -> Option<SourceKind> {
+        Some(match *self.index.get(&*normalize_cow(path))? {
+            Location::Loose => SourceKind::Loose,
+            Location::Archive { archive, folder, file } => {
+                let mounted = &self.archives[archive];
+                if fnv_bsa::entry_compressed(&mounted.header, &mounted.folders[folder].files[file]) {
+                    SourceKind::Compressed
+                } else {
+                    SourceKind::Stored
+                }
+            }
+        })
+    }
+
+    /// The decoded bytes `[offset, offset + len)` of the winning copy of `path`, and the kind
+    /// of source they came from; `None` when no source has it. A loose file is opened and
+    /// read at exactly those bytes; an archive entry as [`fnv_bsa::Archive::read_range`]
+    /// reads it (a stored one at those bytes, a compressed one read and inflated whole). A
+    /// range past the end of the file is an error of kind `InvalidInput`, never a short
+    /// read. Counted in [`read_stats`] as [`Self::read`] counts, by the bytes read: one more
+    /// file for each call.
+    pub fn read_range(&self, path: &str, offset: u64, len: usize) -> Option<io::Result<(Vec<u8>, SourceKind)>> {
+        let key = normalize_cow(path);
+        Some(match *self.index.get(&*key)? {
+            Location::Loose => self.read_loose_range(&key, offset, len).map(|b| (b, SourceKind::Loose)),
+            Location::Archive { archive, folder, file } => {
+                let mounted = &self.archives[archive];
+                let record = &mounted.folders[folder].files[file];
+                mounted
+                    .read_range(record, offset, len)
+                    .map(|r| (r.bytes, if r.compressed { SourceKind::Compressed } else { SourceKind::Stored }))
+                    .map_err(|e| match e {
+                        // The out-of-range refusal keeps its kind.
+                        BsaError::Io(e) => io::Error::new(e.kind(), format!("{key}: {e}")),
+                        e => io::Error::other(format!("{key}: {e}")),
+                    })
+            }
+        })
+    }
+
+    fn read_loose_range(&self, key: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let t = std::time::Instant::now();
+        let bytes = read_physical_range(&self.loose[key], offset, len).map_err(|e| io::Error::new(e.kind(), format!("{key}: {e}")))?;
+        count_read(bytes.len(), std::time::Duration::ZERO, t.elapsed());
+        Ok(bytes)
+    }
+
     /// [design] A worker-local reader with the same mounted source precedence as
     /// this VFS. Archive handles are opened on first use, with their own seek cursors.
     pub fn independent_reader(&self) -> IndependentReader<'_> {
@@ -834,10 +1008,7 @@ impl Vfs {
     /// copy a loose replacement hides (docs/design/ui-tile-tree.md, #975).
     pub fn read_archived(&self, path: &str) -> Option<std::io::Result<Vec<u8>>> {
         let key = normalize_cow(path);
-        let at = match *self.index.get(&*key)? {
-            Location::Loose => *self.under_loose.get(&*key)?,
-            at => at,
-        };
+        let at = self.locate_archived(&key)?;
         Some(self.read_at(&key, at))
     }
 
@@ -862,7 +1033,7 @@ impl Vfs {
     /// counts once its stored bytes are read, a loose one when it is read whole.
     pub fn read_at_most(&self, path: &str, stored: usize, contents: usize) -> Option<std::io::Result<Vec<u8>>> {
         let key = normalize_cow(path);
-        Some(match *self.index.get(&*key)? {
+        Some(match self.locate(&key)? {
             Location::Loose => self.read_loose_at_most(&key, stored.min(contents)),
             Location::Archive { archive, folder, file } => self.read_archived_at_most(&key, (archive, folder, file), stored, contents),
         })
@@ -953,7 +1124,8 @@ impl Vfs {
         keys[start..].iter().take_while(|k| k.starts_with(&pre)).cloned().collect()
     }
 
-    /// Every path (normalised) for which `pred` holds, sorted.
+    /// Every path (normalised) for which `pred` holds, sorted. A file found by its hashes
+    /// only ([`Vfs::by_hash`]) has no path to list and is not among them.
     pub fn paths(&self, pred: impl Fn(&str) -> bool) -> Vec<String> {
         let mut v: Vec<String> = self.index.keys().filter(|k| pred(k)).cloned().collect();
         v.sort();
@@ -971,7 +1143,7 @@ pub struct IndependentReader<'a> {
 impl IndependentReader<'_> {
     pub fn read(&mut self, path: &str) -> Option<std::io::Result<Vec<u8>>> {
         let key = normalize_cow(path);
-        Some(match *self.vfs.index.get(&*key)? {
+        Some(match self.vfs.locate(&key)? {
             Location::Loose => self.vfs.read_loose(&key),
             Location::Archive { archive, folder, file } => self.read_archive(archive, folder, file),
         })
@@ -1003,6 +1175,21 @@ fn take_at_most(mut from: impl std::io::Read, len: u64, most: usize) -> std::io:
         _ if room == most => Err(over(len + 1)),
         _ => Err(Error::other(format!("it grew past its {len} bytes while it was read"))),
     }
+}
+
+/// Bytes `[offset, offset + len)` of the file at `physical`: refused (`InvalidInput`) when the
+/// opened file's length does not hold them, else read at exactly them.
+fn read_physical_range(physical: &Path, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(physical)?;
+    let size = file.metadata()?.len();
+    if offset.checked_add(len as u64).is_none_or(|end| end > size) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("bytes {offset}..{} asked for, the file holds {size}", offset.saturating_add(len as u64))));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0u8; len];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn too_large(key: &str, how: std::fmt::Arguments) -> std::io::Error {
@@ -1333,6 +1520,16 @@ fn bsa_scan_roots(layers: &[PathBuf]) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_games_own_archives_are_told_from_a_mods() {
+        for n in ["Fallout - Misc.bsa", "fallout - misc.bsa", "Update.bsa", "DeadMoney - Main.bsa", "GunRunnersArsenal - Sounds.bsa", "C:\\Games\\FNV\\Data\\Fallout - Meshes.bsa", "/mods/Update.bsa"] {
+            assert!(is_game_archive(n), "{n}");
+        }
+        for n in ["DarnifiedUI.bsa", "MyHud - Main.bsa", "/home/me/mods/vui.bsa", "Fallout - Misc2.bsa.bak", "Other.bsa"] {
+            assert!(!is_game_archive(n), "{n}");
+        }
+    }
     use super::*;
 
     /// The install check (fnv-install) asks for every archive of the default list and
@@ -2067,5 +2264,7 @@ mod tests {
 
 #[cfg(test)]
 mod at_most_tests;
+#[cfg(test)]
+mod hash_only_tests;
 #[cfg(test)]
 mod own_loose_tests;

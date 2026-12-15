@@ -598,6 +598,8 @@ pub fn delete_reference(g: &mut Game, ctx: &ConsoleCtx, _a: &[String]) -> Result
     let what = label(g, r);
     g.extra.entry(r).or_default().marked_for_delete = true;
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;
+    // What scripts had it do ends with it, as on MarkForDelete (#7043).
+    super::refs::drop_orders(g, r);
     Ok(vec![format!("{what} deleted")])
 }
 
@@ -1154,13 +1156,14 @@ mod tests {
         let (console, other) = unhandled_unused(&j);
         eprintln!("unhandled console functions: {console:?}
 unhandled other vanilla functions: {other:?}");
-        // #5258, #5444, #6306, and #5605 land as independent registrations. Account for whichever are present.
+        // #5258, #5444, #6306, #5605 and #7376 land as independent registrations. Account for whichever are present.
         let implemented = [
             "GetWindSpeed",
             "GetIsPlayableRace",
             "GetArmorRatingUpperBody",
             "GetWalkSpeed",
             "ChallengeLocked",
+            "IsContinuingPackagePCNear",
         ]
             .into_iter()
             .filter(|name| super::super::lookup_name(name).is_some())

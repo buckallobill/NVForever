@@ -39,7 +39,7 @@ counts each stub's calls; condition uses (CTDA) are the catalogue's
 (`schemas/script/functions.json`, from xEdit's table and the masters' scan). It lists every
 stub and no-op with its status and catalogue origin (`GECK1`, `VEGAS1`, … or an extender's,
 with the stub count per origin in `summary.by_origin`), sorted by use, and the functions
-used but not registered at all (§6). The smoke scenario `script-stubs` (tools/smoke/scenarios.toml) checks the counts
+used but not registered at all (§6). The smoke scenario `script-stubs` (tools/smoke/scenarios/) checks the counts
 of §1, kept in tools/smoke/expected/script-stubs.toml (a branch that implements a stub
 changes them there; `cargo test -p fnv-game` checks the stub and status counts against the
 registry).
@@ -624,6 +624,13 @@ knows. Over the ten masters it finds none [observed: 2026-11-23].
 AddItemToLeveledList, IsDLCInstalled and GetXPForNextLevel were registered in §3.2.
 GetOffersServicesNow (0x10FF; no use in the masters, for mods' vendor conditions) was
 registered 2026-10-21 ([vendor-services](../spec-notes/vendor-services.md) §3).
+IsContinuingPackagePCNear (0x1096, condition 150; no use in the masters) was registered
+2026-12-12 (#7376): 1 while the actor's last periodic choice, or its schedule duration's
+end, wanted another package and Continue If PC Near holds the current one with the player
+in its cell, 0 once the player leaves [documented: GECK wiki IsContinuingPackagePCNear;
+hypothesis: that the wish is latched at the choice rather than checked at each call]
+(`Game::continuing_package_pc_near`, `package_choice.rs`
+`is_continuing_package_pc_near_reads_the_held_wish`).
 
 ## 7. Checks
 

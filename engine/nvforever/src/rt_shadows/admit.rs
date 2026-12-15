@@ -61,6 +61,10 @@ pub(crate) enum Refusal {
     Limit(String),
     /// The room was refused (the bounce light's live updates took none for the visit).
     Room(String),
+    /// The bounce light's known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`): the effects
+    /// trace the room the bounce light keeps, which it never keeps on such an adapter, so nothing
+    /// of theirs is made there either.
+    KnownCrash,
 }
 
 impl Refusal {
@@ -69,6 +73,7 @@ impl Refusal {
             Refusal::NoRayQueries => "the device has no ray queries".into(),
             Refusal::Limit(why) => format!("a limit is short: {why}"),
             Refusal::Room(why) => format!("the room was refused: {why}"),
+            Refusal::KnownCrash => crate::rtgi_volume::KNOWN_CRASH_WHY.into(),
         }
     }
 }

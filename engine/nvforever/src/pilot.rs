@@ -1344,6 +1344,32 @@ fn fast_travel_leg(path: &fnv_nav::Path, scripted: impl Fn(u32) -> bool) -> Opti
     }
 }
 
+/// What of a long way up to a locked door is cut short (a stand-in for fast travel): the
+/// stretch that ends at the door when that stretch is out of doors, up to the door; when
+/// the door is indoors (Francine Garret's behind the Atomic Wrangler's bar, #5184), the
+/// last stretch out of doors before it, whole, as [`fast_travel_leg`] cuts an open way.
+/// An interior is never a fast travel away, so cutting the door's own leg cut nothing and
+/// the player walked from Goodsprings to Freeside. Never past a door whose script does
+/// something when used, as for an open way. `None` when nothing out of doors is left.
+fn locked_door_cut(path: &fnv_nav::Path, locked: impl Fn(u32) -> bool, scripted: impl Fn(u32) -> bool) -> Option<(Space, Vec<[f32; 3]>)> {
+    let (at, pts) = path.legs.iter().enumerate().find_map(|(i, leg)| {
+        if let Some(stop) = leg.door_stops.iter().find(|st| locked(st.door)) {
+            return Some((i, leg.points[..=stop.point.min(leg.points.len().saturating_sub(1))].to_vec()));
+        }
+        leg.door.is_some_and(|d| locked(d.door)).then(|| (i, leg.points.clone()))
+    })?;
+    let (at, pts) = if matches!(path.legs[at].space, Space::World(_)) {
+        (at, pts)
+    } else {
+        let before = path.legs[..at].iter().rposition(|l| matches!(l.space, Space::World(_)))?;
+        (before, path.legs[before].points.clone())
+    };
+    match path.legs[..at].iter().position(|l| l.door.is_some_and(|d| scripted(d.door))) {
+        Some(i) => matches!(path.legs[i].space, Space::World(_)).then(|| (path.legs[i].space, path.legs[i].points.clone())),
+        None => Some((path.legs[at].space, pts)),
+    }
+}
+
 /// An observed load-door crossing advances its leg or starts a new plan on the far side.
 fn crossed_load_door(w: &mut Walk, scripted: bool, same_space: bool, now: f64, feet: [f32; 3]) {
     if scripted {
@@ -1428,7 +1454,7 @@ fn update_walk_travel(w: &mut Walk, here: Place, moving_to: Option<Space>, now: 
 
 #[cfg(test)]
 mod scripted_door_travel_tests {
-    use super::{ByHand, Follower, MOJAVE, Place, Space, WALK_MAX, WalkTravel, crossed_load_door, fast_travel_leg, fast_travel_to, remember_scripted_load_door, update_walk_travel, walk_to};
+    use super::{ByHand, Follower, MOJAVE, Place, Space, WALK_MAX, WalkTravel, crossed_load_door, fast_travel_leg, fast_travel_to, locked_door_cut, remember_scripted_load_door, update_walk_travel, walk_to};
     use fnv_nav::{Leg, Path, graph::DoorEdge};
 
     const SCRIPTED: u32 = 1;
@@ -1451,6 +1477,46 @@ mod scripted_door_travel_tests {
         assert_eq!(fast_travel_leg(&route(Space::World(10)), scripted), Some(0));
         assert_eq!(fast_travel_leg(&route(Space::Interior(10)), scripted), None);
         assert_eq!(fast_travel_leg(&route(Space::World(10)), |_| false), Some(1));
+    }
+
+    /// Out of doors to an interior whose locked door is the way (#5184): the stretch out of
+    /// doors is cut, whole, not the interior's (never a fast travel away).
+    #[test]
+    fn a_locked_door_indoors_cuts_the_stretch_out_of_doors_before_it() {
+        const LOCKED: u32 = 7;
+        let door = |d| Some(DoorEdge { door: d, to_door: 0, arrival: [0.0; 3], arrival_heading: 0.0, to: 0, door_at: None });
+        let leg = |space, end: f32, door| Leg {
+            space, points: vec![[0.0, 0.0, 0.0], [end / 2.0, 0.0, 0.0], [end, 0.0, 0.0]],
+            corridor: Vec::new(), door, door_stops: Vec::new(), hops: Vec::new(),
+        };
+        let interior = Space::Interior(0x0010_0000);
+        let path = |legs: Vec<Leg>| Path { length: WALK_MAX * 3.0, legs, expanded: 0, start_snap: 0.0, goal_snap: 0.0 };
+        let locked = |d| d == LOCKED;
+
+        // Mojave, through the casino's door (unlocked), to the locked door at its end.
+        let indoors = path(vec![leg(Space::World(MOJAVE), WALK_MAX * 3.0, door(2)), leg(interior, 800.0, door(LOCKED)), leg(interior, 100.0, None)]);
+        let (space, pts) = locked_door_cut(&indoors, locked, |_| false).expect("a stretch out of doors");
+        assert_eq!(space, Space::World(MOJAVE));
+        assert_eq!(pts, indoors.legs[0].points);
+        assert!(fast_travel_to(Space::World(MOJAVE), space));
+
+        // The locked door opens in place inside: the same.
+        let mut stop = indoors.clone();
+        stop.legs[1].door = None;
+        stop.legs[1].door_stops.push(fnv_nav::DoorStop { door: LOCKED, point: 1 });
+        assert_eq!(locked_door_cut(&stop, locked, |_| false).map(|c| c.0), Some(Space::World(MOJAVE)));
+
+        // A locked door out of doors: its own stretch, up to the door.
+        let mut outdoors = path(vec![leg(Space::World(MOJAVE), WALK_MAX * 3.0, None)]);
+        outdoors.legs[0].door_stops.push(fnv_nav::DoorStop { door: LOCKED, point: 1 });
+        assert_eq!(locked_door_cut(&outdoors, locked, |_| false), Some((Space::World(MOJAVE), outdoors.legs[0].points[..=1].to_vec())));
+
+        // Nothing out of doors before it, or a scripted door from indoors in the way: none.
+        let inside = path(vec![leg(interior, 800.0, door(LOCKED))]);
+        assert_eq!(locked_door_cut(&inside, locked, |_| false), None);
+        let scripted = path(vec![leg(interior, 800.0, door(SCRIPTED)), leg(Space::World(MOJAVE), WALK_MAX * 3.0, door(2)), leg(interior, 800.0, door(LOCKED))]);
+        assert_eq!(locked_door_cut(&scripted, locked, |d| d == SCRIPTED), None);
+        assert_eq!(locked_door_cut(&scripted, locked, |_| false).map(|c| c.0), Some(Space::World(MOJAVE)));
     }
 
     #[test]
@@ -2206,17 +2272,7 @@ fn walk_inner(
                     Ok(path) if path.length > WALK_MAX && !w.cut && !h.locks.movement => {
                         w.cut = true;
                         let locked = |d: u32| nav.graph.door_locks.contains_key(&d);
-                        let mut upto: Option<(Space, Vec<[f32; 3]>)> = None;
-                        for leg in &path.legs {
-                            if let Some(stop) = leg.door_stops.iter().find(|st| locked(st.door)) {
-                                upto = Some((leg.space, leg.points[..=stop.point.min(leg.points.len() - 1)].to_vec()));
-                                break;
-                            }
-                            if leg.door.is_some_and(|d| locked(d.door)) {
-                                upto = Some((leg.space, leg.points.clone()));
-                                break;
-                            }
-                        }
+                        let upto = h.game(|g| locked_door_cut(&path, locked, |door| door_scripted(g, door))).flatten();
                         match upto.filter(|(space, pts)| (fast_travel_to(here.space, *space) || capital_world(h, *space)) && pts.len() > 1) {
                             Some((space, pts)) => {
                                 let at = Place { space, pos: tail_point(&pts, WALK_TAIL) };

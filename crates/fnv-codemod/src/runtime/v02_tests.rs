@@ -71,7 +71,7 @@ fn manifest_api_version_gates_capability_tokens() {
         .filter(|c| c.interfaces.is_empty())
     {
         let manifest = with_permissions(
-            &MANIFEST.replace("api = \"0.1\"", "api = \"0.2\""),
+            &MANIFEST.replace("api = \"0.1\"", &format!("api = \"{}\"", capability.since.as_str())),
             &format!("\"{}\"", capability.token),
         );
         let error = Manifest::parse(&manifest).unwrap_err();
@@ -83,7 +83,7 @@ fn manifest_api_version_gates_capability_tokens() {
     }
     assert_eq!(v02.api, "0.2");
 
-    for api in ["0.3", "1.0", "0.2.0", ""] {
+    for api in ["0.5", "1.0", "0.2.0", ""] {
         let error = Manifest::parse(&MANIFEST.replace("api = \"0.1\"", &format!("api = \"{api}\"")))
             .unwrap_err();
         assert!(error.to_string().contains("unsupported code-mod API"), "{api}: {error}");
@@ -104,7 +104,15 @@ function-prefix = "LuaTwo_"
     assert_eq!(Manifest::parse(script).unwrap().api_version().unwrap(), ApiVersion::V02);
     assert!(Manifest::parse(&script.replace("api = \"0.2\"", "api = \"0.1\"")).is_ok());
     assert_eq!(crate::API_VERSION, "0.1");
-    assert_eq!(crate::API_VERSIONS, ["0.1", "0.2"]);
+    // Script runtimes go up to 0.3.1; 0.4's motion tier needs a compiled component.
+    for spelling in crate::API_VERSIONS {
+        let parsed = Manifest::parse(&script.replace("api = \"0.2\"", &format!("api = {spelling:?}")));
+        if *spelling == "0.4" {
+            assert!(parsed.unwrap_err().to_string().contains("requires a compiled component"));
+            continue;
+        }
+        assert_eq!(parsed.unwrap().api_version().unwrap().as_str(), *spelling);
+    }
 }
 
 #[test]
@@ -124,7 +132,7 @@ fn preflight_keeps_01_strict_and_admits_02_imports_only_for_02_manifests() {
 
     for (name, message) in [
         ("nvforever:api/forms@0.2.0", "unavailable in code-mod API 0.2"),
-        ("nvforever:api/mod-scope@0.3.0", "incompatible with code-mod API 0.2"),
+        ("nvforever:api/mod-scope@0.3.0", "requires api = \"0.3\""),
         ("nvforever:api/mod-scope@0.2.0-rc1", "incompatible with code-mod API 0.2"),
         ("nvforever:api/weather@0.2.0", "unavailable in code-mod API 0.2"),
     ] {

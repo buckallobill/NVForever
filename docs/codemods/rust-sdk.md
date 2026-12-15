@@ -1,7 +1,7 @@
 # Rust SDK authoring
 
 Use the `fnvtool` that ships with an NVForever build supporting the Rust SDK
-and API `0.1`.
+and API `0.1`, `0.2`, `0.3`, or `0.3.1`.
 
 ## Create and build a project
 
@@ -10,7 +10,9 @@ and API `0.1`.
    `fnvtool codemod doctor` to see toolchain and target status.
 2. Run `fnvtool codemod doctor --install` to add `wasm32-wasip2`. This target
    builds a component directly.
-3. Run `fnvtool codemod new my-mod` and enter `my-mod`. The project contains
+3. Run `fnvtool codemod new my-mod` (or pass `--api <VERSION>` for `0.1`, `0.2`,
+   `0.3`, or `0.3.1`; omitting `--api` selects the latest supported version,
+   `0.3.1` [design]) and enter `my-mod`. The project contains
    a copy of the matching SDK. Edit the author, name, and description in
    `codemod.toml`. For the first run, keep the generated `function-prefix`
    of `Mod_my_mod_` and the registered function name `Mod_my_mod_Add`.
@@ -85,6 +87,19 @@ the host's result bounds.
 Use `on_config_changed` for settings updates and `on_visual_tick` for
 visual-tier work. The [API design](../design/code-mods.md#8-the-api-version-01-nvforeverapi010)
 lists the applicable permissions and stage rules.
+
+## API 0.2 and 0.3 in Rust
+
+API `0.1` is the frozen compatibility surface. APIs `0.2` and `0.3` are unstable
+until a named release freezes them and may change between releases.
+
+For `api = "0.2"`, implement `nvforever_codemod::v02::CodeModV02` and export
+with `export_codemod_v02!(MyMod)`. For API 0.3 or 0.3.1, implement
+`nvforever_codemod::v03::CodeModV03` (adding `on_event_v03` and
+`on_interop_call`) and export with `export_codemod_v03!(MyMod)`. See the
+[API 0.3 authoring guide](api-0.3.md) and
+[`schemas/codemod/wit-v03/world.wit`](../../schemas/codemod/wit-v03/world.wit)
+for all `0.3` interfaces and capability tokens.
 
 ## Build on GitHub
 

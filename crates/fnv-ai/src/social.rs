@@ -205,7 +205,7 @@ pub(crate) struct Social {
     /// Until when each actor that commented on a fight watches quietly.
     observed: BTreeMap<FormId, f64>,
     /// Spectators running from a fight: when they last set off.
-    fleeing: BTreeMap<FormId, f64>,
+    pub(crate) fleeing: BTreeMap<FormId, f64>,
     /// The player's body last frame: a gun's shot going, a throw going.
     player_was: (bool, bool),
     /// The reference in the player's iron sights last frame (`None` when not aiming).

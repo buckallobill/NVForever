@@ -29,6 +29,9 @@
 //!   the game's hold-POV camera; design: the owner 2026-10-19, replacing playtest list 5
 //!   item 23's return to first person].
 //!   The mouse wheel zooms the third-person camera.
+//!   On a controller, Toggle POV held with the right stick pushed forward or back zooms it
+//!   instead, on to first person at the near end, and letting go switches nothing
+//!   ([`stick_zoom`]; docs/design/controller.md, #8014).
 //! - Detached camera (the settings page's Gameplay › Camera switch, off by default): 360-degree
 //!   movement in third person. The mouse turns the camera around the player, not the player,
 //!   and the player turns to run the way they are pushed, seen from the camera, playing the
@@ -94,6 +97,10 @@ pub struct Orbit {
     /// The camera is detached ([`detach_camera`]): `yaw` is where it looks off the
     /// player's heading, and it does not swing back.
     pub free: bool,
+    /// On a controller, this hold's right stick zooms the third-person camera instead of
+    /// circling it ([`stick_zoom`]), so letting go does not switch the view either
+    /// [design: #8014].
+    pub zooming: bool,
 }
 
 impl Orbit {
@@ -107,7 +114,7 @@ impl Orbit {
     /// playtest list 5 item 23's return to first person) [design: the original's hold-POV
     /// camera is not captured].
     pub fn released(self) -> Orbit {
-        Orbit { held: false, look_after: None, ..self }
+        Orbit { held: false, look_after: None, zooming: false, ..self }
     }
 
     pub(crate) fn looks_around_player(&self) -> bool {
@@ -209,6 +216,10 @@ pub struct PlayerControl {
     /// camera has travelled from its place behind the player to the first-person eye, 0 to 1.
     /// [`Self::pov`] stays the player's own.
     pub talk_camera: f32,
+    /// A conversation's free camera stands clear of the eye (`crate::dialogue_orbit`, #6623):
+    /// counted as a third-person view, so the player's body is drawn. [`Self::pov`] stays
+    /// the player's own, and [`place_camera`] places the close-up under it as before.
+    pub talk_orbit: bool,
 }
 
 impl Default for PlayerControl {
@@ -238,6 +249,7 @@ impl Default for PlayerControl {
             cinematic: false,
             scene_cam: false,
             talk_camera: 0.0,
+            talk_orbit: false,
         }
     }
 }
@@ -274,7 +286,7 @@ impl PlayerControl {
     /// conversation's close-up has come so close that the body goes
     /// ([`TALK_CAMERA_CLOSE`]), or a camera that does (the creator's, a kill camera).
     pub fn third_person_view(&self) -> bool {
-        self.portrait.is_some() || self.cinematic || self.scene_cam || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
+        self.portrait.is_some() || self.cinematic || self.scene_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
     }
 
     /// The heading the view looks along for a player facing `heading`: turned by the
@@ -543,7 +555,7 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     }
     g.gaps.always_run = control.always_run;
     // The player's own view: a conversation's close-up does not change what scripts see.
-    g.set_first_person(!PlayerControl { talk_camera: 0.0, ..*control }.third_person_view());
+    g.set_first_person(!PlayerControl { talk_camera: 0.0, talk_orbit: false, ..*control }.third_person_view());
     let mut m = g.motion(fnv_sim::FormId::PLAYER_REF);
     if m.sneaking != control.sneak {
         m.sneaking = control.sneak;
@@ -610,7 +622,7 @@ pub const SPOT_SLIDER_STEP: f32 = 5.0;
 pub const SHOULDER_STEP: f32 = 25.0;
 /// How close the third-person camera may come to what is behind it, game units
 /// [engineering choice].
-const WALL_MARGIN: f32 = 8.0;
+pub(crate) const WALL_MARGIN: f32 = 8.0;
 
 /// Speed while sneaking as a fraction of walking or running: `fMoveSneakMult`, 0.57 in
 /// FalloutNV.esm (used when the plugins lack it) [observed: the player sneaking forward
@@ -876,13 +888,20 @@ pub fn read_controls(
     campfire: Option<Res<crate::campfire::SecondAction>>,
     weapon_wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
+    (phase3f, phase3g): (
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
+    ),
     aim: AimContext<'_, '_>,
 ) {
     control.holstered_by_input = false;
     if let Some(held) = held_sneak.as_deref_mut() {
         control.sneak = held.base(control.sneak);
     }
-    if *state.get() != PlayState::Playing {
+    if *state.get() != PlayState::Playing
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         if (cfg!(target_os = "android") || held_sneak.is_some()) && std::mem::take(&mut *native_sneak_hold) {
             control.sneak = false;
         }
@@ -1073,9 +1092,36 @@ pub fn read_controls(
     if c.orbit.look_after.is_some_and(|deadline| now >= deadline) {
         c.orbit.look_after = None;
     }
+    // On a controller, Toggle View held with the right stick pushed forward or back zooms
+    // the third-person camera as the mouse wheel does (#8014); a push to the side still
+    // circles it. Only on Toggle View's own hold (not Orbit Camera's split binding, where
+    // Toggle View switches the view as it is pressed).
+    if c.orbit.held && !orbit_split && input.controller() && !c.orbit.moved {
+        let v = crate::pad::stick(&input.pads, false);
+        let allowed = switches.as_ref().is_none_or(|s| s.vanity_wheel)
+            && !input.suppressed()
+            && !input.hold.as_deref().is_some_and(|h| h.glance)
+            && !crate::quick_loot::holds_input()
+            && !vats.as_deref().is_some_and(|v| v.holds_view());
+        if !c.orbit.zooming && allowed && stick_picks_zoom(v) {
+            c.orbit.zooming = true;
+            info!("Toggle View held: the right stick zooms the camera");
+        }
+        if c.orbit.zooming && allowed {
+            // On the game clock, as the right stick's look turns (`crate::player::mouse_look`).
+            let before = c.pov;
+            (c.pov, c.distance) = stick_zoom(c.pov, c.distance, v.y, time.delta_secs());
+            if c.pov != before {
+                info!("view: {:?} (Toggle View held, the right stick zoomed)", c.pov);
+            }
+        }
+    }
     if c.orbit.held && input.just_released(orbit_key) {
+        let zoomed = c.orbit.zooming;
         c.orbit = c.orbit.released();
-        if c.orbit.moved {
+        if zoomed {
+            // The stick zoomed: the view stays as the zoom left it.
+        } else if c.orbit.moved {
             // The player's tweak puts a first-person view back [design: docs/design/tweaks.md].
             c.pov = crate::vanity::end_view(c.pov == Pov::First, tweaks.as_ref().is_some_and(|t| t.vanity_returns_first));
         } else if !orbit_split {
@@ -1111,6 +1157,36 @@ pub fn read_controls(
 /// Third-person distance after a wheel motion (+ towards the player).
 pub fn zoom(distance: f32, wheel: f32) -> f32 {
     (distance * 0.9f32.powf(wheel)).clamp(MIN_DISTANCE, MAX_DISTANCE)
+}
+
+/// The right stick's full push zooms as fast as this many mouse-wheel lines a second, so it
+/// crosses from the farthest to the nearest third-person distance in about 2.4 s
+/// [engineering choice: #8014 asks only for the wheel's zoom on the stick].
+pub const STICK_ZOOM_LINES: f32 = 8.0;
+/// How far the right stick must be pushed (past its dead zone, 0 to 1) before a Toggle View
+/// hold decides whether it zooms or circles the camera [engineering choice: a stick at rest
+/// can drift a little either way].
+pub const STICK_PICK: f32 = 0.25;
+
+/// Whether this right-stick push, Toggle View held on a controller, zooms (mostly forward or
+/// back) rather than circles the camera (mostly to the side) [design: #8014].
+pub fn stick_picks_zoom(stick: Vec2) -> bool {
+    stick.length() >= STICK_PICK && stick.y.abs() > stick.x.abs()
+}
+
+/// One frame (`dt` seconds) of the right stick's zoom with Toggle View held: `push` forward
+/// (+) brings the camera closer as the wheel does ([`zoom`]), and once it is as close as it
+/// comes the view goes to first person; back (−) from first person comes out to the nearest
+/// third-person distance, then farther out up to [`MAX_DISTANCE`] [design: #8014, "down to
+/// first person at the end"]. Returns the view and the distance.
+pub fn stick_zoom(pov: Pov, distance: f32, push: f32, dt: f32) -> (Pov, f32) {
+    let lines = push * STICK_ZOOM_LINES * dt;
+    match pov {
+        Pov::First if lines < 0.0 => (Pov::Third, MIN_DISTANCE),
+        Pov::First => (Pov::First, distance),
+        Pov::Third if lines > 0.0 && distance <= MIN_DISTANCE => (Pov::First, MIN_DISTANCE),
+        Pov::Third => (Pov::Third, zoom(distance, lines)),
+    }
 }
 
 /// Where the third-person camera wants to be: from the pivot, offset right and up, then
@@ -1742,7 +1818,9 @@ pub fn place_camera(
         control.crosshair = None;
         return;
     }
-    let third_view = control.third_person_view();
+    // The conversation's free camera starts from the close-up placed here, as if it were not
+    // there (`crate::dialogue_orbit`).
+    let third_view = PlayerControl { talk_orbit: false, ..*control }.third_person_view();
     // On its way to or from a conversation's close-up the camera is between the two places.
     let close = control.talk_camera;
     if !third_view && (close <= 0.0 || close >= 1.0) {
@@ -1774,7 +1852,7 @@ pub fn place_camera(
                 let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 let collides = switches.as_deref().is_none_or(|sw| sw.camera_collision);
                 if len > 1e-3 && collides {
-                    let filter = Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+                    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
                     let reach = match phys.ray(eye, d, len + WALL_MARGIN, filter) {
                         Some(h) => (h.distance - WALL_MARGIN).max(0.0).min(len),
                         None => len,
@@ -1835,7 +1913,7 @@ pub fn place_camera(
         }
     }
     // The camera is not pushed in by actors' hit volumes (combat C3).
-    let filter = Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     // From the pivot sideways to the shoulder, then back along the view.
     let mut from = pivot;
     let mut to = base;
@@ -2285,6 +2363,28 @@ mod tests {
     }
 
     #[test]
+    fn stick_zoom_follows_the_wheel_and_ends_in_first_person() {
+        // Forward a second at full push: as close as 8 wheel lines bring it.
+        assert_eq!(stick_zoom(Pov::Third, 170.0, 1.0, 1.0), (Pov::Third, zoom(170.0, STICK_ZOOM_LINES)));
+        assert_eq!(stick_zoom(Pov::Third, 170.0, -0.5, 0.5).1, zoom(170.0, -0.25 * STICK_ZOOM_LINES));
+        // At the near end forward goes to first person; there it stays.
+        assert_eq!(stick_zoom(Pov::Third, MIN_DISTANCE, 0.3, 0.016), (Pov::First, MIN_DISTANCE));
+        assert_eq!(stick_zoom(Pov::First, 120.0, 1.0, 0.016), (Pov::First, 120.0));
+        // Back from first person comes out to the nearest third-person distance, then the farthest.
+        assert_eq!(stick_zoom(Pov::First, 300.0, -0.3, 0.016), (Pov::Third, MIN_DISTANCE));
+        assert_eq!(stick_zoom(Pov::Third, MAX_DISTANCE, -1.0, 1.0), (Pov::Third, MAX_DISTANCE));
+        // The stick at rest changes nothing.
+        assert_eq!(stick_zoom(Pov::Third, MIN_DISTANCE, 0.0, 1.0), (Pov::Third, MIN_DISTANCE));
+    }
+
+    #[test]
+    fn the_first_firm_push_picks_zoom_only_forward_or_back() {
+        assert!(stick_picks_zoom(Vec2::new(0.1, 1.0)) && stick_picks_zoom(Vec2::new(0.0, -0.3)));
+        assert!(!stick_picks_zoom(Vec2::new(1.0, 0.9)) && !stick_picks_zoom(Vec2::new(-0.5, 0.0)));
+        assert!(!stick_picks_zoom(Vec2::new(0.0, 0.2)), "a small drift decides nothing");
+    }
+
+    #[test]
     fn settings_fall_back_to_the_masters() {
         let s = ControlSettings::from_settings(None, Some(f32::NAN), Some(-12.0));
         assert_eq!(s, ControlSettings { sneak_mult: DEFAULT_SNEAK_MULT, shoulder: [40.0, -12.0] });
@@ -2380,6 +2480,41 @@ mod tests {
 
     fn control(app: &App) -> PlayerControl {
         *app.world().resource::<PlayerControl>()
+    }
+
+    #[test]
+    fn code_mod_modal_and_devtools_drop_aim_and_require_a_new_fire_press() {
+        for devtools in [false, true] {
+            let mut app = app();
+            app.init_resource::<crate::codemod_p3f::Phase3fBridge>()
+                .init_resource::<crate::codemod_p3g::Phase3gBridge>();
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert!(control(&app).trigger);
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+            {
+                let mut c = app.world_mut().resource_mut::<PlayerControl>();
+                c.aiming = true;
+                c.aim_latched = true;
+            }
+            if devtools {
+                app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(true);
+            } else {
+                app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(true);
+            }
+            app.update();
+            let c = control(&app);
+            assert!(!c.trigger && !c.aiming && !c.aim_latched, "devtools={devtools}");
+            app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(false);
+            app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(false);
+            app.update();
+            assert!(!control(&app).trigger, "held fire must not resume on close");
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert!(control(&app).trigger, "a new fire press must work");
+        }
     }
 
     #[test]

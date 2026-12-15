@@ -47,13 +47,13 @@ fn error_table(lua: &Lua, error: HostError) -> Result<Table> {
     Ok(table)
 }
 
-fn text(value: &LuaString) -> Result<String> {
+pub(crate) fn text(value: &LuaString) -> Result<String> {
     let bytes = value.as_bytes();
     let s = std::str::from_utf8(bytes.as_ref()).map_err(Error::external)?;
     Ok(s.to_owned())
 }
 
-fn handle(value: &Value) -> Result<OwnedHandle> {
+pub(crate) fn handle(value: &Value) -> Result<OwnedHandle> {
     match value {
         Value::UserData(ud) => ud
             .borrow::<Handle>()
@@ -63,19 +63,19 @@ fn handle(value: &Value) -> Result<OwnedHandle> {
     }
 }
 
-fn wrap_handle(lua: &Lua, h: OwnedHandle) -> Result<MultiValue> {
+pub(crate) fn wrap_handle(lua: &Lua, h: OwnedHandle) -> Result<MultiValue> {
     let ud: AnyUserData = lua.create_userdata(Handle(h))?;
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
 }
 
-fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
+pub(crate) fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([
         Value::Nil,
         Value::Table(error_table(lua, error)?),
     ]))
 }
 
-fn multi_ok_unit() -> Result<MultiValue> {
+pub(crate) fn multi_ok_unit() -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Boolean(true)]))
 }
 
@@ -87,7 +87,7 @@ fn num(v: &Value, field: &str) -> Result<f32> {
     }
 }
 
-fn opt_f32(t: &Table, key: &str) -> Result<Option<f32>> {
+pub(crate) fn opt_f32(t: &Table, key: &str) -> Result<Option<f32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
         v => Ok(Some(num(&v, key)?)),
@@ -99,7 +99,7 @@ fn req_f32(t: &Table, key: &str) -> Result<f32> {
     num(&v, key)
 }
 
-fn opt_u32(t: &Table, key: &str) -> Result<Option<u32>> {
+pub(crate) fn opt_u32(t: &Table, key: &str) -> Result<Option<u32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
         Value::Integer(n) if n >= 0 => u32::try_from(n)
@@ -132,7 +132,7 @@ fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     }
 }
 
-fn opt_bool(t: &Table, key: &str) -> Result<Option<bool>> {
+pub(crate) fn opt_bool(t: &Table, key: &str) -> Result<Option<bool>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
         Value::Boolean(b) => Ok(Some(b)),
@@ -140,7 +140,7 @@ fn opt_bool(t: &Table, key: &str) -> Result<Option<bool>> {
     }
 }
 
-fn opt_str(t: &Table, key: &str) -> Result<Option<String>> {
+pub(crate) fn opt_str(t: &Table, key: &str) -> Result<Option<String>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
         Value::String(s) => Ok(Some(text(&s)?)),
@@ -178,7 +178,7 @@ fn opt_rgb(t: &Table, key: &str) -> Result<Option<Rgb>> {
     }
 }
 
-fn parse_vec3_value(v: &Value, field: &str) -> Result<Vec3> {
+pub(crate) fn parse_vec3_value(v: &Value, field: &str) -> Result<Vec3> {
     let Value::Table(t) = v else {
         return Err(Error::runtime(format!("expected vec3 table for {field}")));
     };
@@ -235,7 +235,7 @@ fn parse_transform(t: &Table) -> Result<Transform> {
     })
 }
 
-fn parse_layer_spec(t: &Table) -> Result<LayerSpec> {
+pub(crate) fn parse_layer_spec(t: &Table) -> Result<LayerSpec> {
     let name = req_str(t, "name")?;
     let priority = opt_i32(t, "priority")?.unwrap_or(0);
     let weight = opt_f32(t, "weight")?.unwrap_or(1.0);
@@ -873,7 +873,7 @@ fn vec3_table(lua: &Lua, v: Vec3) -> Result<Table> {
     Ok(t)
 }
 
-fn parse_camera_patch(t: &Table) -> Result<CameraLayerPatch> {
+pub(crate) fn parse_camera_patch(t: &Table) -> Result<CameraLayerPatch> {
     Ok(CameraLayerPatch {
         local_offset: opt_vec3(t, "local_offset")?,
         world_target: opt_vec3(t, "world_target")?,

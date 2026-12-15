@@ -186,6 +186,10 @@ pub struct KnockOut {
     /// until then.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub facing_up: Option<bool>,
+    /// Whether its left side faces up, as the engine saw the body come to rest
+    /// (IsLeftUp, the quadrupeds' check); `None` until then.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub left_up: Option<bool>,
     /// A fight near it has held it down past its time (told once).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub held: bool,
@@ -216,6 +220,14 @@ impl crate::game::RefExtra {
     pub fn out_cold(&self) -> bool {
         self.unconscious || self.knocked_out.is_some()
     }
+
+    /// Dead or knocked out (a knockdown too): its body falls, and it is off any furniture
+    /// it was on (#7043). Not SetUnconscious's flag alone, which lays nobody down: the
+    /// scheduled sleepers (SCPT 0x00159A99) set it while lying in bed and stay there
+    /// (docs/spec-notes/unconscious.md §5.1, §5.2 rule 6) [hypothesis, from those scripts].
+    pub fn fallen(&self) -> bool {
+        self.dead || self.knocked_out.is_some()
+    }
 }
 
 impl Game<'_> {
@@ -227,6 +239,14 @@ impl Game<'_> {
     /// Knocked out, or set unconscious by a script: it does not fight, talk or move.
     pub fn is_out_cold(&self, r: FormId) -> bool {
         self.extra.get(&r).is_some_and(|e| e.out_cold())
+    }
+
+    /// Whether `r` lets go of the furniture it uses or has kept: fallen
+    /// ([`crate::game::RefExtra::fallen`]) or not present (disabled or deleted): what
+    /// the AI (`fnv_ai`) lets go of its kept furniture on; the engine's seats follow the
+    /// bodies it shows fallen (#7043).
+    pub fn lets_go_of_furniture(&self, r: FormId) -> bool {
+        !self.present(r) || self.extra.get(&r).is_some_and(|e| e.fallen())
     }
 
     /// Knock `r` out for `cause` (see the module notes). A stronger cause replaces the
@@ -264,7 +284,15 @@ impl Game<'_> {
         }
         let now = self.time;
         let facing_up = old.filter(|k| k.lying()).and_then(|k| k.facing_up);
-        self.extra.entry(r).or_default().knocked_out = Some(KnockOut { cause, at: now, facing_up, held: false, rising: None, pushed, shove });
+        let left_up = old.filter(|k| k.lying()).and_then(|k| k.left_up);
+        let e = self.extra.entry(r).or_default();
+        e.knocked_out = Some(KnockOut { cause, at: now, facing_up, left_up, held: false, rising: None, pushed, shove });
+        // Off the furniture it was on: GetSitting and its kin read 0 from now, and the seat
+        // is free (#7043). The player's own use is the engine's, and the player is not
+        // knocked down on furniture (`can_knock_down`).
+        if r != FormId::PLAYER_REF {
+            e.furniture = None;
+        }
         // What it last detected reads Hidden at once, as SetUnconscious's does: the engine
         // stops measuring a body on the ground, and its last readings would otherwise
         // stand until they expire (#7361). Up again, its next measurement decides. The
@@ -408,6 +436,14 @@ impl Game<'_> {
     pub fn set_knocked_side(&mut self, r: FormId, up: bool) {
         if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()) {
             k.facing_up = Some(up);
+        }
+    }
+
+    /// The engine saw the knocked-out body come to rest with its left side up (`up`) or
+    /// its right side (IsLeftUp).
+    pub fn set_knocked_left_up(&mut self, r: FormId, up: bool) {
+        if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()) {
+            k.left_up = Some(up);
         }
     }
 

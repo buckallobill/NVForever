@@ -1,7 +1,7 @@
 # Bundled Script Host Notices
 
-NVForever ships one unified `wasm32-wasip2` script-host component serving both
-`api = "0.1"` and `api = "0.2"` code mods:
+NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
+0.1, 0.2, 0.3 and 0.3.1:
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
@@ -27,16 +27,17 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-Byte-match evidence: clean hosted CI jobs (`codemod-wasm`, pinned Rust 1.100.1
-and WASI SDK 34.0) reproduced byte-identical outputs for Cut 2 —
-`luau_host.wasm` (1,987,922 bytes, SHA-256
-`c9e9629200b26eee9f2c0003758971e2d935fafb15526ef8889fdf5ca2b39fb8`) and the
-scope fixture (75,530 bytes, SHA-256
-`0c8abc04f23dabb6861b645415155eb9e1d19ead02ce2a72a25873acfd75086a`) — matching
-the checked-in bytes for both blobs. The optional `codemod-wasm` job runs
-independently of the required `ci` aggregate whenever guest inputs change.
-A byte match proves which build is shipped; retained object-section coverage
-is bounded by the link-map evidence below.
+The bundled API 0.3.1 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49506311024>. It
+contains 2,510,188 bytes (SHA-256
+`c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`),
+incorporating the 0.3 world's `pad-input` import (#8005, earlier Linux CI bytes from
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1> and
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>)
+and the API 0.3.1 world, acoustics, and rig extensions.
+The locked dependency graph is unchanged. The earlier link-map observations
+below apply to the earlier API 0.3 baseline.
 
 The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) and the
 [MIT text](../../nvforever-codemod/LICENSE-MIT) accompany the SDK and are

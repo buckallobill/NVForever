@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_PLAYERS: u8 = 4;
 /// The first slot a [`CoopPlayer`] takes (slot 1 is the game's own player).
 pub const FIRST_COOP_SLOT: u8 = 2;
+/// How long (game seconds) a guest's refused force greet keeps the actor's E on "wait for
+/// the host" ([`Game::host_holds_talk`]) [design: a story's scripts ask again every few
+/// seconds while their talk waits; a minute after the last ask it is forgotten].
+pub const HOST_TALK_HOLD: f64 = 60.0;
 
 /// ShowBarterMenu and ShowCaravanMenu (`crate::functions`).
 const SHOW_BARTER_MENU: u16 = 0x1173;
@@ -911,11 +915,21 @@ impl Game<'_> {
         counted.saturating_sub(self.coop_deaths_taken_back.get(&base).copied().unwrap_or(0))
     }
 
-    /// Whether a guest's conversation with `actor` would offer anything but Goodbye.
+    /// Whether a guest's conversation with `actor` would offer anything but a way out
+    /// ([`Game::guest_offers`]). Without it the guest gets no Talk on that actor and no
+    /// conversation opens. This does not suppress OnActivate [design, #7757].
     pub fn guest_can_talk(&mut self, actor: FormId) -> bool {
         let Some(greeting) = self.data.greeting else { return false };
-        let goodbye = self.data.goodbye;
-        self.guest_opening(actor, greeting).iter().any(|c| Some(c.topic) != goodbye)
+        let choices = self.guest_opening(actor, greeting);
+        choices.iter().any(|c| self.guest_offers(c))
+    }
+
+    /// Whether `c` gives a guest something to do: not the game's GOODBYE and not a line of
+    /// the speaker's own that only takes leave ([`only_takes_leave`]), which
+    /// [`Game::guest_choices`] keeps as the way out.
+    pub(crate) fn guest_offers(&self, c: &crate::dialogue::Choice) -> bool {
+        let data = self.data;
+        Some(c.topic) != data.goodbye && !data.infos.get(&c.info).is_some_and(|d| only_takes_leave(data, d))
     }
 
     /// What a guest's conversation with `actor` opens on: the choices of the line of
@@ -1086,6 +1100,15 @@ impl Game<'_> {
     /// The distance from `t` to the nearest player ([`Game::nearest_player`]).
     pub fn nearest_player_distance(&self, t: FormId) -> Option<f32> {
         self.nearest_player(t).map(|(_, d)| d)
+    }
+
+    /// A co-op guest without Party mode: a script of this game asked `actor` (or the actor
+    /// that speaks for it) to talk to this player in the last [`HOST_TALK_HOLD`] game
+    /// seconds and was refused, the talk being the host's ([`Game::coop_host_talks`]). E on it
+    /// says to wait for the host instead of nothing (#7518) [design].
+    pub fn host_holds_talk(&self, actor: FormId) -> bool {
+        let actor = self.talker(actor).0;
+        self.coop_guest && !self.party.remote && self.coop_host_talks.get(&actor).is_some_and(|&at| (self.time - at).abs() <= HOST_TALK_HOLD)
     }
 
     /// Whether `is_in` holds for any player, the host's own or another player's actor.

@@ -1256,7 +1256,9 @@ fn terrain_publication(t: Option<&crate::terrain_shadows::TerrainShadows>, image
     let Some(t) = t else { return (None, None) };
     let image = t.image.as_ref().and_then(|h| images.get(h.id())).filter(|g| {
         let d = &g.texture_descriptor;
-        d.format == TERRAIN_FORMAT && d.size.width == t.side && d.size.height == t.side
+        // The far map (docs/design/far-shadows.md) stacks under the near one: the air reads
+        // rows 0..side either way.
+        d.format == TERRAIN_FORMAT && d.size.width == t.side && (d.size.height == t.side || d.size.height == 2 * t.side)
     });
     let publication = AirTerrainPublication { uv_scale: t.uv_scale, uv_offset: t.uv_offset, texel: t.texel, side: t.side, light_dir: t.light_dir, on_gpu: image.is_some() };
     (Some(publication), image.map(|g| g.texture_view.clone()))

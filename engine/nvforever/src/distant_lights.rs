@@ -2298,12 +2298,16 @@ mod tests {
         }
         let all = |_: Grid, _: &SourceLight| true;
         let mut frames = 0;
+        let start = std::time::Instant::now();
         while st.glows.len() < 3 {
             st.poll_merges();
             let used = st.check_present(&all, 15);
             assert!(used <= 15, "frame {frames}: {used} over the budget");
             frames += 1;
-            assert!(frames < 10_000, "stuck");
+            // The merge runs on the process-wide async pool, which every test in this binary
+            // shares: on a busy runner it can wait behind other tests' work for longer than
+            // 10,000 yields (#7906), so the bound is the clock's, not a count of frames.
+            assert!(start.elapsed() < MERGE_WAIT, "stuck after {frames} frames");
             if !st.merging.is_empty() {
                 std::thread::yield_now();
             }
@@ -2332,8 +2336,13 @@ mod tests {
         bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default).spawn(async move { glows })
     }
 
+    /// How long a test waits for merges on the shared async pool before calling them stuck
+    /// (#7906: a count of yields ran out on a busy CI runner).
+    const MERGE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
     fn settle(st: &mut DistantLights) {
-        for _ in 0..100_000 {
+        let start = std::time::Instant::now();
+        while start.elapsed() < MERGE_WAIT {
             st.poll_merges();
             if st.merging.is_empty() {
                 return;

@@ -573,6 +573,10 @@ pub struct ActorDef {
     /// [documented: xEdit NPC_ and CREA INAM, hidden with the Traits flag;
     /// docs/spec-notes/death-items.md].
     pub death_item: Option<FormId>,
+    /// CREA LNAM, the creature's weapon list (a FLST) [documented: xEdit
+    /// wbDefinitionsFNV.pas CREA, "Melee Weapon List"]: the weapons it may fight with
+    /// (`Game::creature_may_fight_with`, docs/spec-notes/creature-weapon-list.md).
+    pub weapon_list: Option<FormId>,
     /// NPC_ ACBS "Auto-calc stats".
     pub autocalc: bool,
     /// ACBS "No VATS Melee", "No Blood Spray", "No Blood Decal"; CREA "Allow PC Dialogue"
@@ -1023,6 +1027,10 @@ impl DestructionStage {
 
 pub use crate::package::PackageDef;
 
+/// [`GameData::forms_of_type`]'s index: each form type code's forms, and whether the list
+/// is in the game's order yet.
+type FormsByType = HashMap<i32, (bool, Vec<FormId>)>;
+
 /// Interior-mutable runtime overlay on [`GameData`] for Code Mods 0.2 `content.define`.
 #[derive(Default)]
 struct GameDataRuntimeOverlay {
@@ -1135,9 +1143,11 @@ pub struct GameData {
     /// The name the player sees (FULL) of every winning record that has one.
     pub full_names: HashMap<FormId, String>,
     pub sigs: HashMap<FormId, [u8; 4]>,
-    /// Lazy cache for [`GameData::forms_of_type`], keyed by form type code, populated on
-    /// first query so repeat `GetLoadedTypeArray` calls avoid scanning all `sigs` [design].
-    forms_by_type_cache: std::sync::RwLock<HashMap<i32, Vec<FormId>>>,
+    /// Lazy index for [`GameData::forms_of_type`]: every form type code's forms, gathered
+    /// in one pass over `sigs` on the first query and each list put in order (`true`) when
+    /// first asked for, with the size of `sigs` it was built from (a fixture that edits
+    /// `sigs` gets it built again) [design].
+    forms_by_type_cache: std::sync::RwLock<Option<(usize, FormsByType)>>,
     /// Fast-path guard for Code Mods 0.2 runtime forms/patches/leveled-actor injections.
     has_runtime_overlay: std::sync::atomic::AtomicBool,
     runtime_overlay: std::sync::RwLock<GameDataRuntimeOverlay>,
@@ -1355,6 +1365,15 @@ pub struct IdleDef {
     /// wbIdleAnam]: an idle for scripts to play by name (`LooseNVPHMCYesMan`), not one the
     /// tree's walk gives [hypothesis].
     pub loose: bool,
+    /// DATA byte 0 bit 0x80 set: "Must Return a File" is *not* checked. xEdit prints
+    /// "Must return a file" when the bit is clear [documented: xEdit wbIdleAnam;
+    /// animation.md §1.1], so a record leaves it checked by default (98 of 1,742 records
+    /// set the bit [observed: animation.md §1.1]). An idle the tree's walk picks (its
+    /// conditions pass, none of its children's do) that names no file is passed over for
+    /// its next sibling when the flag is checked; when it is not, nothing is played
+    /// [documented: GECK wiki Idle Animations; idles.md §9]. Kept inverted so a
+    /// default-built record has the flag checked.
+    pub no_file_stops: bool,
 }
 
 /// The "Upper Body" animation group section ([`IdleDef::section`]) [documented: xEdit
@@ -1369,12 +1388,18 @@ impl IdleDef {
         let model = model.map(|m| m.trim().to_string()).filter(|s| !s.is_empty());
         let n = |k: &str| data.and_then(|d| d.get(k)).and_then(Json::as_i64).unwrap_or(0);
         let no_attacking = flag_bits(data.and_then(|d| d.get("flags"))) & 1 != 0;
-        IdleDef { model, loop_min: n("loop_min") as u8, loop_max: n("loop_max") as u8, conditions: Some(Vec::new()), parent: None, previous: None, replay_delay: n("replay_delay") as i16, no_attacking, section: n("animation_group_section") as u8 & 0x3F, loose: n("animation_group_section") as u8 & 0x40 != 0 }
+        IdleDef { model, loop_min: n("loop_min") as u8, loop_max: n("loop_max") as u8, conditions: Some(Vec::new()), parent: None, previous: None, replay_delay: n("replay_delay") as i16, no_attacking, section: n("animation_group_section") as u8 & 0x3F, loose: n("animation_group_section") as u8 & 0x40 != 0, no_file_stops: n("animation_group_section") as u8 & 0x80 != 0 }
     }
 
     /// Whether the record names an animation file.
     pub fn has_file(&self) -> bool {
         self.model.as_deref().is_some_and(|m| m.to_ascii_lowercase().ends_with(".kf"))
+    }
+
+    /// Whether "Must Return a File" is checked (DATA byte 0 bit 0x80 clear,
+    /// [`IdleDef::no_file_stops`]).
+    pub fn must_return_file(&self) -> bool {
+        !self.no_file_stops
     }
 }
 
@@ -2222,7 +2247,7 @@ impl GameData {
             form_flags,
             full_names: HashMap::new(),
             sigs: HashMap::new(),
-            forms_by_type_cache: std::sync::RwLock::new(HashMap::new()),
+            forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
             runtime_overlay: std::sync::RwLock::new(GameDataRuntimeOverlay::default()),
             ini_texts: Vec::new(),
@@ -2864,14 +2889,27 @@ impl GameData {
     /// forms without a place in a file last [observed: glta-order, GasTrapDummy 1F6 then
     /// Fists 1F4, then FalloutNV.esm's WEAP records as the file has them, the last
     /// plugin's last; hypothesis: the low forms' order].
+    ///
+    /// The first call sorts the forms into their types in one pass over `sigs`; each type
+    /// is put in order the first time it is asked for, and later calls only copy the list
+    /// out. Before, each new type walked all of `sigs` (every record of the load order)
+    /// again: GetLoadedTypeArray cost 4.5 to 7.3 ms a call on average, up to 48 ms, as
+    /// start scripts ask for one type after another [observed: 2026-12-12, the script
+    /// profiler, 244 plugins: SWEEP, S6S Perks, CharismaAffectsReputation, NS.esp
+    /// SOAMainSCRIPT, gr_BulletTimePerkDesc (`GLTA 86`, then `GLTA 98`)]. Every order key
+    /// is unique, so a list is the same whatever order its forms were gathered in.
     pub fn forms_of_type(&self, code: i32) -> Vec<FormId> {
+        let size = self.sigs.len();
         if let Ok(cache) = self.forms_by_type_cache.read() {
-            if let Some(hit) = cache.get(&code) {
-                return hit.clone();
+            if let Some((_, index)) = cache.as_ref().filter(|(n, _)| *n == size) {
+                match index.get(&code) {
+                    None => return Vec::new(),
+                    Some((true, forms)) => return forms.clone(),
+                    Some((false, _)) => {}
+                }
             }
         }
-        let mut out: Vec<FormId> = self.sigs.iter().filter(|(_, s)| loaded_type_code(s) == Some(code)).map(|(&f, _)| f).collect();
-        out.sort_by_key(|f| {
+        let order = |f: &FormId| {
             if f.0 < 0x800 {
                 (0u8, u8::MAX - (f.0 >> 8) as u8, u64::from(u32::MAX - f.0))
             } else {
@@ -2880,11 +2918,33 @@ impl GameData {
                     None => (2, 0, u64::from(f.0)),
                 }
             }
-        });
-        if let Ok(mut cache) = self.forms_by_type_cache.write() {
-            cache.insert(code, out.clone());
+        };
+        let sorted = |forms: &mut Vec<FormId>| {
+            forms.sort_by_key(&order);
+            forms.clone()
+        };
+        let Ok(mut cache) = self.forms_by_type_cache.write() else {
+            // A poisoned lock: answer without the index, as a walk of `sigs`.
+            let mut forms: Vec<FormId> = self.sigs.iter().filter(|(_, s)| loaded_type_code(s) == Some(code)).map(|(&f, _)| f).collect();
+            return sorted(&mut forms);
+        };
+        if cache.as_ref().is_none_or(|(n, _)| *n != size) {
+            let mut index = FormsByType::new();
+            for (&f, s) in &self.sigs {
+                if let Some(c) = loaded_type_code(s) {
+                    index.entry(c).or_default().1.push(f);
+                }
+            }
+            *cache = Some((size, index));
         }
-        out
+        match cache.as_mut().and_then(|(_, index)| index.get_mut(&code)) {
+            None => Vec::new(),
+            Some((true, forms)) => forms.clone(),
+            Some((done, forms)) => {
+                *done = true;
+                sorted(forms)
+            }
+        }
     }
 
     pub fn sig(&self, id: FormId) -> Option<[u8; 4]> {
@@ -2898,8 +2958,8 @@ impl GameData {
         self.sigs.get(&id).copied()
     }
 
-    /// Look up an actor base definition, checking the Code Mods 0.2 runtime overlay first.
-    pub fn runtime_actor(&self, id: FormId) -> Option<ActorDef> {
+    /// Look up a runtime-only actor definition from the Code Mods 0.2 overlay.
+    pub(crate) fn runtime_overlay_actor(&self, id: FormId) -> Option<ActorDef> {
         if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(ov) = self.runtime_overlay.read() {
                 if let Some(a) = ov.actors.get(&id) {
@@ -2907,7 +2967,12 @@ impl GameData {
                 }
             }
         }
-        self.actors.get(&id).cloned()
+        None
+    }
+
+    /// Look up an actor base definition, checking the Code Mods 0.2 runtime overlay first.
+    pub fn runtime_actor(&self, id: FormId) -> Option<ActorDef> {
+        self.runtime_overlay_actor(id).or_else(|| self.actors.get(&id).cloned())
     }
 
     /// Upsert a runtime-defined form's signature, Editor ID, display name, and optional
@@ -4009,6 +4074,8 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
                     b"EAMT" => a.unarmed_anim = v.as_ref().and_then(Json::as_str).map(str::to_string),
                     b"ZNAM" => a.combat_style = fid(v).filter(|f| f.0 != 0),
                     b"INAM" => a.death_item = fid(v).filter(|f| f.0 != 0),
+                    // NPC_ LNAM is the hair length, a number.
+                    b"LNAM" if &sig == b"CREA" => a.weapon_list = fid(v).filter(|f| f.0 != 0),
                     b"RNAM" if &sig == b"NPC_" => a.race = fid(v),
                     b"NAM5" if &sig == b"CREA" => a.sound_level = v.as_ref().and_then(Json::as_str).map(str::to_string),
                     b"RNAM" if &sig == b"CREA" => a.attack_reach = v.as_ref().and_then(Json::as_u64).map(|n| n.min(255) as u8),

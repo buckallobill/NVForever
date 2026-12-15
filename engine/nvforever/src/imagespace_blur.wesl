@@ -38,9 +38,6 @@ struct Grade {
     bokeh: vec4<f32>,
     // Code Mods' post-process overrides (imagespace.wesl), not read here.
     codemod: vec4<f32>,
-    // The part of the depth texture the main passes drew into (x, y): 1, or the
-    // upscaler's render size over the picture's (imagespace.rs `depth_part`).
-    depth_part: vec4<f32>,
 }
 
 @group(0) @binding(0) var screen: texture_2d<f32>;
@@ -49,11 +46,15 @@ struct Grade {
 @if(MULTISAMPLED) @group(0) @binding(3) var depth: texture_depth_multisampled_2d;
 @if(!MULTISAMPLED) @group(0) @binding(3) var depth: texture_depth_2d;
 
-// The depth texel of the picture's point `uv`: the main passes draw into the top-left
-// `grade.depth_part` of the texture (all of it without an upscaler).
+// The depth texel of the picture's point `uv`, across the whole texture: the depth bound
+// here always fills it (imagespace.rs `blur_pass`). Under an upscaler it was already
+// expanded from the render size to the display size (`upscaler::prep` `expand_depth` and
+// `expand_main_depth`), so it is not scaled again here: #8173, where scaling it a second
+// time by the render share blurred the Pip-Boy and the speaker in a dialogue below native
+// resolution. Mirrored on the CPU by imagespace.rs `blur_depth_texel`.
 fn depth_texel(uv: vec2<f32>) -> vec2<i32> {
-    let drawn = max(vec2<f32>(textureDimensions(depth)) * grade.depth_part.xy, vec2(1.0));
-    return clamp(vec2<i32>(uv * drawn), vec2(0), vec2<i32>(drawn) - 1);
+    let dims = max(vec2<f32>(textureDimensions(depth)), vec2(1.0));
+    return clamp(vec2<i32>(uv * dims), vec2(0), vec2<i32>(dims) - 1);
 }
 
 // Whether the picture at `uv` is nearer than `grade.sharp` (reverse depth: larger is

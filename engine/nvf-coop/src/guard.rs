@@ -22,6 +22,7 @@
 //! - **Voice**: the frame within [`crate::voice::VOICE_FRAME_MAX`] and naming the sender's
 //!   own id, at most [`crate::voice::RATE`] (a burst of 10, 60 a second).
 //! - **Revive**: its perks keep the bits this build knows ([`crate::net::revive_perk::KNOWN`]).
+//! - **ReviveAnswer**: an answer this build knows ([`crate::net::revive_answer::MAX`]).
 //! - **Rel**: each item within [`crate::rel::ITEM_MAX`], and the frame within
 //!   [`crate::rel::PACKET_BUDGET`] as a sender packs one.
 //! - **State**: every float finite, the feet within the world ([`WORLD_XY`], [`WORLD_Z`]),
@@ -56,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -80,6 +81,8 @@ pub enum Kind {
     Unlock,
     Door,
     Revive,
+    /// A downed player's game answering a revive ([`Msg::ReviveAnswer`]).
+    ReviveAnswer,
     /// The world's, from the host only.
     Npcs,
     Lines,
@@ -90,6 +93,8 @@ pub enum Kind {
     Actors,
     /// Proximity voice (`crate::voice`): unreliable frames, guest to host.
     Voice,
+    /// Optional item-use animations (`crate::item_use`): unreliable kind-32 lane in both directions.
+    ItemUse,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -117,7 +122,9 @@ const TICKS: f32 = 1000.0 / TICK.as_millis() as f32;
 /// every few seconds, a crowded area's in several) 4, and the syncing screen's ask, the
 /// only effect a guest sends, one per 5 seconds: each ask makes the host send the
 /// guest's whole area again; its blasts, a launcher's volley or a thrown handful, each
-/// with a water splash beside it (two items), a burst of 24 and 12 a second.]
+/// with a water splash beside it (two items), a burst of 24 and 12 a second; its mine
+/// messages (a thrown handful of mines, its skills when they change), a burst
+/// of 16 and 8 a second.]
 pub fn default_rate(kind: Kind) -> Option<Rate> {
     let r = |burst: f32, per_sec: f32| Some(Rate { burst, per_sec });
     let copies = |burst: f32, per_sec: f32| r(burst * COPIES as f32, per_sec * COPIES as f32);
@@ -125,8 +132,9 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Hit => copies(40.0, 30.0),
         Kind::Unlock => copies(4.0, 2.0),
         Kind::Door => copies(8.0, 4.0),
-        Kind::Revive => copies(3.0, 1.0),
+        Kind::Revive | Kind::ReviveAnswer => copies(3.0, 1.0),
         Kind::Voice => Some(crate::voice::RATE),
+        Kind::ItemUse => Some(crate::item_use::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
@@ -138,6 +146,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
+        Kind::Item(repl_kind::TRAP) => r(16.0, 8.0),
         Kind::Item(_) => None,
     }
 }
@@ -198,6 +207,18 @@ pub trait FormCheck: Send + Sync {
     /// WEAP, NOTE, CHIP, CMNY, IMOD; not one the data marks unplayable). By default every
     /// form passes.
     fn item(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
+    /// Whether `data` (a dropped item's condition, mods, saved magazine and owner) is
+    /// possible for `form`: mods only in slots the weapon has, none on anything else, an
+    /// owner that is a form the host knows. By default every one passes.
+    fn item_data(&self, form: u32, data: &crate::repl::ItemData) -> bool {
+        let _ = (form, data);
+        true
+    }
+    /// A Caravan card (a CCRD) a player can hold in a deck. By default every form passes.
+    fn caravan_card(&self, form: u32) -> bool {
         let _ = form;
         true
     }
@@ -454,12 +475,13 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;
                 Ok(None)
             }
+            Msg::ReviveAnswer { answer, .. } => bounded(*answer <= revive_answer::MAX),
             // Their checks are the world's rules (`crate::world`).
             Msg::Hit { .. } | Msg::Unlock { .. } | Msg::Door { .. } => Ok(None),
             Msg::Hello { name, .. } => {
@@ -469,6 +491,12 @@ impl Guard {
             // The sender is the guest its address belongs to; a frame naming another
             // player, or over the size, is dropped (`crate::voice::check`).
             Msg::Voice(f) => match peer.map(|id| crate::voice::check(id, f)) {
+                Some(Ok(())) | None => Ok(None),
+                Some(Err(_)) => Err(Reason::Bounds),
+            },
+            // The sender is the guest its address belongs to; a use naming another player
+            // or an unknown kind is dropped (`crate::item_use::check`).
+            Msg::ItemUse(u) => match peer.map(|id| crate::item_use::check(id, u)) {
                 Some(Ok(())) | None => Ok(None),
                 Some(Err(_)) => Err(Reason::Bounds),
             },
@@ -714,7 +742,7 @@ mod tests {
                 assert_eq!(check(&mut g, &mut state(at(x, 0.0)), now), Verdict::Accept, "state at tick {tick}");
             }
             if tick % 50 == 0 {
-                assert_eq!(check(&mut g, &mut Msg::Hello { token: 1, lobby: 0, proof: 1, name: "A".into() }, now), Verdict::Accept);
+                assert_eq!(check(&mut g, &mut Msg::Hello { token: 1, lobby: 0, proof: 1, name: "A".into(), offer: Default::default() }, now), Verdict::Accept);
             }
             if tick % 200 == 0 {
                 assert_eq!(check(&mut g, &mut Msg::Look { id: 1, look: vec![1] }, now), Verdict::Accept);
@@ -905,6 +933,17 @@ mod tests {
         assert_eq!(state_bounds(&mut s), Err(Reason::Bounds));
     }
 
+    /// A revive's answer is one this build knows (#7747).
+    #[test]
+    fn a_revive_answer_is_a_known_one() {
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let mut known = Msg::ReviveAnswer { target: 1, by: 0, answer: revive_answer::MAX };
+        assert_eq!(check(&mut g, &mut known, now), Verdict::Accept);
+        let mut unknown = Msg::ReviveAnswer { target: 1, by: 0, answer: revive_answer::MAX + 1 };
+        assert_eq!(check(&mut g, &mut unknown, now), refused(Reason::Bounds));
+    }
+
     #[test]
     fn a_revives_perks_keep_the_known_bits() {
         let mut g = Guard::default();
@@ -1007,9 +1046,9 @@ mod tests {
     #[test]
     fn a_hellos_name_keeps_its_printable_characters() {
         let mut g = Guard::default();
-        let mut msg = Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Co\u{7}u\nri\u{1b}[31mer".into() };
+        let mut msg = Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Co\u{7}u\nri\u{1b}[31mer".into(), offer: Default::default() };
         assert_eq!(check(&mut g, &mut msg, Instant::now()), Verdict::Accept);
-        assert_eq!(msg, Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Couri[31mer".into() });
+        assert_eq!(msg, Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Couri[31mer".into(), offer: Default::default() });
         assert_eq!(clean_name(&"é".repeat(40)).len(), NAME_MAX);
         assert!(clean_name(&"é".repeat(40)).chars().all(|c| c == 'é'));
     }
@@ -1033,7 +1072,7 @@ mod tests {
     fn messages_only_the_host_sends_are_dropped() {
         let mut g = Guard::default();
         let now = Instant::now();
-        for mut msg in [Msg::Welcome { id: 1, proof: 0 }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }] {
+        for mut msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }] {
             assert_eq!(check(&mut g, &mut msg, now), refused(Reason::HostOnly), "{msg:?}");
         }
         assert_eq!(g.bad(1), 4);
@@ -1091,5 +1130,32 @@ mod tests {
         let stats = g.stats();
         assert_eq!(stats.dropped, vec![(Kind::State, Reason::Bounds, 1), (Kind::State, Reason::Rule("falling"), 1), (Kind::Item(4), Reason::Rule("short"), 1)]);
         assert_eq!(stats.bad, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn item_use_checks_sender_kind_and_rate() {
+        use crate::item_use::{use_kind, ItemUse};
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let mut good = Msg::ItemUse(ItemUse { player: 1, seq: 0, kind: use_kind::EAT });
+        assert_eq!(check(&mut g, &mut good, now), Verdict::Accept);
+        for mut bad in [
+            Msg::ItemUse(ItemUse { player: 0, seq: 1, kind: use_kind::EAT }),
+            Msg::ItemUse(ItemUse { player: 2, seq: 2, kind: use_kind::DRINK }),
+            Msg::ItemUse(ItemUse { player: 1, seq: 3, kind: use_kind::NONE }),
+            Msg::ItemUse(ItemUse { player: 1, seq: 4, kind: use_kind::INJECT + 1 }),
+        ] {
+            assert_eq!(check(&mut g, &mut bad, now), refused(Reason::Bounds), "{bad:?}");
+        }
+        assert_eq!(g.bad(1), 4);
+        let mut limited = false;
+        for seq in 10..200 {
+            let mut m = Msg::ItemUse(ItemUse { player: 1, seq, kind: use_kind::INJECT });
+            if check(&mut g, &mut m, now) == refused(Reason::Rate) {
+                limited = true;
+                break;
+            }
+        }
+        assert!(limited, "item-use rate bucket must bound floods");
     }
 }

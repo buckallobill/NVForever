@@ -62,9 +62,10 @@ the pickpocket's `Steal` (rules, both Sneak skills, its seeded rolls) included. 
 - a body's dropped weapon is a row and is picked up from the ground when taken.
 
 Only a take is sounded as one: while the list shows the game runs on, and a shot's spent
-ammo or a hotkeyed Stimpak is not a take. What came in is said as a script's AddItem says it ("Stimpak (2) added"; four or more stacks:
-"N items added (M in all)"), and each take has its item's pick-up sound (Take All its own
-sound), as in the menu. The rows are read again every half second and after each take.
+ammo or a hotkeyed Stimpak is not a take. A take raises no "X added" corner message, as the
+Quick Loot mod shows none [design: the mod's behaviour per the player reports; #5498]; a
+pick-up in the world and the full container menu keep theirs. Each take has its item's
+pick-up sound (Take All its own sound), as in the menu. The rows are read again every half second and after each take.
 
 ## 4. Look
 

@@ -317,6 +317,20 @@ struct Node {
     clip: Option<String>,
     conds: Vec<Cond>,
     children: Vec<usize>,
+    /// "Must Return a File" checked ([`crate::idle::Idle::must_return_file`]).
+    must_return_file: bool,
+}
+
+/// What [`UseIdles`]'s walk below a node found.
+enum Walk {
+    Found(Pick),
+    /// The idle picked names no clip and its "Must Return a File" is not checked:
+    /// nothing is played and no further sibling is tried [documented: GECK wiki Idle
+    /// Animations].
+    Stop,
+    /// The node's conditions failed, or it was picked with no clip and the flag checked:
+    /// its next sibling is tried.
+    Miss,
 }
 
 /// The clip an IDLE names for a user.
@@ -381,7 +395,7 @@ impl UseIdles {
         let clip = (idle.model_kind() == crate::idle::ModelKind::Kf).then(|| idle.model_path()).flatten();
         let children = idles.children(Some(id)).into_iter().filter_map(|c| self.add(idles, lo, c, path)).collect();
         path.pop();
-        self.nodes.push(Node { id, edid: idle.edid.clone(), clip, conds, children });
+        self.nodes.push(Node { id, edid: idle.edid.clone(), clip, conds, children, must_return_file: idle.must_return_file() });
         Some(self.nodes.len() - 1)
     }
 
@@ -437,7 +451,9 @@ impl UseIdles {
     /// The clip for a user: siblings are tried in their stored order and the first whose
     /// conditions hold is entered; inside it the same again; an idle that names a clip
     /// and has no passing child with one is the answer; a passing idle that leads to no
-    /// clip is passed over for its next sibling [hypothesis: the order rule is the
+    /// clip is passed over for its next sibling while its "Must Return a File" is
+    /// checked, and ends the walk with no clip when it is not [documented: GECK wiki Idle
+    /// Animations, #7378; hypothesis: the order rule is the
     /// owner's "first eligible from the top" for stored lists; the tree puts special
     /// cases before the general one throughout, furniture.md §3].
     pub fn pick(&self, user: &User) -> Option<Pick> {
@@ -447,18 +463,32 @@ impl UseIdles {
     /// [`UseIdles::pick`] in a game: `world` answers the conditions that are about the
     /// game's state, not the user.
     pub fn pick_in(&self, user: &User, world: World) -> Option<Pick> {
-        self.roots.iter().find_map(|&r| self.walk(r, user, world))
+        for &r in &self.roots {
+            match self.walk(r, user, world) {
+                Walk::Found(pick) => return Some(pick),
+                Walk::Stop => return None,
+                Walk::Miss => {}
+            }
+        }
+        None
     }
 
-    fn walk(&self, n: usize, user: &User, world: World) -> Option<Pick> {
+    fn walk(&self, n: usize, user: &User, world: World) -> Walk {
         let node = &self.nodes[n];
         if !all_hold(&node.conds, user, world) {
-            return None;
+            return Walk::Miss;
         }
-        node.children
-            .iter()
-            .find_map(|&c| self.walk(c, user, world))
-            .or_else(|| node.clip.clone().map(|clip| Pick { idle: node.id, edid: node.edid.clone(), clip }))
+        for &c in &node.children {
+            match self.walk(c, user, world) {
+                Walk::Miss => {}
+                w => return w,
+            }
+        }
+        match node.clip.clone() {
+            Some(clip) => Walk::Found(Pick { idle: node.id, edid: node.edid.clone(), clip }),
+            None if node.must_return_file => Walk::Miss,
+            None => Walk::Stop,
+        }
     }
 }
 
@@ -813,7 +843,7 @@ mod tests {
     }
 
     fn node(id: u32, clip: Option<&str>, conds: Vec<Cond>, children: Vec<usize>) -> Node {
-        Node { id: FormId(id), edid: None, clip: clip.map(str::to_string), conds, children }
+        Node { id: FormId(id), edid: None, clip: clip.map(str::to_string), conds, children, must_return_file: true }
     }
 
     /// A tree shaped like the game's chair idles: fast exits before the plain ones, a
@@ -951,6 +981,21 @@ mod tests {
         // for it: the plain exit after it is taken.
         let attacked = User { attacked: true, ..user(state::GETTING_OFF, 11) };
         assert_eq!(clip(&t, &attacked).as_deref(), Some("left_exit"));
+    }
+
+    /// "Must Return a File" not checked (DATA bit 0x80 set) on the fast group: picked
+    /// with no clip, it ends the walk, and the plain exit after it is not tried
+    /// [documented: GECK wiki Idle Animations, #7378]. A pick below it is unchanged.
+    #[test]
+    fn an_empty_pick_without_must_return_a_file_ends_the_walk() {
+        let mut t = tree();
+        t.nodes[4].must_return_file = false;
+        let attacked = User { attacked: true, ..user(state::GETTING_OFF, 11) };
+        assert_eq!(clip(&t, &attacked), None);
+        let alerted = User { alerted: true, ..user(state::GETTING_OFF, 14) };
+        assert_eq!(clip(&t, &alerted).as_deref(), Some("front_exit_fast"));
+        // The group's conditions failing still passes it over.
+        assert_eq!(clip(&t, &user(state::GETTING_OFF, 11)).as_deref(), Some("left_exit"));
     }
 
     #[test]

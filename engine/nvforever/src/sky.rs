@@ -250,8 +250,9 @@ const SUN_SOUTH: f32 = 9.0 * PI / 180.0;
 /// Elevation (radians) below which the directional light fades out towards the horizon.
 const HORIZON_FADE: f32 = 0.1;
 /// Game hours per real second at the default TimeScale of 30 [documented: GECK wiki
-/// TimeScale]: a weather's transition, given in real seconds
-/// (`Weather::transition_seconds`), fades over that many game hours.
+/// TimeScale]: a transition-time override, given in real seconds
+/// (SetWeatherTransitionTimeOverride), fades over that many game hours. A weather's own
+/// transition is in game hours already (`Weather::transition_hours`).
 const GAME_HOURS_PER_SECOND: f32 = 30.0 / 3600.0;
 /// Transparent sky parts are drawn before everything else. Bevy sorts transparent meshes
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
@@ -654,6 +655,28 @@ pub struct WeatherVisualOverrides {
     pub transition_seconds: Option<f32>,
 }
 
+/// The game calendar's date (GameYear, GameMonth from 0, GameDay from 1) as a count of days
+/// from year 0: 365 a year and the months of `fnv_sim::clock::days_in_month`, so it goes up by
+/// one at each day the simulation rolls (`Calendar::roll_days`), the ends of months and years
+/// included [design, #7797]. The parts are read as the roll reads them (`as i64`), and a date a
+/// script wrote that is not one counts as the roll goes on from it: a day past its month's end
+/// as the month's last day, a month past 11 as December, a month below 0 as 31-day months.
+pub(crate) fn calendar_day_count(year: i64, month: i64, day: i64) -> f64 {
+    use fnv_sim::clock::days_in_month;
+    let m = month.min(11);
+    let before: i64 = if m < 0 { m.saturating_mul(31) } else { (0..m).map(|k| days_in_month(year, k)).sum() };
+    year as f64 * 365.0 + before as f64 + day.min(days_in_month(year, m)) as f64 - 1.0
+}
+
+/// The game clock the clouds' time jumps read ([`SkyState::note_calendar`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DayClock {
+    /// `fnv_sim::World::instance_id` of the simulation's world it was read from.
+    world: u64,
+    /// [`calendar_day_count`] * 24 plus the hour.
+    hours: f64,
+}
+
 #[derive(Resource, Clone)]
 #[cfg_attr(test, derive(Default))]
 pub struct SkyState {
@@ -733,6 +756,11 @@ pub struct SkyState {
     /// shadow jump about once a real second. `None` until the clock is seen, and again
     /// after the hour is set another way. [engineering choice]
     sun_hour: Option<f32>,
+    /// `--play`: the game's clock from the calendar's date, which turns at midnight, and the
+    /// hour ([`Self::note_calendar`], [`Self::clock_hours`]). `days_passed` is the whole part
+    /// of GameDaysPassed there, which turns at whatever hour the game began (noon in a new
+    /// game) [design, #7797]. `None` until the calendar is noted.
+    day_clock: Option<DayClock>,
     /// A weather fade moves with every clock reading, not with the half-minute steps: the
     /// volumetric clouds are drawn ([`fade_cadence`]). Off, the steps' cadence.
     pub(crate) smooth_fade: bool,
@@ -751,8 +779,15 @@ pub struct SkyState {
     rolls: u64,
     /// The weather rolls' random state (splitmix64; `--weather-seed`, kept in saves).
     pub rng: u64,
-    /// The whole game hour of the last volatility check.
-    hour_index: Option<i64>,
+    /// The whole game hour of the last volatility check on [`Self::clock_hours`], with the
+    /// clock's source ([`Self::clock_source`]): hours of two sources are not compared
+    /// [design, #7924].
+    hour_index: Option<(Option<u64>, i64)>,
+    /// `--play`: GameDaysPassed as it stood when [`Self::follow_game_clock`] last moved the
+    /// sky's hour, for the whole-day wait. It runs on with the hours, so the turn of its whole
+    /// part (`days_passed`, at the hour the game began) is no day passing [design, #7924].
+    /// `None` until then, and while it is `days_passed` with the hour reads as before.
+    days_at_step: Option<f32>,
     /// Gating globals' values as the simulation has them (`--play`).
     live_globals: HashMap<u32, f32>,
     /// A loaded game's weather: kept, without a roll, by the first list it is eligible in.
@@ -861,7 +896,14 @@ impl Choice {
 /// resource absent counts as not saying indoors; a caller that needs the sky to call it outdoors
 /// checks that the sky is there.
 pub fn indoors(streamer: Option<&crate::world::Streamer>, sky: Option<&SkyState>) -> bool {
-    streamer.is_some_and(|s| s.interior.is_some()) || sky.is_some_and(|s| s.interior.is_some())
+    let streamer_vanilla_interior = streamer.is_some_and(|s| {
+        s.interior.is_some_and(|id| {
+            !(nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE
+                ..nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_END)
+                .contains(&id)
+        })
+    });
+    streamer_vanilla_interior || sky.is_some_and(|s| s.interior.is_some())
 }
 
 /// Value of a gating global at `hour`: the simulation's value when it runs, else the
@@ -1002,6 +1044,7 @@ impl SkyState {
             region_cell: None,
             clock_seen: false,
             sun_hour: None,
+            day_clock: None,
             smooth_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -1010,6 +1053,7 @@ impl SkyState {
             rolls: 0,
             rng: seed,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: start.map(|_| wid),
             flash: [0.0; 3],
@@ -1231,7 +1275,7 @@ impl SkyState {
         if self.keep_once && self.clock_seen {
             self.keep_once = false;
             self.rolled_for = Some(key);
-            self.hour_index = Some((self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64);
+            self.hour_index = Some(self.hour_index_now());
             self.pick = self.weather.form_id;
             info!("weather: kept through a short fast travel (tweak)");
             return;
@@ -1251,9 +1295,9 @@ impl SkyState {
                 info!("weather: {} kept from the saved game ({})", self.name_of(p), self.list().1);
             }
         }
-        let idx = (self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64;
+        let (source, idx) = self.hour_index_now();
         if why.is_none() && self.climate.volatility > 0 {
-            if let Some(prev) = self.hour_index.filter(|&p| idx > p) {
+            if let Some((_, prev)) = self.hour_index.filter(|&(s, p)| s == source && idx > p) {
                 for _ in prev..idx.min(prev + 24) {
                     if roll_due(self.climate.volatility, next_unit(&mut self.rng)) {
                         why = Some("by the climate's volatility");
@@ -1262,7 +1306,7 @@ impl SkyState {
                 }
             }
         }
-        self.hour_index = Some(idx);
+        self.hour_index = Some((source, idx));
         if let Some(why) = why {
             let u = next_unit(&mut self.rng);
             if let Some(p) = roll(&el, u) {
@@ -1436,6 +1480,53 @@ impl SkyState {
         if self.hour == from.real_hour() {
             self.sun_hour = from.preview_clock.map_or(from.sun_hour, |c| c.sun_hour);
         }
+        // The game's clock as it stood, so a rebuild moves it by nothing [design, #7797].
+        self.day_clock = from.day_clock;
+        self.days_at_step = from.days_at_step;
+    }
+
+    /// `--play` (`sky_follows_game`): note the game's calendar, read from the simulation's
+    /// world `world` (`fnv_sim::World::instance_id`), for [`Self::clock_hours`]: the date's
+    /// [`calendar_day_count`] * 24 plus GameHour, so the same moment of a game gives the same
+    /// clock in any session [design, #7797]. GameHour is taken as `FineClock::advance` (the
+    /// clock of every frame) takes it: as stored, also outside 0..24 (a script can write 25 at
+    /// 23:00, and the date rolls only at the next advance; -1 counts up to 0 with no roll), so
+    /// the clock runs on through both; a GameHour that is not finite counts as 0, as there. A
+    /// part beyond ±1e7 (only an absurd value a script wrote) is not noted, and the clock holds.
+    pub(crate) fn note_calendar(&mut self, c: &fnv_sim::clock::Calendar, world: u64) {
+        const LIMIT: i64 = 10_000_000;
+        let (year, month, day) = (c.year as i64, c.month as i64, c.day as i64);
+        let hour = if c.hour.is_finite() { f64::from(c.hour) } else { 0.0 };
+        if [year, month, day].iter().any(|v| v.unsigned_abs() > LIMIT as u64) || hour.abs() > LIMIT as f64 {
+            return;
+        }
+        self.day_clock = Some(DayClock { world, hours: calendar_day_count(year, month, day) * 24.0 + hour });
+    }
+
+    /// The game clock in hours for the clouds' time jumps (cloud_archetypes.rs
+    /// `advance_cloud_atmosphere`), the climate's volatility hour ([`Self::follow_climate`])
+    /// and the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`): continuous through noon and midnight in ordinary play, a
+    /// step for a wait, a sleep, a fast travel or a script setting the clock. From the noted
+    /// calendar ([`Self::note_calendar`]); before any note (and in the time-lapse, whose clock,
+    /// `update_sky`, turns `days_passed` at midnight itself) `days_passed` * 24 plus the hour
+    /// [design, #7797].
+    pub(crate) fn clock_hours(&self) -> f64 {
+        self.day_clock.map_or_else(|| f64::from(self.days_passed) * 24.0 + f64::from(self.real_hour()), |d| d.hours)
+    }
+
+    /// Which clock [`Self::clock_hours`] reads: `None` for `days_passed` * 24 plus the hour,
+    /// else the simulation world the calendar was noted from. Clocks of two sources are not
+    /// compared (cloud_archetypes.rs `CloudAtmosphereState::follow_clock_source`): the first
+    /// note, and a restored save, whose globals arrive in a new world under the loading screen
+    /// (nvf-play script.rs `restore_save`), are no time jump [design, #7797].
+    pub(crate) fn clock_source(&self) -> Option<u64> {
+        self.day_clock.map(|d| d.world)
+    }
+
+    /// The whole game hour the climate's volatility counts ([`Self::clock_hours`], which runs
+    /// on through noon and midnight) and the clock's source [design, #7924].
+    fn hour_index_now(&self) -> (Option<u64>, i64) {
+        (self.clock_source(), self.clock_hours().floor() as i64)
     }
 
     /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
@@ -1480,9 +1571,12 @@ impl SkyState {
         let h_now = hour.rem_euclid(24.0);
         let day = days_passed.floor();
         let ahead = (hour - self.hour).rem_euclid(24.0);
-        let total_forward = (day - self.days_passed) * 24.0 + (h_now - self.hour);
+        // The hours GameDaysPassed moved since the sky's last step: its whole part turns at
+        // the hour the game began while the hour wraps at midnight, so without the last
+        // step's GameDaysPassed (`days_at_step`) the two are added [design, #7924].
+        let total_forward = self.days_at_step.map_or((day - self.days_passed) * 24.0 + (h_now - self.hour), |at| (days_passed - at) * 24.0);
         // An exact whole-day wait (24h, 48h, ...) repeats `GameHour` so `ahead < 1/120`
-        // even though `days_passed` advanced by >= 1 full day [design, #5483].
+        // even though GameDaysPassed advanced by >= 1 full day [design, #5483].
         let whole_day_wait = ahead < 1.0 / 120.0 && total_forward >= 24.0 - 1.0 / 120.0;
         // While the volume is drawn an ongoing fade also moves between the steps, by the
         // interval since the last clock reading, so the cloud field and its cached sunlight
@@ -1497,15 +1591,18 @@ impl SkyState {
         }
         if whole_day_wait {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((total_forward - self.fade_given).max(0.0));
             self.set_hour(hour, true);
         } else if (1.0 / 120.0..12.0).contains(&ahead) {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((ahead - self.fade_given).max(0.0));
             self.set_hour(hour, false);
         } else if ahead >= 12.0 {
             // The game's clock was set back (or far on): a jump, not time passing.
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.set_hour(hour, true);
         }
         // Between the steps the sun light still moves with the clock (`sun_hour`).
@@ -1543,11 +1640,10 @@ impl SkyState {
     /// Advance a weather fade by `hours` of game time.
     fn advance_fade(&mut self, hours: f32) {
         if self.prev.is_some() {
-            let secs = self
+            let length = self
                 .weather_visual_overrides
                 .transition_seconds
-                .unwrap_or_else(|| self.weather.transition_seconds());
-            let length = secs * GAME_HOURS_PER_SECOND;
+                .map_or_else(|| self.weather.transition_hours(), |secs| secs * GAME_HOURS_PER_SECOND);
             self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
             if self.fade >= 1.0 {
                 self.prev = None;
@@ -3555,6 +3651,8 @@ pub fn update_sky(
     ),
     mut last_fair_sun: Local<([f32; 2], Option<[f32; 6]>)>,
 ) {
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::SkyNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::SkyPasses, 1);
     let mut cam = cam;
     // What the image space modifiers on the screen do to the Sunlight Dimmer and the
     // Emissive Mult (image-modifiers.md §11), on top of the image space's.
@@ -3588,7 +3686,7 @@ pub fn update_sky(
     let in_studio = volume.3.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = volume.2.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let preset_light = preset_vals.lighting.resolve(sky.interior.is_some(), sky.sun_elevation());
-    let preset_atmo = preset_vals.atmosphere;
+    let preset_atmo = preset_vals.atmosphere.resolve(sky.interior.is_some(), sky.sun_elevation());
     let active_curve = crate::lights::active_tone_curve(volume.2.as_deref(), in_studio);
     // What the refresh below applies from the preset: sun (scales the exterior sun disc/glare
     // and the interior directional light), sky, ambient, fog_density, sky_saturation, and the
@@ -3601,6 +3699,9 @@ pub fn update_sky(
         last_fair_sun.1 = Some(preset_key);
     }
     let changed = std::mem::take(&mut sky.changed) || preset_changed;
+    if changed {
+        crate::codemod_probe::add(crate::codemod_probe::K::SkyChanged, 1);
+    }
     if let Some(l) = sky.interior {
         if !changed {
             return;
@@ -4092,6 +4193,7 @@ mod tests {
             region_cell: None,
             clock_seen: false,
             sun_hour: None,
+            day_clock: None,
             smooth_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -4100,6 +4202,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(SAVED),
             flash: [0.0; 3],
@@ -4171,6 +4274,7 @@ mod tests {
             region_cell: None,
             clock_seen: false,
             sun_hour: None,
+            day_clock: None,
             smooth_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -4179,6 +4283,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(HELD),
             flash: [0.0; 3],
@@ -4466,6 +4571,20 @@ mod tests {
         let weather = Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() };
         sky.script_weather(weather, [None; 6], false, true);
         sky
+    }
+
+    /// A weather of Trans Delta 0 is not at once: it fades over 0.01 game hours, 1.2 s at
+    /// TimeScale 30 [observed: #5491].
+    #[test]
+    fn a_trans_delta_0_weather_fades_over_a_hundredth_of_an_hour() {
+        let mut sky = sky_started_on_held();
+        sky.set_hour(12.0, true);
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(0), ..Default::default() }, [None; 6], false, true);
+        assert!(sky.prev.is_some());
+        sky.advance_fade(0.005);
+        assert!((sky.fade - 0.5).abs() < 1e-4, "{}", sky.fade);
+        sky.advance_fade(0.005);
+        assert!(sky.prev.is_none());
     }
 
     #[test]
@@ -5623,6 +5742,73 @@ mod tests {
         assert!(line.starts_with("twilight glow x0.00 (gate 0.") && line.ends_with(", dawn hold 0.00, sunrise begins 06:00)"), "{line}");
         let dusk = mojave_dawn_sky(20.17).twilight_line();
         assert!(dusk.contains(", dawn hold 1.00, sunrise begins 06:00)") && !dusk.contains("(gate 0.00"), "{dusk}");
+    }
+
+    /// #7797: the calendar's day count goes up by exactly one at every midnight the simulation
+    /// rolls: every real date (month and year ends included), and dates a script could write
+    /// that are not dates, NaN and infinite parts among them, read as the roll reads them.
+    #[test]
+    fn calendar_day_count_steps_one_at_every_midnight() {
+        use fnv_sim::clock::{days_in_month, Calendar};
+        let count = |c: &Calendar| calendar_day_count(c.year as i64, c.month as i64, c.day as i64);
+        let real = (0..12).flat_map(|m| (1..=days_in_month(2281, m)).map(move |d| (2281.0, m as f32, d as f32)));
+        let odd = [
+            (2281.0, 1.0, 31.0),
+            (2281.0, 11.0, 40.0),
+            (2281.0, 0.0, 0.0),
+            (2281.0, 12.0, 31.0),
+            (2281.0, -1.0, 31.0),
+            (2281.0, 9.0, f32::NAN),
+            (2281.0, f32::INFINITY, 18.0),
+            (2281.0, 9.0, f32::INFINITY),
+            (f32::NAN, 9.0, 18.0),
+        ];
+        for (year, month, day) in real.chain(odd) {
+            let c = Calendar { year, month, day, hour: 23.0, days_passed: 5.0 };
+            let n = c.advance(2.0);
+            assert_eq!(count(&n) - count(&c), 1.0, "{year} {month} {day} -> {} {} {}", n.year, n.month, n.day);
+        }
+        assert_eq!(calendar_day_count(2282, 0, 1) - calendar_day_count(2281, 11, 31), 1.0, "the end of a year");
+    }
+
+    /// #7797: the clock takes GameHour as the frame's `FineClock::advance` does: set to 25 at
+    /// 23:00 (the date rolls at the next advance) or to -1 (counted up to 0, no roll), it moves
+    /// by what was set and then by the frames' time only; an hour that is not finite counts as
+    /// 0; absurd parts are not noted.
+    #[test]
+    fn day_clock_takes_the_hour_as_the_frame_clock_does() {
+        use fnv_sim::clock::{Calendar, FineClock};
+        let at_23 = Calendar { year: 2281.0, month: 9.0, day: 18.0, hour: 23.0, days_passed: 5.0 };
+        let base = calendar_day_count(2281, 9, 18) * 24.0;
+        for set in [25.0f32, -1.0] {
+            let mut sky = SkyState::default();
+            sky.note_calendar(&at_23, 1);
+            assert_eq!(sky.clock_hours(), base + 23.0);
+            let mut c = Calendar { hour: set, ..at_23 };
+            sky.note_calendar(&c, 1);
+            assert_eq!(sky.clock_hours(), base + f64::from(set), "GameHour set to {set}");
+            let mut fine = FineClock::default();
+            for _ in 0..400 {
+                let prev = sky.clock_hours();
+                c = fine.advance(c, 0.005);
+                sky.note_calendar(&c, 1);
+                assert!((sky.clock_hours() - prev - 0.005).abs() < 1e-3, "set to {set}: {prev} -> {} at {} h on day {}", sky.clock_hours(), c.hour, c.day);
+            }
+            assert_eq!(c.day, if set > 24.0 { 19.0 } else { 18.0 }, "25 rolls the date at the next advance, -1 does not");
+        }
+        for hour in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut sky = SkyState::default();
+            sky.note_calendar(&at_23, 1);
+            assert_eq!(sky.clock_hours(), base + 23.0);
+            sky.note_calendar(&Calendar { hour, ..at_23 }, 1);
+            assert_eq!(sky.clock_hours(), base, "a GameHour of {hour} counts as 0");
+        }
+        let mut sky = SkyState::default();
+        sky.note_calendar(&at_23, 1);
+        sky.note_calendar(&Calendar { hour: 0.0, ..at_23 }, 1);
+        sky.note_calendar(&Calendar { year: 1e12, ..at_23 }, 1);
+        sky.note_calendar(&Calendar { hour: 1e12, ..at_23 }, 1);
+        assert_eq!(sky.clock_hours(), base, "absurd parts are not noted");
     }
 
     #[test]

@@ -2,14 +2,14 @@ use crate::files::{read_bounded_file, MAX_MANIFEST_BYTES};
 use anyhow::{bail, ensure, Context, Result};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 /// The original code-mod API spelling. Kept for 0.1 source compatibility;
 /// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
 /// Every manifest `api` spelling this host accepts, oldest first.
-pub const API_VERSIONS: &[&str] = &["0.1", "0.2"];
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -55,12 +55,17 @@ fn safe_relative_script_path(name: &str) -> bool {
         })
 }
 
-/// The code-mod API a manifest selects with `api = "0.1"` or `api = "0.2"`.
+/// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, `"0.3"`, `"0.3.1"`,
+/// or `"0.4"`.
 /// Package `version` is independent of this contract version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApiVersion {
     V01,
     V02,
+    V03,
+    V031,
+    /// Proposal: the character motion tier (docs/design/code-mods-0.4-animation.md).
+    V04,
 }
 
 impl ApiVersion {
@@ -69,6 +74,9 @@ impl ApiVersion {
         match api {
             "0.1" => Ok(Self::V01),
             "0.2" => Ok(Self::V02),
+            "0.3" => Ok(Self::V03),
+            "0.3.1" => Ok(Self::V031),
+            "0.4" => Ok(Self::V04),
             _ => bail!("unsupported code-mod API {api}"),
         }
     }
@@ -78,6 +86,9 @@ impl ApiVersion {
         match self {
             Self::V01 => "0.1",
             Self::V02 => "0.2",
+            Self::V03 => "0.3",
+            Self::V031 => "0.3.1",
+            Self::V04 => "0.4",
         }
     }
 }
@@ -91,7 +102,7 @@ impl std::fmt::Display for ApiVersion {
 const DEFAULT_MEMORY_MB: u32 = 32;
 const MAX_MEMORY_MB: u32 = 256;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
@@ -115,10 +126,43 @@ pub struct Manifest {
     #[serde(default)]
     pub load: Load,
     #[serde(default)]
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    #[serde(default)]
     pub limits: Limits,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum DependencySpec {
+    Simple(VersionReq),
+    Detailed(DetailedDependency),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailedDependency {
+    pub version: VersionReq,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl DependencySpec {
+    pub fn version(&self) -> &VersionReq {
+        match self {
+            Self::Simple(req) => req,
+            Self::Detailed(d) => &d.version,
+        }
+    }
+
+    pub fn is_optional(&self) -> bool {
+        match self {
+            Self::Simple(_) => false,
+            Self::Detailed(d) => d.optional,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Load {
     pub after: Vec<String>,
@@ -126,28 +170,37 @@ pub struct Load {
     pub plugins: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requirement {
     pub id: String,
     pub version: VersionReq,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Limits {
     memory_mb: u32,
+    /// Motion instances the mod may run at once (its instances keep no
+    /// per-actor state); 1 by default (code-mods-0.4-animation.md §19).
+    motion_workers: u8,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             memory_mb: DEFAULT_MEMORY_MB,
+            motion_workers: 1,
         }
     }
 }
 
 impl Limits {
+    /// Motion instances the mod allows, 1 to `MAX_MOTION_WORKERS`.
+    pub fn motion_workers(&self) -> usize {
+        usize::from(self.motion_workers).clamp(1, crate::runtime::MAX_MOTION_WORKERS)
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.memory_mb.clamp(1, MAX_MEMORY_MB) as usize * 1024 * 1024
     }
@@ -174,7 +227,29 @@ fn relative_file(name: &str, extension: &str) -> bool {
 }
 
 impl Manifest {
-    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`,
+    /// Required dependencies from both `[dependencies]` (non-optional) and `[load.requires]`.
+    pub fn required_dependencies(&self) -> impl Iterator<Item = (&str, &VersionReq)> {
+        self.load
+            .requires
+            .iter()
+            .map(|r| (r.id.as_str(), &r.version))
+            .chain(
+                self.dependencies
+                    .iter()
+                    .filter(|(_, spec)| !spec.is_optional())
+                    .map(|(id, spec)| (id.as_str(), spec.version())),
+            )
+    }
+
+    /// Optional dependencies from `[dependencies]` (`optional = true`).
+    pub fn optional_dependencies(&self) -> impl Iterator<Item = (&str, &VersionReq)> {
+        self.dependencies
+            .iter()
+            .filter(|(_, spec)| spec.is_optional())
+            .map(|(id, spec)| (id.as_str(), spec.version()))
+    }
+
+    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`/`0.3`/`0.3.1`,
     /// so callers holding a hand-built manifest see the same error as `parse`.
     pub fn api_version(&self) -> Result<ApiVersion> {
         ApiVersion::parse(&self.api)
@@ -236,6 +311,12 @@ impl Manifest {
                 );
             }
             Runtime::ScriptHost | Runtime::Luau => {
+                // The bundled script hosts link the 0.3 worlds; the 0.4 motion
+                // tier is for compiled components (code-mods-0.4-animation.md §5).
+                ensure!(
+                    api < ApiVersion::V04,
+                    "api = \"0.4\" requires a compiled component; script runtimes support up to \"0.3.1\""
+                );
                 ensure!(
                     manifest.component.is_empty(),
                     "script runtimes use a bundled script host component"
@@ -280,6 +361,14 @@ impl Manifest {
             .chain(manifest.load.requires.iter().map(|r| &r.id))
         {
             validate_id(id)?;
+        }
+        for dep_id in manifest.dependencies.keys() {
+            validate_id(dep_id)?;
+            ensure!(
+                dep_id != &manifest.id,
+                "code mod {:?} cannot depend on itself",
+                manifest.id
+            );
         }
         Ok(manifest)
     }

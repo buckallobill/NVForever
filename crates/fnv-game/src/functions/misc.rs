@@ -282,6 +282,8 @@ pub fn menu_mode(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// his radio call in the McCarran tower (#2796) is then his package's or idle's, not the
 /// flag's (still open in the check). The subtitle flag shows the subtitle even out of
 /// hearing, as Say's ForceSubtitles.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: say-to-no-target-look [observed: o31_218_sayto_flag, o31_218b_sayto_flag] [documented: GECK wiki SayTo, the target not made to look]
 pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let speaker = ctx.subject()?;
     let (target, topic) = (a.form(0)?, a.form(1)?);

@@ -191,8 +191,12 @@ fn announce(
     new: &[(i32, bool)],
     (name, why): (Option<&str>, &str),
 ) {
+    // An exploded torso takes the whole body (`dismember::parts_gone`, #7231): the others
+    // are logged as taken with it, and the renderer throws only the torso's gore.
+    let whole = gone.first().filter(|&&(i, f)| dismember::takes_whole_body(data, i, f)).map(|g| g.0);
     for (i, fate) in gone {
         let Some(part) = data.parts.get(i) else { continue };
+        let why = if whole.is_some_and(|t| t != i) { "with the torso" } else { why };
         let exploded = fate == Fate::Explode;
         if !new.contains(&(part.location(), exploded)) {
             continue;
@@ -253,6 +257,10 @@ mod tests {
     }
 
     fn resolve_check_with_roll(parts_list: Vec<BodyPart>, on_hit: OnHit, target: FormId, roll: Option<f32>) -> (Vec<Dismembered>, Vec<(i32, bool)>, u32, u32) {
+        resolve_check_with(parts_list, on_hit, target, roll, None)
+    }
+
+    fn resolve_check_with(parts_list: Vec<BodyPart>, on_hit: OnHit, target: FormId, roll: Option<f32>, scripted: Option<dismember::Fate>) -> (Vec<Dismembered>, Vec<(i32, bool)>, u32, u32) {
         let script = ScriptState::over_no_plugins();
         let (forms, refs) = {
             let game = &script.rt.as_ref().unwrap().game;
@@ -276,7 +284,7 @@ mod tests {
             by: None,
             point: [0.0, 0.0, 10.0],
             dir: [1.0, 0.0, 0.0],
-            scripted: None,
+            scripted,
             roll,
         });
 
@@ -357,6 +365,38 @@ mod tests {
         };
         let (events, gone, exploded, severed) = resolve_check(vec![no_explode], OnHit::Normal, FormId(0x1003));
         assert!(events.is_empty() && gone.is_empty() && exploded == 0 && severed == 0);
+    }
+
+    /// #7231: a torso that explodes takes the whole body, which the renderer draws none of:
+    /// the head and the limbs are recorded exploded with it, so IsLimbGone 1 reads 1 (the
+    /// bounty Fiends' OnDeath then gives the mangled head) and a later KillActor on the head
+    /// finds it gone. Each part gone is announced (co-op guests record it from the message);
+    /// the renderer throws only the torso's gore.
+    #[test]
+    fn an_exploded_torso_takes_the_head_and_limbs_with_it() {
+        let part = |kind: &str, flags: &[&str], av: &str| BodyPart {
+            part_type: Some(kind.into()),
+            flags: flags.iter().map(|f| f.to_string()).collect(),
+            health_percent: 20,
+            explodable_chance_percent: 50,
+            actor_value: Some(av.into()),
+            ..BodyPart::default()
+        };
+        let body = vec![
+            part("Torso", &["Explodable"], "Endurance Condition"),
+            part("Head 1", &["Severable", "Explodable"], "Perception Condition"),
+            part("Left Arm 1", &["Severable", "Explodable"], "Left Attack Condition"),
+            part("Right Leg 1", &["Severable"], "Right Mobility Condition"),
+            part("Weapon", &[], "Endurance Condition"),
+        ];
+        let target = FormId(0x1020);
+        let (events, gone, exploded, severed) = resolve_check_with(body, OnHit::Normal, target, None, Some(dismember::Fate::Explode));
+        let mut gone = gone;
+        gone.sort();
+        assert_eq!(gone, vec![(0, true), (1, true), (3, true), (10, true)]);
+        assert_eq!((exploded, severed), (4, 0));
+        assert_eq!(events.iter().map(|e| (e.location, e.exploded)).collect::<Vec<_>>(), vec![(0, true), (1, true), (3, true), (10, true)]);
+        assert_eq!(events[0].location, 0, "the torso's message comes first: its gore is the one thrown");
     }
 
     #[test]

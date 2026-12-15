@@ -324,8 +324,8 @@ pub struct RefExtra {
     pub av_permanent: BTreeMap<u16, f64>,
     /// What the script effects of its perk abilities added with ModActorValue, by the
     /// ability (SPEL) and actor value code: Skilled's script effect adds +5 to each skill
-    /// in ScriptEffectStart and has no ScriptEffectFinish, so the character revision takes
-    /// a removed trait's back (`crate::revision::take_back_trait_mods`, #6142).
+    /// in ScriptEffectStart and has no ScriptEffectFinish, so it is taken back when
+    /// its trait is given back in the trait menu (`crate::revision::take_back_trait_mods`, #6142).
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub ability_mods: BTreeMap<FormId, BTreeMap<u16, f64>>,
     /// Damage taken per actor value code (DamageActorValue; RestoreActorValue heals it),
@@ -343,6 +343,11 @@ pub struct RefExtra {
     /// Saves from before the slot held a list (`packages`); its last entry is read.
     #[serde(skip_serializing_if = "Option::is_none", default, alias = "packages", deserialize_with = "one_script_package")]
     pub script_package: Option<FormId>,
+    /// A seat the actor is sent to, over what its package says: it walks to that
+    /// furniture and sits on it until this is cleared, then takes up its package again
+    /// (`fnv_ai`). Set for the arm-wrestling opponent (`crate::armwrestle_table`) [design].
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub seat_override: Option<FormId>,
     /// The AI package the actor chose when its packages were last evaluated
     /// ([`Game::evaluate_package`]); `None` until then.
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -350,6 +355,12 @@ pub struct RefExtra {
     /// The current package reached its goal ([`Game::package_goal_met`]).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub package_goal_met: bool,
+    /// [`Game::time`] when the current package met its goal ([`Game::package_goal_met`]):
+    /// a finished script package stays current for [`crate::ai::FINISHED_SCRIPT_PACKAGE_HOLD`]
+    /// from then ([`Game::select_package`]). Not saved: the clock is the session's, so
+    /// after a load a finished script package goes at the next choice.
+    #[serde(skip)]
+    pub package_goal_met_at: Option<f64>,
     /// The AI finished an invalidated errand. If reevaluation selects the same package,
     /// take it up afresh.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -366,6 +377,12 @@ pub struct RefExtra {
     /// is chosen.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub package_reached: bool,
+    /// The last periodic choice (or schedule duration end) wanted another package but
+    /// Continue If PC Near held the current one with the player in the cell: what
+    /// IsContinuingPackagePCNear reads ([`Game::continuing_package_pc_near`], #7376).
+    /// Cleared when a choice is not held or a new package is chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub continuing_pc_near: bool,
     /// Once Per Day packages: GameDaysPassed when the actor last chose each.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub package_chosen_at: BTreeMap<FormId, f32>,
@@ -1155,6 +1172,10 @@ pub struct PlayerState {
     /// Absent in saves from before #2467 (`Game::date_crimes`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub crime_enemy_since: BTreeMap<FormId, f64>,
+    /// Witnesses of a theft trying to take the item back before they attack
+    /// (`crate::crime::TakeBack`, #5551). Absent in older saves: none going on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub take_backs: BTreeMap<FormId, crate::crime::TakeBack>,
 }
 
 /// A jump of the clock a script made ([`Game::hour_jump`]): GameHour before the first
@@ -1608,7 +1629,8 @@ impl SaidLines {
 
 /// Lazy secondary indices over sparse flags in `Game::extra` so per-frame ticks
 /// (`end_timed_packages`, `tick_knockouts`, `tick_concussions`, `companions_sneak`,
-/// `destruction_tick`, `burning_explosives`, `marked_for_delete_refs`, `package_actors`) stay `O(matching)`
+/// `destruction_tick`, `burning_explosives`, `marked_for_delete_refs`, `package_actors`) and script
+/// queries (`Game::followers_of`, `Game::teammates`) stay `O(matching)`
 /// instead of full-scanning thousands of `RefExtra` entries every frame on long
 /// playthrough saves [design]. Never serialized.
 #[derive(Default)]
@@ -1623,6 +1645,13 @@ pub(crate) struct ExtraIndex {
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
     pub(crate) burning: BTreeSet<FormId>,
+    /// The references whose `RefExtra::current_package` is set, by that package, so
+    /// `Game::followers_of` (GetFollowers) visits only the actors on a Follow or Accompany
+    /// package instead of every `RefExtra` [observed: 2026-12-12, the script profiler on
+    /// a 244-plugin load order, `getfollowers` 80 to 90 µs a call, 1.3 calls a frame].
+    pub(crate) by_package: BTreeMap<FormId, BTreeSet<FormId>>,
+    /// The package each reference is filed under in `by_package` (its reverse).
+    pub(crate) package_of: BTreeMap<FormId, FormId>,
 }
 
 /// Runtime reference state. The map can be read directly, but every mutable
@@ -1727,6 +1756,23 @@ impl ExtraIndex {
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
+        let package = e.and_then(|e| e.current_package);
+        let filed = self.package_of.get(&r).copied();
+        if filed != package {
+            if let Some(old) = filed {
+                if let Some(actors) = self.by_package.get_mut(&old) {
+                    actors.remove(&r);
+                    if actors.is_empty() {
+                        self.by_package.remove(&old);
+                    }
+                }
+                self.package_of.remove(&r);
+            }
+            if let Some(new) = package {
+                self.by_package.entry(new).or_default().insert(r);
+                self.package_of.insert(r, new);
+            }
+        }
     }
 }
 
@@ -1828,6 +1874,9 @@ pub struct Game<'a> {
     /// Owner witness for bounded diagnostic restoration; never part of a save.
     pub(crate) projectile_launch_restore_owner: std::sync::Arc<()>,
     pub(crate) name_overrides: std::collections::HashMap<FormId, String>,
+    /// Counts the changes to `name_overrides` and `forms.saved_names`, from 1: the world
+    /// takes a copy of them when its stamp differs ([`Game::sync_world_names`], #7305).
+    pub(crate) names_stamp: u64,
     /// xNVSE's mod local data: lower-cased key -> (key as given, value); the session's.
     pub(crate) mod_data: BTreeMap<String, (String, fnv_script::vm::XVal)>,
     /// Notes the extender's setters changed this session (`crate::nvse_notes`), whole.
@@ -1848,6 +1897,9 @@ pub struct Game<'a> {
     pub(crate) clone_seq: u32,
     /// Saved retired identities only; these do not participate in clone lookup.
     pub(crate) retired_scene_bases: BTreeMap<FormId, RetiredSceneBase>,
+    /// The placed corpses (Base Health 0) this game has laid out, or found laid out in the
+    /// save it loaded ([`Game::lay_out_corpses`], issue #7984). Saved.
+    pub(crate) corpses_laid_out: BTreeSet<FormId>,
     /// Lines for the console: what scripts print (PrintC, Print …) and script errors;
     /// the engine's console takes them each frame.
     pub console_out: Vec<String>,
@@ -2164,6 +2216,11 @@ pub struct Game<'a> {
     /// Navmeshes the scripts enabled or disabled, and setAllReachable
     /// (`functions::navigation`). Saved.
     pub nav_switches: crate::functions::navigation::NavSwitches,
+    /// Changes whenever a script's SetMinimalUse changes a door
+    /// ([`Game::minimal_use_overrides`]); every game starts from a number of its own, so a
+    /// cache of the overrides read from another game (a loaded save) is never taken for
+    /// this one's. Not saved.
+    pub minimal_use_serial: u64,
     /// SetAllVisible and SetNoAvoidance: this frame's word, cleared at each
     /// [`Game::tick`] (`functions::navigation::FrameSwitches`). Not part of the saved
     /// state: the original clears them every frame.
@@ -2219,6 +2276,15 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// Guest requests awaiting the next network tick. Only the host creates the item.
+    pub coop_disarms: BTreeSet<FormId>,
+    /// The host's "Extra co-op games" row is on for this game (`nvf_play::extra_games`),
+    /// written by nvf-play each frame: the arm-wrestling table exists only while it is
+    /// (`crate::armwrestle_table`). Not saved.
+    pub extra_games: bool,
+    /// The Goodsprings Settler's reference in the saloon, found by editor ID when first
+    /// needed (`crate::armwrestle_table::opponent`). Not saved.
+    pub arm_opponent: std::sync::OnceLock<FormId>,
     /// Party mode's state (`crate::coop_party`): empty unless the lobby has it on.
     pub party: crate::coop_party::PartyState,
     /// A co-op replication guest's: the host's actors hostile to the players in the
@@ -2491,6 +2557,17 @@ pub struct Game<'a> {
     start_frame: u32,
     start_depth: u32,
     start_times: Option<crate::start_frames::ScriptTimes>,
+    /// While [`Game::came_through_start_menu_within`] runs: the MenuMode frames each
+    /// instance has run and the last frame it ran in, so the frames end once every
+    /// instance still running has run its frames (#7900).
+    start_runs: Option<std::collections::HashMap<InstKey, (u32, u32)>>,
+    /// The script profiler, when `NVF_SCRIPT_PROFILE` asks for it
+    /// (`crate::script_profile`). Not saved.
+    pub(crate) script_profile: Option<crate::script_profile::Shared>,
+    /// With the profiler on: the profile's name for each unit CompileScript (or
+    /// EvaluateString) made, by the unit's address, so each file is a row of its own;
+    /// they all share one unit key ("CompileScript|SCPT 0x00000000 unit 0").
+    pub(crate) compiled_profile_keys: std::collections::HashMap<usize, std::sync::Arc<str>>,
     /// The perks' choice list open for an activation (`crate::activate_choices`). Not
     /// saved.
     pub activate_menu: Option<crate::activate_choices::ActivateMenu>,
@@ -2583,14 +2660,27 @@ pub struct Game<'a> {
     /// frame, nvf-play `coop_talk`; empty outside a session). Only the players' hits
     /// hurt them meanwhile, or nobody's ([`Game::coop_talk_kill`]; `combat::talk_guard`).
     pub coop_talking: BTreeSet<FormId>,
+    /// A co-op guest without Party mode: the actors whose StartConversation with this
+    /// player was refused (the talk is the host's, [`Game::open_dialogue`]), with when
+    /// (game seconds); E on one of them says to wait for the host
+    /// ([`Game::host_holds_talk`]). Not saved.
+    pub coop_host_talks: BTreeMap<FormId, f64>,
     /// Actors whose package change was held back because they were in a conversation with a
     /// player ([`Game::in_player_conversation`]), with the package asked for (what
     /// GetIsCurrentPackage answers meanwhile); each chooses again once it is over
     /// ([`Game::release_conversation_packages`]). Not saved.
     pub(crate) conversation_held: BTreeMap<FormId, Option<FormId>>,
+    /// Held actors whose package (the value), finished and taken up again while the
+    /// conversation held them, begins afresh once it is over ([`Game::restart_package`],
+    /// #7046). Not saved.
+    pub(crate) conversation_restarts: BTreeMap<FormId, FormId>,
     /// The last dialogue line said, for the log of a conversation that combat breaks off
     /// ([`Game::break_off_for_combat`]). Not saved.
     pub(crate) last_line_said: Option<FormId>,
+    /// Co-op: why the world asked this player's conversation to end once the line being
+    /// said has finished ([`Game::break_off_after_line`]: the player walked away); taken
+    /// when the line ends or the conversation does. Not saved.
+    pub(crate) break_after_line: Option<&'static str>,
     /// Co-op, the host's setting "Players can kill NPCs in conversation" (on by default).
     pub coop_talk_kill: bool,
     /// The hello and idle chatter lines said of late, with when (`Game::time`): no actor
@@ -2696,6 +2786,10 @@ pub struct Game<'a> {
     /// not a leveled-list function ([`Game::settle_actor_sources`]) [design: a mod that
     /// edits every list in one loop took 25 s with a walk per edit].
     pub(crate) actor_sources_stale: bool,
+    /// The placed references the plugins mark persistent, by base form, for GetFormRefs
+    /// ([`Game::persistent_placed_of_base`]); built on first use, with the address of the
+    /// placed table it was built from.
+    pub(crate) persistent_by_base: Option<(usize, std::collections::HashMap<FormId, Vec<FormId>>)>,
     /// Tests: how many times every placed actor's inventory source was worked out again.
     #[cfg(test)]
     pub(crate) actor_source_walks: u32,
@@ -2714,9 +2808,14 @@ pub struct Game<'a> {
     pub unhandled: BTreeMap<u16, u64>,
     /// Calls per opcode that reached a Layer 6 stub.
     pub stubbed: BTreeMap<u16, u64>,
-    unhandled_seen: BTreeSet<(u16, String)>,
-    arg_unread_seen: BTreeSet<(u16, String, usize)>,
-    stubs_seen: BTreeSet<(u16, String, String)>,
+    /// Which unit's calls of an unimplemented function were traced (the unit by its key,
+    /// shared with the unit: an `Arc<str>` orders as its text does, and checking a call
+    /// against the set copies no text, where a `String` key was one copy per call of such
+    /// a function, every frame [observed: 2026-12-12, the script profiler, 244-plugin load
+    /// order: scripts average 2.1 ms a frame]).
+    unhandled_seen: BTreeSet<(u16, std::sync::Arc<str>)>,
+    arg_unread_seen: BTreeSet<(u16, std::sync::Arc<str>, usize)>,
+    stubs_seen: BTreeSet<(u16, std::sync::Arc<str>, String)>,
     pub rng: ChaCha8Rng,
     /// The random numbers of the idle tree's talking gestures (`crate::idles`), kept
     /// apart so that picking them does not move the scripts' `rng`. Not saved.
@@ -2761,6 +2860,10 @@ pub struct Game<'a> {
     /// of [`GameConfig::max_steps`] for the whole call tree ([`Game::open_run`], #1991).
     runs_open: u32,
     run_steps: u64,
+    /// GetGameRestarted or GetGameLoaded answered true inside the open call tree: its
+    /// once-per-start setup may loop over every loaded form, so it gets the Script
+    /// Runner's budget ([`Game::opts`]); cleared when the next outermost run opens.
+    init_run: bool,
     /// Where the stack stood when the outermost run (or this thread's part of the nesting)
     /// began ([`Game::nested`]).
     stack_base: usize,
@@ -2850,6 +2953,12 @@ pub struct GameSnapshot {
     /// persistent across game sessions"].
     #[serde(default, skip_serializing_if = "crate::nvse_nx::NxVars::is_empty")]
     pub nx: crate::nvse_nx::NxVars,
+    /// The extender sections ([`EXTENDER_SECTIONS`]) the save holds, by their field names:
+    /// a load tells "none was saved" (not listed) from "saved, but missing or unreadable"
+    /// (listed, and empty or unknown here; [`GameSnapshot::extender_gaps`], #7912). None in
+    /// a save made before the field, which cannot tell them apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extender_saved: Option<Vec<String>>,
     /// Explicit SetPersistent overrides, including clears of authored persistence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub persistent_overrides: BTreeMap<FormId, bool>,
@@ -3060,9 +3169,75 @@ pub struct GameSnapshot {
     /// with the above so it still leaves at the way out after a load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coop_checkpoint_gear: BTreeMap<FormId, Vec<(FormId, i32)>>,
+    /// The placed corpses laid out so far ([`Game::corpses_laid_out`]): a load lays out
+    /// those of plugins added since (issue #7984); absent in older saves, whose new game's
+    /// corpses are known by their `extra` entries.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub corpses_laid_out: BTreeSet<FormId>,
 }
 
+/// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
+fn extender_gaps<'n>(listed: impl Iterator<Item = &'n str>, held: impl Fn(&str) -> Result<bool, String>) -> Vec<String> {
+    listed.filter_map(|name| {
+        if !EXTENDER_SECTIONS.contains(&name) {
+            return Some(format!("{name} (not known to this build)"));
+        }
+        match held(name) {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{name} (missing or unreadable)")),
+            Err(e) => Some(format!("{name} (unreadable: {e})")),
+        }
+    }).collect()
+}
+
+/// The script extenders' sections of [`GameSnapshot`], by their field names in the save:
+/// each is left out when empty, so only [`GameSnapshot::extender_saved`] says one was saved.
+pub const EXTENDER_SECTIONS: [&str; 5] = ["ext", "lambdas", "nx", "aux_timers", "jip10"];
+
 impl GameSnapshot {
+    /// The [`EXTENDER_SECTIONS`] this snapshot holds (not empty).
+    pub fn extender_held(&self) -> Vec<&'static str> {
+        let held = [!self.ext.is_empty(), !self.lambdas.is_empty(), !self.nx.is_empty(), !self.aux_timers.is_empty(), !self.jip10.is_empty()];
+        EXTENDER_SECTIONS.iter().zip(held).filter(|(_, h)| *h).map(|(n, _)| *n).collect()
+    }
+
+    /// Record [`GameSnapshot::extender_held`] as [`GameSnapshot::extender_saved`], as the
+    /// snapshot is taken and again just before it is written.
+    pub fn mark_extender_saved(&mut self) {
+        self.extender_saved = Some(self.extender_held().into_iter().map(str::to_string).collect());
+    }
+
+    /// The extender sections the save says it holds that did not load (#7912): one this
+    /// build knows that came back empty (missing, or written in a shape it does not read),
+    /// or one it does not know (a newer build's). Empty when every listed section loaded,
+    /// when none was saved, and for a save made before [`GameSnapshot::extender_saved`].
+    /// Ask it as the save is read, before a load order's remap drops entries.
+    pub fn extender_gaps(&self) -> Vec<String> {
+        let held = self.extender_held();
+        extender_gaps(self.extender_saved.iter().flatten().map(String::as_str), |name| Ok(held.contains(&name)))
+    }
+
+    /// [`GameSnapshot::extender_gaps`] of a snapshot not yet read into its type (a save
+    /// made with another load order, before the remap): each listed section is read on its
+    /// own, and one that cannot be read is named with why.
+    pub fn extender_gaps_in(game: &serde_json::Value) -> Vec<String> {
+        fn held<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, empty: impl Fn(&T) -> bool) -> Result<bool, String> {
+            v.map_or(Ok(false), |v| T::deserialize(v).map(|t| !empty(&t)).map_err(|e| e.to_string()))
+        }
+        let listed = game.get("extender_saved").and_then(|l| l.as_array());
+        extender_gaps(listed.into_iter().flatten().filter_map(|n| n.as_str()), |name| {
+            let v = game.get(name);
+            match name {
+                "ext" => held(v, fnv_script::vm::ExtStore::is_empty),
+                "lambdas" => held(v, Vec::<SavedLambda>::is_empty),
+                "nx" => held(v, crate::nvse_nx::NxVars::is_empty),
+                "aux_timers" => held(v, Vec::<crate::nvse_jip2::SavedAuxTimer>::is_empty),
+                "jip10" => held(v, crate::nvse_jip10::Jip10Saved::is_empty),
+                _ => Ok(false),
+            }
+        })
+    }
+
     /// Whether [`Game::restore`] and `World::restore` can take this snapshot: a load asks
     /// before it starts anything from the save (docs/design/save-load.md §6).
     pub fn check(&self) -> Result<(), String> {
@@ -3600,6 +3775,7 @@ impl<'a> Game<'a> {
             lighting_revision: 0,
             projectile_launch_restore_owner: std::sync::Arc::new(()),
             name_overrides: std::collections::HashMap::new(),
+            names_stamp: 1,
             mod_data: BTreeMap::new(),
             note_edits: BTreeMap::new(),
             tape_playing: None,
@@ -3609,6 +3785,7 @@ impl<'a> Game<'a> {
             clones: std::collections::HashMap::new(),
             clone_seq: 0,
             retired_scene_bases: BTreeMap::new(),
+            corpses_laid_out: BTreeSet::new(),
             playable_overrides: std::collections::HashMap::new(),
             player_magazine: None,
             console_out: Vec::new(),
@@ -3730,6 +3907,7 @@ impl<'a> Game<'a> {
             awareness: Default::default(),
             provocations: Default::default(),
             nav_switches: Default::default(),
+            minimal_use_serial: crate::functions::objects::next_minimal_use_serial(),
             frame_switches: Default::default(),
             combat_lines: Default::default(),
             radio: Default::default(),
@@ -3752,6 +3930,9 @@ impl<'a> Game<'a> {
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
             coop_guest: false,
+            coop_disarms: BTreeSet::new(),
+            extra_games: false,
+            arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),
             coop_hostile: BTreeSet::new(),
             coop_deaths_taken_back: BTreeMap::new(),
@@ -3831,6 +4012,9 @@ impl<'a> Game<'a> {
             start_frame: 0,
             start_depth: 0,
             start_times: None,
+            start_runs: None,
+            script_profile: crate::script_profile::ScriptProfile::from_env(),
+            compiled_profile_keys: std::collections::HashMap::new(),
             activate_menu: None,
             perk_acts: Vec::new(),
             story_guards: Default::default(),
@@ -3859,8 +4043,11 @@ impl<'a> Game<'a> {
             say_to_unsaid: Vec::new(),
             moving_talkers: BTreeSet::new(),
             coop_talking: BTreeSet::new(),
+            coop_host_talks: BTreeMap::new(),
             conversation_held: BTreeMap::new(),
+            conversation_restarts: BTreeMap::new(),
             last_line_said: None,
+            break_after_line: None,
             coop_talk_kill: true,
             idle_said: BTreeMap::new(),
             said: SaidLines::default(),
@@ -3888,6 +4075,7 @@ impl<'a> Game<'a> {
             held_deaths: Vec::new(),
             dying: Vec::new(),
             actor_sources_stale: false,
+            persistent_by_base: None,
             #[cfg(test)]
             actor_source_walks: 0,
             hits_running: Vec::new(),
@@ -3918,6 +4106,7 @@ impl<'a> Game<'a> {
             depth: 0,
             runs_open: 0,
             run_steps: 0,
+            init_run: false,
             stack_base: 0,
             stack_hop: STACK_HOP,
             stop_run: false,
@@ -3931,6 +4120,9 @@ impl<'a> Game<'a> {
     }
 
     pub fn emit(&mut self, kind: EventKind) {
+        if let Some(p) = &self.script_profile {
+            crate::script_profile::lock(p).note_event(&kind);
+        }
         if self.code_mod_events.is_some() {
             use crate::code_mod::Event as ModEvent;
             let event = match kind {
@@ -4405,9 +4597,13 @@ impl<'a> Game<'a> {
 
     /// Store into a variable by its declared type: integer variables truncate (see
     /// [`to_int_storage`]), float/ref variables keep the value.
+    ///
+    /// The declared type is borrowed from the game data, not cloned (a `string_var` or
+    /// `array_var` type is a `String`); this runs for every `Set` into an instance's
+    /// variable [observed: 2026-12-12, the script profiler, 244-plugin load order].
     pub fn store(&mut self, key: InstKey, script: Option<FormId>, index: u16, v: Value, unit: &str, letter_int: bool) {
         let data = self.data;
-        let decl = script.and_then(|s| data.script(s)).and_then(|c| c.var_type(index).cloned());
+        let decl = script.and_then(|s| data.script(s)).and_then(|c| c.var_type(index));
         let is_added = script.is_some_and(|s| self.added_var_name(s, index).is_some());
         if script.is_some() && decl.is_none() && !is_added {
             self.emit(EventKind::UndeclaredVariable { owner: key.label(), index, unit: unit.to_string() });
@@ -4428,13 +4624,39 @@ impl<'a> Game<'a> {
 
     // ---- running scripts ---------------------------------------------------------
 
+    /// Whether the script profiler is on (`NVF_SCRIPT_PROFILE`, `crate::script_profile`).
+    pub fn script_profile_on(&self) -> bool {
+        self.script_profile.is_some()
+    }
+
+    /// A frame begins, before its scripts run: the profiler counts the last frame's script
+    /// time and logs its report when one is due (nothing when it is off).
+    pub fn script_profile_frame(&mut self) {
+        if let Some(p) = &self.script_profile {
+            let _ = crate::script_profile::lock(p).frame();
+        }
+    }
+
+    /// The profiler's report now (logged, and written as JSON with a path); none when off.
+    pub fn script_profile_report(&mut self) -> Option<Vec<String>> {
+        self.script_profile.as_ref().map(|p| crate::script_profile::lock(p).report())
+    }
+
+    /// Turn the profiler on with `p`, or off (tests, a console switch).
+    pub fn set_script_profile(&mut self, p: Option<crate::script_profile::Shared>) {
+        self.script_profile = p;
+    }
+
     /// VM run options: one-shot Script Runner files (`gr_`/`gl_`/`gn_`/`ln_`/`gx_`) get
     /// [`crate::script_runner::SCRIPT_RUNNER_MAX_STEPS`] so large finite init loops over
-    /// all loaded forms complete cleanly, while regular per-frame scripts, delayed calls,
-    /// queries, and console runs keep [`GameConfig::max_steps`] (`100_000` by default)
-    /// [design].
+    /// all loaded forms complete cleanly, as does a plugin script's run once
+    /// GetGameRestarted or GetGameLoaded answered true in it ([`Game::init_run`]: Vanilla
+    /// SWEEP's startup quest walks every NPC, creature and container, ~150k statements on
+    /// a 244-plugin load order, and stopping at 100k left its last handlers unset), while
+    /// regular per-frame scripts, delayed calls, queries, and console runs keep
+    /// [`GameConfig::max_steps`] (`100_000` by default) [design].
     fn opts(&self) -> RunOpts {
-        let max_steps = if self.sr.is_running() {
+        let max_steps = if self.sr.is_running() || self.init_run {
             self.cfg.max_steps.max(crate::script_runner::SCRIPT_RUNNER_MAX_STEPS)
         } else {
             self.cfg.max_steps
@@ -4450,6 +4672,7 @@ impl<'a> Game<'a> {
     fn open_run(&mut self) {
         if self.runs_open == 0 {
             self.run_steps = 0;
+            self.init_run = false;
             self.stack_base = stack_here();
         }
         self.runs_open += 1;
@@ -4463,6 +4686,9 @@ impl<'a> Game<'a> {
     fn close_run(&mut self) {
         self.runs_open = self.runs_open.saturating_sub(1);
         if self.runs_open == 0 {
+            // The raised budget ends with the run that raised it: the query, console and
+            // function paths read [`Game::opts`] before they open the next run.
+            self.init_run = false;
             self.settle_actor_sources();
         }
     }
@@ -4478,7 +4704,7 @@ impl<'a> Game<'a> {
     /// more than [`STACK_HOP`] of its stack, on a new thread of [`STACK_SEGMENT`] while this
     /// one waits (#1991, the deepest nesting needs more than a 1 MiB main thread). The
     /// host's answerers lent on this thread ([`crate::ray::with_caster`],
-    /// [`crate::nav_ask::with_nav`]) are lent on that one too, so a ray cast or a navmesh
+    /// [`crate::nav_ask::with_nav`], [`crate::phys_ask::with_phys`]) are lent on that one too, so a ray cast or a navmesh
     /// question gets the same answer however deep it is asked. A panic in it goes on in
     /// the caller; if no thread can be started it runs here.
     fn nested<R: Send>(&mut self, f: impl FnOnce(&mut Self) -> R + Send) -> R
@@ -4489,7 +4715,11 @@ impl<'a> Game<'a> {
             return f(self);
         }
         /// The caller's lent answerers, carried to the new thread.
-        struct Lent(Option<*const crate::ray::Cast<'static>>, Option<*const (dyn crate::nav_ask::NavAsk + 'static)>);
+        struct Lent(
+            Option<*const crate::ray::Cast<'static>>,
+            Option<*const (dyn crate::nav_ask::NavAsk + 'static)>,
+            Option<*const (dyn crate::phys_ask::PhysAsk + 'static)>,
+        );
         // SAFETY: the pointers are only used on the new thread while this one is blocked
         // in its `join` (the scope below ends before `with_caster` / `with_nav` on this
         // thread can return), so their referents are alive and nothing else uses them
@@ -4498,20 +4728,23 @@ impl<'a> Game<'a> {
         impl Lent {
             /// The pointers out (a method on the whole, so the closure below moves the
             /// whole `Lent`, not its fields one by one).
-            fn into_parts(self) -> (Option<*const crate::ray::Cast<'static>>, Option<*const (dyn crate::nav_ask::NavAsk + 'static)>) {
-                (self.0, self.1)
+            #[allow(clippy::type_complexity)]
+            fn into_parts(
+                self,
+            ) -> (Option<*const crate::ray::Cast<'static>>, Option<*const (dyn crate::nav_ask::NavAsk + 'static)>, Option<*const (dyn crate::phys_ask::PhysAsk + 'static)>) {
+                (self.0, self.1, self.2)
             }
         }
-        let lent = Lent(crate::ray::lent(), crate::nav_ask::lent());
+        let lent = Lent(crate::ray::lent(), crate::nav_ask::lent(), crate::phys_ask::lent());
         let mut f = Some(f);
         let hopped = std::thread::scope(|s| {
             let (game, f) = (&mut *self, &mut f);
             let spawned = std::thread::Builder::new().name("nvf-script-nest".into()).stack_size(STACK_SEGMENT).spawn_scoped(s, move || {
-                let (caster, nav) = lent.into_parts();
+                let (caster, nav, phys) = lent.into_parts();
                 let f = f.take().expect("the nested run is taken once");
                 let base = std::mem::replace(&mut game.stack_base, stack_here());
                 // SAFETY: as for `Lent` above: lent only while the caller waits.
-                let r = unsafe { crate::ray::lend(caster, || crate::nav_ask::lend(nav, || f(&mut *game))) };
+                let r = unsafe { crate::ray::lend(caster, || crate::nav_ask::lend(nav, || crate::phys_ask::lend(phys, || f(&mut *game)))) };
                 game.stack_base = base;
                 r
             });
@@ -4545,7 +4778,7 @@ impl<'a> Game<'a> {
         let opts = self.opts();
         let data = self.data;
         let table = &data.table;
-        let mut ex = Exec::new(self, unit, locals, ctx, None);
+        let mut ex = Exec::new(self, unit, locals, ctx, None).profiled();
         let mut vm = Vm::new(table, &mut ex, opts);
         let r = match resume {
             Some(at) => vm.resume(stmts, at),
@@ -4865,7 +5098,7 @@ impl<'a> Game<'a> {
         opts.strict = true;
         self.depth += 1;
         self.open_run();
-        let mut ex = Exec::new(self, unit, Locals::Console, ctx, None);
+        let mut ex = Exec::new(self, unit, Locals::Console, ctx, None).profiled();
         let result = Vm::new(&data.table, &mut ex, opts).run_capturing_last(&unit.program.top).map_err(|e| e.to_string());
         drop(ex);
         self.close_run();
@@ -5131,7 +5364,7 @@ impl<'a> Game<'a> {
         self.udf.push(UdfFrame { value: None, caller: None, shared_capture: None });
         self.open_run();
         let seconds = Some(self.stateless_udf_seconds());
-        let mut ex = Exec::new(self, unit, Locals::Temp(BTreeMap::new()), ctx, seconds);
+        let mut ex = Exec::new(self, unit, Locals::Temp(BTreeMap::new()), ctx, seconds).profiled();
         let result = Vm::new(&data.table, &mut ex, opts).run(&block.body).map_err(|e| e.to_string());
         if let Locals::Temp(m) = &ex.locals {
             for (&index, v) in m {
@@ -5247,6 +5480,9 @@ impl<'a> Game<'a> {
         self.next_compiled = id + 1;
         self.compiled_slots.insert(id, self.compiled_files.len());
         self.compiled_files.push(unit);
+        if self.script_profile.is_some() {
+            self.compiled_profile_keys.insert(std::ptr::from_ref(unit) as usize, std::sync::Arc::from(format!("{what} ({id:08X})")));
+        }
         self.compiled_origins.set(id, crate::jip_provenance::CompiledOrigin::Dynamic);
         Some(id)
     }
@@ -5557,7 +5793,7 @@ impl<'a> Game<'a> {
         self.udf.push(UdfFrame { value: None, caller, shared_capture });
         self.open_run();
         let ctx = RunCtx { self_ref, ..ctx };
-        let mut ex = Exec::new(self, unit, locals, ctx, seconds);
+        let mut ex = Exec::new(self, unit, locals, ctx, seconds).profiled();
         let mut vm = Vm::new(&data.table, &mut ex, opts);
         let mut result = Ok(());
         let mut lambda_value = None;
@@ -6582,12 +6818,17 @@ impl<'a> Game<'a> {
         self.sup7_tick();
         // SUP's HUD bars: their visibility conditions and fades (`crate::ui_hudbar`).
         crate::ui_hudbar::tick(self);
+        // The arm-wrestling table: made and unmade with the Extra co-op games, its opponent
+        // comes to a player sitting there alone.
+        crate::armwrestle_table::tick(self);
         self.expire_aux_timers();
         self.input.next_frame();
         self.turned.clear();
         // SetAllVisible and SetNoAvoidance last one frame: the scripts of this frame
         // set them again (`functions::navigation::FrameSwitches`).
         self.frame_switches = Default::default();
+        // The names scripts set, for the menus that read the world (#7305).
+        self.sync_world_names();
         // The world refuses power armour on an untrained player (a loaded game's flag
         // reaches it here too); the player's tweak lets anyone wear it.
         self.world.set_power_armor_training(self.player.power_armor || self.tweaks.power_armor_needs_no_training);
@@ -6875,6 +7116,7 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Quest { quest: q }, Some(script));
             }
+            self.start_ran(InstKey::Quest { quest: q });
             let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Quest { quest: q }, script, event::MENU_MODE, subject, RunCtx { quest: Some(q), ..Default::default() }, !any);
             self.start_script_ends(script, began);
@@ -6887,6 +7129,7 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Ref { reference: r }, Some(script));
             }
+            self.start_ran(InstKey::Ref { reference: r });
             let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Ref { reference: r }, script, event::MENU_MODE, subject, RunCtx { self_ref: Some(r), ..Default::default() }, !any);
             self.start_script_ends(script, began);
@@ -6937,14 +7180,18 @@ impl<'a> Game<'a> {
         self.came_through_start_menu_within(frames, dt, std::time::Duration::MAX, None);
     }
 
-    /// [`Game::came_through_start_menu`] that stops after the frame in which `limit` ran
-    /// out, the rest of its frames not run, and counts the time each script took. Those
-    /// frames run inside one engine frame before a save is read, and a mod list's script
-    /// there froze a load with nothing in the log to say which (#6102) [observed: a
-    /// player's 0.9.1 log, 2026-12-06]. `progress` tells a watchdog on another thread which
-    /// script is running ([`crate::start_frames`]). A limit that cuts the frames short can
-    /// leave a mod's MenuMode 1013 timer unfinished (an MCM mod not in MCM's list): the
-    /// caller says so in its warning [design].
+    /// [`Game::came_through_start_menu`] with a watchdog: the frames end on the game's
+    /// state, never on the clock, so a slow machine and a fast one run the same frames and
+    /// the same mods register (#7900). They run `frames` frames, then go on, a frame at a
+    /// time, while a MenuMode instance that ran in the last frame has run fewer than
+    /// `frames` (a quest another script started during them, which gets its frames too),
+    /// at most [`crate::start_frames::MOST_FRAMES_FACTOR`] times `frames` in all [design].
+    /// `limit` stops nothing: a run that takes longer is reported (`over_limit`) for the
+    /// caller's loud warning. Those frames run inside one engine frame before a save is
+    /// read, and a mod list's script there froze a load with nothing in the log to say
+    /// which (#6102) [observed: a player's 0.9.1 log, 2026-12-06], so the time each script
+    /// took is counted and `progress` tells a watchdog on another thread which script is
+    /// running ([`crate::start_frames`]).
     pub fn came_through_start_menu_within(
         &mut self,
         frames: u32,
@@ -6958,12 +7205,19 @@ impl<'a> Game<'a> {
         self.start_frames = true;
         self.start_progress = progress;
         self.start_times = Some(crate::start_frames::ScriptTimes::default());
+        self.start_runs = Some(std::collections::HashMap::new());
+        let most = frames.saturating_mul(crate::start_frames::MOST_FRAMES_FACTOR);
         let mut ran = 0;
-        for frame in 1..=frames {
-            self.start_frame = frame;
+        let mut unfinished = Vec::new();
+        while ran < most {
+            ran += 1;
+            self.start_frame = ran;
             self.page_tick(menus::START);
-            ran = frame;
-            if frame < frames && began.elapsed() >= limit {
+            if ran < frames {
+                continue;
+            }
+            unfinished = self.start_unfinished(ran, frames);
+            if unfinished.is_empty() {
                 break;
             }
         }
@@ -6973,8 +7227,36 @@ impl<'a> Game<'a> {
             p.set(None);
         }
         self.start_frame = 0;
+        self.start_runs = None;
         let slowest = self.start_times.take().map(crate::start_frames::ScriptTimes::slowest).unwrap_or_default();
-        crate::start_frames::StartFramesReport { ran, asked: frames, elapsed: began.elapsed(), cut_short: ran < frames, slowest }
+        let elapsed = began.elapsed();
+        crate::start_frames::StartFramesReport { ran, asked: frames, elapsed, over_limit: elapsed > limit, unfinished, slowest }
+    }
+
+    /// The MenuMode instances that ran in start-menu frame `frame` and have run fewer than
+    /// `frames` frames: who they are, for the log.
+    fn start_unfinished(&self, frame: u32, frames: u32) -> Vec<String> {
+        let Some(runs) = &self.start_runs else { return Vec::new() };
+        let mut left: Vec<(InstKey, u32)> = runs.iter().filter(|(_, (n, last))| *last == frame && *n < frames).map(|(k, (n, _))| (*k, *n)).collect();
+        left.sort();
+        left.into_iter()
+            .map(|(k, n)| match k {
+                InstKey::Quest { quest } => format!("quest {} ({n} of {frames} frames)", self.data.name(quest)),
+                InstKey::Ref { reference } => format!("reference {} ({n} of {frames} frames)", self.data.name(reference)),
+                other => format!("{} ({n} of {frames} frames)", other.label()),
+            })
+            .collect()
+    }
+
+    /// An instance ran its MenuMode blocks in a start-menu frame ([`Game::start_unfinished`]).
+    fn start_ran(&mut self, key: InstKey) {
+        let frame = self.start_frame;
+        if let Some(runs) = self.start_runs.as_mut() {
+            let e = runs.entry(key).or_insert((0, 0));
+            if e.1 != frame {
+                *e = (e.0 + 1, frame);
+            }
+        }
     }
 
     /// A script is about to run in a start-menu frame (a MenuMode block, a main-loop
@@ -8330,6 +8612,11 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// Doors a script's SetMinimalUse set, with the flag it set (`RefExtra::minimal_use`).
+    pub fn minimal_use_overrides(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.extra.iter().filter_map(|(r, e)| e.minimal_use.map(|on| (r.0, on)))
+    }
+
     /// Whether a reference is in the world and enabled (enable parents followed). Reads
     /// the world's reference states alone, so it changes only with
     /// `fnv_sim::World::presence_serial` (the AI's obstacle poll relies on that,
@@ -8542,8 +8829,12 @@ impl<'a> Game<'a> {
             self.enable_event_active.remove(&r);
         }
         let still_enabled = self.world.get(r).is_ok_and(|s| s.enabled());
-        if self.world.set_enabled(r, false).is_ok() && still_enabled {
-            self.script_looks.disabled_after_fade.push(r);
+        if self.world.set_enabled(r, false).is_ok() {
+            // As a plain Disable: what scripts had it do is over (#7043).
+            crate::functions::refs::drop_orders(self, r);
+            if still_enabled {
+                self.script_looks.disabled_after_fade.push(r);
+            }
         }
     }
 
@@ -8582,6 +8873,8 @@ impl<'a> Game<'a> {
         for r in held {
             self.end_fade_out(r);
         }
+        // The arm-wrestling table of the Prospector Saloon (`crate::armwrestle_table`).
+        crate::armwrestle_table::ensure(self);
         // The references of a reset cell run their OnReset blocks, before OnLoad
         // (`crate::respawn`).
         for c in reset {
@@ -8936,6 +9229,9 @@ impl<'a> Game<'a> {
         if !self.activation_begins(player, target) {
             return Ok(None);
         }
+        if self.request_guest_disarm(target) {
+            return Ok(None);
+        }
         self.run_default_activation(player, target, true, false, defer_door).map(Some)
     }
 
@@ -8947,8 +9243,31 @@ impl<'a> Game<'a> {
     /// have its inventory accessed by the player until the actor gets up again"]. An ash
     /// or goo pile opens the inventory of the actor it came from (`crate::ash_piles`).
     pub fn default_activation(&mut self, actor: FormId, target: FormId, by_hand: bool) -> Result<serde_json::Value, String> {
+        if by_hand && actor == FormId::PLAYER_REF && self.request_guest_disarm(target) {
+            return Ok(serde_json::json!({"result": "pending"}));
+        }
         let done = self.run_default_activation(actor, target, by_hand, true, false)?;
         serde_json::to_value(&done.activation).map_err(|e| e.to_string())
+    }
+
+    /// [design] A hand activation on a guest asks the host instead of predicting
+    /// a reward. Scripted activation keeps the original PROJ no-default behavior.
+    fn request_guest_disarm(&mut self, target: FormId) -> bool {
+        if !self.coop_guest || !functions::base_of(self, target).and_then(|b| self.world.forms.get(b))
+            .is_some_and(|b| matches!(b.data, fnv_sim::forms::BaseData::Projectile { item: Some(_), .. }))
+            || !self.present(target)
+        {
+            return false;
+        }
+        self.coop_disarms.insert(target);
+        true
+    }
+
+    /// Credit the player once the disarm succeeds locally or the host confirms it.
+    pub fn credit_disarm(&mut self) {
+        self.count_stat(crate::misc_stats::MINES_DISARMED, 1.0);
+        let x = crate::experience::mine_disarm_xp(self);
+        crate::experience::award(self, crate::experience::Source::DisarmMine, x);
     }
 
     /// [`Game::default_activation`]; `enter_cell`: a player sent through a door enters the
@@ -9030,9 +9349,7 @@ impl<'a> Game<'a> {
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
             Outcome::Disarmed { .. } if actor == FormId::PLAYER_REF => {
-                self.count_stat(crate::misc_stats::MINES_DISARMED, 1.0);
-                let x = crate::experience::mine_disarm_xp(self);
-                crate::experience::award(self, crate::experience::Source::DisarmMine, x);
+                self.credit_disarm();
                 // The player's tweak picks the disarmed mine up [design: docs/design/tweaks.md].
                 if let (true, Outcome::Disarmed { placed: Some(p), .. }) = (self.tweaks.pick_up_disarmed, &act.outcome) {
                     let p = *p;
@@ -9960,7 +10277,7 @@ impl<'a> Game<'a> {
             }
             None => {
                 *self.unhandled.entry(ctx.opcode).or_default() += 1;
-                if self.unhandled_seen.insert((ctx.opcode, ctx.unit.to_string())) {
+                if self.unhandled_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit))) {
                     let n = name();
                     tracing::debug!(opcode = ctx.opcode, name = %n, unit = %ctx.unit, "unhandled script function");
                     self.emit(EventKind::Unhandled { opcode: format!("0x{:04X}", ctx.opcode), name: n, unit: ctx.unit.to_string() });
@@ -9979,7 +10296,7 @@ impl<'a> Game<'a> {
             Ok(v) => {
                 // Read wrong without failing: the call went on with a default.
                 for u in unread {
-                    if self.arg_unread_seen.insert((ctx.opcode, ctx.unit.to_string(), u.param)) {
+                    if self.arg_unread_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit), u.param)) {
                         let n = name();
                         self.emit(EventKind::ArgUnread {
                             opcode: format!("0x{:04X}", ctx.opcode),
@@ -10003,15 +10320,20 @@ impl<'a> Game<'a> {
 
     /// Trace a call to a function that is implemented for its Layer 5 part but whose
     /// effect belongs to Layer 6 (e.g. AddScriptPackage).
+    ///
+    /// A script calls a stub every frame; the function's name is copied only for a trace
+    /// line that is new, and the unit's key goes into the seen-set shared, not copied
+    /// (the note on `unhandled_seen`). The signature text is still built per call, as
+    /// the seen-set is keyed by it.
     pub fn stub_note(&mut self, ctx: &Ctx, args: &[ArgValue]) {
         let data = self.data;
-        let name = data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_default();
         let args: Vec<serde_json::Value> = args.iter().map(|a| arg_json(data, a)).collect();
         let on = ctx.on.or(ctx.self_ref);
         let sig = format!("{on:?}{args:?}");
-        if !self.stubs_seen.insert((ctx.opcode, ctx.unit.to_string(), sig)) {
+        if !self.stubs_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit), sig)) {
             return;
         }
+        let name = data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_default();
         self.emit(EventKind::Stub { opcode: format!("0x{:04X}", ctx.opcode), name, unit: ctx.unit.to_string(), on, args });
     }
 
@@ -10086,7 +10408,7 @@ impl<'a> Game<'a> {
         } else {
             (self.menu, self.menu_under.filter(|&m| m != menus::BOOK))
         };
-        GameSnapshot {
+        let mut snap = GameSnapshot {
             format: match (retired_scene_bases.is_empty(), self.lambdas.is_empty()) {
                 (true, true) => SNAPSHOT_FORMAT,
                 (true, false) => LAMBDA_SNAPSHOT_FORMAT,
@@ -10100,6 +10422,7 @@ impl<'a> Game<'a> {
             // A created reference deleted since keeps no variables: its FormID is not
             // used again, so they could never be read.
             nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id) && !self.world.is_transient_reference(**id)).map(|(k, v)| (*k, v.clone())).collect()),
+            extender_saved: None,
             // Inventory handles are live-only. Save authored refs, the player, and
             // created refs that the simulation snapshot will restore.
             persistent_overrides: self.other.persistent_overrides.iter()
@@ -10181,7 +10504,10 @@ impl<'a> Game<'a> {
             coop_presence: self.coop_presence.clone(),
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
-        }
+            corpses_laid_out: self.corpses_laid_out.clone(),
+        };
+        snap.mark_extender_saved();
+        snap
     }
 
     pub fn restore(data: &'a GameData, world: World<'a>, cfg: GameConfig, s: &GameSnapshot) -> Result<Game<'a>, String> {
@@ -10228,6 +10554,13 @@ impl<'a> Game<'a> {
             g.start_quest(q);
         }
         g.extra = ExtraState { refs: s.extra.clone(), ..ExtraState::default() };
+        // Placed corpses the save does not know (a plugin added since) are laid out now,
+        // as a new game lays out its own (issue #7984).
+        let known: BTreeSet<FormId> = s.extra.keys().copied().collect();
+        let added = g.lay_out_corpses_except(&s.corpses_laid_out, &known);
+        if added > 0 {
+            tracing::info!("load: laid out {added} placed corpses the save did not know (dead-on-spawn.md §3.1)");
+        }
         g.stand_everyone_up();
         g.player = s.player.clone();
         // The world does not save the level it rolls at.
@@ -10273,6 +10606,7 @@ impl<'a> Game<'a> {
         g.pending_onload = s.pending_onload.clone();
         g.restored_onload = s.restored_onload.clone();
         g.forms = s.forms.clone();
+        g.names_changed();
         g.refresh_actor_inventory_sources(true);
         g.effects = s.effects.clone();
         g.next_effect = s.next_effect.max(1);
@@ -10659,6 +10993,8 @@ struct Exec<'g, 'a> {
     locals: Locals,
     ctx: RunCtx,
     seconds: Option<f64>,
+    /// The script profiler times this run ([`Exec::profiled`]); its Drop ends the run.
+    profiled: Option<crate::script_profile::Shared>,
 }
 
 impl<'g, 'a> Exec<'g, 'a> {
@@ -10666,12 +11002,51 @@ impl<'g, 'a> Exec<'g, 'a> {
         if let Locals::Shared(slot) = locals {
             game.pin_lambda_capture(slot);
         }
-        Self { game, unit, locals, ctx, seconds }
+        Self { game, unit, locals, ctx, seconds, profiled: None }
+    }
+
+    /// This Exec runs the VM over the unit: the script profiler, when on, counts it as a
+    /// run of the unit until the Exec is dropped (`crate::script_profile`). The Execs that
+    /// only read a reference for the game are not runs and stay out.
+    fn profiled(mut self) -> Self {
+        if let Some(p) = self.game.script_profile.clone() {
+            let form = self.current_script();
+            let unit: &'a Compiled = self.unit;
+            let (data, steps) = (self.game.data, self.game.run_steps);
+            // A CompileScript file is a row of its own (`Game::compiled_profile_keys`).
+            let own = self.game.compiled_profile_keys.get(&(std::ptr::from_ref(unit) as usize)).cloned();
+            let key = own.as_ref().unwrap_or_else(|| unit.shared_key());
+            crate::script_profile::lock(&p).enter_run(
+                key,
+                || match form {
+                    Some(f) => format!("{} ({f:08X}) {key}", data.name(FormId(f))),
+                    None => key.to_string(),
+                },
+                steps,
+            );
+            self.profiled = Some(p);
+        }
+        self
+    }
+
+    /// Times an engine function call while the guard lives, when the profiler is on.
+    fn profile_command(&self, name: &str) -> Option<crate::script_profile::CommandGuard> {
+        self.game.script_profile.as_ref().map(|p| crate::script_profile::CommandGuard::enter(p, name))
+    }
+
+    /// [`Exec::profile_command`] for a classic opcode, named as the function table names it.
+    fn profile_opcode(&self, opcode: u16) -> Option<crate::script_profile::CommandGuard> {
+        self.game.script_profile.as_ref()?;
+        let data: &'a GameData = self.game.data;
+        self.profile_command(data.table.get(opcode).map_or("(unknown opcode)", |f| f.name.as_str()))
     }
 }
 
 impl Drop for Exec<'_, '_> {
     fn drop(&mut self) {
+        if let Some(p) = self.profiled.take() {
+            crate::script_profile::lock(&p).exit_run(self.game.run_steps);
+        }
         if let Locals::Shared(slot) = self.locals {
             self.game.unpin_lambda_capture(slot);
         }
@@ -10726,6 +11101,29 @@ impl Exec<'_, '_> {
     }
 }
 
+/// Put [`Exec::unit_plugin`]'s answer for `plugin` (its lower case; empty for `query` and
+/// `console`) in `slot`, as `*slot = unit_plugin().unwrap_or_default()` does, but without
+/// a new `String` when `slot` already holds it, which is every extender call after the
+/// first of a script: `Exec::ext_call` sets it before each call [observed: 2026-12-12, the
+/// script profiler, 244-plugin load order: GetEquippedObject, GetVariable, GetModelPath
+/// and the UI float functions alone make 150–170 calls a frame]. Bytes
+/// compare as `str::to_ascii_lowercase` maps them.
+fn store_unit_plugin(slot: &mut String, plugin: &str) {
+    let empty = matches!(plugin, "query" | "console");
+    let same = if empty {
+        slot.is_empty()
+    } else {
+        slot.len() == plugin.len() && slot.bytes().zip(plugin.bytes()).all(|(have, want)| have == want.to_ascii_lowercase())
+    };
+    if !same {
+        slot.clear();
+        if !empty {
+            slot.push_str(plugin);
+            slot.make_ascii_lowercase();
+        }
+    }
+}
+
 /// Whether a script unit belongs to a runtime caller with no load-order plugin of its own
 /// (`query`, `console`, `CompileScript`, `ScriptRunner\...`, or `SR`-owned units), or an
 /// empty plugin name [design]. Shared by [`Exec::calling_plugin`] (private auxiliary
@@ -10750,12 +11148,26 @@ impl Host for Exec<'_, '_> {
     fn shared_steps(&mut self) -> Option<&mut u64> {
         Some(&mut self.game.run_steps)
     }
+    fn raised_step_budget(&mut self) -> Option<u64> {
+        self.game.init_run.then(|| self.game.opts().max_steps)
+    }
+
+    /// The declared type is borrowed, not cloned: the VM asks this on every read and write
+    /// of a variable in an extended expression (`let`, `eval`, `if eval`, foreach), and a
+    /// `string_var`/`array_var` type is a `String`, so each ask copied one [observed:
+    /// 2026-12-12, the script profiler, 244-plugin load order: ~1 µs per statement].
     fn var_kind(&mut self, var: &VarRef) -> fnv_script::vm::VarKind {
         use fnv_script::vm::VarKind;
         let VarSlot::Local { index, .. } = var.var else { return VarKind::Value };
-        let ty = match var.on {
-            None => self.unit.var_type(index).cloned(),
-            Some(r) => self.remote(r).ok().and_then(|(_, s)| self.game.data.script(s)).and_then(|c| c.var_type(index).cloned()),
+        let ty: Option<&VarType> = match var.on {
+            None => self.unit.var_type(index),
+            Some(r) => match self.remote(r) {
+                Ok((_, s)) => {
+                    let data = self.game.data;
+                    data.script(s).and_then(|c| c.var_type(index))
+                }
+                Err(_) => None,
+            },
         };
         match ty {
             Some(VarType::Other(t)) if t == "string_var" => VarKind::String,
@@ -10915,27 +11327,35 @@ impl Host for Exec<'_, '_> {
                 self.game.set_global_by_script(g, v).map_err(|e| e.to_string())?;
                 self.game.emit(EventKind::GlobalSet { global: g, value: v });
             }
+            // The declared type is looked up once (a scan of the unit's variables), and the
+            // unit's key is lent from its shared copy instead of built as a new `String`
+            // per `Set`: `Game::store` only reads it to name an undeclared variable
+            // [observed: 2026-12-12, the script profiler, 244-plugin load order: ~900 ns
+            // per statement in scripts of plain math and variables].
             (None, VarSlot::Local { index, letter }) => match &mut self.locals {
                 Locals::Temp(m) => {
-                    let int = matches!(self.unit.var_type(index), Some(VarType::Int)) || (self.unit.var_type(index).is_none() && short(letter));
+                    let ty = self.unit.var_type(index);
+                    let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     m.insert(index, if int { Value::Num(to_int_storage(value.num()) as f64) } else { value });
                 }
                 Locals::Shared(slot) => {
-                    let int = matches!(self.unit.var_type(index), Some(VarType::Int)) || (self.unit.var_type(index).is_none() && short(letter));
+                    let ty = self.unit.var_type(index);
+                    let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     let stored = if int { Value::Num(to_int_storage(value.num()) as f64) } else { value };
                     if let Some(c) = self.game.lambda_captures.get_mut(*slot).and_then(Option::as_mut) {
                         c.vars.insert(index, stored);
                     }
                 }
                 Locals::Console => {
-                    let int = matches!(self.unit.var_type(index), Some(VarType::Int)) || (self.unit.var_type(index).is_none() && short(letter));
+                    let ty = self.unit.var_type(index);
+                    let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     self.game.console_locals.values.insert(index, if int { Value::Num(to_int_storage(value.num()) as f64) } else { value });
                 }
                 Locals::Instance(k) => {
                     let k = *k;
                     let script = self.game.instances.get(&k).and_then(|i| i.script);
-                    let unit = self.unit.key();
-                    self.game.store(k, script, index, value, &unit, short(letter));
+                    let compiled = self.unit;
+                    self.game.store(k, script, index, value, compiled.shared_key(), short(letter));
                     if self.game.cfg.trace_locals {
                         let value = self.game.var(k, index);
                         let name = self.game.var_name(script, index);
@@ -10945,8 +11365,8 @@ impl Host for Exec<'_, '_> {
             },
             (Some(r), VarSlot::Local { index, letter }) => {
                 let (key, script) = self.remote(r)?;
-                let unit = self.unit.key();
-                self.game.store(key, Some(script), index, value, &unit, short(letter));
+                let compiled = self.unit;
+                self.game.store(key, Some(script), index, value, compiled.shared_key(), short(letter));
                 // A guest's script's own write to a reference's variable is read back by
                 // that script, not the host's.
                 if let (true, InstKey::Ref { reference }, Locals::Instance(InstKey::Ref { reference: me })) = (self.game.coop_guest, key, &self.locals) {
@@ -10973,6 +11393,7 @@ impl Host for Exec<'_, '_> {
     }
 
     fn call(&mut self, opcode: u16, on: Option<Value>, args: &[ArgValue]) -> Result<Value, String> {
+        let _profiled = self.profile_opcode(opcode);
         let on = match on {
             Some(v) => match v.as_form() {
                 Some(f) => Some(FormId(f)),
@@ -11019,8 +11440,8 @@ impl Host for Exec<'_, '_> {
         };
         if self.game.actor_sources_stale {
             let game = &mut *self.game;
-            let lists_only = game.data.table.get(opcode).is_some_and(|f| crate::nvse_leveled::edits_lists_only(&f.name));
-            if !lists_only {
+            let keeps = game.data.table.get(opcode).is_some_and(|f| crate::nvse_leveled::keeps_actor_sources(&f.name));
+            if !keeps {
                 game.settle_actor_sources();
             }
         }
@@ -11401,7 +11822,8 @@ impl Host for Exec<'_, '_> {
     }
 
     fn ext_call(&mut self, name: &str, on: Option<Value>, args: &[fnv_script::vm::XVal]) -> Option<Result<fnv_script::vm::XVal, String>> {
-        if self.game.actor_sources_stale && !crate::nvse_leveled::edits_lists_only(name) {
+        let _profiled = self.profile_command(name);
+        if self.game.actor_sources_stale && !crate::nvse_leveled::keeps_actor_sources(name) {
             self.game.settle_actor_sources();
         }
         // JGLegacyWorldToScreen writes into locals of the calling script named by its
@@ -11446,7 +11868,7 @@ impl Host for Exec<'_, '_> {
         let ctx = self.ctx;
         // Who calls: DisablePlayerControlsAlt keeps its locks by plugin, GetNthExplicitRef
         // reads the calling script.
-        self.game.other.plugin = self.unit_plugin().unwrap_or_default();
+        store_unit_plugin(&mut self.game.other.plugin, &self.unit.unit.plugin);
         self.game.other.runtime_caller = is_runtime_caller(&self.unit.unit.plugin, Some(&self.unit.unit.owner));
         self.game.other.script = self.current_script().map(FormId);
         let timed = self.game.sr.is_running().then(std::time::Instant::now);
@@ -11506,7 +11928,9 @@ impl Host for Exec<'_, '_> {
     fn game_loaded(&mut self, restarted: bool) -> bool {
         let key = self.unit.key();
         let seen = if restarted { &mut self.game.restarted_seen } else { &mut self.game.loaded_seen };
-        seen.insert(key)
+        let first = seen.insert(key);
+        self.game.init_run |= first;
+        first
     }
 }
 

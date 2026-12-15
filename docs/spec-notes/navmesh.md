@@ -204,6 +204,20 @@ the actor jumps or drops over them (actor-jumps.md §3).
   overlaps the bounds. The door requires a key (XLOC 255), has no key or owner, and is
   opened by `VFSMickTravelToLinkedPackage` (0x00127920)'s end script after Mick arrives;
   that script sets `VFreeformFreeside.MickHoldoutWeapons` to 4 and evaluates his package.
+- **A goal inside a closed door's bounds** [design, #7226]: a door's OBND box takes in
+  the space its leaf swings through, so a package's place in front of the closed leaf
+  can lie inside it, and no path ends there (the endpoint rule above). The case
+  [observed: issue #7226, `fnvtool nav path`, Fallout 3 GOTY's PointLookout.esm]:
+  Desmond's marker 0x0100B7F6 for `DLC04MansionDesmondStage02SayTo02` is 97 units in
+  front of the locked `DLC04EastWingFirstDoor` (0x0100DE3D, level 255, no key), inside
+  its base `DLC04MDoorSmL01`'s bounds (x -8 to 122, y -63 to 78); the closed leaf is 8
+  thick. `fnv_ai::Ai::plan` then sends the actor to the door instead: to a point
+  `radius + STOP_MARGIN` past one face of the bounds along the door's normal
+  (`InPlaceDoor::outside`, the face nearer the goal first, then the other), the first it
+  has a path to, and it arrives there; the door must be closed to it
+  (`NavGraph::doors_holding`). A goal behind the door, outside its bounds, stays out of
+  reach. fnv-nav itself still refuses the goal (`nav path` too): the issue's own fix,
+  the closed leaf's bounds from the model's collision as the barrier, is not built.
 - **In-place doors not in the world** [hypothesis, #2405]: a door that opens in place
   and is disabled (placed Initially Disabled, or disabled by a script; enable parents
   followed) or deleted bars nothing and gets no door stop, as a disabled load door is no

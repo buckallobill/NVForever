@@ -441,6 +441,12 @@ fn open_doors(
 fn slotted(mode: Res<RtMode>, active: Res<RtActive>, cams: Query<&choose::RtSlots, crate::fly::WorldCamera>, mut lamps: ResMut<RtSlottedLamps>) {
     let acts = slots_acting(mode.get(), active.0.load(std::sync::atomic::Ordering::Relaxed));
     let now: Vec<Entity> = cams.single().ok().filter(|_| acts).map_or_else(Vec::new, |s| s.0.iter().flatten().copied().collect());
+    {
+        use crate::lamp_probe::{add, K};
+        add(K::SlotRebuilds, 1);
+        add(K::SlotChanges, (lamps.0 != now) as u64);
+        add(K::SlotLamps, now.len() as u64);
+    }
     if lamps.0 != now {
         lamps.0 = now;
     }

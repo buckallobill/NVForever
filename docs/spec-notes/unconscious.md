@@ -43,7 +43,10 @@ on screen).
   GetKnockedState is meant [documented: GECK wiki GetUnconscious]. **GetDead** does not
   read 1 for an essential actor knocked out [documented: GECK wiki GetDead notes].
 - **IsFacingUp** (bipeds) and **IsLeftUp** (quadrupeds) are the idle manager's checks of
-  a knocked-down actor's side [documented: GECK wiki].
+  a knocked-down actor's side [documented: GECK wiki]. They are different sides: IsLeftUp
+  "returns 1 if the quadruped is knocked down with its left side facing up", and
+  "Bipeds should use IsFacingUp instead" [documented: GECK wiki IsLeftUp, as cited in
+  issue #7380].
 - **KOed** combat topic: "said when an actor loses all their fatigue points and becomes
   unconscious" [documented: GECK wiki Combat Tab].
 - **Combat style**: "Unconscious Bonus to Attack / to Power Attack" are added when the
@@ -206,9 +209,9 @@ on screen).
    [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730) + JohnnyGuitarNVSE 528 + ShowOffNVSE 184, 10 official base masters, GSDocMitchellHouse (0x00103DF9), isolated clean-room staging (read-only PrintToConsole; zero writes to game install or Saves), committed catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`, `w6d8_10_set_unconscious_knocked_lifestate_resurrect`:
    `PROBE|w6d8_10_set_unconscious_knocked_lifestate_resurrect|u0=0 k0=0 l0=0 u1=1 k1=0 l1=3 d1=0 u2=1 k2=0 l2=3 d2=0 u3=0 k3=0 l3=0 u4=0`;
    no DLL, PDB, or third-party source consulted]; GetUnconscious
-   reads only SetUnconscious; GetDead is 0 for a knocked-out essential; IsFacingUp and
-   IsLeftUp read the side the engine saw the body come to rest on (§4), 1 before that
-   [hypothesis]. ResurrectActor ends a knockout as well. GetOwnerLastTarget is the actor
+   reads only SetUnconscious; GetDead is 0 for a knocked-out essential; IsFacingUp reads
+   whether the engine saw the body's front come to rest facing up, IsLeftUp whether its
+   left side did (§4; apart since #7380), each 1 before that [hypothesis]. ResurrectActor ends a knockout as well. GetOwnerLastTarget is the actor
    the calling item's holder (or the calling actor) last hit [hypothesis: the hit target
    is the "target" the summary means].
 9. **Weapon OnHit**: when an actor hits another with a weapon whose script has an OnHit
@@ -252,7 +255,12 @@ on screen).
   Other actors' detections of the body are kept. The player, only ever knocked down or
   paralysed, keeps its own detections [design].
 - Crime witnesses, aggression (`aggro.rs`) and the AI's movement (`fnv-ai` carry.rs)
-  treat a knocked-out actor as they treat SetUnconscious's.
+  treat a knocked-out actor as they treat SetUnconscious's, but for furniture: a
+  knocked-out (or dead) actor is off its chair or bed and the AI lets go of it
+  (`RefExtra::fallen`, furniture.md), while one SetUnconscious alone holds stays on it,
+  as the scheduled sleepers of §5.1 lie in bed [hypothesis, from those scripts]. Neither
+  plays its package's or idle marker's idle collection, and a knocked-out actor's idles
+  stop but for one a script asked for (`idles.rs`, #7043).
 - Dialogue: `Game::start_dialogue` refuses a knocked-out or SetUnconscious actor; the
   player's activation shows "<Name> is unconscious." in the corner (the GMST's text after
   the name) [hypothesis: what the setting's name says it is for].
@@ -271,7 +279,12 @@ on screen).
 - **Lying**: it stays a ragdoll while unconscious; the ragdoll rests; the engine reads the side the body lies on from the
   ragdoll's pose — face up when the body's front (left upper arm → right upper arm
   crossed with pelvis → head, signs as in the bind pose) points up — and tells the game
-  (IsFacingUp) [design].
+  (IsFacingUp) [design]. It also reads whether the left side is up: the sum of left −
+  right over the skeleton's bones paired by " L " / " R " in their names points up,
+  which creature skeletons have as well (`knockouts::left_up`), and tells the game
+  (IsLeftUp) [design]. Which get-up clip a quadruped plays still follows the front
+  (§1's hypothesis that its "right" clip is the face-up one); which clip goes with the
+  left side up is not known (#7380).
 - **Getting up**: the ragdoll leaves the physics world and the get-up clip of that side
   plays once from its first frame (`mt_knockdownfaceup.kf` or `…facedown.kf` from the
   skeleton's `idleanims` folder, the creature names of §1 for creatures). The actor is

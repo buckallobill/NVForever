@@ -119,6 +119,20 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             H::Terminal => Self::Terminal,
             H::StatusEffect => Self::StatusEffect,
             H::VehicleJoint => Self::VehicleJoint,
+            H::InteriorCell
+            | H::DoorPortal
+            | H::NavmeshRegion
+            | H::PostShader
+            | H::RenderCamera
+            | H::HudRtt
+            | H::SkinnedRig
+            | H::UiPanel
+            | H::SimAgent
+            | H::PoseClaim
+            | H::MovementClaim
+            | H::PhysicalRig => {
+                unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
+            }
         }
     }
 }
@@ -137,11 +151,11 @@ fn from_wit_rgb(c: weather_sky::Rgb) -> phase2a::Rgb {
     phase2a::Rgb::new(c.r, c.g, c.b)
 }
 
-fn from_wit_vec3(v: types::Vec3) -> [f32; 3] {
+pub(super) fn from_wit_vec3(v: types::Vec3) -> [f32; 3] {
     [v.x, v.y, v.z]
 }
 
-fn to_wit_vec3(v: [f32; 3]) -> types::Vec3 {
+pub(super) fn to_wit_vec3(v: [f32; 3]) -> types::Vec3 {
     types::Vec3 {
         x: v[0],
         y: v[1],
@@ -173,7 +187,7 @@ fn to_wit_precip_kind(kind: phase2a::PrecipitationKind) -> weather_sky::Precipit
     }
 }
 
-fn from_wit_layer_spec(spec: modifier_types::LayerSpec) -> Result<phase2a::LayerMeta, types::Error> {
+pub(super) fn from_wit_layer_spec(spec: modifier_types::LayerSpec) -> Result<phase2a::LayerMeta, types::Error> {
     let name = LayerName::new(&spec.name)
         .map_err(|e| gameplay::error(ErrorCode::InvalidArg, e.to_string()))?;
     if !spec.weight.is_finite() || !(0.0..=1.0).contains(&spec.weight) {
@@ -419,7 +433,7 @@ impl Data {
         Ok(())
     }
 
-    fn load_ordinal(&self) -> u32 {
+    pub(super) fn load_ordinal(&self) -> u32 {
         u32::try_from(self.mod_index).unwrap_or(u32::MAX)
     }
 
@@ -518,7 +532,7 @@ impl Data {
         Ok(token)
     }
 
-    fn upsert_layer_sentinel(
+    pub(super) fn upsert_layer_sentinel(
         &self,
         target: &str,
         meta: &phase2a::LayerMeta,
@@ -906,17 +920,21 @@ impl vfx_render::Host for Data {
     }
 }
 
-impl audio_3d::Host for Data {
-    fn play_sound_2d(
+impl Data {
+    pub(super) fn play_sound_2d_domain(
         &mut self,
-        source: audio_3d::SoundSource,
+        source: phase2a::SoundSource,
         volume: f32,
         pitch: f32,
+        opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        self.v02_stage("audio-3d", "audio.play", true)?;
-        let source = from_wit_sound_source(source);
         phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
+        let opts = phase2a::validate_play_sound_options(&opts).map_err(invalid_arg)?;
+        self.scope
+            .state()
+            .check_and_bump_new_sound_rate(&self.id)
+            .map_err(|m| gameplay::error(ErrorCode::Failed, m))?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Sound)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -927,27 +945,33 @@ impl audio_3d::Host for Data {
                 source,
                 volume,
                 pitch,
+                category: opts.category,
+                initial_decision: opts.initial_decision,
             },
         );
         Ok(out_handle)
     }
 
-    fn play_sound_3d(
+    #[allow(clippy::too_many_arguments, reason = "mirrors WIT play-sound-3d-ex params")]
+    pub(super) fn play_sound_3d_domain(
         &mut self,
-        source: audio_3d::SoundSource,
-        pos: types::Vec3,
+        source: phase2a::SoundSource,
+        pos: [f32; 3],
         volume: f32,
         pitch: f32,
         min_dist: f32,
         max_dist: f32,
+        opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        self.v02_stage("audio-3d", "audio.play", true)?;
-        let source = from_wit_sound_source(source);
-        let pos = from_wit_vec3(pos);
         phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
         phase2a::validate_vec3(pos, "pos").map_err(invalid_arg)?;
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
         phase2a::validate_distances(min_dist, max_dist).map_err(invalid_arg)?;
+        let opts = phase2a::validate_play_sound_options(&opts).map_err(invalid_arg)?;
+        self.scope
+            .state()
+            .check_and_bump_new_sound_rate(&self.id)
+            .map_err(|m| gameplay::error(ErrorCode::Failed, m))?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Sound)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -961,29 +985,36 @@ impl audio_3d::Host for Data {
                 pitch,
                 min_dist,
                 max_dist,
+                category: opts.category,
+                initial_decision: opts.initial_decision,
             },
         );
         Ok(out_handle)
     }
 
-    fn attach_sound_to_ref(
+    #[allow(clippy::too_many_arguments, reason = "mirrors WIT attach-sound-to-ref-ex params")]
+    pub(super) fn attach_sound_to_ref_domain(
         &mut self,
-        source: audio_3d::SoundSource,
+        source: phase2a::SoundSource,
         target: u32,
         volume: f32,
         pitch: f32,
         min_dist: f32,
         max_dist: f32,
         loop_audio: bool,
+        opts: phase2a::PlaySoundOptions,
     ) -> Result<modifier_types::OwnedHandle, types::Error> {
-        self.v02_stage("audio-3d", "audio.play", true)?;
-        let source = from_wit_sound_source(source);
         phase2a::validate_sound_source(&source).map_err(invalid_arg)?;
         if target == 0 {
             return Err(invalid_arg("target ref-id must be non-zero".into()));
         }
         phase2a::validate_volume_pitch(volume, pitch).map_err(invalid_arg)?;
         phase2a::validate_distances(min_dist, max_dist).map_err(invalid_arg)?;
+        let opts = phase2a::validate_play_sound_options(&opts).map_err(invalid_arg)?;
+        self.scope
+            .state()
+            .check_and_bump_new_sound_rate(&self.id)
+            .map_err(|m| gameplay::error(ErrorCode::Failed, m))?;
         let (token, out_handle) = self.mint_handle(owned_handles::HandleKind::Sound)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
@@ -998,9 +1029,71 @@ impl audio_3d::Host for Data {
                 min_dist,
                 max_dist,
                 loop_audio,
+                category: opts.category,
+                initial_decision: opts.initial_decision,
             },
         );
         Ok(out_handle)
+    }
+}
+
+impl audio_3d::Host for Data {
+    fn play_sound_2d(
+        &mut self,
+        source: audio_3d::SoundSource,
+        volume: f32,
+        pitch: f32,
+    ) -> Result<modifier_types::OwnedHandle, types::Error> {
+        self.v02_stage("audio-3d", "audio.play", true)?;
+        let source = from_wit_sound_source(source);
+        self.play_sound_2d_domain(source, volume, pitch, phase2a::PlaySoundOptions::default())
+    }
+
+    fn play_sound_3d(
+        &mut self,
+        source: audio_3d::SoundSource,
+        pos: types::Vec3,
+        volume: f32,
+        pitch: f32,
+        min_dist: f32,
+        max_dist: f32,
+    ) -> Result<modifier_types::OwnedHandle, types::Error> {
+        self.v02_stage("audio-3d", "audio.play", true)?;
+        let source = from_wit_sound_source(source);
+        let pos = from_wit_vec3(pos);
+        self.play_sound_3d_domain(
+            source,
+            pos,
+            volume,
+            pitch,
+            min_dist,
+            max_dist,
+            phase2a::PlaySoundOptions::default(),
+        )
+    }
+
+    fn attach_sound_to_ref(
+        &mut self,
+        source: audio_3d::SoundSource,
+        target: u32,
+        volume: f32,
+        pitch: f32,
+        min_dist: f32,
+        max_dist: f32,
+        loop_audio: bool,
+    ) -> Result<modifier_types::OwnedHandle, types::Error> {
+        self.v02_stage("audio-3d", "audio.play", true)?;
+        let source = from_wit_sound_source(source);
+        self.attach_sound_to_ref_domain(
+            source,
+            target,
+            volume,
+            pitch,
+            min_dist,
+            max_dist,
+            loop_audio,
+            phase2a::PlaySoundOptions::default(),
+        )
     }
 
     fn update_sound(
@@ -1139,7 +1232,7 @@ fn from_wit_axis_kind(kind: input_camera::AxisKind) -> phase2b::AxisKind {
     }
 }
 
-fn from_wit_camera_patch(patch: input_camera::CameraLayerPatch) -> phase2b::CameraLayerPatch {
+pub(super) fn from_wit_camera_patch(patch: input_camera::CameraLayerPatch) -> phase2b::CameraLayerPatch {
     phase2b::CameraLayerPatch {
         local_offset: patch.local_offset.map(from_wit_vec3),
         world_target: patch.world_target.map(from_wit_vec3),
@@ -1153,6 +1246,7 @@ fn from_wit_camera_patch(patch: input_camera::CameraLayerPatch) -> phase2b::Came
         orbit_distance: patch.orbit_distance,
         pitch_min_deg: patch.pitch_min_deg,
         pitch_max_deg: patch.pitch_max_deg,
+        body_visibility: phase2b::BodyVisibility::Inherit,
     }
 }
 
@@ -1414,12 +1508,12 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
     }
 }
 
-fn p2b_host_err(msg: String) -> types::Error {
+pub(super) fn p2b_host_err(msg: String) -> types::Error {
     gameplay::error(ErrorCode::Failed, msg)
 }
 
 impl Data {
-    fn phase2b_host(&self) -> Option<std::sync::Arc<dyn Phase2bHost>> {
+    pub(super) fn phase2b_host(&self) -> Option<std::sync::Arc<dyn Phase2bHost>> {
         self.scope.state().phase2b()
     }
 }

@@ -627,9 +627,25 @@ mod tests {
 
     #[test]
     fn a_cancelled_slot_answers_nothing() {
-        let l = Loader::start(quick(None), None, || {});
+        // The decode waits until the cancel is sent. Without that, a busy machine could
+        // pause this thread between the load and the cancel for as long as the whole decode
+        // took, and an answer sent before the cancel was asked for is not taken back (CI
+        // failed here that way, #7906). The cancel is in the coordinator's queue before the
+        // decode can end, so it is always handled first.
+        static CANCEL_SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let mut c = quick(None);
+        c.timing.decode = Duration::from_secs(60);
+        c.decode = |b, side| {
+            let start = Instant::now();
+            while !CANCEL_SENT.load(std::sync::atomic::Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            pic::decode(b, side)
+        };
+        let l = Loader::start(c, None, || {});
         l.load(request(Slot::Draft, 1, Source::Bytes(Arc::new(png(2, 2)))));
         l.cancel(Slot::Draft, 2);
+        CANCEL_SENT.store(true, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(200));
         assert!(l.poll().iter().all(|e| !matches!(e, Event::Done { .. })));
     }

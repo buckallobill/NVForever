@@ -9,6 +9,8 @@ use std::cell::RefCell;
 
 mod api;
 mod api_v02;
+mod api_v03;
+mod api_v031;
 mod payload;
 
 #[allow(
@@ -17,13 +19,14 @@ mod payload;
 )]
 mod bindings {
     wit_bindgen::generate!({
-        path: "../../nvforever-codemod/wit-v02",
+        path: "../../nvforever-codemod/wit-v031",
         inline: r#"
         package nvforever:script-host;
 
         world sandbox {
-            include nvforever:api/rust-sdk-v02@0.2.0;
+            include nvforever:api/rust-sdk-v031@0.3.1;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
+            export eval-repl: func(source: string) -> result<string, string>;
         }
     "#,
         world: "sandbox",
@@ -67,6 +70,24 @@ mod bindings {
             "nvforever:api/rpg-economy@0.2.0": nvforever_codemod::v02::rpg_economy,
             "nvforever:api/status-effects@0.2.0": nvforever_codemod::v02::status_effects,
             "nvforever:api/vehicles@0.2.0": nvforever_codemod::v02::vehicles,
+            "nvforever:api/coop-net@0.3.0": nvforever_codemod::v03::coop_net,
+            "nvforever:api/world-builder@0.3.0": nvforever_codemod::v03::world_builder,
+            "nvforever:api/render-fx@0.3.0": nvforever_codemod::v03::render_fx,
+            "nvforever:api/mod-interop@0.3.0": nvforever_codemod::v03::mod_interop,
+            "nvforever:api/anim-ik@0.3.0": nvforever_codemod::v03::anim_ik,
+            "nvforever:api/ui-menus@0.3.0": nvforever_codemod::v03::ui_menus,
+            "nvforever:api/world-sim@0.3.0": nvforever_codemod::v03::world_sim,
+            "nvforever:api/events-v03@0.3.0": nvforever_codemod::v03::events_v03,
+            "nvforever:api/pad-input@0.3.0": nvforever_codemod::v03::pad_input,
+            "nvforever:api/input-camera-ext@0.3.1": nvforever_codemod::v031::input_camera_ext,
+            "nvforever:api/assets@0.3.1": nvforever_codemod::v031::assets,
+            "nvforever:api/world-builder-ext@0.3.1": nvforever_codemod::v031::world_builder_ext,
+            "nvforever:api/anim-ik-ext@0.3.1": nvforever_codemod::v031::anim_ik_ext,
+            "nvforever:api/events-v031@0.3.1": nvforever_codemod::v031::events_v031,
+            "nvforever:api/audio-3d-ext@0.3.1": nvforever_codemod::v031::audio_3d_ext,
+            "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,
+            "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
+            "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
         },
     });
 }
@@ -87,8 +108,32 @@ struct ScriptHost {
     chunks: Vec<(String, RegistryKey)>,
 }
 
+impl Drop for ScriptHost {
+    fn drop(&mut self) {
+        api_v031::clear_ticket_caches(Some(&self.lua));
+    }
+}
+
 thread_local! {
     static HOST: RefCell<Option<ScriptHost>> = const { RefCell::new(None) };
+}
+
+fn is_v02_or_newer() -> bool {
+    matches!(
+        nvforever_codemod::codemod::api_version().as_str(),
+        "0.2" | "0.3" | "0.3.1"
+    )
+}
+
+fn is_v03_or_newer() -> bool {
+    matches!(
+        nvforever_codemod::codemod::api_version().as_str(),
+        "0.3" | "0.3.1"
+    )
+}
+
+fn is_v031() -> bool {
+    nvforever_codemod::codemod::api_version() == "0.3.1"
 }
 
 impl ScriptHost {
@@ -96,8 +141,14 @@ impl ScriptHost {
         let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())
             .map_err(|e| e.to_string())?;
         api::install(&lua).map_err(|e| e.to_string())?;
-        if nvforever_codemod::codemod::api_version() == "0.2" {
+        if is_v02_or_newer() {
             api_v02::install(&lua).map_err(|e| e.to_string())?;
+        }
+        if is_v03_or_newer() {
+            api_v03::install(&lua).map_err(|e| e.to_string())?;
+        }
+        if is_v031() {
+            api_v031::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
         // untrusted mod scripts. Top-level script globals stay writable in the
@@ -177,7 +228,7 @@ impl Guest for GuestHost {
     }
 
     fn on_event_v02(event: nvforever_codemod::v02::EventV02) {
-        if nvforever_codemod::codemod::api_version() == "0.2" {
+        if is_v02_or_newer() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_event_v02",
@@ -185,6 +236,53 @@ impl Guest for GuestHost {
                     |_, _| Ok(()),
                 )
             }));
+        }
+    }
+
+    fn on_event_v03(event: nvforever_codemod::v03::EventV03) {
+        if is_v03_or_newer() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v03",
+                    |lua| api_v03::event_v03_args(lua, event),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_event_v031(event: nvforever_codemod::v031::ExtensionEvent) {
+        if is_v031() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_event_v031",
+                    |lua| api_v031::event_v031_args(lua, event),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_interop_call(
+        caller_mod_id: String,
+        fn_name: String,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, nvforever_codemod::types::Error> {
+        if !is_v03_or_newer() {
+            return Err(nvforever_codemod::types::Error {
+                code: nvforever_codemod::types::ErrorCode::Denied,
+                message: "on_interop_call requires api >= \"0.3\"".into(),
+            });
+        }
+        match with_host(|host| {
+            api_v03::invoke_interop_call(&host.lua, &caller_mod_id, &fn_name, &payload)
+        }) {
+            Ok(Ok(bytes)) => Ok(bytes),
+            Ok(Err(err)) => Err(err),
+            Err(msg) => Err(nvforever_codemod::types::Error {
+                code: nvforever_codemod::types::ErrorCode::Failed,
+                message: msg,
+            }),
         }
     }
 
@@ -197,7 +295,7 @@ impl Guest for GuestHost {
             cancel: false,
             reflect_to_attacker: 0.0,
         };
-        if nvforever_codemod::codemod::api_version() != "0.2" {
+        if !is_v02_or_newer() {
             return pass;
         }
         match with_host(|host| api_v02::invoke_pre_damage(&host.lua, event)) {
@@ -220,7 +318,7 @@ impl Guest for GuestHost {
             audio_asset: None,
             duration_secs: 0.0,
         };
-        if nvforever_codemod::codemod::api_version() != "0.2" {
+        if !is_v02_or_newer() {
             return close;
         }
         match with_host(|host| api_v02::invoke_dialogue_choice(&host.lua, event)) {
@@ -282,14 +380,161 @@ impl Guest for GuestHost {
 
     fn on_visual_tick(_: f32) {}
 
+    fn on_sounds_start(
+        items: Vec<nvforever_codemod::v031::SoundStartItem>,
+    ) -> Vec<nvforever_codemod::v031::AudioDecision> {
+        if !is_v031() || items.is_empty() {
+            return items.into_iter().map(|i| i.built_in).collect();
+        }
+        let defaults: Vec<_> = items.iter().map(|i| i.built_in).collect();
+        match with_host(|host| api_v031::invoke_on_sounds_start(&host.lua, &items)) {
+            Ok(decisions) => decisions,
+            Err(error) => {
+                log_error(Err(error));
+                defaults
+            }
+        }
+    }
+
+    fn on_audio_tick(dt: f32) {
+        if is_v031() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_audio_tick",
+                    |_| Ok(MultiValue::from_iter([LuaValue::Number(f64::from(dt))])),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_sounds_stop(ids: Vec<nvforever_codemod::v031::SoundId>) {
+        if is_v031() && !ids.is_empty() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_sounds_stop",
+                    |lua| {
+                        let t = lua.create_table()?;
+                        for (i, id) in ids.iter().enumerate() {
+                            t.set(i + 1, *id as f64)?;
+                        }
+                        Ok(MultiValue::from_iter([LuaValue::Table(t)]))
+                    },
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
     fn on_shutdown() {
-        if nvforever_codemod::codemod::api_version() == "0.2" {
+        if is_v02_or_newer() {
             log_error(with_host(|host| {
                 host.callback("on_shutdown", |_| Ok(MultiValue::new()), |_, _| Ok(()))
             }));
         }
         HOST.set(None);
     }
+
+    fn eval_repl(source: String) -> Result<String, String> {
+        HOST.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                *slot = Some(ScriptHost::prepare(Vec::new())?);
+            }
+            let host = slot.as_mut().expect("repl host initialized");
+            let trimmed = source.trim();
+            let expr_src = format!("return ({trimmed})");
+            let func = match host.lua.load(&expr_src).set_name("repl").into_function() {
+                Ok(f) => f,
+                Err(_) => host
+                    .lua
+                    .load(trimmed)
+                    .set_name("repl")
+                    .into_function()
+                    .map_err(|e| e.to_string())?,
+            };
+            // Bounded Luau VM interrupt so infinite loops unwind cleanly inside the
+            // guest without trapping Wasmtime or retiring a live targeted mod.
+            const REPL_MAX_INTERRUPTS: u32 = 1_000;
+            let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let ticks_cb = std::sync::Arc::clone(&ticks);
+            host.lua.set_interrupt(move |_| {
+                if ticks_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    >= REPL_MAX_INTERRUPTS
+                {
+                    return Err(mlua::Error::RuntimeError(
+                        "REPL execution limit exceeded".into(),
+                    ));
+                }
+                Ok(mlua::VmState::Continue)
+            });
+            let call_res: mlua::Result<MultiValue> = func.call(());
+            host.lua.remove_interrupt();
+            let values = call_res.map_err(|e| e.to_string())?;
+            if values.is_empty() {
+                return Ok("nil".into());
+            }
+            let mut parts = Vec::with_capacity(values.len());
+            for val in values {
+                parts.push(format_lua_repl_value(&val));
+            }
+            Ok(truncate_repl_str(parts.join(", ")))
+        })
+    }
+}
+
+fn format_lua_repl_value(val: &LuaValue) -> String {
+    match val {
+        LuaValue::Nil => "nil".into(),
+        LuaValue::Boolean(b) => b.to_string(),
+        LuaValue::Integer(i) => i.to_string(),
+        LuaValue::Number(n) => {
+            if n.fract() == 0.0 && n.abs() < 1e15 {
+                format!("{:.0}", n)
+            } else {
+                format!("{n}")
+            }
+        }
+        LuaValue::String(s) => format!("{:?}", s.to_string_lossy()),
+        LuaValue::Table(t) => {
+            let mut items = Vec::new();
+            for (i, pair) in t.clone().pairs::<LuaValue, LuaValue>().enumerate() {
+                if i >= 16 {
+                    items.push("...".into());
+                    break;
+                }
+                if let Ok((k, v)) = pair {
+                    let ks = match k {
+                        LuaValue::String(s) => s.to_string_lossy().to_string(),
+                        LuaValue::Integer(n) => n.to_string(),
+                        other => format!("{other:?}"),
+                    };
+                    let vs = match v {
+                        LuaValue::Table(_) => "{...}".into(),
+                        other => format_lua_repl_value(&other),
+                    };
+                    items.push(format!("{ks}={vs}"));
+                }
+            }
+            format!("{{{}}}", items.join(", "))
+        }
+        LuaValue::Function(_) => "<function>".into(),
+        other => format!("{other:?}"),
+    }
+}
+
+fn truncate_repl_str(mut s: String) -> String {
+    const MAX: usize = 4096;
+    if s.len() <= MAX {
+        return s;
+    }
+    let suffix = "... [truncated]";
+    let mut end = MAX.saturating_sub(suffix.len()).min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s.push_str(suffix);
+    s
 }
 
 bindings::export!(GuestHost with_types_in bindings);

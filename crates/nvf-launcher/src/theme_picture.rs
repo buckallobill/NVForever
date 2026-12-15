@@ -772,7 +772,7 @@ mod tests {
     /// The floors the built-ins get over real pictures (`NVF_PICTURE_SAMPLES=<folder>`), for the
     /// design doc; never run in CI (no pictures are committed).
     #[test]
-    #[ignore]
+    #[ignore = "needs sample pictures in NVF_PICTURE_SAMPLES (none are committed)"]
     fn floors_over_sample_pictures() {
         let Some(dir) = std::env::var_os("NVF_PICTURE_SAMPLES") else { return };
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
@@ -869,7 +869,7 @@ mod tests {
     /// decode_peaks_against_the_estimate -- --ignored --nocapture`; none are committed). Every
     /// peak stays within the budget; the line says how close the estimate came.
     #[test]
-    #[ignore]
+    #[ignore = "needs sample pictures in NVF_PICTURE_SAMPLES (none are committed)"]
     fn decode_peaks_against_the_estimate() {
         let Some(dir) = std::env::var_os("NVF_PICTURE_SAMPLES") else { return };
         let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();

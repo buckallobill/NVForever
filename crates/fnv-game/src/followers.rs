@@ -81,7 +81,30 @@ impl Game<'_> {
     }
 
     /// The player's teammates, sorted by FormID.
+    ///
+    /// While the lazy `ExtraIndex` is up (`ExtraState::refresh_index`), only its
+    /// teammates, the references written since it was refreshed and the mod companions
+    /// are looked at, with the same test as the full walk below; otherwise every
+    /// `RefExtra` is [observed: 2026-12-12, the script profiler on a 244-plugin load
+    /// order, `getteammates` 90 µs a call; hypothesis: the walk of every `RefExtra`].
     pub fn teammates(&self) -> Vec<FormId> {
+        let mods = &self.companions.mod_companions;
+        if self.extra.index.initialized {
+            let index = &self.extra.index;
+            let candidates: std::collections::BTreeSet<FormId> =
+                index.teammates.iter().chain(self.extra.dirty_refs()).chain(mods.keys()).copied().collect();
+            // In FormID order already, each once: the same list the walk sorts.
+            return candidates
+                .into_iter()
+                .filter(|r| {
+                    *r != FormId::PLAYER_REF
+                        && match self.extra.get(r) {
+                            Some(e) => !e.dead && (e.teammate || mods.contains_key(r)),
+                            None => mods.contains_key(r),
+                        }
+                })
+                .collect();
+        }
         let mut out: Vec<FormId> = self
             .extra
             .iter()
@@ -118,23 +141,42 @@ impl Game<'_> {
     /// Living, present actors whose currently chosen package is `Follow` or `Accompany`
     /// targeting `leader` (including via `TargetKind::LinkedReference`), sorted by FormID
     /// (`GetFollowers`). Pure read: does not evaluate unevaluated packages.
+    ///
+    /// While the lazy `ExtraIndex` is up (`ExtraState::refresh_index`), only the actors
+    /// filed under a Follow or Accompany package (`ExtraIndex::by_package`, the package's
+    /// type read now, so a script's change of the package counts) and the references
+    /// written since the index was refreshed are tested, with the same test as the full
+    /// walk; otherwise every `RefExtra` is [observed: 2026-12-12, the script profiler on
+    /// a 244-plugin load order, `getfollowers` 80 to 90 µs a call, 1.3 calls a frame;
+    /// hypothesis: nearly all of it the walk of every `RefExtra`, read from the code].
     pub fn followers_of(&self, leader: FormId) -> Vec<FormId> {
-        let mut out: Vec<FormId> = self
-            .extra
-            .iter()
-            .filter_map(|(&actor, e)| {
-                if actor == leader || actor == FormId::PLAYER_REF || e.dead {
-                    return None;
+        let follows = |actor: FormId, e: &crate::game::RefExtra| -> bool {
+            if actor == leader || actor == FormId::PLAYER_REF || e.dead {
+                return false;
+            }
+            let Some(def) = e.current_package.and_then(|pkg| self.package_def(&pkg)) else { return false };
+            if !matches!(def.ty, PackageType::Follow | PackageType::Accompany) {
+                return false;
+            }
+            self.present(actor) && self.package_target(actor, def) == Some(leader)
+        };
+        let mut out: Vec<FormId> = if self.extra.index.initialized {
+            let dirty = self.extra.dirty_refs();
+            let mut candidates: Vec<FormId> = Vec::new();
+            for (pkg, actors) in &self.extra.index.by_package {
+                if self.package_def(pkg).is_some_and(|d| matches!(d.ty, PackageType::Follow | PackageType::Accompany)) {
+                    // A written reference is taken from `dirty` below, as it is now.
+                    candidates.extend(actors.iter().copied().filter(|a| !dirty.contains(a)));
                 }
-                let pkg = e.current_package?;
-                let def = self.package_def(&pkg)?;
-                if !matches!(def.ty, PackageType::Follow | PackageType::Accompany) {
-                    return None;
-                }
-                (self.present(actor) && self.package_target(actor, def) == Some(leader)).then_some(actor)
-            })
-            .collect();
+            }
+            candidates.extend(dirty.iter().copied());
+            candidates.retain(|a| self.extra.get(a).is_some_and(|e| follows(*a, e)));
+            candidates
+        } else {
+            self.extra.iter().filter(|(actor, e)| follows(**actor, e)).map(|(actor, _)| *actor).collect()
+        };
         out.sort_unstable();
+        out.dedup();
         out
     }
 

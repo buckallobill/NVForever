@@ -1083,7 +1083,8 @@ front of Chet, was activated with the player as actor.
 - The item was not taken back. The player stood still, and any menu was closed by the
   campaign.
 - **So.** This owner did not attack at once: he spent about 20 s in a take-back procedure
-  first. NVForever goes straight to the fight (crime-karma.md §3.1, take-back not built).
+  first. NVForever now does the same: a 20 s take-back reading procedure 47 before the
+  fight (crime-karma.md §3.1, #5551).
 - **Not seen.** The take-back when the player answers or drops the item; warnings counted
   against iStealWarnings; a second theft.
 
@@ -1468,11 +1469,11 @@ allowed); the second bed (`NVbedtwin01`, `0x00103E5B`) is also owned by `DocMitc
   window, yet used the exact same bed within 1.4 s once ownership matched [observed;
   documented: GECK wiki Sandbox Package / Reference ownership]. Casual sitting on chairs
   inside `DocMitchell`'s cell was not blocked in run A.
-- **Against our runtime.** `Game::ownership` and `Game::counts_as_owner` already exist
-  (`crates/fnv-game/src/crime.rs:497-522`, used for locked doors at
-  `crates/fnv-ai/src/carry.rs:2867`), but neither `Sandbox::objects` / `Sandbox::next`
-  (`crates/fnv-ai/src/sandbox.rs:398-412`, `:475-479`) nor `goal::package_furniture`
-  (`crates/fnv-ai/src/goal.rs:916-935`) filters `furniture::SLEEP` by ownership [design].
+- **Against our runtime.** Until #5582 neither `Sandbox::next` nor
+  `goal::package_furniture` filtered `furniture::SLEEP` by ownership. Both now take only a
+  bed the actor may sleep in (`fnv_ai::furniture::may_sleep_in`: unowned, or
+  `Game::counts_as_owner` over the reference's owner, else its cell's); the rule and what
+  of it is measured: docs/spec-notes/furniture.md §10.
 
 ### 17.4 Assistance 0 with Aggression 1 against a faction enemy (`assist_agg1`)
 

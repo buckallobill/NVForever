@@ -40,6 +40,9 @@ use bevy::prelude::*;
 use nvf_play::pause::GROUP_MENUS;
 use nvf_play::settings::{add_choice_list, add_setting, choice_index, ChoiceList, Setting, Slider};
 
+mod motion_budget;
+mod shader_budget;
+
 // The groups the rows register with, one short word each; which tab and heading the pause
 // menu shows each row under is nvf_play::settings_layout's table, not the group (#1953).
 const GROUP_WORLD: &str = "World";
@@ -222,19 +225,6 @@ pub fn register(app: &mut App) {
                 slider: None,
             },
         );
-        add_setting(
-            app,
-            Setting {
-                key: "scope-3d",
-                group: GROUP_MENUS,
-                label: "3D scopes (test)",
-                note: "On: a scoped gun stays on screen and shows the zoomed view in its lens. Off: the full-screen scope picture, as in the original.",
-                switches: "--scope-3d",
-                get: |w| w.resource::<nvf_play::aim_zoom::Scope3d>().on,
-                set: |w, on| w.resource_mut::<nvf_play::aim_zoom::Scope3d>().on = on,
-                slider: None,
-            },
-        );
     }
     register_picture_rows(app);
     register_display(app);
@@ -245,6 +235,9 @@ pub fn register(app: &mut App) {
     }
     // The Quality and Enhanced effects rows over the rows above (#1966).
     crate::quality::register(app, GROUP_GRAPHICS);
+    // Adaptive quality (quality_governor.rs): off by default, not a
+    // benchmark's (`BENCHMARK_ABSENT`).
+    crate::quality_governor::register(app, GROUP_GRAPHICS);
     // Renderer edits are latched by the shared settings setters, including Defaults.
     // Draw-distance streaming has no resume readiness contract yet (#1820) [design].
     register_pipeline_waits(app);
@@ -305,6 +298,12 @@ pub fn register(app: &mut App) {
         );
     }
     register_terrain_wireframe(app);
+    register_phys_step_off_chain(app);
+    if app.world().contains_resource::<nvf_play::codemods::Launch>() {
+        crate::codemod_gltf::budget::register(app);
+        shader_budget::register(app);
+        motion_budget::register(app);
+    }
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);
     }
@@ -557,6 +556,10 @@ fn register_third_motion(app: &mut App) {
             slider: None,
         },
     );
+    // A code mod that poses the player's body leans it itself (`player_body::drive_body`).
+    nvf_play::settings::set_disabled_status(app, "detached-camera-lean", |w| {
+        w.get_resource::<nvf_play::codemod_p4a::PlayerPosedByMod>().is_some_and(|m| m.0).then_some("Off (set by a code mod)")
+    });
 }
 
 /// The group the flashlight's rows register with (Tweaks › Quality of Life › Flashlight,
@@ -799,6 +802,28 @@ fn register_terrain_wireframe(app: &mut App) {
     );
 }
 
+/// The Debug row Physics step off the frame (#2081, `nvf_play::phys::deferred`): live, off
+/// by default, for parity and timing checks; the step's results are the same either way.
+fn register_phys_step_off_chain(app: &mut App) {
+    use nvf_play::phys::deferred::{PhysStepOffChain, KEY, NOTE};
+    if !app.world().contains_resource::<PhysStepOffChain>() {
+        return;
+    }
+    add_setting(
+        app,
+        Setting {
+            key: KEY,
+            group: GROUP_DEVELOPER,
+            label: "Physics step off the frame (experimental)",
+            note: NOTE,
+            switches: "",
+            get: |w| w.resource::<PhysStepOffChain>().0,
+            set: |w, on| w.resource_mut::<PhysStepOffChain>().0 = on,
+            slider: None,
+        },
+    );
+}
+
 /// The Frame rate counter switch's note.
 pub(crate) const FPS_COUNTER_NOTE: &str = "On: a panel of performance readings at the top right; the Counter rows below choose what it shows. Not in the original.";
 
@@ -808,6 +833,8 @@ pub(crate) const FPS_COUNTER_NOTE: &str = "On: a panel of performance readings a
 pub(crate) const FPS_COUNTER_SWITCHES: &str = "--fps";
 
 /// The upscaling row's note (#2242), NVForever's own words [design].
+/// The version row's note (#5092).
+pub(crate) const FPS_VERSION_NOTE: &str = "The NVForever version and whether it is an official release or a local or fork build: last in the frame rate counter, first in the text overlay.";
 pub(crate) const FPS_UPSCALING_NOTE: &str = "The upscaler drawing now: its name and mode, and the sizes the world is drawn at and rebuilt to. Off and the window's size while nothing upscales.";
 
 /// The frame split row's note.
@@ -1044,6 +1071,15 @@ fn register_counter_rows(app: &mut App) {
             |w| w.resource::<FpsCounter>().rows.upscale,
             |w, on| w.resource_mut::<FpsCounter>().rows.upscale = on,
         ),
+        // [design, #5092] The build's version and provenance (`nvf_build::provenance`), on
+        // by default: in the counter's last row and the text overlay's first line.
+        row(
+            "fps-counter-version",
+            "Counter: version",
+            FPS_VERSION_NOTE,
+            |w| w.resource::<FpsCounter>().rows.version,
+            |w, on| w.resource_mut::<FpsCounter>().rows.version = on,
+        ),
     ];
     for r in rows {
         add_setting(app, r);
@@ -1093,11 +1129,14 @@ pub(crate) fn read_ini_in_benchmark() {
 /// "Stored settings"). Every other row of those two tabs it registers and reads.
 pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
+    (crate::quality_governor::KEY, "a benchmark measures fixed settings, which the governor would lower while it measures"),
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
     ("npc-diagonal-movement", "actors' animation, not the picture"),
+    (crate::texture_streaming::KEY, "a benchmark measures fixed settings, and streaming changes the textures loaded while it measures"),
     ("sky-clock", "a benchmark's clock stands still"),
     ("monitor", "the window is the benchmark's own (--size)"),
+    (nvf_play::settings_layout::gpu::KEY, "not a row there: the start reads the saved GPU itself (gpu_choice.rs), as a play run does"),
     ("resolution", "the window is the benchmark's own (--size)"),
     ("borderless", "the window is the benchmark's own (--size)"),
     ("split-layout", "the window is the benchmark's own (--size)"),
@@ -1109,6 +1148,9 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     (FRAMES_KEY, "every benchmark draws without generated frames"),
     ("language", "the game's interface, which a benchmark does not draw"),
     ("menu-font", "the game's interface, which a benchmark does not draw"),
+    ("box-background", "the game's interface, which a benchmark does not draw"),
+    ("subtitle-position", "the game's interface, which a benchmark does not draw"),
+    ("settings-view", "the pause menu's settings page, which a benchmark does not draw"),
     ("sneak-gauges", "the game's interface, which a benchmark does not draw"),
     ("caravan-tips", "the game's interface, which a benchmark does not draw"),
     ("dynamic-crosshair", "the game's interface, which a benchmark does not draw"),
@@ -1154,6 +1196,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("fps-counter-ram", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-loaded", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-upscaling", "a benchmark draws its own performance overlay, whatever this row says"),
+    ("fps-counter-version", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-low", "a benchmark draws its own performance overlay, whatever this row says"),
 ];
 
@@ -1428,7 +1471,7 @@ pub(crate) const QUALITY_KEY: &str = "upscaler-quality";
 pub(crate) const LEGACY_KEY: &str = "fsr-upscaling";
 
 /// The two rows' notes.
-pub(crate) const UPSCALER_NOTE: &str = "SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution. DLSS needs an NVIDIA RTX card and its files in the dlss folder.";
+pub(crate) const UPSCALER_NOTE: &str = "SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution; Bilinear only stretches it, for weak GPUs. DLSS needs an RTX card and the dlss folder.";
 pub(crate) const QUALITY_NOTE: &str = "The share of the screen the world is drawn at; the upscaler rebuilds the rest. Native AA: full size. Quality to Ultra Performance: ever faster.";
 
 /// The two rows' command-line switches: each row names all three, so a test run that gives
@@ -1458,8 +1501,11 @@ pub(crate) const MESH_BLEND_NOTE: &str = "On: softens where outdoor roads, rocks
 
 /// The engine-level improvements of `graphics.rs` (`--graphics enhanced` starts with all
 /// of them on, `vanilla` with none).
-fn register_graphics(app: &mut App) {
+pub(crate) fn register_graphics(app: &mut App) {
     register_graphics_rows(app, true);
+    // Texture streaming (texture_streaming.rs): read once at the start, as Texture size; the
+    // play mode's, not a benchmark's (`BENCHMARK_ABSENT`).
+    crate::texture_streaming::add_row(app, GROUP_GRAPHICS);
 }
 
 /// [`register_graphics`]; `frame_generation`: with the Frame generation and Generated frames
@@ -1553,7 +1599,7 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             key: "anti-aliasing",
             group: GROUP_GRAPHICS,
             label: "Anti-aliasing",
-            note: "How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or FXAA, SMAA or TAA afterwards. Shown while no upscaler is chosen.",
+            note: "How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).",
             switches: "--msaa, --graphics-only",
             get: |_| false,
             set: |_, _| {},
@@ -1702,6 +1748,21 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         },
     );
     nvf_play::settings::set_disabled_status(app, "latency-reduction", |w| (!crate::anti_lag::available(w)).then_some("Not on this GPU"));
+    // Sharp Pip-Boy screen (#6619, upscaler/pipboy_native.rs), off by default [design: the
+    // issue asks for an option]; greyed with no upscaler (nvf-settings-layout `NEEDS`).
+    add_setting(
+        app,
+        Setting {
+            key: crate::upscaler::pipboy_native::KEY,
+            group: GROUP_GRAPHICS,
+            label: "Sharp Pip-Boy screen",
+            note: PIPBOY_NATIVE_RES_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::upscaler::pipboy_native::PipBoyNativeRes>().is_some_and(|row| row.on),
+            set: |w, on| w.get_resource_or_init::<crate::upscaler::pipboy_native::PipBoyNativeRes>().on = on,
+            slider: None,
+        },
+    );
     // Deferred present (deferred_present.rs, Neon plan item 5), off by default [design: the
     // owner, 2026-12-06: an experimental row, so the frame of input delay is the player's
     // choice]; greyed while frame generation or latency reduction owns the present
@@ -1735,7 +1796,7 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: CLOUDS_KEY, group: GROUP_GRAPHICS, label: "Volumetric clouds (experimental)", note: CLOUDS_NOTE, switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| CLOUD_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: clouds_chosen, pick: take_clouds, save: clouds_chosen, load: take_clouds, ask_keep: false },
     );
-    let switches: [Switch; 27] = [
+    let switches: [Switch; 28] = [
         (
             "fine-shadows",
             "Longer sun shadows",
@@ -1932,9 +1993,21 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             |w| w.resource::<Graphics>().distant_lights,
             |w, on| w.resource_mut::<Graphics>().distant_lights = on,
         ),
+        // #6151: the surface buffer's reader, off in every preset, read at the start (its rules:
+        // surface_buffer/reflect.rs `add_row_rules`).
+        (
+            crate::surface_buffer::reflect::KEY,
+            crate::surface_buffer::reflect::LABEL,
+            crate::surface_buffer::reflect::NOTE,
+            crate::surface_buffer::reflect::SWITCHES,
+            |w| w.resource::<Graphics>().screen_space_reflections,
+            |w, on| w.resource_mut::<Graphics>().screen_space_reflections = on,
+        ),
+        // Relabelled (it was Screen-space reflections) when the reflections on authored materials
+        // took that name (#6151); the key and the saved settings are as they were.
         (
             "water-reflections",
-            "Screen-space reflections",
+            "Water reflections",
             "On: water the mirrored reflection does not reach (another height, interiors) reflects what is on the screen instead of only the sky.",
             "--graphics, --graphics-only",
             |w| w.resource::<Graphics>().water_reflections,
@@ -1997,6 +2070,10 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     for key in [crate::graphics::AUTHORED_MATERIALS_KEY, crate::graphics::AUTHORED_REFLECTIONS_KEY, "physical-pbr", "subsurface-scattering"] {
         nvf_play::settings::set_applies_at_start(app, key);
     }
+    // Screen-space reflections (#6151): read at the start, greyed while off where the adapter
+    // refuses the surface buffer at the view's samples, its note with the memory it takes; and
+    // its Reflection reach slider, which applies at once.
+    crate::surface_buffer::reflect::add_row_rules(app, GROUP_GRAPHICS);
     // An INI from while Reflect the scene was a row of its own reads as the reflections row's
     // Scene (#6035; main.rs's start reads it alike, `reflections_after_ini`).
     nvf_play::settings::add_ini_migration(app, crate::graphics::AUTHORED_REFLECTIONS_KEY, with_older_scene_row);
@@ -2006,12 +2083,17 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // The ray-traced lighting rows (#3009): read once at the start like Physical lighting, off in
     // every preset, greyed while the device refused their feature in this run (rt_settings.rs).
     crate::rt_settings::add_rows(app, GROUP_GRAPHICS);
+    // Texture size (#3780; texture_size.rs): read once at the start too.
+    crate::texture_size::add_row(app, GROUP_GRAPHICS);
     // World decal limit (#3776; decals.rs).
     crate::decals::add_row(app, GROUP_GRAPHICS);
     // #5135: eye adaptation runs under the run's Physical lighting even with the light glow
     // off (graphics.rs `apply`), so the game's page greys the row by both. The launcher keeps
     // the shared NEEDS rule on the glow alone: its rules cannot say "or", and Physical
     // lighting takes effect only at the next start, which is what the launcher shows.
+    // Physical lighting runs with or without a material pack (main.rs, `physical_pbr_start`),
+    // so neither its row nor Subsurface scattering's is greyed for a missing pack: Subsurface
+    // scattering keeps the shared NEEDS rule (greyed while Physical lighting's row is off).
     nvf_play::settings::set_needs_in_game(app, "eye-adaptation", |w| eye_status(w.get_resource::<Graphics>().is_some_and(|g| g.glow), nvf_assets::authored::physical_pbr()));
     nvf_play::settings::set_needs_in_game(app, "terrain-parallax", |w| {
         let g = w.get_resource::<Graphics>();
@@ -2225,24 +2307,70 @@ pub(crate) fn authored_after_ini(command_line: bool, given: Option<&nvf_play::se
 /// The Physical lighting row's note (graphics-enhanced.md §3.25).
 const PHYSICAL_PBR_NOTE: &str = "On: light, sky, fog and exposure follow physical rules instead of the original's display values. Takes effect at the next start. Not in the original.";
 
-/// The run's Physical PBR lighting state, decided before the first shader hook and material
-/// by [`authored_after_ini`]'s rule: the command line's (`--graphics-only physical-pbr`),
-/// then the INI's stored row. In a build with the developer aids (dev_aids.rs),
-/// `NVF_PHYSICAL_PBR=1` or `0` overrides both, for comparing.
-pub(crate) fn physical_pbr_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
-    if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
-        return v.trim() == "1";
-    }
-    let Some(given) = given else { return command_line };
-    let stored = stored_at_start("physical-pbr").and_then(|v| nvf_play::settings::parse_switch(&v));
-    nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only")
+/// Where a run's asked-for Physical lighting came from ([`physical_pbr_asked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalAsk {
+    /// The developer aid `NVF_PHYSICAL_PBR=1` or `0`: taken as it is, for comparing.
+    Forced(bool),
+    /// The settings' own choice, on or off: the INI's stored row or the command line's
+    /// (`--graphics-only physical-pbr`), by `switch_after_ini`'s precedence. #7721 told the
+    /// two apart, as only the stored row was held off without a material pack; with that
+    /// undone they start alike, so they are one variant.
+    Asked(bool),
 }
+
+/// The run's asked-for Physical PBR lighting, before the start line says whether a material
+/// pack is there ([`physical_pbr_start`]): by [`authored_after_ini`]'s rule, the command line's
+/// (`--graphics-only physical-pbr`), then the INI's stored row. In a build with the developer
+/// aids (dev_aids.rs), `NVF_PHYSICAL_PBR=1` or `0` overrides both, for comparing.
+pub(crate) fn physical_pbr_asked(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> PhysicalAsk {
+    if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
+        return PhysicalAsk::Forced(v.trim() == "1");
+    }
+    let Some(given) = given else { return PhysicalAsk::Asked(command_line) };
+    let stored = stored_at_start("physical-pbr").and_then(|v| nvf_play::settings::parse_switch(&v));
+    PhysicalAsk::Asked(nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only"))
+}
+
+/// The run's Physical PBR lighting state and its log words: the asked-for state
+/// ([`physical_pbr_asked`]), with or without a material pack (`pack`, asked only for an on, so
+/// the line says which). A pack adds ORM, normal and height maps to the surfaces it covers;
+/// without one every surface is the game's own texture with metallic 0 (except the outfit
+/// shading's hardware on un-authored armour and clothing, metallic up to 0.85: nvf_assets
+/// nif_material.wesl `NVF_OUTFIT`, on under Physical lighting) and the roughness and
+/// reflectance its NIF gives (nvf_assets nif_spawn.rs: rough on most surfaces), and the
+/// physical sky, clouds, air and exposure draw all the same
+/// [design]. #7711 held the stored choice off without a pack; that is undone, as what draws
+/// only under Physical lighting (the physical atmosphere, atmo_luts.rs and physical_aerial.rs;
+/// the archetype clouds, cloud_archetypes.rs, and their ground shadows, cloud_shadows.rs; the
+/// air's local lights, medium_air_local.rs) was then out of reach for players without one (the
+/// plain volumetric clouds, cloud shadows and aerial perspective run under display-value
+/// lighting too), and the issue's blow-out shows only in the picture taken under a visual
+/// preset [observed, #7711: the player's two pictures] [design].
+pub(crate) fn physical_pbr_start(ask: PhysicalAsk, pack: impl FnOnce() -> bool) -> (bool, &'static str) {
+    let pack = matches!(ask, PhysicalAsk::Forced(true) | PhysicalAsk::Asked(true)) && pack();
+    match (ask, pack) {
+        (PhysicalAsk::Asked(false), _) => (false, "off"),
+        (PhysicalAsk::Forced(false), _) => (false, "off (NVF_PHYSICAL_PBR=0)"),
+        (PhysicalAsk::Forced(true), true) => (true, "on (NVF_PHYSICAL_PBR=1; material pack under textures\\pbr\\)"),
+        (PhysicalAsk::Forced(true), false) => (true, "on (NVF_PHYSICAL_PBR=1; no material pack: the game's own textures)"),
+        (PhysicalAsk::Asked(true), true) => (true, PHYSICAL_PBR_ON_PACK),
+        (PhysicalAsk::Asked(true), false) => (true, PHYSICAL_PBR_ON_NO_PACK),
+    }
+}
+
+/// [`physical_pbr_start`]'s words for an on with a material pack (any file under
+/// `textures\pbr\`, nvf_assets `GameData::has_material_pack`).
+const PHYSICAL_PBR_ON_PACK: &str = "on (material pack under textures\\pbr\\)";
+
+/// [`physical_pbr_start`]'s words for an on without a material pack (our own words).
+const PHYSICAL_PBR_ON_NO_PACK: &str = "on (no material pack: the game's own textures)";
 
 /// The Subsurface scattering row's note (graphics-enhanced.md §3.26).
 const SSS_NOTE: &str = "On: skin lets light through; eyes look wet, hair and outfits sheen. Needs Physical lighting and a restart. Not in the original.";
 
 /// The run's Subsurface scattering state, decided before the first shader hook and material
-/// by [`physical_pbr_after_ini`]'s rule (`NVF_SSS=1`/`0` overrides in a build with the
+/// by [`physical_pbr_asked`]'s rule (`NVF_SSS=1`/`0` overrides in a build with the
 /// developer aids). nvf_assets `authored::sss_enabled` is off without Physical PBR.
 pub(crate) fn sss_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
     if let Some(v) = crate::dev_aids::var("NVF_SSS") {
@@ -2251,6 +2379,15 @@ pub(crate) fn sss_after_ini(command_line: bool, given: Option<&nvf_play::setting
     let Some(given) = given else { return command_line };
     let stored = stored_at_start("subsurface-scattering").and_then(|v| nvf_play::settings::parse_switch(&v));
     nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only")
+}
+
+/// The run's Screen-space reflections row (#6151; surface_buffer/reflect.rs), decided before the
+/// surface buffer's plugin by [`sss_after_ini`]'s rule without an aid: the command line's
+/// (`--graphics-only screen-space-reflections`), then the INI's stored row.
+pub(crate) fn screen_space_reflections_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
+    let Some(given) = given else { return command_line };
+    let stored = stored_at_start(crate::surface_buffer::reflect::KEY).and_then(|v| nvf_play::settings::parse_switch(&v));
+    nvf_play::settings::switch_after_ini(command_line, stored, given, crate::surface_buffer::reflect::SWITCHES)
 }
 
 /// The Reflections on authored materials row's note (#2981 reflections, #6035): its three
@@ -2481,9 +2618,10 @@ fn model_dimmed(world: &World) -> Option<&'static str> {
 
 /// The Upscaler row's choices by the names the INI, the log and the test aids use (the page
 /// shows them by [`upscaler_label`]).
-/// MetalFX is listed last on every platform; off macOS or off the Metal renderer it is held out of
-/// reach with its reason ([`upscaler_unavailable`]), as DLSS and SGSR 2 are, and a Mac's INI still loads.
-const UPSCALERS: [(&str, Upscaler); 5] = [("Off", Upscaler::Off), ("FSR 3.1", Upscaler::Fsr), ("DLSS", Upscaler::Dlss), ("SGSR 2", Upscaler::Sgsr2), ("MetalFX", Upscaler::MetalFx)];
+/// Bilinear (#2414, `upscaler/scale.rs`) is in reach on every GPU. MetalFX is listed last on every
+/// platform; off macOS or off the Metal renderer it is held out of reach with its reason
+/// ([`upscaler_unavailable`]), as DLSS and SGSR 2 are, and a Mac's INI still loads.
+const UPSCALERS: [(&str, Upscaler); 6] = [("Off", Upscaler::Off), ("FSR 3.1", Upscaler::Fsr), ("DLSS", Upscaler::Dlss), ("SGSR 2", Upscaler::Sgsr2), ("Bilinear", Upscaler::Bilinear), ("MetalFX", Upscaler::MetalFx)];
 
 /// The quality the Upscaling mode row holds while the upscaler is Off, when the request
 /// (`Graphics::upscaler`) has none: an upscaler chosen again takes it up.
@@ -2561,7 +2699,7 @@ fn split_legacy(value: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The Upscaler row's INI text applied to `state`: one of its own names (`Off`, `FSR 3.1`,
-/// `DLSS`, `SGSR 2`) at the quality shown, or the older `fsr-upscaling` row's text, a whole choice (the
+/// `DLSS`, `SGSR 2`, `Bilinear`, `MetalFX`) at the quality shown, or the older `fsr-upscaling` row's text, a whole choice (the
 /// row reads that key while the INI lacks its own). The start reads the INI with it too
 /// ([`upscaler_after_ini`]), so the two cannot disagree.
 fn upscaler_text(state: RowsState, text: &str) -> Option<RowsState> {
@@ -2719,7 +2857,7 @@ fn upscaler_chosen(world: &World) -> String {
     UPSCALERS.iter().find(|(_, u)| *u == upscaler).map_or("Off", |(name, _)| *name).to_string()
 }
 
-/// The Upscaler row's choices: Off, FSR 3.1, DLSS, SGSR 2, MetalFX, and Download DLSS… while DLSS's
+/// The Upscaler row's choices: Off, FSR 3.1, DLSS, SGSR 2, Bilinear, MetalFX, and Download DLSS… while DLSS's
 /// files are missing (`dlss_download`: picking it opens its dialog; #2250).
 fn upscaler_names(world: &World) -> Vec<String> {
     let mut names: Vec<String> = UPSCALERS
@@ -2776,8 +2914,9 @@ fn load_quality(world: &mut World, value: &str) -> bool {
 fn render_share(upscaler: Upscaler, mode: UpscaleQuality) -> Option<u32> {
     match upscaler {
         Upscaler::Off => None,
-        // MetalFX draws at FSR's render sizes (it shares FSR's preparation).
-        Upscaler::Fsr | Upscaler::Sgsr2 | Upscaler::MetalFx => Some((100.0 / mode.ratio()).round() as u32),
+        // MetalFX draws at FSR's render sizes (it shares FSR's preparation); Bilinear stretches
+        // from them (`upscaler::scale::bilinear_policy`).
+        Upscaler::Fsr | Upscaler::Sgsr2 | Upscaler::Bilinear | Upscaler::MetalFx => Some((100.0 / mode.ratio()).round() as u32),
         Upscaler::Dlss => Some(match mode {
             UpscaleQuality::NativeAa => 100,
             UpscaleQuality::Quality => 67,
@@ -2812,6 +2951,7 @@ fn upscaler_label(world: &World, name: &str) -> String {
     }
     match upscaler_named(name) {
         Some(Upscaler::Off) => tr_str("Off").to_string(),
+        Some(Upscaler::Bilinear) => tr_str("Bilinear").to_string(),
         Some(Upscaler::Dlss) => {
             let pending = world.get_resource::<crate::upscaler::UpscalerStatus>().is_some_and(|s| s.restart_pending());
             if pending && world.get_resource::<Graphics>().is_some_and(|g| g.upscaler.is_dlss()) {
@@ -2934,6 +3074,9 @@ pub(crate) const FRAME_GENERATION_NOTE: &str = "Frames made between the real one
 /// The Frame generation row's command-line switch: a test run that gives it keeps the row at
 /// the command line's choice over the INI.
 pub(crate) const FRAME_GENERATION_SWITCHES: &str = "--frame-generation";
+
+/// The Sharp Pip-Boy screen row's note (`upscaler/pipboy_native.rs`, #6619).
+pub(crate) const PIPBOY_NATIVE_RES_NOTE: &str = "On: while the Pip-Boy is up, the world is drawn at display resolution so the screen's text stays sharp. Costs frame rate in the Pip-Boy only. Not in the original.";
 
 /// The Deferred present row (`deferred_present.rs`), off by default [design: the owner,
 /// 2026-12-06: an experimental row, so the frame of input delay is the player's choice]: a
@@ -3382,7 +3525,7 @@ mod fsr_settings_tests {
         assert!(settings.index(LEGACY_KEY).is_none(), "the older row is no row of its own");
         let upscalers = settings.choices(u).expect("a native dropdown");
         let qualities = settings.choices(q).expect("a native dropdown");
-        assert_eq!((upscalers.names)(app.world()), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]);
+        assert_eq!((upscalers.names)(app.world()), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"]);
         assert_eq!((qualities.names)(app.world()), ["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"]);
         assert_eq!(settings.older_key(u), Some(LEGACY_KEY));
         assert_eq!(chosen(&app), ("Off".to_string(), "Quality".to_string()), "off, the quality kept at Quality");
@@ -3416,6 +3559,45 @@ mod fsr_settings_tests {
         assert_eq!(requested(&app), UpscalerChoice::Fsr(UltraPerformance), "nothing taken");
         assert!(nvf_play::settings::pick(app.world_mut(), u, "Off"));
         assert!(!aa_hidden(&app), "AA is shown again");
+    }
+
+    /// Bilinear (#2414) is in reach on a GPU where nothing temporal runs, takes the Upscaling
+    /// mode row's qualities (shown with FSR's shares), keeps the Anti-aliasing row (FXAA and
+    /// SMAA stay under it) and round-trips through the INI by its name.
+    #[test]
+    fn bilinear_is_in_reach_on_every_gpu_and_keeps_the_mode_and_aa_rows() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let none = Session {
+            streamline_loaded: false,
+            dlss: DlssState::Unavailable(Unavailable::NotWindows),
+            fsr: Some(Unavailable::FsrUnsupported),
+            sgsr2: Some(Unavailable::Sgsr2Unsupported),
+            metalfx: Some(Unavailable::MetalFxUnsupported),
+        };
+        app.insert_resource(UpscalerStatus::new(none));
+        let (u, q, aa) = (row(&app, UPSCALER_KEY), row(&app, QUALITY_KEY), row(&app, "anti-aliasing"));
+        let hidden = |app: &App, i: usize| app.world().resource::<Settings>().hidden(app.world()).iter().any(|(row, _)| *row == i);
+        assert!(hidden(&app, q), "the mode row is hidden while Off");
+        assert_eq!(app.world().resource::<Settings>().choice_unavailable(app.world(), u, "Bilinear"), None, "in reach");
+        assert!(nvf_play::settings::pick(app.world_mut(), u, "Bilinear"));
+        assert!(nvf_play::settings::pick(app.world_mut(), q, "Performance"));
+        assert_eq!(requested(&app), UpscalerChoice::Bilinear(Performance));
+        assert!(!hidden(&app, q), "the mode row is shown with Bilinear");
+        assert!(!hidden(&app, aa), "the AA row is shown with Bilinear");
+        let label = app.world().resource::<Settings>().choice_label(app.world(), q, "Quality");
+        assert_eq!(label, "Quality (67%)", "FSR's share");
+        let upscalers = app.world().resource::<Settings>().choices(u).unwrap();
+        let qualities = app.world().resource::<Settings>().choices(q).unwrap();
+        let saved = ((upscalers.save)(app.world()), (qualities.save)(app.world()));
+        assert_eq!(saved, ("Bilinear".to_string(), "Performance".to_string()));
+        app.world_mut().resource_mut::<Graphics>().upscaler = UpscalerChoice::Off;
+        assert!((upscalers.load)(app.world_mut(), "bilinear") && (qualities.load)(app.world_mut(), &saved.1));
+        assert_eq!(requested(&app), UpscalerChoice::Bilinear(Performance));
+        // The status draws it; the native anti-aliasing row is not greyed by it.
+        app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Bilinear(Performance));
+        assert_eq!(app.world().resource::<UpscalerStatus>().effective(), UpscalerChoice::Bilinear(Performance));
+        assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), aa), None);
     }
 
     /// The Upscaling mode row's words follow the upscaler asked for: FSR's shares from its
@@ -3486,7 +3668,7 @@ mod fsr_settings_tests {
         let mut app = rows_app();
         let (u, q) = (row(&app, UPSCALER_KEY), row(&app, QUALITY_KEY));
         let label = |app: &App, i: usize, name: &str| app.world().resource::<Settings>().choice_label(app.world(), i, name);
-        assert_eq!([label(&app, u, "Off"), label(&app, u, "FSR 3.1"), label(&app, u, "DLSS"), label(&app, u, "SGSR 2")], ["Off", "FSR 3.1", "DLSS", "SGSR 2"]);
+        assert_eq!([label(&app, u, "Off"), label(&app, u, "FSR 3.1"), label(&app, u, "DLSS"), label(&app, u, "SGSR 2"), label(&app, u, "Bilinear")], ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear"]);
         for quality in UpscaleQuality::ALL {
             assert_eq!(label(&app, q, quality.name()), quality.name(), "Off: the plain names");
         }
@@ -3566,11 +3748,11 @@ mod fsr_settings_tests {
         let u = row(&app, UPSCALER_KEY);
         let names = |app: &App| (app.world().resource::<Settings>().choices(u).unwrap().names)(app.world());
         if !cfg!(windows) {
-            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"], "DLSS, and its download, are Windows only");
+            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"], "DLSS, and its download, are Windows only");
             assert!(!pick_upscaler(app.world_mut(), CHOICE));
             return;
         }
-        assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX", CHOICE]);
+        assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX", CHOICE]);
         let settings = app.world().resource::<Settings>();
         assert_eq!(settings.choice_unavailable(app.world(), u, CHOICE), None, "in reach while DLSS is not");
         assert_eq!(settings.choice_unavailable(app.world(), u, "DLSS").as_deref(), Some(Unavailable::FilesMissing.words()));
@@ -3587,7 +3769,7 @@ mod fsr_settings_tests {
         ] {
             let mut app = rows_app();
             app.insert_resource(UpscalerStatus::new(session));
-            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"], "{session:?}");
+            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"], "{session:?}");
             assert!(!pick_upscaler(app.world_mut(), CHOICE), "{session:?}");
             assert!(!app.world().contains_resource::<Asked>());
         }
@@ -4128,6 +4310,8 @@ dlss-model=Preset K
             ("physical-pbr", &["--graphics-only"]),
             ("subsurface-scattering", &["--graphics-only"]),
             ("ssgi", &["--graphics-only"]),
+            (crate::surface_buffer::reflect::KEY, &["--graphics-only"]),
+            (crate::surface_buffer::reflect::REACH_KEY, &[]),
             (crate::rt_settings::BOUNCE_KEY, &["--graphics-only"]),
             (crate::rt_settings::OUTDOORS_KEY, &["--graphics-only"]),
             (crate::rt_settings::LOOK_KEY, &["--graphics-only"]),
@@ -4174,6 +4358,25 @@ dlss-model=Preset K
             let s = settings.list()[settings.index(row).unwrap()];
             assert!(nvf_play::settings::note_switches(s.switches).contains(&"--graphics-only"), "{name} sets {row}, whose switches ({:?}) do not name --graphics-only", s.switches);
         }
+    }
+
+    /// The Sharp Pip-Boy screen row (#6619): off at the start, a switch of its resource, its
+    /// note within the page's limit.
+    #[test]
+    fn sharp_pipboy_screen_is_off_by_default_and_switches_its_resource() {
+        use crate::upscaler::pipboy_native::{PipBoyNativeRes, KEY};
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "Sharp Pip-Boy screen", ""));
+        assert!(PIPBOY_NATIVE_RES_NOTE.chars().count() <= 200);
+        assert!(!(s.get)(app.world()), "off at the start");
+        (s.set)(app.world_mut(), true);
+        assert!(app.world().resource::<PipBoyNativeRes>().on);
+        assert!((s.get)(app.world()));
+        (s.set)(app.world_mut(), false);
+        assert!(!(s.get)(app.world()));
     }
 
     /// The Deferred present row: off at the start [design: the owner, 2026-12-06: an
@@ -4437,6 +4640,55 @@ dlss-model=Preset K
         assert_eq!(status(&app), eye_status(false, nvf_assets::authored::physical_pbr()), "by this run's Physical lighting");
         let note = app.world().resource::<nvf_play::settings::Settings>().list()[i].note;
         assert!(note.contains("Physical lighting") && note.len() < 158, "{note}");
+    }
+
+    /// The start rule of Physical lighting (#7711 undone): an on stays on with or without a
+    /// material pack, the line says which (the smoke scenarios read it), the developer aid
+    /// still forces either way, and the pack is asked only when the row is asked on.
+    #[test]
+    fn physical_lighting_starts_as_asked_with_or_without_a_material_pack() {
+        use PhysicalAsk::*;
+        assert_eq!(physical_pbr_start(Asked(true), || true), (true, "on (material pack under textures\\pbr\\)"), "with a pack");
+        assert_eq!(physical_pbr_start(Asked(true), || false), (true, "on (no material pack: the game's own textures)"), "without a pack: still on");
+        assert_eq!(physical_pbr_start(Forced(true), || false), (true, "on (NVF_PHYSICAL_PBR=1; no material pack: the game's own textures)"), "the developer aid forces it on");
+        assert_eq!(physical_pbr_start(Forced(true), || true), (true, "on (NVF_PHYSICAL_PBR=1; material pack under textures\\pbr\\)"));
+        assert_eq!(physical_pbr_start(Forced(false), || true), (false, "off (NVF_PHYSICAL_PBR=0)"), "the developer aid forces it off");
+        assert_eq!(physical_pbr_start(Asked(false), || true), (false, "off"));
+        for ask in [Asked(false), Forced(false)] {
+            assert!(!physical_pbr_start(ask, || panic!("the pack is asked only for an on")).0, "{ask:?}");
+        }
+        // Every on line still holds the words the smoke scenarios look for.
+        for ask in [Asked(true), Forced(true)] {
+            for pack in [true, false] {
+                assert!(physical_pbr_start(ask, || pack).1.starts_with("on"), "{ask:?} {pack}");
+            }
+        }
+    }
+
+    /// #7711 undone: the game's page no longer greys Physical lighting for a missing material
+    /// pack (nothing on the page asks for one), so the row flips; Subsurface scattering keeps
+    /// only the shared NEEDS rule, greyed while Physical lighting's row is off.
+    #[test]
+    fn the_physical_lighting_row_is_live_without_a_material_pack() {
+        let sss_needs = nvf_play::settings_layout::needs("subsurface-scattering").first().map(|r| (r.parent, r.why));
+        assert_eq!(sss_needs.map(|(parent, _)| parent), Some("physical-pbr"), "the shared rule");
+
+        let dir = std::env::temp_dir().join(format!("nvf-physical-no-pack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let mut app = ini_app(&path, "[Settings]\nphysical-pbr=1\n", UpscalerChoice::Off, GivenSwitches::default());
+        assert!(app.world().resource::<Graphics>().physical_pbr, "the INI's choice read");
+        let (physical, sss) = (row(&app, "physical-pbr"), row(&app, "subsurface-scattering"));
+        let status = |app: &App, i: usize| app.world().resource::<Settings>().disabled_status(app.world(), i);
+        assert_eq!((status(&app, physical), status(&app, sss)), (None, None), "both live while the row is on");
+        assert!(nvf_play::settings::flip(app.world_mut(), physical).is_some(), "the row flips");
+        assert!(!app.world().resource::<Graphics>().physical_pbr);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stored = text.lines().find_map(|l| l.strip_prefix("physical-pbr=")).and_then(nvf_play::settings::parse_switch);
+        assert_eq!(stored, Some(false), "the flip is kept for the next start: {text}");
+        assert_eq!(status(&app, physical), None);
+        assert_eq!(status(&app, sss), sss_needs.map(|(_, why)| why), "the row off: the shared rule's words");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #2661: the mesh terrain blend's row stands among the Graphics switches, off in a
@@ -4894,6 +5146,35 @@ mod terrain_wireframe_tests {
 }
 
 #[cfg(test)]
+mod phys_step_off_chain_tests {
+    use super::*;
+    use nvf_play::phys::deferred::{PhysStepOffChain, KEY, NOTE};
+    use nvf_play::settings::Settings;
+
+    /// The Debug row (#2081): a note within the page's budget, off by default, a click
+    /// switches it live and Defaults puts it back off. No row without the resource.
+    #[test]
+    fn the_row_switches_the_step_off_the_chain_live() {
+        let mut app = App::new();
+        app.init_resource::<PhysStepOffChain>();
+        register_phys_step_off_chain(&mut app);
+        let i = app.world().resource::<Settings>().index(KEY).unwrap();
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label), (GROUP_DEVELOPER, "Physics step off the frame (experimental)"));
+        assert_eq!(nvf_play::settings::note_over_budget(NOTE), None);
+        assert!(NOTE.len() < 200);
+        assert!(!(s.get)(app.world()));
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), i), Some(true));
+        assert!(app.world().resource::<PhysStepOffChain>().0);
+        nvf_play::settings::restore(app.world_mut(), i, 0.0);
+        assert!(!app.world().resource::<PhysStepOffChain>().0);
+        let mut none = App::new();
+        register_phys_step_off_chain(&mut none);
+        assert!(none.world().get_resource::<Settings>().is_none_or(|s| s.index(KEY).is_none()));
+    }
+}
+
+#[cfg(test)]
 mod flashlight_tests {
     use super::*;
     use nvf_play::settings::Settings;
@@ -5046,7 +5327,8 @@ fn register_window_display(app: &mut App) {
             load: window_mode::monitor_load,
             ask_keep: false,
         },
-    );
+    );    // The GPU (#6636): after Monitor, shown with two or more GPUs (gpu_choice.rs).
+    crate::gpu_choice::add_row(app, GROUP_PICTURE);
 }
 
 #[cfg(test)]
@@ -5261,7 +5543,7 @@ mod benchmark_tests {
             }
         }
         marked.sort_unstable();
-        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "smooth-terrain", "subsurface-scattering"]);
+        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "screen-space-reflections", "smooth-terrain", "subsurface-scattering", "texture-size"]);
     }
 
     /// Only the rows a benchmark reads, and the Upscaler row's older key, reach the rows from

@@ -1728,6 +1728,11 @@ fn mirror_game_impl(
                 }
                 published_models.remove(&(r.0, view));
                 game.scene.forget_model(r, view);
+                // No first-person rig will come (the body failed or has none, or this run
+                // draws no player body): what waits for it stops waiting (#7900).
+                if r == FormId::PLAYER_REF && view == ModelView::FirstPerson && rigs.1.as_deref().is_none_or(|p| p.first_person_built() == Some(false)) {
+                    game.scene.set_model_missing(r, view);
+                }
                 continue;
             };
             // A rig resource can outlive the root's drawable Transform query.

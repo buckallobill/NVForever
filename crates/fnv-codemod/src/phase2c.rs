@@ -27,9 +27,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// (`0xFE7E_0000..0xFE7F_0000`), `CAMERA_OVERLAY_BASE` low slots (`0xFE7F_0001..=2`),
 /// `LAMBDA_BASE` (`0xFE80_0000..0xFF00_0000`), and `FormId::FIRST_DYNAMIC`
 /// (`0xFF00_0000..`).
+/// Runtime-defined forms (`[CODEMOD_RUNTIME_FORM_BASE, CODEMOD_RUNTIME_FORM_END)` = 12,288 IDs),
+/// strictly below the Code Mods 0.3 `world-builder` windows (`0xFE7F_B000..0xFE7F_F000`).
 pub const CODEMOD_RUNTIME_FORM_BASE: u32 = 0xFE7F_8000;
-/// Exclusive upper bound of the Code Mods 0.2 runtime FormID range (`LAMBDA_BASE`).
-pub const CODEMOD_RUNTIME_FORM_END: u32 = 0xFE80_0000;
+/// Exclusive upper bound of the Code Mods 0.2 runtime FormID range.
+pub const CODEMOD_RUNTIME_FORM_END: u32 = 0xFE7F_B000;
 
 /// Returns `true` if `form_id` falls inside the Code Mods 0.2 runtime form range.
 pub const fn is_runtime_form_id(form_id: u32) -> bool {

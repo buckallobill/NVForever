@@ -238,11 +238,13 @@ fn luau_runtime_checks_and_packages_cleanly() {
     }
 
     // Scaffolded Luau project declares `script-permissions` and passes `check`.
-    scaffold_in(temp.path(), "scaffold-luau", ScaffoldRuntime::Luau).unwrap();
+    let scaffolded = scaffold_in(temp.path(), "scaffold-luau", ScaffoldRuntime::Luau, None).unwrap();
+    assert_eq!(scaffolded["api"], "0.3.1");
     let scaffold_checked = run(Cmd::Check {
         folder: temp.path().join("scaffold-luau"),
     })
     .unwrap();
+    assert_eq!(scaffold_checked["api"], "0.3.1");
     assert_eq!(scaffold_checked["runtime"], "luau");
     assert_eq!(
         scaffold_checked["script_permissions"],
@@ -269,4 +271,131 @@ fn luau_runtime_checks_and_packages_cleanly() {
         format!("{err:#}").contains("script declaration requires permission save"),
         "{err:#}"
     );
+}
+
+#[test]
+fn scaffold_defaults_to_latest_supported_api_and_honors_explicit_api() {
+    use clap::Parser;
+
+    let temp = tempfile::tempdir().unwrap();
+
+    // Default --api (omitted) uses latest supported API (0.3.1) for both runtimes.
+    let wasm_default =
+        scaffold_in(temp.path(), "wasm-default", ScaffoldRuntime::Wasm, None).unwrap();
+    assert_eq!(wasm_default["api"], "0.3.1");
+    let wasm_manifest = Manifest::read(&temp.path().join("wasm-default")).unwrap();
+    assert_eq!(wasm_manifest.api, "0.3.1");
+    assert_eq!(wasm_manifest.runtime, fnv_codemod::Runtime::Wasm);
+    let wasm_cargo = std::fs::read_to_string(temp.path().join("wasm-default/Cargo.toml")).unwrap();
+    assert!(wasm_cargo.contains("features = [\"v03\"]"), "{wasm_cargo}");
+    let wasm_lib = std::fs::read_to_string(temp.path().join("wasm-default/src/lib.rs")).unwrap();
+    assert!(wasm_lib.contains("export_codemod_v03!(MyMod);"), "{wasm_lib}");
+    assert!(temp.path().join("wasm-default/sdk/src/v03.rs").is_file());
+    assert!(temp
+        .path()
+        .join("wasm-default/sdk/wit-v03/world.wit")
+        .is_file());
+    assert!(temp
+        .path()
+        .join("wasm-default/sdk/wit-v03/deps/api-0.2.0/world.wit")
+        .is_file());
+
+    let luau_default =
+        scaffold_in(temp.path(), "luau-default", ScaffoldRuntime::Luau, None).unwrap();
+    assert_eq!(luau_default["api"], "0.3.1");
+    let luau_manifest = Manifest::read(&temp.path().join("luau-default")).unwrap();
+    assert_eq!(luau_manifest.api, "0.3.1");
+    assert_eq!(luau_manifest.runtime, fnv_codemod::Runtime::Luau);
+
+    // Explicit --api across every version `codemod new` scaffolds, for both Wasm and Luau.
+    assert_eq!(ScaffoldRuntime::Wasm.supported_apis(), ScaffoldRuntime::Luau.supported_apis());
+    let apis: Vec<&str> = ScaffoldRuntime::Wasm.supported_apis().iter().map(|v| v.as_str()).collect();
+    // API 0.4 (the motion tier) is in the manifest's versions but not scaffolded: refused.
+    assert!(fnv_codemod::API_VERSIONS.contains(&"0.4") && !apis.contains(&"0.4"));
+    assert!(scaffold_in(temp.path(), "wasm-0-4", ScaffoldRuntime::Wasm, Some("0.4")).is_err());
+    for api in &apis {
+        let wasm_id = format!("wasm-{}", api.replace('.', "-"));
+        let wasm_out =
+            scaffold_in(temp.path(), &wasm_id, ScaffoldRuntime::Wasm, Some(api)).unwrap();
+        assert_eq!(wasm_out["api"], *api);
+        let parsed = Manifest::read(&temp.path().join(&wasm_id)).unwrap();
+        assert_eq!(parsed.api, *api);
+        let cargo = std::fs::read_to_string(temp.path().join(&wasm_id).join("Cargo.toml")).unwrap();
+        let lib = std::fs::read_to_string(temp.path().join(&wasm_id).join("src/lib.rs")).unwrap();
+        match *api {
+            "0.1" => {
+                assert!(!cargo.contains("features = ["), "{cargo}");
+                assert!(lib.contains("impl CodeMod for MyMod"), "{lib}");
+                assert!(lib.contains("export_codemod!(MyMod);"), "{lib}");
+            }
+            "0.2" => {
+                assert!(cargo.contains("features = [\"v02\"]"), "{cargo}");
+                assert!(lib.contains("impl CodeModV02 for MyMod"), "{lib}");
+                assert!(lib.contains("export_codemod_v02!(MyMod);"), "{lib}");
+            }
+            "0.3" | "0.3.1" => {
+                assert!(cargo.contains("features = [\"v03\"]"), "{cargo}");
+                assert!(lib.contains("impl CodeModV03 for MyMod"), "{lib}");
+                assert!(lib.contains("export_codemod_v03!(MyMod);"), "{lib}");
+            }
+            other => panic!("unexpected API version {other}"),
+        }
+
+        let luau_id = format!("luau-{}", api.replace('.', "-"));
+        let luau_out =
+            scaffold_in(temp.path(), &luau_id, ScaffoldRuntime::Luau, Some(api)).unwrap();
+        assert_eq!(luau_out["api"], *api);
+        let luau_dir = temp.path().join(&luau_id);
+        let parsed = Manifest::read(&luau_dir).unwrap();
+        assert_eq!(parsed.api, *api);
+        let checked = run(Cmd::Check { folder: luau_dir }).unwrap();
+        assert_eq!(checked["api"], *api);
+        assert_eq!(checked["runtime"], "luau");
+    }
+
+    // CLI flag parsing wires --api into Cmd::New.
+    let cli = crate::Cli::try_parse_from([
+        "fnvtool",
+        "codemod",
+        "new",
+        "cli-api-mod",
+        "--runtime",
+        "luau",
+        "--api",
+        "0.2",
+    ])
+    .unwrap();
+    let crate::Cmd::Codemod(Cmd::New { id, runtime, api }) = cli.cmd else {
+        panic!("expected codemod new command");
+    };
+    assert_eq!(id, "cli-api-mod");
+    assert!(matches!(runtime, ScaffoldRuntime::Luau));
+    assert_eq!(api.as_deref(), Some("0.2"));
+}
+
+#[test]
+fn scaffold_rejects_invalid_api_without_creating_directory() {
+    let temp = tempfile::tempdir().unwrap();
+
+    for (runtime, bad_api, expected_hint) in [
+        (ScaffoldRuntime::Wasm, "9.9", "0.1, 0.2, 0.3, 0.3.1"),
+        (ScaffoldRuntime::Luau, "9.9", "0.1, 0.2, 0.3, 0.3.1"),
+        (ScaffoldRuntime::Wasm, "2", "use 0.2"),
+        (ScaffoldRuntime::Luau, "3", "use 0.3"),
+        (ScaffoldRuntime::Wasm, "v0.2", "use 0.2"),
+        (ScaffoldRuntime::Luau, "", "0.1, 0.2, 0.3, 0.3.1"),
+    ] {
+        let dir = temp.path().join("bad-mod");
+        let err = scaffold_in(temp.path(), "bad-mod", runtime, Some(bad_api)).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(expected_hint),
+            "bad_api={bad_api:?}: {msg}"
+        );
+        assert!(
+            !dir.exists(),
+            "failed scaffold for {bad_api:?} must not create {}",
+            dir.display()
+        );
+    }
 }

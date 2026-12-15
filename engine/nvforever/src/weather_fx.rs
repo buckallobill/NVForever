@@ -186,6 +186,8 @@ fn weather_fx(
     mut models: ModelCtx,
     mut loops: MessageWriter<LoopSound>,
     mut plays: MessageWriter<PlaySound>,
+    p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+    location: Option<Res<nvf_play::Location>>,
 ) {
     let fx = &mut *fx;
     let sfx = sfx.as_deref();
@@ -197,6 +199,12 @@ fn weather_fx(
         fx.aid.sound_id = Some(id);
     }
     let dt = time.delta_secs();
+    let sheltered = p3b
+        .as_deref()
+        .zip(location.as_deref().and_then(|l| l.interior))
+        .is_some_and(|(b, id)| {
+            b.environment_of(id).kind == nvf_play::codemod_p3b::EnvironmentKind::ShelteredExterior
+        });
     let outdoors = sky.interior.is_none();
     let current = sky.weather.clone();
     let prev = sky.prev.clone();
@@ -213,7 +221,7 @@ fn weather_fx(
     if outdoors {
         for (i, &(w, role)) in shown.iter().enumerate() {
             let (model, sounds) = effective(w, i == 0, &fx.aid);
-            let raining = fade_share_on(w.precipitation_fade, role);
+            let raining = !sheltered && fade_share_on(w.precipitation_fade, role);
             for s in &sounds {
                 let on = match s.kind {
                     WeatherSoundKind::Default | WeatherSoundKind::Wind => !matches!(role, Role::Outgoing(_)),

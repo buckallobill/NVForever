@@ -77,7 +77,8 @@ pub struct Appearance {
     pub skeleton: String,
     /// The race's height for the actor's sex (DATA).
     pub race_height: f64,
-    /// The NPC's own height (NAM6; 1 when 0 or absent), times the race's in the drawn
+    /// The NPC's own height (NAM6 of its Traits source [documented: GECK wiki Traits Tab -
+    /// NPC]; 1 when 0 or absent), times the race's in the drawn
     /// scale (docs/spec-notes/actor-flags.md §5) [hypothesis]. Not part of the appearance
     /// report.
     #[serde(skip)]
@@ -145,7 +146,8 @@ pub struct CreatureAppearance {
     #[serde(skip)]
     pub body: FormId,
     pub edid: Option<String>,
-    /// DATA type of the Model/Animation source.
+    /// DATA type (Creature Type) of the Traits source, the tab it is on [documented: GECK
+    /// wiki Traits Tab - Creatures; #7380].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Skeleton, archive path.
@@ -635,7 +637,8 @@ impl<'a> Resolver<'a> {
             race: race_id,
             skeleton,
             race_height: race.height[sex],
-            height: npc.height.filter(|h| *h > 0.0).unwrap_or(1.0),
+            // NAM6 sits on the Traits tab, so it comes from the Traits source (#7380).
+            height: traits.height.filter(|h| *h > 0.0).unwrap_or(1.0),
             parts,
             worn,
             hat,
@@ -746,6 +749,7 @@ impl<'a> Resolver<'a> {
         let crea = self.creature_base(base, &mut ch, 0)?;
         let model = self.creature_source(crea, template::MODEL_ANIMATION, &mut ch)?;
         let stats = self.creature_source(crea, template::STATS, &mut ch)?;
+        let traits = self.creature_source(crea, template::TRAITS, &mut ch)?;
         let skeleton =
             model.skeleton.as_deref().filter(|s| !is_editor_marker(s)).map(mesh_path).ok_or(ResolveError::NoSkeleton(model.id))?;
         let parts = model
@@ -757,7 +761,7 @@ impl<'a> Resolver<'a> {
             creature: crea.id,
             body: model.id,
             edid: crea.edid.clone(),
-            kind: model.kind.clone(),
+            kind: traits.kind.clone(),
             skeleton,
             base_scale: stats.base_scale.unwrap_or(1.0),
             parts,
@@ -969,6 +973,40 @@ pub fn head_part_name(index: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A creature's kind (Creature Type) comes from its "Use Traits" source, its skeleton
+    /// from its "Use Model/Animation" one (#7380).
+    #[test]
+    fn a_creatures_kind_follows_its_traits_template() {
+        let crea = |id: u32, template: Option<(u32, u16)>, kind: &str, skeleton: &str| Creature {
+            id: FormId(id),
+            edid: None,
+            template: template.map(|(t, _)| FormId(t)),
+            template_flags: template.map_or(0, |(_, f)| f),
+            skeleton: Some(skeleton.into()),
+            models: Vec::new(),
+            anims: Vec::new(),
+            base_scale: None,
+            kind: Some(kind.into()),
+        };
+        let mut actors = ActorForms::default();
+        for c in [
+            crea(1, None, "Super Mutant", "creatures\\traits\\skeleton.nif"),
+            crea(2, None, "Robot", "creatures\\model\\skeleton.nif"),
+            crea(3, Some((1, template::TRAITS)), "Animal", "creatures\\own\\skeleton.nif"),
+            crea(4, Some((2, template::MODEL_ANIMATION)), "Animal", "creatures\\own\\skeleton.nif"),
+        ] {
+            actors.creatures.insert(c.id, c);
+        }
+        let forms = FormStore::default();
+        let r = Resolver { actors: &actors, forms: &forms };
+        let traits = r.resolve_creature(FormId(3), FormId(0x900)).unwrap();
+        assert_eq!(traits.kind.as_deref(), Some("Super Mutant"));
+        assert!(traits.skeleton.contains("own"), "{}", traits.skeleton);
+        let model = r.resolve_creature(FormId(4), FormId(0x901)).unwrap();
+        assert_eq!(model.kind.as_deref(), Some("Animal"), "Use Model/Animation does not bring the type");
+        assert!(model.skeleton.contains("model"), "{}", model.skeleton);
+    }
 
     fn armors(list: &[(u32, f32, i32, u32)]) -> BTreeMap<FormId, (f32, i32, u32)> {
         list.iter().map(|&(id, dt, dr, slots)| (FormId(id), (dt, dr, slots))).collect()

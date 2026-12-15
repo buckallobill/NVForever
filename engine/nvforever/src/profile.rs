@@ -12,7 +12,8 @@
 //! name), the schedules, the render graph's nodes and the render app's systems. They exist
 //! only in a build with Bevy's `trace` feature (`cargo build --release --features
 //! profile`); without it the lines say no spans were seen. The layer is installed only
-//! when the variable is set.
+//! when the variable is set. rapier's own inner spans are filtered out of that build
+//! ([`SOLVER_SPAN_DIRECTIVES`], #2871); `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1` keeps them.
 //!
 //! A frame of 100 ms or more ([`HITCH_MS`], real time from one frame's report to the
 //! next; `NVF_PLAY_TEST_PROFILE_HITCH_MS=<ms>` sets another threshold, to see what the
@@ -164,8 +165,56 @@ pub fn ai_lock_serial(serial: u64) {
     }
 }
 
-/// Time per span key in the current window: (seconds, entries).
-static TOTALS: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
+/// Time per span key: (seconds, entries), in the current window (`totals`) and since the
+/// last frame's report (`frame`). One lock for both, taken once per span exit (#2871).
+struct Sums {
+    totals: Option<HashMap<String, (f64, u64)>>,
+    frame: Option<HashMap<String, (f64, u64)>>,
+}
+
+static SUMS: Mutex<Sums> = Mutex::new(Sums { totals: None, frame: None });
+
+/// Adds one exit of `key` to a map, allocating the key only the first time it is seen.
+fn add_exit(map: &mut Option<HashMap<String, (f64, u64)>>, key: &str, secs: f64) {
+    let map = map.get_or_insert_with(HashMap::new);
+    let e = match map.get_mut(key) {
+        Some(e) => e,
+        None => map.entry(key.to_string()).or_default(),
+    };
+    e.0 += secs;
+    e.1 += 1;
+}
+
+/// The filter directives the `profile` build adds to the log filter: rapier's own spans
+/// (its `#[profiling::function]`s, at INFO level, which Bevy's `trace` feature turns into
+/// spans through `bevy_render`'s `profiling/profile-with-tracing`) are left out, so the
+/// solver's tens of thousands of inner calls a frame in a battle do not each pay the span
+/// layers' cost (#2871: [observed] `battle-50` 36 ms a frame in the profile build against
+/// 19 ms in release). Their warnings and errors stay. `phys::world_step` and the other
+/// `phys::*` spans around the step, and the solver timers (`fnv-phys/solver-timers`),
+/// stay. `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1` keeps rapier's spans, for profiling the
+/// solver itself. A `RUST_LOG` variable replaces the whole filter, these directives too.
+pub const SOLVER_SPAN_DIRECTIVES: &str = "rapier3d=warn,parry3d=warn";
+
+/// [`SOLVER_SPAN_DIRECTIVES`] when they apply: in a `profile` build, unless `keep`
+/// (`NVF_PLAY_TEST_PROFILE_SOLVER_SPANS`) asks for the spans.
+fn solver_span_directives(profile_build: bool, keep: Option<&str>) -> Option<&'static str> {
+    let keep = keep.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    (profile_build && !keep).then_some(SOLVER_SPAN_DIRECTIVES)
+}
+
+/// The log filter with the profile build's directives added (`filter`: the one it starts from).
+pub fn log_filter(filter: String) -> String {
+    let keep = std::env::var("NVF_PLAY_TEST_PROFILE_SOLVER_SPANS").ok();
+    log_filter_from(filter, cfg!(feature = "profile"), keep.as_deref())
+}
+
+fn log_filter_from(filter: String, profile_build: bool, keep: Option<&str>) -> String {
+    match solver_span_directives(profile_build, keep) {
+        Some(d) => format!("{},{d}", filter.trim_end_matches(',')),
+        None => filter,
+    }
+}
 
 /// NPC outfit work in this report window. Callers accumulate locally, then add once
 /// per system call; no per-actor locks and no timings when profiling is disabled.
@@ -203,9 +252,6 @@ pub fn outfit_replacements(count: usize, ms: f64) {
 /// and the window's frame took 100-500 ms on long tours with nothing else in them).
 static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PIPELINES_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Time per span key since the last frame's report: (seconds, entries).
-static FRAME: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
 
 /// The layer, when the profile is asked for.
 pub fn layer() -> Option<BoxedLayer> {
@@ -287,15 +333,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanTimes {
         let Some(t) = ext.get_mut::<Timing>() else { return };
         let Some(at) = t.entered.take() else { return };
         let secs = at.elapsed().as_secs_f64();
-        let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        let e = totals.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
-        e.0 += secs;
-        e.1 += 1;
-        drop(totals);
-        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        let e = frame.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
-        e.0 += secs;
-        e.1 += 1;
+        let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        add_exit(&mut sums.totals, &t.key, secs);
+        add_exit(&mut sums.frame, &t.key, secs);
     }
 }
 
@@ -338,6 +378,7 @@ impl Plugin for ProfilePlugin {
                 count_material_type::<crate::water::WaterMaterial>,
                 count_material_type::<crate::sky::SkyMaterial>,
                 count_material_type::<crate::grass::GrassMaterial>,
+                count_material_type::<crate::grass::GrassInstancedMaterial>,
                 count_material_type::<crate::tree::LeafMaterial>,
                 count_material_type::<crate::tree::BarkMaterial>,
                 count_material_type::<crate::tree::BillboardMaterial>,
@@ -349,6 +390,25 @@ impl Plugin for ProfilePlugin {
         );
         // The particle builds count into it when it is there (`profile particles:`).
         app.insert_resource(ParticleCull { every, ..default() }).add_systems(Last, report_particles);
+        // #7559: the actor pose, material and animation-request counters.
+        crate::anim_probe::enable();
+        app.insert_resource(AnimWindow { every, ..default() }).add_systems(Last, report_anims);
+        // #7562: the Code Mods presentation counters.
+        crate::codemod_probe::enable();
+        app.insert_resource(CodemodWindow { every, ..default() }).add_systems(Last, (count_text_changes, report_codemods).chain());
+        // #7558: the lamp, room probe and ray-traced shadow setup counters.
+        crate::lamp_probe::enable();
+        app.insert_resource(LampWindow { every, ..default() }).add_systems(Last, report_lamps);
+        // #7561: the HUD text and UI cache counters.
+        nvf_play::hud_probe::enable();
+        fnv_game::ui_cache::probe::enable();
+        app.insert_resource(HudWindow { every, ..default() }).add_systems(Last, report_hud);
+        // #7560: the ambient audio counters.
+        nvf_play::audio_probe::enable();
+        app.insert_resource(AudioWindow { every, ..default() }).add_systems(Last, report_audio);
+        // #7557: the streaming and planning counters of nvf_play::perf_probe.
+        nvf_play::perf_probe::enable();
+        app.insert_resource(StreamingWindow { every, ..default() }).add_systems(Last, report_streaming);
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.add_systems(bevy::render::Render, pipeline_counts.in_set(bevy::render::RenderSystems::Render));
             render.add_systems(bevy::render::Render, (move |mut last: Local<Option<Instant>>, shadow: Res<ViewBinnedRenderPhases<bevy::pbr::Shadow>>, opaque: Res<ViewBinnedRenderPhases<Opaque3d>>, mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>, prepass: Res<ViewBinnedRenderPhases<Opaque3dPrepass>>, mask_prepass: Res<ViewBinnedRenderPhases<AlphaMask3dPrepass>>, transparent: Res<bevy::render::render_phase::ViewSortedRenderPhases<bevy::core_pipeline::core_3d::Transparent3d>>| {
@@ -520,6 +580,237 @@ fn report_particles(time: Res<Time<Real>>, mut c: ResMut<ParticleCull>) {
     }
     info!("{}", particles_line(c.frames, c.published, c.culled));
     *c = ParticleCull { every: c.every, ..default() };
+}
+
+/// The window of `profile streaming:` (#7557).
+#[derive(Resource, Default)]
+struct StreamingWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile streaming:` every `NVF_PLAY_TEST_PROFILE` real seconds: per frame, the
+/// terrain planner (plans, empty plans, ms, quadrants looked at, jobs), the physics model
+/// cache (lookups, keys made, new slots, lock µs), ground queries (queries, triangles
+/// tested, triangles in the height window, hits), physics cell plans (plans, non-empty),
+/// the draw-distance pass (passes, full passes, meshes, inserts) and the terrain wireframe
+/// (syncs, shown cells, cells outlined again).
+fn report_streaming(time: Res<Time<Real>>, mut w: ResMut<StreamingWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::perf_probe::take();
+    let per = |n: u64| n as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile streaming: {} frames; per frame: terrain {:.2} plans ({:.2} empty), {:.4} ms, {:.1} quadrants, {:.2} jobs; model cache {:.2} lookups, {:.2} keys, {:.3} new, {:.2} us locked; ground {:.2} queries, {:.1} triangles, {:.1} in window, {:.2} hits; physics plans {:.2} ({:.3} non-empty); draw distance {:.3} passes ({:.3} full), {:.1} meshes, {:.2} inserts; wireframe {:.2} syncs, {:.1} cells, {:.2} redrawn",
+        w.frames,
+        per(c[0]),
+        per(c[1]),
+        per(c[2]) / 1e6,
+        per(c[3]),
+        per(c[4]),
+        per(c[5]),
+        per(c[6]),
+        per(c[7]),
+        per(c[8]) / 1e3,
+        per(c[9]),
+        per(c[10]),
+        per(c[11]),
+        per(c[12]),
+        per(c[13]),
+        per(c[14]),
+        per(c[15]),
+        per(c[16]),
+        per(c[17]),
+        per(c[18]),
+        per(c[19]),
+        per(c[20]),
+        per(c[21])
+    );
+    *w = StreamingWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile audio:` (#7560).
+#[derive(Resource, Default)]
+struct AudioWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile audio:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters
+/// of `nvf_play::audio_probe::K`, in its order; the queue's most is the window's largest).
+fn report_audio(time: Res<Time<Real>>, mut w: ResMut<AudioWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::audio_probe::take();
+    let p = |i: usize| c[i] as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile audio: {} frames; per frame: ambient {:.3} passes, {:.2} loops, {:.2} sounding, {:.2} compares, {:.5} ms, {:.4} stops; grid {:.3} queries, {:.2} buckets, {:.2} out, sort {:.5} ms; split {:.3} merges, {:.2} theirs, {:.5} ms; cover {:.3} scans, {:.2} notes, {:.3} expired, {:.5} ms, {:.3} noted; queue {:.3} drains, {:.3} requests, {:.4} full, most {}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4) / 1e6, p(5),
+        p(6), p(7), p(8), p(9) / 1e6,
+        p(10), p(11), p(12) / 1e6,
+        p(13), p(14), p(15), p(16) / 1e6, p(21),
+        p(17), p(18), p(19), c[20]
+    );
+    *w = AudioWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile hud:` (#7561).
+#[derive(Resource, Default)]
+struct HudWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile hud:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters of
+/// `nvf_play::hud_probe::K`, in its order, then `fnv_game::ui_cache::probe`'s; the cache's
+/// most is the window's largest).
+fn report_hud(time: Res<Time<Real>>, mut w: ResMut<HudWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::hud_probe::take();
+    let r = fnv_game::ui_cache::probe::take();
+    let f = f64::from(w.frames.max(1));
+    let p = |i: usize| c[i] as f64 / f;
+    let q = |i: usize| r[i] as f64 / f;
+    info!(
+        "profile hud: {} frames; per frame: subtitles {:.3} builds ({:.3} redraw check, {:.3} tiles), {:.2} lines, {:.2} heard, {:.2} strings, {:.1} bytes, {:.5} ms, {:.4} changed; needs {:.3} passes, {:.2} strings, {:.1} bytes, {:.5} ms, {:.4} changed; choices {:.3} passes, {:.2} labels, {:.1} bytes, {:.5} ms, {:.4} changed; ui cache {:.4} ranges, {:.2} scanned, {:.2} own, {:.2} out, {:.5} ms, most {}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6), p(7) / 1e6, p(8),
+        p(9), p(10), p(11), p(12) / 1e6, p(13),
+        p(14), p(15), p(16), p(17) / 1e6, p(18),
+        q(0), q(1), q(2), q(3), q(4) / 1e6, r[5]
+    );
+    *w = HudWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile lamps:` (#7558).
+#[derive(Resource, Default)]
+struct LampWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile lamps:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame: the fixture
+/// search (`soften` runs on Quality, runs after new fixtures, lamps, searches, fixtures
+/// visited, matches, fixtures present, ms), the room probes (input passes, refills, discards,
+/// lamps looked at, reach ms, inputs ms), the room split (classifications, runs in and out,
+/// merge ms) and the shadow slot list (rebuilds, changes, slots).
+fn report_lamps(time: Res<Time<Real>>, mut w: ResMut<LampWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = crate::lamp_probe::take();
+    let per = |n: u64| n as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile lamps: {} frames; per frame: fixtures {:.3} runs ({:.3} after new fixtures), {:.2} lamps, {:.3} searches, {:.1} visits, {:.3} matched, {:.1} present, {:.4} ms; room probes {:.3} passes, {:.3} refills, {:.3} discarded, {:.1} lamps, reach {:.5} ms, inputs {:.5} ms; split {:.4} classes, {:.1} runs in, {:.1} out, {:.5} ms; slots {:.2} rebuilds, {:.4} changes, {:.2} lamps",
+        w.frames,
+        per(c[0]),
+        per(c[1]),
+        per(c[2]),
+        per(c[3]),
+        per(c[4]),
+        per(c[5]),
+        per(c[6]),
+        per(c[7]) / 1e6,
+        per(c[8]),
+        per(c[9]),
+        per(c[10]),
+        per(c[11]),
+        per(c[12]) / 1e6,
+        per(c[13]) / 1e6,
+        per(c[14]),
+        per(c[15]),
+        per(c[16]),
+        per(c[17]) / 1e6,
+        per(c[18]),
+        per(c[19]),
+        per(c[20])
+    );
+    *w = LampWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile anims:` (#7559).
+#[derive(Resource, Default)]
+struct AnimWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile anims:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters of
+/// `anim_probe::K`, in its order).
+fn report_anims(time: Res<Time<Real>>, mut w: ResMut<AnimWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = crate::anim_probe::take();
+    let p = |i: usize| c[i] as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile anims: {} frames; per frame: materials {:.2} poses, {:.2} names ({:.1} bytes), {:.2} searches, {:.1} nodes, {:.2} misses, {:.3} look-again; jumps {:.2} updates, {:.1} tracked, {:.4} events; paths {:.3} runs, {:.1} actors, {:.2} overridden, {:.1} bytes copied, {:.4} changed; state {:.1} paths ({:.0} bytes), {:.1} hits; poses {:.2} publishes, {:.1} rigs, {:.0} bytes, {:.5} ms; groups {:.3} asked, {:.3} named ({:.1} bytes), {:.3} repeats, {:.3} keys ({:.1} bytes), {:.3} hits, {:.3} already",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6),
+        p(7), p(8), p(9),
+        p(10), p(11), p(12), p(13), p(14),
+        p(15), p(16), p(17),
+        p(18), p(19), p(20), p(21) / 1e6,
+        p(22), p(23), p(24), p(25), p(26), p(27), p(28), p(29)
+    );
+    *w = AnimWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile codemods:` (#7562).
+#[derive(Resource, Default)]
+struct CodemodWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// UI text entities marked changed since this system last ran (#7562).
+fn count_text_changes(changed: Query<(), Changed<Text>>) {
+    crate::codemod_probe::add(crate::codemod_probe::K::TextChanged, changed.iter().count() as u64);
+}
+
+/// `profile codemods:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters
+/// of `crate::codemod_probe::K`, in its order).
+fn report_codemods(time: Res<Time<Real>>, mut w: ResMut<CodemodWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = crate::codemod_probe::take();
+    let p = |i: usize| c[i] as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile codemods: {} frames; per frame: weather {:.3} passes, {:.2} layers, {:.3} override, {:.4} refresh, {:.4} phase-only, {:.5} ms; sky {:.3} passes, {:.4} changed, {:.5} ms; anim {:.3} passes, {:.2} handles; props {:.3} passes, {:.2} handles; rigs {:.3} resolves, {:.2} compared, {:.2} live, {:.4} misses, {:.5} ms; binds {:.4}, reuse {:.3}, anim {:.5} ms; bars {:.3} updates, {:.3} label writes, {:.3} same, {:.4} spawned, {:.4} removed; texts {:.3} updates, {:.3} same; ui text changed {:.3}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4), p(5) / 1e6,
+        p(6), p(7), p(8) / 1e6,
+        p(9), p(10), p(11), p(12),
+        p(13), p(14), p(15), p(16), p(17) / 1e6,
+        p(18), p(19), p(20) / 1e6,
+        p(21), p(22), p(23), p(24), p(25),
+        p(26), p(27), p(28)
+    );
+    *w = CodemodWindow { every: w.every, ..default() };
 }
 
 /// The changed (modified) meshes and game materials of a window, by the source holding
@@ -812,7 +1103,7 @@ fn report(
     *pipelines_before = pipelines;
     // A slow frame's own spans: those ended since the last report, whatever the thread.
     let now = Instant::now();
-    let frame = FRAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let frame = SUMS.lock().unwrap_or_else(|e| e.into_inner()).frame.take().unwrap_or_default();
     if let Some(at) = last.replace(now) {
         let ms = now.duration_since(at).as_secs_f64() * 1000.0;
         if ms >= hitch_ms() {
@@ -836,7 +1127,7 @@ fn report(
     if w.since < w.every {
         return;
     }
-    let totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let totals = SUMS.lock().unwrap_or_else(|e| e.into_inner()).totals.take().unwrap_or_default();
     let frames = w.frames.max(1) as f64;
     let cpu = process_cpu_secs();
     let cpu_ms = cpu.zip(w.cpu_at).map(|(now, at)| (now - at) * 1000.0 / frames);
@@ -1078,7 +1369,12 @@ pub(crate) fn process_cpu_secs() -> Option<f64> {
     (ok != 0).then(|| secs(&t[2]) + secs(&t[3]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub(crate) fn process_cpu_secs() -> Option<f64> {
+    cpu_clock_secs(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 pub(crate) fn process_cpu_secs() -> Option<f64> {
     None
 }
@@ -1097,7 +1393,20 @@ pub(crate) fn thread_cpu_secs() -> Option<f64> {
     (ok != 0).then(|| secs(&t[2]) + secs(&t[3]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub(crate) fn thread_cpu_secs() -> Option<f64> {
+    cpu_clock_secs(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+#[cfg(target_os = "android")]
+fn cpu_clock_secs(clock: libc::clockid_t) -> Option<f64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: time is a live timespec, and both callers use a CPU clock ID.
+    let status = unsafe { libc::clock_gettime(clock, &mut time) };
+    (status == 0).then_some(time.tv_sec as f64 + time.tv_nsec as f64 / 1e9)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 pub(crate) fn thread_cpu_secs() -> Option<f64> {
     None
 }
@@ -1375,6 +1684,42 @@ fn task_stat(stat: &str) -> Option<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solver_spans_are_left_out_of_the_profile_build_only() {
+        assert_eq!(solver_span_directives(true, None), Some(SOLVER_SPAN_DIRECTIVES));
+        assert_eq!(solver_span_directives(true, Some("0")), Some(SOLVER_SPAN_DIRECTIVES));
+        assert_eq!(solver_span_directives(true, Some("1")), None);
+        assert_eq!(solver_span_directives(false, None), None);
+    }
+
+    #[test]
+    fn solver_span_filter_drops_rapier_spans_and_keeps_the_rest() {
+        use bevy::log::tracing::{self, Level};
+        use bevy::log::tracing_subscriber::{layer::SubscriberExt, EnvFilter, Registry};
+        // As the LogPlugin builds it: its level (INFO), then the filter.
+        let filter = format!("info,{}", log_filter_from(bevy::log::DEFAULT_FILTER.to_string(), true, None));
+        let subscriber = Registry::default().with(EnvFilter::try_new(&filter).expect("the directives parse"));
+        tracing::subscriber::with_default(subscriber, || {
+            // rapier's `#[profiling::function]` spans: INFO, under the rapier3d target.
+            assert!(tracing::span!(target: "rapier3d::dynamics::solver", Level::INFO, "solve").is_disabled());
+            assert!(tracing::span!(target: "parry3d::query", Level::INFO, "cast").is_disabled());
+            assert!(tracing::enabled!(target: "rapier3d::dynamics", Level::WARN));
+            // The engine's own spans around the step stay.
+            assert!(!tracing::span!(target: "nvf_play::player", Level::INFO, "phys::world_step").is_disabled());
+        });
+    }
+
+    #[test]
+    fn exits_add_up_under_their_key() {
+        let mut map = None;
+        add_exit(&mut map, "phys::world_step", 0.5);
+        add_exit(&mut map, "phys::world_step", 0.25);
+        add_exit(&mut map, "other", 1.0);
+        let map = map.unwrap();
+        assert_eq!(map["phys::world_step"], (0.75, 2));
+        assert_eq!(map["other"], (1.0, 1));
+    }
 
     #[test]
     fn particles_line_gives_per_frame_counts() {

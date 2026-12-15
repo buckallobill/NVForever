@@ -272,15 +272,18 @@ impl TerrainCache {
 /// materials no drawn cell holds any longer let go of ([`TerrainCache::release_unheld`]), as
 /// the other material caches do (texture_swap.rs `release_swapped`, emittance.rs
 /// `release_copies`). Without it every visited worldspace's landscape textures, and a ground
-/// pack's height maps, stayed for the session [design, #5135].
-fn release_terrain_materials(time: Option<Res<Time<Real>>>, cache: Option<ResMut<TerrainCache>>, mut since: Local<f32>) {
+/// pack's height maps, stayed for the session [design, #5135]. On a travel trim's frames at
+/// once, whatever the timer (`TravelTrim::sweep_due`, #5439).
+fn release_terrain_materials(
+    time: Option<Res<Time<Real>>>,
+    cache: Option<ResMut<TerrainCache>>,
+    trim: Option<Res<nvf_assets::release::TravelTrim>>,
+    mut since: Local<f32>,
+) {
     let (Some(time), Some(mut cache)) = (time, cache) else { return };
-    *since += time.delta_secs();
-    if *since < nvf_assets::release::SWEEP_SECS {
-        return;
+    if nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), trim.as_deref()) {
+        cache.release_unheld();
     }
-    *since = 0.0;
-    cache.release_unheld();
 }
 
 /// The layers of a quadrant folded into its base's draw (module notes, "One draw for the

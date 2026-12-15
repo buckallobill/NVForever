@@ -54,6 +54,13 @@ impl WindowChoice {
     }
 }
 
+/// While `true`, exclusive full screen is held back as for a handoff: the window goes to
+/// borderless full screen on the same display and comes back when it is `false` again.
+/// `frame_pace` sets it while the window's present mode changes (#7875): the swapchain is
+/// reconfigured for the new present mode in borderless full screen, not in exclusive.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExclusiveStepDown(pub bool);
+
 /// Full screen's resolution: `None` the monitor's own (borderless), else that size
 /// (exclusive full screen).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -142,7 +149,7 @@ pub struct ApplyWindowMode;
 
 impl Plugin for WindowModePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<FullScreenSize>().init_resource::<MonitorModes>().init_resource::<MonitorChoice>();
+        app.init_resource::<FullScreenSize>().init_resource::<ExclusiveStepDown>().init_resource::<MonitorModes>().init_resource::<MonitorChoice>();
         #[cfg(not(target_os = "ios"))]
         app.add_systems(Update, (watch_monitor, apply_display, log_mode).chain().in_set(ApplyWindowMode));
         // UIKit owns the iPad window's size and scale: the display settings never apply there.
@@ -299,9 +306,10 @@ fn watch_monitor(
 /// Whether exclusive full screen is held back for a handoff: either this run is leaving
 /// (step down to borderless before spawning the successor so Windows does not restore the
 /// display mode beneath the new run's swapchain on exit) or this is the new run waiting
-/// for the old one to finish (#3393) [design].
-fn defer_exclusive(handoff: Option<&crate::handoff::Handoff>, hidden: Option<&crate::handoff::Hidden>) -> bool {
-    handoff.is_some_and(crate::handoff::Handoff::leaving) || hidden.is_some_and(|h| !h.is_released())
+/// for the old one to finish (#3393) [design]; or the present mode is changing
+/// ([`ExclusiveStepDown`], #7875).
+fn defer_exclusive(handoff: Option<&crate::handoff::Handoff>, hidden: Option<&crate::handoff::Hidden>, step_down: Option<&ExclusiveStepDown>) -> bool {
+    handoff.is_some_and(crate::handoff::Handoff::leaving) || hidden.is_some_and(|h| !h.is_released()) || step_down.is_some_and(|s| s.0)
 }
 
 /// The window mode for the current settings and handoff state (#3393).
@@ -499,6 +507,7 @@ fn apply_display(
     monitor: Res<MonitorChoice>,
     handoff: Option<Res<crate::handoff::Handoff>>,
     hidden: Option<Res<crate::handoff::Hidden>>,
+    step_down: Option<Res<ExclusiveStepDown>>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut last: Local<Option<DisplayWant>>,
     mut state: Local<DisplayState>,
@@ -533,7 +542,7 @@ fn apply_display(
     if std::mem::take(&mut state.held) {
         *last = None;
     }
-    let defer = defer_exclusive(handoff.as_deref(), hidden.as_deref());
+    let defer = defer_exclusive(handoff.as_deref(), hidden.as_deref(), step_down.as_deref());
     // The frame after a monitor move bounced through windowed: enter the target mode.
     if let Some(mode) = state.bounce {
         if let Ok(mut w) = windows.single_mut() {

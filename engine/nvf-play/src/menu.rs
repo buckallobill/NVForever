@@ -339,8 +339,13 @@ pub fn no_menu(active: Res<ActiveMenu>) -> bool {
     active.0.is_none()
 }
 
-/// The barter menus scripts asked for (ShowBarterMenu), as [`OpenBarter`].
-fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, mut out: MessageWriter<OpenBarter>) {
+/// The barter menus scripts asked for (ShowBarterMenu), as [`OpenBarter`]. While a
+/// terminal is up the requests wait: the terminal closes for them
+/// (`crate::terminal::leave_for_barter`, #7737) and they open over the world after.
+fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, terminal: Option<Res<crate::terminal::TerminalScreen>>, mut out: MessageWriter<OpenBarter>) {
+    if terminal.is_some_and(|t| t.0.is_some()) {
+        return;
+    }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     for r in std::mem::take(&mut rt.game.barter_requests) {
         info!("menu: a script opens the barter menu with {} (discount {})", r.merchant, r.discount);
@@ -505,13 +510,13 @@ pub(crate) fn open_menus(
                 if let Some(s) = sells {
                     m.set_sells(&mut sim.world, s)?;
                     let held = m.trade.as_ref().map_or(&[][..], |t| &t.withheld[..]);
-                    let list: Vec<String> = held.iter().map(|(i, c)| format!("{} ({c})", model::display_name(sim.world.forms, *i))).collect();
+                    let list: Vec<String> = held.iter().map(|(i, c)| format!("{} ({c})", model::display_name(&sim.world, *i))).collect();
                     info!("barter: {merchant} holds back {} item(s) outside its services: {}", held.len(), if list.is_empty() { "none".into() } else { list.join(", ") });
                 }
                 // Its own items lying loose in its cell, offered too (`model::owned_loose`, #3350).
                 let loose = model::owned_loose(&sim.world, merchant);
                 if !loose.is_empty() {
-                    let names: Vec<String> = loose.iter().filter_map(|r| sim.world.peek(*r).map(|s| s.base).or_else(|| sim.refs.get(*r).map(|p| p.base))).map(|i| model::display_name(sim.world.forms, i)).collect();
+                    let names: Vec<String> = loose.iter().filter_map(|r| sim.world.peek(*r).map(|s| s.base).or_else(|| sim.refs.get(*r).map(|p| p.base))).map(|i| model::display_name(&sim.world, i)).collect();
                     info!("barter: {merchant} also offers {} owned loose item(s) lying in its cell: {}", loose.len(), names.join(", "));
                 }
                 Ok(m)
@@ -1385,6 +1390,13 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
+/// Whether this command drops items and the loaded rounds of the weapon in hand go with it:
+/// a drop (or the "How many?" prompt's Ok for one) with another player in the game (`coop`).
+fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
+    let drop = |c: Command| matches!(c, Command::Drop | Command::DropSingle | Command::DropStack);
+    coop && (drop(cmd) || (cmd == Command::AmountOk && asked.is_some_and(drop)))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_input(
     mut input: MessageReader<MenuInput>,
@@ -1399,7 +1411,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    combat: Option<Res<crate::combat::Combat>>,
+    (combat, coop): (Option<Res<crate::combat::Combat>>, Option<Res<crate::lobby::LobbyState>>),
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1540,7 +1552,18 @@ fn apply_input(
                     game.itr_before_weapon_stack_drop(FormId::PLAYER_REF, item, count, pick);
                 }
             });
+            // With another player in the game, a drop of the weapon in hand records its loaded
+            // rounds on the dropped unit (they are in the combat cycle, not on the inventory's
+            // unit), so the pickup is the same weapon with the same load. The rounds are
+            // already among the carried ammo and the receiver's load is capped by its own
+            // ammo: they do not move. Alone (the switch on or not) it is as it was: the
+            // dropped weapon reloads from the carried rounds.
+            let dropping = drop_takes_rounds(cmd, quantity_before.map(|q| q.cmd), coop.as_deref().is_some_and(|c| c.players.len() > 1));
+            let stashed = combat.as_deref().filter(|_| dropping).and_then(|c| c.stash_loaded(&mut sim.world));
             let a = m.apply(&mut sim.world, cmd);
+            if let Some((w, prev)) = stashed {
+                crate::combat::unstash_magazine(&mut sim.world, w, prev);
+            }
             let refreshed_rows = a.changed
                 || m.folder != folder_before
                 || matches!(
@@ -1739,11 +1762,11 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
-    mut kit: Local<Option<look::Kit>>,
+    mut kit: Local<crate::interface::Kept<look::Kit>>,
     (combat, play, mut script): DrawSources,
     mut forms: Local<Option<crate::pipboy::stats::read::Forms>>,
     (tiles, mut was_tiled, tile_menu, barter_tiles, inventory_tiles): DrawTiles,
-    (readability,mut last_text_size):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>),
+    (readability,mut last_text_size,mut last_view):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>,Local<crate::vector_menu::DrawnFor>),
     (mut physical_meter,environment,mut repaint_input):(PhysicalMeterNodes,PhysicalMeterEnvironment,MessageReader<MenuInput>),
 ) {
     // Drain even on unchanged/absent-menu early returns; queued input is not proof
@@ -1787,11 +1810,14 @@ fn draw(
     let text_size=if active.0.as_ref().is_some_and(|m|matches!(m.mode,Mode::Barter(_))) {
         readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Barter)
     } else {1.0};
-    if !active.is_changed() && !roots.is_empty() && (tiled, item_tiled) == *was_tiled && *last_text_size==text_size && !changed_presentation {
+    // The view and the letters too (`crate::vector_menu::DrawnFor`).
+    let view = crate::vector_menu::drawn_for();
+    if !active.is_changed() && !roots.is_empty() && (tiled, item_tiled) == *was_tiled && *last_text_size==text_size && *last_view==view && !changed_presentation {
         return;
     }
     *was_tiled = (tiled, item_tiled);
     *last_text_size=text_size;
+    *last_view=view;
     if let Some(e)=retained {commands.entity(e).remove::<ChildOf>();}
     for e in &roots {
         commands.entity(e).despawn();
@@ -1802,7 +1828,7 @@ fn draw(
         return;
     }
     let bc = crate::interface::bc_supported(formats.as_deref());
-    let kit = kit.get_or_insert_with(|| look::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = kit.get_or_make(|| look::Kit::load(data.as_deref(), &mut images, bc));
     kit.set_text_size(text_size);
     // The lists' scroll positions follow the rows drawn (`MenuModel::pointer_pick`).
     if m.mode != Mode::Inventory && !item_tiled {
@@ -1849,7 +1875,7 @@ fn draw(
             let words = look::quantity_words(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game));
             // The player's tweaks: the price in a barter, the weight in a container [design: docs/design/tweaks.md].
             let t = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| (rt.game.tweaks.quantity_shows_price, rt.game.tweaks.quantity_shows_weight));
-            let row = m.list(q.side).rows.get(q.row);
+            let row = m.quantity_row(q);
             let (price, weight) = match (m.mode, t) {
                 (Mode::Barter(_), Some((true, _))) => (row.and_then(|r| r.price), None),
                 (Mode::Container(_), Some((_, true))) => (None, row.and_then(|r| r.weight)),
@@ -1871,6 +1897,25 @@ fn draw(
             });
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod drop_rounds_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_co_op_drop_takes_the_loaded_rounds() {
+        for cmd in [Command::Drop, Command::DropSingle, Command::DropStack] {
+            assert!(drop_takes_rounds(cmd, None, true), "{cmd:?} in co-op");
+            assert!(!drop_takes_rounds(cmd, None, false), "{cmd:?} in single player is as it was");
+        }
+        // The "How many?" prompt's Ok for a drop (6 or more alike open it), in co-op only.
+        assert!(drop_takes_rounds(Command::AmountOk, Some(Command::Drop), true));
+        assert!(!drop_takes_rounds(Command::AmountOk, Some(Command::Drop), false), "single player");
+        assert!(!drop_takes_rounds(Command::AmountOk, Some(Command::One), true), "a take is no drop");
+        assert!(!drop_takes_rounds(Command::AmountOk, None, true));
+        assert!(!drop_takes_rounds(Command::Accept, None, true));
     }
 }
 
@@ -2011,6 +2056,8 @@ mod wheel_hold_tests {
                 cmd: Command::One,
                 side: Side::Player,
                 row: 0,
+                item: None,
+                units: None,
                 max: 5,
                 amount: 2,
                 label: None,

@@ -455,6 +455,7 @@ pub struct PhysWorld {
     /// Metres per game unit (rapier's internal length unit).
     pub(crate) k: f32,
     terrain: BTreeMap<(i32, i32), ColliderHandle>,
+    terrain_friction: f32,
     pub(crate) refs: BTreeMap<u32, Vec<RigidBodyHandle>>,
     /// The node each body of a reference hangs on, in `refs`' order (`crate::script`).
     pub(crate) ref_nodes: BTreeMap<u32, Vec<Option<String>>>,
@@ -574,6 +575,7 @@ impl PhysWorld {
             w,
             k,
             terrain: BTreeMap::new(),
+            terrain_friction: ColliderBuilder::default_friction(),
             refs: BTreeMap::new(),
             ref_nodes: BTreeMap::new(),
             keyframed: BTreeMap::new(),
@@ -619,13 +621,32 @@ impl PhysWorld {
         self.insert_terrain(PreparedTerrain::build(self.k, grid, heights));
     }
 
+    /// [hypothesis] In the original game, `fLandFriction:Landscape` controls ground friction
+    /// only on LAND terrain and changes take effect live.
+    /// [design] Scale Rapier's original LAND material relative to the
+    /// observed Landscape default. Only registered exterior meshes change.
+    pub fn set_land_friction(&mut self, value: f32) {
+        let friction = if value.is_finite() && value > 0.0 {
+            ColliderBuilder::default_friction() * (value / 2.5)
+        } else {
+            0.0
+        };
+        if self.terrain_friction == friction {
+            return;
+        }
+        self.terrain_friction = friction;
+        for &handle in self.terrain.values() {
+            self.w.colliders[handle].set_friction(friction);
+        }
+    }
+
     /// Add (or replace) terrain built by [`PreparedTerrain::new`]: the same result as
     /// [`PhysWorld::add_terrain`] with the same heights.
     pub fn insert_terrain(&mut self, t: PreparedTerrain) {
         let grid = t.grid;
         self.remove_terrain(grid);
         // Dynamic bodies rest on the terrain's contact shell too (see `TERRAIN_SHELL`).
-        let c = t.collider.user_data(Owner::Terrain { x: grid.0, y: grid.1 }.encode()).contact_skin(TERRAIN_SHELL * self.k);
+        let c = t.collider.friction(self.terrain_friction).user_data(Owner::Terrain { x: grid.0, y: grid.1 }.encode()).contact_skin(TERRAIN_SHELL * self.k);
         let h = self.w.insert_collider(c, None);
         self.terrain.insert(grid, h);
         self.fit_prediction();
@@ -660,6 +681,59 @@ impl PhysWorld {
     /// ([`PhysWorld::add_placed_water`]) is kept, so the two can be added in either order.
     pub fn add_ref(&mut self, pose: &RefPose, objects: &[CollisionObject]) -> AddReport {
         self.insert_ref(PreparedRef::build(self.k, pose, objects))
+    }
+
+    /// Add or replace a static box collider in game-space coordinates (`remove_ref(form_id)` removes it).
+    pub fn add_static_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3]) -> bool {
+        if !center.iter().all(|v| v.is_finite())
+            || !half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
+        {
+            return false;
+        }
+        self.remove_bodies(form_id);
+        let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
+        let k = self.k;
+        let pose = Pose::from_translation(Vec3::new(center[0] * k, center[1] * k, center[2] * k));
+        let body = self.insert_body(RigidBodyBuilder::fixed().pose(pose).user_data(owner.encode()));
+        self.refs.entry(form_id).or_default().push(body);
+        self.ref_nodes.entry(form_id).or_default().push(None);
+        let shape = SharedShape::cuboid(half_extents[0] * k, half_extents[1] * k, half_extents[2] * k);
+        let collider = ColliderBuilder::new(shape).user_data(owner.encode_segment(0));
+        self.w.insert_collider(collider, Some(body));
+        self.mark_dirty(DirtyBy::Bodies);
+        true
+    }
+
+    /// Add or replace a static triangle-mesh collider in game-space coordinates (`remove_ref(form_id)` removes it).
+    pub fn add_static_trimesh(
+        &mut self,
+        form_id: u32,
+        vertices: &[[f32; 3]],
+        indices: &[[u32; 3]],
+    ) -> bool {
+        if vertices.is_empty() || indices.is_empty() {
+            return false;
+        }
+        let k = self.k;
+        let pts: Vec<Vec3> = vertices
+            .iter()
+            .map(|v| Vec3::new(v[0] * k, v[1] * k, v[2] * k))
+            .collect();
+        if !pts.iter().all(|p| p.is_finite()) {
+            return false;
+        }
+        let Ok(shape) = SharedShape::trimesh(pts, indices.to_vec()) else {
+            return false;
+        };
+        self.remove_bodies(form_id);
+        let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
+        let body = self.insert_body(RigidBodyBuilder::fixed().user_data(owner.encode()));
+        self.refs.entry(form_id).or_default().push(body);
+        self.ref_nodes.entry(form_id).or_default().push(None);
+        let collider = ColliderBuilder::new(shape).user_data(owner.encode_segment(0));
+        self.w.insert_collider(collider, Some(body));
+        self.mark_dirty(DirtyBy::Bodies);
+        true
     }
 
     /// Add a reference's collision converted by [`PreparedRef::new`]: the same bodies,
@@ -710,6 +784,9 @@ impl PhysWorld {
                     self.w.colliders[c].set_solver_groups(crate::actors::NO_CONTACTS);
                 }
             }
+            if o.motion != Motion::Dynamic {
+                self.set_actor_only_contacts(body, o.layer);
+            }
             if o.motion == Motion::Dynamic {
                 self.set_mass(body, o.material.mass);
                 self.heavy_unpushed(body);
@@ -755,6 +832,26 @@ impl PhysWorld {
             }
         }
         n
+    }
+
+    /// A fixed body on a layer that stops actors only ([`crate::layers::actor_only`], the
+    /// Actor Zone): no contact pairs, so loose bodies (clutter, debris, ragdolls, vehicles)
+    /// pass it, while the character controller, whose moves are queries that test no
+    /// groups, still stops at it [documented: GECK wiki "Collision layer", ACTOR ZONE:
+    /// "Actors cannot go through this, but everything else can", as quoted in #7227].
+    /// Any other layer gets the default groups back, so a script's layer change
+    /// (`set_script_layer`) works both ways. Fixed bodies only: a dynamic body without
+    /// contacts would fall through the floor.
+    pub(crate) fn set_actor_only_contacts(&mut self, body: RigidBodyHandle, layer: u8) {
+        let Some(b) = self.w.bodies.get(body) else { return };
+        if !b.is_fixed() {
+            return;
+        }
+        let groups = if crate::layers::actor_only().contains(layer) { crate::actors::NO_CONTACTS } else { InteractionGroups::all() };
+        for c in b.colliders().to_vec() {
+            self.w.colliders[c].set_collision_groups(groups);
+            self.w.colliders[c].set_solver_groups(groups);
+        }
     }
 
     /// A dynamic body heavier than [`crate::character::PUSH_MAX_MASS`]: no contacts
@@ -1891,6 +1988,7 @@ impl PhysWorld {
             },
             k: self.k,
             terrain: self.terrain.clone(),
+            terrain_friction: self.terrain_friction,
             refs: self.refs.clone(),
             ref_nodes: self.ref_nodes.clone(),
             keyframed: self.keyframed.clone(),
@@ -2423,3 +2521,29 @@ mod query_refresh_tests;
 #[cfg(test)]
 #[path = "world_query_motion_tests.rs"]
 mod query_motion_tests;
+
+#[test]
+fn land_friction_updates_only_live_and_future_land() {
+    let mut world = PhysWorld::new(PhysParams::default());
+    let heights = vec![0.0; fnv_world::land::SIDE.pow(2)];
+    let grid = (1, 2);
+    let original = crate::terrain::collider(grid, &heights, world.k).build().friction();
+    world.add_terrain(grid, &heights);
+    let land = world.terrain[&grid];
+    assert_eq!(world.w.colliders[land].friction().to_bits(), original.to_bits());
+    assert!(world.add_static_box(42, [0.0; 3], [1.0; 3]));
+    world.w.insert_collider(ColliderBuilder::ball(1.0).friction(0.75), None);
+    world.set_actor_volume(7, crate::actors::HitVolume { feet: [0.0; 3], radius: 12.0, height: 80.0, dead: false });
+    let others: Vec<_> = world.w.colliders.iter().filter(|(h, _)| *h != land).map(|(h, c)| (h, c.friction().to_bits())).collect();
+    assert!(others.len() >= 3);
+    for (value, expected) in [(5.0, original * 2.0), (0.0, 0.0), (-2.0, 0.0), (f32::NAN, 0.0), (f32::INFINITY, 0.0), (2.5, original)] {
+        world.set_land_friction(value);
+        assert_eq!(world.w.colliders[land].friction().to_bits(), expected.to_bits());
+        for &(handle, bits) in &others {
+            assert_eq!(world.w.colliders[handle].friction().to_bits(), bits);
+        }
+    }
+    world.set_land_friction(1.25);
+    world.add_terrain(grid, &heights);
+    assert_eq!(world.w.colliders[world.terrain[&grid]].friction(), original * 0.5);
+}

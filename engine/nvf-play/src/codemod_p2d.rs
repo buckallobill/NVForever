@@ -457,6 +457,38 @@ impl Phase2dBridge {
             .collect()
     }
 
+    /// Snapshot live 2D.1 vehicle joint endpoint segments `(anchor_a_world, anchor_b_world)`
+    /// for Pillar 7 (`3G`) DevTools wireframe gizmos.
+    pub fn snapshot_joint_segments(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let st = self.lock();
+        let mut out = Vec::new();
+        for joint in st.joints.values() {
+            let Some(va) = st.vehicles.get(&joint.spec.vehicle_a) else {
+                continue;
+            };
+            let pa = [
+                va.last_state.pos[0] + joint.spec.anchor_a[0],
+                va.last_state.pos[1] + joint.spec.anchor_a[1],
+                va.last_state.pos[2] + joint.spec.anchor_a[2],
+            ];
+            let pb = match joint.spec.target {
+                fnv_codemod::phase2d::VehicleJointTarget::Vehicle(tok_b) => {
+                    let Some(vb) = st.vehicles.get(&tok_b) else {
+                        continue;
+                    };
+                    [
+                        vb.last_state.pos[0] + joint.spec.anchor_b[0],
+                        vb.last_state.pos[1] + joint.spec.anchor_b[1],
+                        vb.last_state.pos[2] + joint.spec.anchor_b[2],
+                    ]
+                }
+                fnv_codemod::phase2d::VehicleJointTarget::WorldRef(_) => joint.spec.anchor_b,
+            };
+            out.push((pa, pb));
+        }
+        out
+    }
+
     pub fn report_load_failed(&self, token: HandleToken) {
         let mut st = self.lock();
         if let Some(owner) = st.vehicles.get(&token).map(|v| v.owner.clone()) {

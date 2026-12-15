@@ -1093,7 +1093,7 @@ fn sight(phys: &mut nvf_play::phys::PhysState, eye: Vec3, point: Vec3) -> Option
     if length < 1.0 {
         return None;
     }
-    let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+    let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
     phys.ray(from.to_array(), ((to - from) / length).to_array(), length, filter).map(|h| h.distance)
 }
 

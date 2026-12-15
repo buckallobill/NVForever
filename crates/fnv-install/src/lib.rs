@@ -151,6 +151,22 @@ pub struct EngineHome {
     /// the per-user default on Windows, where it stays in the local data folder so that
     /// gigabytes of cache never land in (possibly synced) Documents.
     pub cache_root: PathBuf,
+    /// The nightly channel's view of the home (docs/design/nightly-channel.md §6): its saves
+    /// in `saves/Nightly` and its cache in `<cache_root>/nightly`, so a nightly can never
+    /// damage a stable save, and never mixes its cache formats with a stable build's (every
+    /// nightly is the same version to Cargo). The INI, `plugins.txt`, mods and logs stay
+    /// shared. Set from the build ([`nvf_build::channel`]); [`EngineHome::for_channel`]
+    /// gives the other channel's view.
+    nightly: bool,
+}
+
+/// The nightly channel's folder in `saves` (docs/design/nightly-channel.md §6).
+pub const NIGHTLY_SAVES: &str = "Nightly";
+/// The nightly channel's folder in the cache.
+pub const NIGHTLY_CACHE: &str = "nightly";
+
+fn this_build_is_nightly() -> bool {
+    nvf_build::channel() == nvf_build::Channel::Nightly
 }
 
 /// The per-user local data directory (`directories` crate): Windows
@@ -182,7 +198,7 @@ impl EngineHome {
             Some(l) if cfg!(windows) && choice.source == home_location::HomeSource::Default => l.join("cache"),
             _ => choice.root.join("cache"),
         };
-        Some(EngineHome { root: choice.root, cache_root })
+        Some(EngineHome { root: choice.root, cache_root, nightly: this_build_is_nightly() })
     }
 
     /// The home of earlier builds (`%LOCALAPPDATA%\NVForever`) on Windows when the home is
@@ -193,13 +209,25 @@ impl EngineHome {
         if !default || !cfg!(windows) {
             return None;
         }
-        local_data_dir().map(EngineHome::new)
+        // Earlier builds were all stable: their saves are stable saves.
+        local_data_dir().map(|d| EngineHome::new(d).for_channel(false))
     }
 
     /// A home with everything under `root` (tests, `--home`, `NVFOREVER_HOME`).
     pub fn new(root: impl Into<PathBuf>) -> EngineHome {
         let root = root.into();
-        EngineHome { cache_root: root.join("cache"), root }
+        EngineHome { cache_root: root.join("cache"), root, nightly: this_build_is_nightly() }
+    }
+
+    /// This home as the given channel sees it: the stable launcher copies saves into the
+    /// nightly's folder and removes the nightly's cache through it.
+    pub fn for_channel(&self, nightly: bool) -> EngineHome {
+        EngineHome { nightly, ..self.clone() }
+    }
+
+    /// Whether this is the nightly channel's view of the home.
+    pub fn is_nightly(&self) -> bool {
+        self.nightly
     }
 
     /// `NVForever.ini` in the home. When there is no file of exactly that name but one
@@ -209,8 +237,15 @@ impl EngineHome {
     pub fn config_file(&self) -> PathBuf {
         child_ci(&self.root, CONFIG_FILE).unwrap_or_else(|| self.root.join(CONFIG_FILE))
     }
+    /// The saves: `<home>/saves`, or `<home>/saves/Nightly` on the nightly channel. A stable
+    /// build never lists the nightly's (save lists read the folder's files, not its folders).
     pub fn saves(&self) -> PathBuf {
-        self.root.join("saves")
+        let saves = self.root.join("saves");
+        if self.nightly {
+            saves.join(NIGHTLY_SAVES)
+        } else {
+            saves
+        }
     }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
@@ -219,8 +254,13 @@ impl EngineHome {
     pub fn screenshots(&self) -> PathBuf {
         self.root.join("screenshots")
     }
+    /// The cache: [`EngineHome::cache_root`], or its `nightly` folder on the nightly channel.
     pub fn cache(&self) -> PathBuf {
-        self.cache_root.clone()
+        if self.nightly {
+            self.cache_root.join(NIGHTLY_CACHE)
+        } else {
+            self.cache_root.clone()
+        }
     }
     /// NVForever's own mod folder (plugins/archives/loose files layered over the
     /// read-only game Data). Mods are never installed into the game's Data folder.
@@ -357,6 +397,15 @@ pub(crate) fn original_overlaps(home: &Path) -> Vec<Violation> {
         .filter(|u| is_within(home, u) || is_within(u, home))
         .map(|u| Violation(format!("NVForever home {} overlaps the original game's user folder {}", home.display(), u.display())))
         .collect()
+}
+
+/// The folders NVForever never writes into, as far as this process knows them: the game
+/// install it remembered ([`remember_game`]) and the original game's user and load-order
+/// folders ([`original_user_dir`], [`original_load_order_dir`]). A folder the player picks
+/// for NVForever's own output (Photo Mode's photos, #6639) is refused inside any of them;
+/// [`guard_write`] holds the same line for every single file.
+pub fn protected_folders() -> Vec<PathBuf> {
+    GAME_IN_USE.get().map(|g| g.root.clone()).into_iter().chain(original_dirs()).collect()
 }
 
 /// The game install this process reads, set once at start-up ([`remember_game`]).
@@ -717,6 +766,16 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The smoke runner starts every game launch without a home of its own from the INI a
+    /// fresh install gets (tools/smoke/smoke/player.py, #7903): its fixture is this, with an
+    /// empty `Path=` the runner fills in.
+    #[test]
+    fn the_smoke_runs_fresh_ini_is_the_launchers() {
+        let fixture = include_str!("../../../tools/smoke/fixtures/fresh-install.ini").replace("\r\n", "\n");
+        assert_eq!(Config::default().to_ini(""), fixture, "update tools/smoke/fixtures/fresh-install.ini to match");
+        assert!(first_start_pending(&fixture));
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
@@ -737,6 +796,8 @@ mod tests {
         assert!(matches!(guard_write(&inside, None), Err(InstallError::WriteDenied { .. })));
         assert!(matches!(guard_write(&root.join("game").join("shot.png"), None), Err(InstallError::WriteDenied { .. })));
         assert!(guard_write(&root.join("elsewhere").join("trace.jsonl"), None).is_ok());
+        // The same install is among the folders a chosen output folder may not be in.
+        assert!(protected_folders().iter().any(|p| is_within(&root.join("game"), p)));
     }
 
     /// The original's load-order folder is guarded as its user folder is, and a home
@@ -978,6 +1039,22 @@ c=2
         assert_eq!(ini_set("[Game]\nOther=2\n\n[Display]\n", "Game", "Path", "X"), "[Game]\nOther=2\nPath=X\n\n[Display]\n");
         assert_eq!(ini_get("[Game]\n;Path=no\n", "Game", "Path"), None);
         assert_eq!(ini_get("Path=top\n[Other]\nPath=no\n", "Game", "Path"), None);
+    }
+
+    #[test]
+    fn the_nightly_keeps_its_saves_and_cache_apart() {
+        let home = EngineHome::new("/h");
+        assert!(!home.is_nightly(), "tests build as stable");
+        let nightly = home.for_channel(true);
+        assert_eq!(nightly.saves(), Path::new("/h/saves/Nightly"));
+        assert_eq!(nightly.cache(), Path::new("/h/cache/nightly"));
+        // Shared: the settings, mods and logs.
+        assert_eq!(nightly.config_file(), home.config_file());
+        assert_eq!(nightly.mods(), home.mods());
+        assert_eq!(nightly.logs(), home.logs());
+        let stable = nightly.for_channel(false);
+        assert_eq!(stable.saves(), Path::new("/h/saves"));
+        assert_eq!(stable.cache(), Path::new("/h/cache"));
     }
 
     #[test]

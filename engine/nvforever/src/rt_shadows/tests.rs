@@ -195,6 +195,7 @@ fn the_admission_needs_ray_queries_and_every_limit() {
     assert!(Refusal::NoRayQueries.text().contains("no ray queries"));
     assert!(Refusal::Room("x".into()).text().contains("room was refused"));
     assert!(Refusal::Limit("y".into()).text().contains("limit is short"));
+    assert!(Refusal::KnownCrash.text().contains("known crash") && Refusal::KnownCrash.text().contains("#8069"), "the bounce light's rule, said the same way");
 }
 
 #[test]
@@ -381,9 +382,9 @@ fn only_the_world_camera_passes_the_extractions_filter() {
 // ---------------------------------------------------------------------------------------
 // The vendored keys.
 
-/// The RT bit is the last flag, below the packed fields, and the bounce volume's keeps its place.
+/// The RT bit keeps its place, below the packed fields, and the bounce volume's keeps its place.
 #[test]
-fn the_rt_bit_is_the_last_flag_and_the_packed_fields_hold() {
+fn the_rt_bit_keeps_its_place_below_the_packed_fields() {
     // Bit 34 and layout bit 24 by the slot table (#6214): 33 and 23 are held for #5963.
     assert_eq!(MeshPipelineKey::NVF_RT_EFFECTS.bits(), 1 << 34);
     assert_eq!(MeshPipelineViewLayoutKey::NVF_RT_EFFECTS.bits(), 1 << 24);
@@ -391,9 +392,11 @@ fn the_rt_bit_is_the_last_flag_and_the_packed_fields_hold() {
     assert_eq!(MeshPipelineViewLayoutKey::NVF_SKIN_ALBEDO.bits(), 1 << 21);
     assert!(skin.contains(MeshPipelineViewLayoutKey::NVF_SKIN_ALBEDO));
     assert!(!skin.contains(MeshPipelineViewLayoutKey::NVF_RT_EFFECTS));
-    assert_eq!(MeshPipelineKey::LAST_FLAG, MeshPipelineKey::NVF_RT_EFFECTS);
+    // Not the last flag since the surface buffer's bit 35 (#6151; pinned by nvf-shader-tests
+    // `slot_table` and nvforever surface_buffer.rs): below it, and so below the fields.
+    assert!(MeshPipelineKey::NVF_RT_EFFECTS.bits() < MeshPipelineKey::LAST_FLAG.bits());
     assert_eq!(MeshPipelineKey::NVF_RTGI_VOLUME.bits(), 1 << 30);
-    assert_eq!(((MeshPipelineKey::NVF_RT_EFFECTS.bits() << 1) - 1) & MeshPipelineKey::ALL_RESERVED_BITS.bits(), 0, "flags below the fields");
+    assert_eq!(((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1) & MeshPipelineKey::ALL_RESERVED_BITS.bits(), 0, "flags below the fields");
     let key = MeshPipelineKey::from_msaa_samples(4) | MeshPipelineKey::BLEND_ALPHA | MeshPipelineKey::NVF_RT_EFFECTS;
     assert_eq!(key.msaa_samples(), 4);
     assert_eq!(key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS), MeshPipelineKey::BLEND_ALPHA);

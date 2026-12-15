@@ -1,0 +1,5 @@
+# NVForever's home for the smoke scenarios of the settings page's single list (#7674): only
+# the made-up NVForever.ini is the fixture; a run writes its reports, logs and cache beside it.
+/*
+!/.gitignore
+!/NVForever.ini

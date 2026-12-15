@@ -210,8 +210,89 @@ impl Material for WaterMaterial {
         // bed's (and within the lighting's distance tolerance of shallow water), so it does
         // not read them (ssao_lighting.rs).
         nvf_assets::ambient_occlusion_opt_out(descriptor);
+        // The Physical lighting row's sum is not the display-value one the lamps' share of
+        // the bed seen through the water is estimated in (water.wesl `lamps_through_water`).
+        if nvf_assets::authored::physical_pbr() {
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push(WATER_PHYSICAL_DEF.into());
+            }
+        }
         Ok(())
     }
+}
+
+/// The water fragment's def under the Physical lighting row: the lamps above the surface
+/// keep their light on the bed seen through it (water.wesl `lamps_through_water`).
+pub const WATER_PHYSICAL_DEF: &str = "NVF_WATER_PHYSICAL";
+
+/// The water's shallow tint on what is seen through it: the length of path over which it
+/// comes in, and the share of brightness it keeps at most [design, by eye] (water.wesl
+/// `SHALLOW_TINT_LENGTH`, `SHALLOW_TINT_FLOOR`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SHALLOW_TINT_LENGTH: f32 = 90.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SHALLOW_TINT_FLOOR: f32 = 0.62;
+
+/// The part under the surface (at `surface_y`) of a lamp's straight path down to a
+/// receiver, Bevy space (y up); 0 for a receiver not under the surface or a lamp not above
+/// it (CPU mirror of water.wesl `lamp_path_in_water`, #4829).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn lamp_path_in_water(receiver: Vec3, surface_y: f32, lamp: Vec3) -> f32 {
+    let depth = surface_y - receiver.y;
+    let to_lamp = lamp - receiver;
+    if depth <= 0.0 || to_lamp.y <= depth {
+        return 0.0;
+    }
+    depth * to_lamp.length() / to_lamp.y
+}
+
+/// The water a lamp's light crosses (#4829): `fog` the above fog's near, far and amount,
+/// `cell` whether it is cell water (its opacity ramp gathers, and it tints), `placed`
+/// whether placed water (opacity capped at the amount), `hue` the shallow colour over its
+/// largest channel.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+pub struct LampWater {
+    pub near: f32,
+    pub far: f32,
+    pub amount: f32,
+    pub cell: bool,
+    pub placed: bool,
+    pub hue: Vec3,
+}
+
+/// What the water lets through over `length` of path to a receiver `depth` under the
+/// surface: the opacity the view ray takes over the same length, and for cell water the
+/// shallow tint (CPU mirror of water.wesl `water_transmission`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn lamp_transmission(w: &LampWater, length: f32, depth: f32) -> Vec3 {
+    let ray01 = ((length - w.near) / (w.far - w.near).max(1.0)).clamp(0.0, 1.0);
+    let mut opacity = ray01;
+    let mut tint = Vec3::ONE;
+    if w.cell && w.far > w.near.max(0.0) {
+        let x = ((depth - w.near.max(0.0)) / (w.far - w.near.max(0.0))).clamp(0.0, 1.0);
+        let column = x * x * (3.0 - 2.0 * x);
+        opacity += (1.0 - ray01) * ray01 * column;
+        opacity = 1.0 - (1.0 - opacity) * (1.0 - ray01);
+        tint = (w.hue * SHALLOW_TINT_FLOOR).lerp(Vec3::ONE, (-length.max(0.0) / SHALLOW_TINT_LENGTH).exp());
+    }
+    if w.placed {
+        opacity *= w.amount.clamp(0.0, 1.0);
+    }
+    (1.0 - opacity) * tint
+}
+
+/// The factor on the light of a receiver seen through the water (#4829): `sum` the
+/// display-value lighting sum there (ambient, suns and lamps), `lost` what the lamps above
+/// the surface lose in the water on the way down. The display value goes by
+/// `(sum - lost) / sum`; the copy's light by that to the 2.2 (CPU mirror of the end of
+/// water.wesl `lamps_through_water`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn lamps_kept(sum: Vec3, lost: Vec3) -> Vec3 {
+    if lost.cmple(Vec3::ZERO).all() {
+        return Vec3::ONE;
+    }
+    ((sum - lost) / sum.max(Vec3::splat(1e-4))).clamp(Vec3::ZERO, Vec3::ONE).powf(2.2)
 }
 
 /// One material per water type FormID, whether it reflects (placed water whose PWAT
@@ -1081,8 +1162,9 @@ pub fn update_water_sky(
     let (preset_sun, preset_sky, preset_sat) = match presets.as_deref() {
         Some(t) if sky.interior.is_none() => {
             let v = t.effective_values(in_studio);
-            let l = v.lighting.resolve(false, sky.sun_elevation());
-            (l.sun, l.sky, v.atmosphere.sky_saturation)
+            let sun_elev = sky.sun_elevation();
+            let l = v.lighting.resolve(false, sun_elev);
+            (l.sun, l.sky, v.atmosphere.resolve(false, sun_elev).sky_saturation)
         }
         _ => (1.0, 1.0, 1.0),
     };
@@ -1124,6 +1206,90 @@ pub fn update_water_sky(
                 m.params.layers = if effects { m.current_layers } else { m.wind_layers };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lamp_tests {
+    use super::*;
+    use crate::mesh_blend_shader_tests::{compose, sources, vendored_modules};
+    use bevy::shader::ShaderDefVal;
+
+    fn cell_water() -> LampWater {
+        LampWater { near: 0.0, far: 200.0, amount: 1.0, cell: true, placed: false, hue: Vec3::new(0.4, 0.8, 1.0) }
+    }
+
+    #[test]
+    fn a_lamp_path_counts_only_the_water_under_the_surface() {
+        // A lamp straight above a receiver 20 under the surface: 20 of water.
+        assert!((lamp_path_in_water(Vec3::new(0.0, -20.0, 0.0), 0.0, Vec3::new(0.0, 60.0, 0.0)) - 20.0).abs() < 1e-4);
+        // At 30 degrees above the horizon: twice the depth.
+        let lamp = Vec3::new(80.0 * 3f32.sqrt(), 60.0, 0.0);
+        assert!((lamp_path_in_water(Vec3::new(0.0, -20.0, 0.0), 0.0, lamp) - 40.0).abs() < 1e-3);
+        // A dry receiver, and a lamp under the surface, lose nothing to the water.
+        assert_eq!(lamp_path_in_water(Vec3::new(0.0, 5.0, 0.0), 0.0, Vec3::new(0.0, 60.0, 0.0)), 0.0);
+        assert_eq!(lamp_path_in_water(Vec3::new(0.0, -20.0, 0.0), 0.0, Vec3::new(0.0, -5.0, 0.0)), 0.0);
+    }
+
+    #[test]
+    fn the_water_lets_less_through_over_a_longer_path() {
+        let w = cell_water();
+        let at = |l: f32| lamp_transmission(&w, l, 20.0);
+        assert!((at(0.0) - Vec3::ONE).abs().max_element() < 1e-6, "nothing lost at the surface");
+        let mut last = at(0.0);
+        for l in [10.0, 40.0, 90.0, 150.0, 199.0] {
+            let now = at(l);
+            assert!(now.cmple(last).all() && now.max_element() < last.max_element(), "{l}: {now} after {last}");
+            last = now;
+        }
+        assert_eq!(at(200.0), Vec3::ZERO, "opaque at the far plane, as the view ray is");
+        // The tint follows the water's hue: its strongest channel is kept most.
+        let t = at(40.0);
+        assert!(t.z > t.x);
+        // Placed water: the ramp capped at the amount, and no tint.
+        let placed = LampWater { cell: false, placed: true, amount: 0.5, ..w };
+        assert!((lamp_transmission(&placed, 1000.0, 20.0) - Vec3::splat(0.5)).abs().max_element() < 1e-6);
+    }
+
+    #[test]
+    fn only_the_lamps_lost_light_is_taken_from_the_bed() {
+        // Nothing lost: the bed as the opaque pass drew it.
+        assert_eq!(lamps_kept(Vec3::splat(1.5), Vec3::ZERO), Vec3::ONE);
+        // A flash as bright as the rest of the sum, half of it lost in the water: the display
+        // value goes from (rest + flash) to (rest + flash / 2), so 3/4 of it is kept.
+        let kept = lamps_kept(Vec3::splat(2.0), Vec3::splat(0.5));
+        assert!((kept - Vec3::splat(0.75f32.powf(2.2))).abs().max_element() < 1e-6);
+        // The bed never ends up darker than the rest of its light alone, nor brighter.
+        let all_lost = lamps_kept(Vec3::splat(2.0), Vec3::splat(1.0));
+        assert!((all_lost - Vec3::splat(0.5f32.powf(2.2))).abs().max_element() < 1e-6);
+        assert_eq!(lamps_kept(Vec3::splat(1.0), Vec3::splat(3.0)), Vec3::ZERO);
+    }
+
+    /// The shader's tint constants are the ones mirrored here.
+    #[test]
+    fn the_shader_takes_the_mirrored_constants() {
+        let wesl = include_str!("water.wesl");
+        assert!(wesl.contains(&format!("const SHALLOW_TINT_LENGTH: f32 = {SHALLOW_TINT_LENGTH:?};")));
+        assert!(wesl.contains(&format!("const SHALLOW_TINT_FLOOR: f32 = {SHALLOW_TINT_FLOOR:?};")));
+        assert!(wesl.contains(&format!("@if(!{WATER_PHYSICAL_DEF}) import bevy_pbr::render::{{")));
+    }
+
+    /// The water fragment composes and validates with the lamps' loss and without it (the
+    /// Physical lighting row), and only without the def reads the clustered lights.
+    #[test]
+    fn the_water_fragment_validates_with_and_without_the_lamps_loss() {
+        let mut modules = vendored_modules();
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (package, root) in [("nvf_assets", src.join("../nvf-assets/src")), ("nvforever", src.join("src"))] {
+            sources(&root, package, &root, &mut modules);
+        }
+        let mut defs: Vec<ShaderDefVal> = ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS", "VERTEX_OUTPUT_INSTANCE_INDEX", "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3", "VIEW_TRANSMISSION_TEXTURE", "DEPTH_PREPASS"].map(ShaderDefVal::from).to_vec();
+        defs.extend([("MATERIAL_BIND_GROUP", 3), ("MAX_DIRECTIONAL_LIGHTS", 10), ("MAX_CASCADES_PER_LIGHT", 4), ("MAX_RECT_LIGHTS", 1)].map(|(d, n)| ShaderDefVal::UInt(d.into(), n)));
+        let on = compose(&modules, "embedded://nvforever/water.wesl", &defs);
+        assert!(on.contains("lamps_through_water"), "the lamps' loss is drawn");
+        defs.push(WATER_PHYSICAL_DEF.into());
+        let off = compose(&modules, "embedded://nvforever/water.wesl", &defs);
+        assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");
     }
 }
 

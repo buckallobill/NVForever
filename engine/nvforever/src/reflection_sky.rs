@@ -1008,7 +1008,7 @@ pub fn box_from_rays(eye: Vec3, hits: [Option<f32>; 6]) -> Option<RoomBox> {
 /// left out by `no_actors`; the player's own capsule is left out by `PhysState::ray`).
 pub fn ray_box(phys: &mut nvf_play::phys::PhysState, eye: Vec3) -> Option<RoomBox> {
     let at = crate::world::bevy_to_game(eye);
-    let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+    let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
     let hits = ROOM_RAY_DIRECTIONS.map(|d| phys.ray(at.to_array(), d, ROOM_RAY_REACH, filter.clone()).map(|h| h.distance));
     box_from_rays(at, hits)
 }
@@ -1340,7 +1340,7 @@ fn gather(sky: &SkyState, sun: Option<(&DirectionalLight, &Transform)>, mut s: S
             let near = s.lamps.iter().any(|(_, l)| l.position.distance(s.eye) - l.radius <= OUTDOOR_LAMP_REACH);
             let ground = near.then(|| {
                 let at = crate::world::bevy_to_game(s.eye);
-                let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+                let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
                 let below = s.phys.as_deref_mut().and_then(|p| p.ray(at.to_array(), [0.0, 0.0, -1.0], GROUND_RAY_REACH, filter)).map(|h| h.distance);
                 ground_inputs(s.eye, s.eye.y - below.unwrap_or(EYE_HEIGHT), &s.lamps)
             });

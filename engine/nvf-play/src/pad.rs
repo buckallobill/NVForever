@@ -21,10 +21,10 @@
 //! [design]. On top of that each menu's own buttons press the key NVForever gives the
 //! same button there ([`menu_buttons`]), as the original's menu files assign them
 //! (`_xbox_button` on each button tile, e.g. `IM_DropButton` `&xbuttonx;`) [documented:
-//! the vanilla menu files, read with `fnvtool ui tree`]. In the Vigor Tester, the SPECIAL
-//! page and the trait list the left stick is the D-pad too ([`menu_stick`], #2313); a
-//! menu's own button wins over
-//! the shared ones (on the ITEMS page LB is Mod, not Page Up). The pause menu's own: X
+//! the vanilla menu files, read with `fnvtool ui tree`]. In the list menus (the Pip-Boy
+//! but its maps, barter, container, dialogue, the pause menu …) and the SPECIAL menus the
+//! left stick is the D-pad too ([`menu_stick`], #2313, #6521); a menu's own button wins
+//! over the shared ones (on the ITEMS page LB is Mod, not Page Up). The pause menu's own: X
 //! Delete, LT F1 and RT Tab (the settings page's tab before and after), Y F6 (its rail);
 //! LB and RB stay Page Up and Page Down, its headings (`crate::pause`) [design: #1953].
 //! None while a control of the Controls tab waits for its new button
@@ -1295,7 +1295,7 @@ pub(crate) fn menu_keys(
             }
             if in_menu {
                 if let Some(s) = sticks.as_ref() {
-                    stick_keys(menu_stick(at), &pads.filter_sticks(s), &mk.held, &mut want);
+                    stick_keys(stick_menu_keys(at, pages.wasd()), &pads.filter_sticks(s), &mk.held, &mut want);
                 }
             }
         }
@@ -1313,17 +1313,23 @@ pub(crate) fn menu_keys(
     mk.held = want;
 }
 
-/// The left stick's directions as the arrow keys, in the menus that take the stick as the
-/// D-pad ([`menu_stick`]).
-const STICK_ARROWS: [(StickDir, KeyCode); 4] =
-    [(StickDir::Up, KeyCode::ArrowUp), (StickDir::Down, KeyCode::ArrowDown), (StickDir::Left, KeyCode::ArrowLeft), (StickDir::Right, KeyCode::ArrowRight)];
+/// The left stick's directions and the D-pad buttons they stand for in the menus that take
+/// the stick as the D-pad ([`menu_stick`]), with the arrow key each is everywhere else.
+const STICK_DPAD: [(StickDir, GamepadButton, KeyCode); 4] = [
+    (StickDir::Up, GamepadButton::DPadUp, KeyCode::ArrowUp),
+    (StickDir::Down, GamepadButton::DPadDown, KeyCode::ArrowDown),
+    (StickDir::Left, GamepadButton::DPadLeft, KeyCode::ArrowLeft),
+    (StickDir::Right, GamepadButton::DPadRight, KeyCode::ArrowRight),
+];
 
-/// The menus where the left stick pushed one way presses that arrow key, as the D-pad does
-/// (issue #2313). The original's SPECIAL menus give their `increase_value` and
-/// `decrease_value` tiles the left stick's picture (`_xbox_button` `&xbuttonls;`), the
-/// menus' `xright` / `xleft` clicking them and `xup` / `xdown` the review rows [documented:
-/// `menus\chargen\love_tester_menu.xml`, `menus\chargen\specialbookmenu.xml`], and the
-/// trait questionnaire's Navigate hint is the left stick [documented:
+/// The menus where the left stick pushed one way presses the key the D-pad pushed that way
+/// presses there ([`stick_menu_keys`]), so it moves the selection as the D-pad does.
+///
+/// First the SPECIAL menus (issue #2313). The original's SPECIAL menus give their
+/// `increase_value` and `decrease_value` tiles the left stick's picture (`_xbox_button`
+/// `&xbuttonls;`), the menus' `xright` / `xleft` clicking them and `xup` / `xdown` the review
+/// rows [documented: `menus\chargen\love_tester_menu.xml`, `menus\chargen\specialbookmenu.xml`],
+/// and the trait questionnaire's Navigate hint is the left stick [documented:
 /// `menus\trait_select_menu.xml` `TSM_Callout_Scroll`]. That `xright` and the others answer
 /// the stick as well as the D-pad is a [hypothesis] the pictures fit; not captured.
 /// - The Vigor Tester (1074): left / right lower / raise the page's attribute (on the
@@ -1339,26 +1345,73 @@ const STICK_ARROWS: [(StickDir, KeyCode); 4] =
 ///   the words only up and down [design, #5768: `computers_menu.xml`'s stick is not
 ///   checked; the D-pad does the same].
 ///
-/// A push counts past [`STICK_PRESS`] (the dead zone [`STICK_DEAD`] first), one step a
-/// push, no repeat while held, as the D-pad [design: the files' `repeathorizontal` is not
-/// followed for either].
+/// Then every list menu (issue #6521: a player on an Xbox 360 controller could not move
+/// through the Pip-Boy and the other menus with the left stick) [design: the original's
+/// stick in these menus is not checked; the D-pad does the same here]:
+/// - the Pip-Boy's STATS and ITEMS pages, and its DATA page but for the Local and World
+///   Map tabs, where the left stick moves the highlight box (`crate::pipboy::data`,
+///   #6675);
+/// - the barter, container, recipe, repair, repair services, item mod, level-up,
+///   sleep/wait and message menus, a conversation's topic list and the pause menu;
+/// - the "How many?" box over the item menus (the help page of [`MenuAt`] there), whose
+///   D-pad steps the amount.
+///
+/// Not the menus that read the left stick themselves: the tutorial's text scroll
+/// (`crate::tutorial_menu`), the lockpick (`crate::lockpick`), the companion wheel, VATS;
+/// nor a help box over a minigame or the SPECIAL menus, nor the ITEMS page's hotkey panel
+/// ([`menu_keys`] gives it no keys at all).
+///
+/// A push counts past [`STICK_PRESS`] (the left stick's dead zone, [`LEFT_STICK_DEAD`] or the
+/// player's, taken off first),
+/// one step a push. Held, Up and Down repeat as a held arrow key does and Left and Right do
+/// not, a push sideways being one step of a value (`crate::key_repeat`).
 pub fn menu_stick(at: MenuAt) -> bool {
     use fnv_game::game::menus;
-    at.tab != HELP_PAGE && matches!(
-        at.code,
-        Some(menus::LOVE_TESTER | menus::TAG_SKILLS | menus::TRAITS | crate::terminal::MENU_HACKING | crate::terminal::MENU_TERMINAL)
-    )
+    let Some(code) = at.code else { return false };
+    if at.tab == HELP_PAGE {
+        // The quantity box over an item menu ([`MenuPages::at`]) steps with the D-pad.
+        return matches!(code, menus::INVENTORY | menus::CONTAINER | menus::BARTER);
+    }
+    match code {
+        menus::MAP => !matches!(at.tab, crate::pipboy::data::LOCAL | crate::pipboy::data::WORLD),
+        menus::LOVE_TESTER
+        | menus::TAG_SKILLS
+        | menus::TRAITS
+        | crate::terminal::MENU_HACKING
+        | crate::terminal::MENU_TERMINAL
+        | menus::STATS
+        | menus::INVENTORY
+        | menus::BARTER
+        | menus::CONTAINER
+        | fnv_game::crafting::RECIPE_MENU
+        | menus::REPAIR
+        | fnv_game::repair::REPAIR_SERVICES_MENU
+        | menus::ITEM_MOD
+        | menus::LEVEL_UP
+        | menus::SLEEP_WAIT
+        | menus::MESSAGE
+        | menus::DIALOGUE
+        | PAUSE_MENU => true,
+        _ => false,
+    }
 }
 
-/// Add to `want` the arrow keys the left stick `s` holds down ([`menu_keys`]): a key goes
-/// down as its direction is pushed past [`STICK_PRESS`] and stays down while it is held
-/// (`held`, the keys down last frame), so a held push is one press. None where the menu
-/// does not take the stick (`on` false).
-fn stick_keys(on: bool, s: &StickButtons, held: &[KeyCode], want: &mut Vec<KeyCode>) {
-    if !on {
-        return;
-    }
-    for (d, k) in STICK_ARROWS {
+/// The keys the left stick's directions press in the menu `at` (in [`StickDir::ALL`]'s
+/// order), the D-pad's there ([`menu_key_at_with`]: the arrow keys, but in the barter menu
+/// with the WASD tweak `wasd` its Left and Right are the brackets); `None` where the menu
+/// does not take the stick ([`menu_stick`]).
+pub(crate) fn stick_menu_keys(at: MenuAt, wasd: bool) -> Option<[(StickDir, KeyCode); 4]> {
+    menu_stick(at).then(|| STICK_DPAD.map(|(d, b, arrow)| (d, menu_key_at_with(b, at, wasd).unwrap_or(arrow))))
+}
+
+/// Add to `want` the keys the left stick `s` holds down ([`menu_keys`]): a key goes down
+/// as its direction is pushed past [`STICK_PRESS`] and stays down while it is held
+/// (`held`, the keys down last frame), so a held push is one press (`crate::key_repeat`
+/// repeats a held Up or Down). None where the menu does not take the stick (`keys`
+/// `None`, [`stick_menu_keys`]).
+fn stick_keys(keys: Option<[(StickDir, KeyCode); 4]>, s: &StickButtons, held: &[KeyCode], want: &mut Vec<KeyCode>) {
+    let Some(keys) = keys else { return };
+    for (d, k) in keys {
         let down = if held.contains(&k) { s.pressed(d) } else { s.just_pressed(d) };
         if down && !want.contains(&k) {
             want.push(k);
@@ -1673,41 +1726,151 @@ mod tests {
     }
 
     /// Issue #2313: in the Vigor Tester, the SPECIAL page (the tag-skill menu's code) and
-    /// the trait list the left stick is the D-pad's arrows; elsewhere it presses none.
+    /// the trait list the left stick is the D-pad's arrows; #6521: in every list menu too.
+    /// Not in the menus that read the stick themselves, nor over a help box.
     #[test]
-    fn the_left_stick_is_the_d_pad_in_the_special_menus() {
+    fn the_left_stick_is_the_d_pad_in_the_list_menus() {
+        use crate::pipboy::data::{LOCAL, NOTES, QUESTS, WORLD};
         use fnv_game::game::menus;
+        let at = |code, tab| MenuAt { code: Some(code), tab };
         // #5768: the terminal and its hacking game too.
         for code in [menus::LOVE_TESTER, menus::TAG_SKILLS, menus::TRAITS, crate::terminal::MENU_HACKING, crate::terminal::MENU_TERMINAL] {
             assert!(menu_stick(at_menu(code)), "menu {code}");
         }
-        // Menus that read the stick themselves, or have no file naming it, and a help
-        // box or the pause menu over the SPECIAL menus.
-        for at in [at_menu(menus::TUTORIAL), at_menu(menus::MAP), at_menu(menus::INVENTORY), at_menu(menus::LEVEL_UP), MenuAt::default(), PAUSE_AT, MenuAt { code: Some(menus::LOVE_TESTER), tab: HELP_PAGE }] {
-            assert!(!menu_stick(at), "{at:?}");
+        // #6521: the Pip-Boy's lists on every tab of STATS and ITEMS, and the menus the
+        // issue names.
+        for tab in [0, 1, 2, 3, 4, STATS_RAD] {
+            assert!(menu_stick(at(menus::STATS, tab)), "STATS tab {tab}");
+            assert!(menu_stick(at(menus::INVENTORY, tab)), "ITEMS tab {tab}");
         }
+        for code in [
+            menus::BARTER,
+            menus::CONTAINER,
+            fnv_game::crafting::RECIPE_MENU,
+            menus::DIALOGUE,
+            menus::REPAIR,
+            fnv_game::repair::REPAIR_SERVICES_MENU,
+            menus::ITEM_MOD,
+            menus::LEVEL_UP,
+            menus::SLEEP_WAIT,
+            menus::MESSAGE,
+        ] {
+            assert!(menu_stick(at_menu(code)), "menu {code}");
+        }
+        assert!(menu_stick(PAUSE_AT), "the pause menu");
+        // The DATA page: the lists take the stick, the maps keep it for the highlight box.
+        for tab in [QUESTS, NOTES, 4] {
+            assert!(menu_stick(at(menus::MAP, tab)), "DATA tab {tab}");
+        }
+        for tab in [LOCAL, WORLD] {
+            assert!(!menu_stick(at(menus::MAP, tab)), "map tab {tab}");
+        }
+        // The "How many?" box over an item menu steps with the D-pad, and the stick.
+        for code in [menus::INVENTORY, menus::CONTAINER, menus::BARTER] {
+            assert!(menu_stick(at(code, HELP_PAGE)), "quantity over {code}");
+        }
+        // Menus that read the stick themselves (the tutorial's scroll, the lockpick, VATS,
+        // the companion wheel), minigames, no menu, and a help box over the SPECIAL menus
+        // or a minigame.
+        for a in [
+            at_menu(menus::TUTORIAL),
+            at_menu(menus::LOCKPICK),
+            at_menu(menus::VATS),
+            at_menu(fnv_game::companion_wheel::MENU_CODE),
+            at_menu(fnv_game::blackjack::MENU_CODE),
+            at(menus::LOCKPICK, HELP_PAGE),
+            at(menus::LOVE_TESTER, HELP_PAGE),
+            at(fnv_game::blackjack::MENU_CODE, HELP_PAGE),
+            MenuAt::default(),
+        ] {
+            assert!(!menu_stick(a), "{a:?}");
+            assert_eq!(stick_menu_keys(a, false), None, "{a:?}");
+        }
+        // The stick presses what the D-pad presses there: the arrow keys, but the
+        // container's and barter menu's Left and Right change the category (the brackets).
+        use KeyCode::*;
+        let keys = |a, wasd| stick_menu_keys(a, wasd).map(|k| k.map(|(_, k)| k));
+        assert_eq!(keys(at_menu(menus::STATS), false), Some([ArrowUp, ArrowDown, ArrowLeft, ArrowRight]));
+        assert_eq!(keys(PAUSE_AT, false), Some([ArrowUp, ArrowDown, ArrowLeft, ArrowRight]));
+        assert_eq!(keys(at_menu(menus::CONTAINER), false), Some([ArrowUp, ArrowDown, BracketLeft, BracketRight]));
+        assert_eq!(keys(at_menu(menus::BARTER), true), Some([ArrowUp, ArrowDown, BracketLeft, BracketRight]));
+        assert_eq!(keys(at(menus::BARTER, HELP_PAGE), false), Some([ArrowUp, ArrowDown, ArrowLeft, ArrowRight]), "the quantity box's arrows");
+        let arrows = stick_menu_keys(at_menu(menus::LOVE_TESTER), false);
         let push = |now: [bool; 4], before: [bool; 4], held: &[KeyCode]| {
             let mut want = Vec::new();
-            stick_keys(true, &StickButtons { now, before }, held, &mut want);
+            stick_keys(arrows, &StickButtons { now, before }, held, &mut want);
             want
         };
         // [Up, Down, Left, Right]. A push right presses Right once ...
-        assert_eq!(push([false, false, false, true], [false; 4], &[]), vec![KeyCode::ArrowRight]);
-        // ... held, the key stays down (no new press, no repeat) ...
-        assert_eq!(push([false, false, false, true], [false, false, false, true], &[KeyCode::ArrowRight]), vec![KeyCode::ArrowRight]);
+        assert_eq!(push([false, false, false, true], [false; 4], &[]), vec![ArrowRight]);
+        // ... held, the key stays down (no new press: the repeat is crate::key_repeat's) ...
+        assert_eq!(push([false, false, false, true], [false, false, false, true], &[ArrowRight]), vec![ArrowRight]);
         // ... and let go, it comes up.
-        assert!(push([false; 4], [false, false, false, true], &[KeyCode::ArrowRight]).is_empty());
+        assert!(push([false; 4], [false, false, false, true], &[ArrowRight]).is_empty());
         // A push held from before the key was taken (another menu's) presses nothing.
         assert!(push([false, false, true, false], [false, false, true, false], &[]).is_empty());
-        assert_eq!(push([false, true, true, false], [false; 4], &[]), vec![KeyCode::ArrowDown, KeyCode::ArrowLeft]);
+        assert_eq!(push([false, true, true, false], [false; 4], &[]), vec![ArrowDown, ArrowLeft]);
         // A key the D-pad already holds is not doubled.
-        let mut want = vec![KeyCode::ArrowUp];
-        stick_keys(true, &StickButtons { now: [true, false, false, false], before: [false; 4] }, &[], &mut want);
-        assert_eq!(want, vec![KeyCode::ArrowUp]);
+        let mut want = vec![ArrowUp];
+        stick_keys(arrows, &StickButtons { now: [true, false, false, false], before: [false; 4] }, &[], &mut want);
+        assert_eq!(want, vec![ArrowUp]);
         // Off in the other menus.
         let mut want = Vec::new();
-        stick_keys(false, &StickButtons { now: [true; 4], before: [false; 4] }, &[], &mut want);
+        stick_keys(None, &StickButtons { now: [true; 4], before: [false; 4] }, &[], &mut want);
         assert!(want.is_empty());
+    }
+
+    /// Issue #6521: in the pause menu (a list menu) the left stick held down steps once,
+    /// then after `crate::key_repeat`'s delay repeats as a held arrow key does; a push in
+    /// the dead zone presses nothing; held sideways it is one step, no repeat.
+    #[test]
+    fn the_left_stick_held_in_a_list_repeats_down_but_not_sideways() {
+        use bevy::time::TimeUpdateStrategy;
+        use std::time::Duration;
+        #[derive(Resource, Default)]
+        struct Presses(Vec<KeyCode>);
+        fn count(keys: Res<ButtonInput<KeyCode>>, mut seen: ResMut<Presses>) {
+            seen.0.extend(keys.get_just_pressed().copied());
+        }
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, InputSwitchPlugin, crate::key_repeat::KeyRepeatPlugin));
+        app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(50)));
+        app.init_resource::<crate::bindings::Bindings>().init_resource::<MenuKeys>().init_resource::<StickButtons>().init_resource::<Presses>();
+        {
+            let mut b = app.world_mut().resource_mut::<crate::bindings::Bindings>();
+            b.device = crate::bindings::InputDevice::Controller;
+            b.automatic_input_switching = false;
+        }
+        app.insert_resource(crate::pause::Paused(true));
+        app.add_systems(PreUpdate, (update_stick_buttons, menu_keys).chain().after(bevy::input::InputSystems).after(device::automatic));
+        app.add_systems(Update, count);
+        let pad = app.world_mut().spawn(Gamepad::default()).id();
+        let set = |app: &mut App, axis, v| app.world_mut().get_mut::<Gamepad>(pad).unwrap().analog_mut().set(axis, v);
+        let frames = |app: &mut App, n| {
+            for _ in 0..n {
+                app.update();
+            }
+            std::mem::take(&mut app.world_mut().resource_mut::<Presses>().0)
+        };
+        frames(&mut app, 2);
+        // Inside the dead zone, and past it but short of a press: nothing.
+        set(&mut app, GamepadAxis::LeftStickY, -0.2);
+        assert!(frames(&mut app, 4).is_empty());
+        set(&mut app, GamepadAxis::LeftStickY, -0.4);
+        assert!(frames(&mut app, 4).is_empty());
+        // Pushed down: one press at once, none more before the repeat delay (0.4 s) ...
+        set(&mut app, GamepadAxis::LeftStickY, -1.0);
+        assert_eq!(frames(&mut app, 1), vec![KeyCode::ArrowDown]);
+        assert!(frames(&mut app, 6).is_empty(), "no second step within 0.3 s");
+        // ... then a press each 0.1 s while held: 1 s more is about ten.
+        let repeats = frames(&mut app, 20);
+        assert!(repeats.iter().all(|k| *k == KeyCode::ArrowDown));
+        assert!((9..=11).contains(&repeats.len()), "{} repeats", repeats.len());
+        // Let go: nothing; pushed right and held a second: one step only.
+        set(&mut app, GamepadAxis::LeftStickY, 0.0);
+        assert!(frames(&mut app, 2).is_empty());
+        set(&mut app, GamepadAxis::LeftStickX, 1.0);
+        assert_eq!(frames(&mut app, 20), vec![KeyCode::ArrowRight]);
     }
 
     #[test]

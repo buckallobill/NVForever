@@ -54,6 +54,8 @@ fn every_world_material_compiles_with_physical_pbr() {
             ("nvforever/grass.wesl", &[][..], false),
             // Canopy shading (part 3b of #3828's split).
             ("nvforever/grass.wesl", &["NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..], false),
+            // The instanced plants (grass.rs module notes) with their tuft normals.
+            ("nvforever/grass.wesl", &["NVF_PHYSICAL_PBR", "NVF_CANOPY", "GRASS_INSTANCED", "GRASS_TUFT_NORMALS"][..], false),
             ("nvforever/tree.wesl", &["TREE_LEAVES"][..], false),
             ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..], false),
             ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_CROWN_SHADOW"][..], false),

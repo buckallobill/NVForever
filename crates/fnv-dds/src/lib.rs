@@ -307,6 +307,13 @@ pub struct DdsHeader {
 /// follows ([`DdsHeader::data_offset`]).
 pub const HEADER_LEN: usize = 128;
 
+/// Bytes a caller fetches from the start of a file to have every header this crate reads:
+/// the 128-byte header and the 20-byte DX10 extension, the longest pair (148) [documented:
+/// MS "Programming Guide for DDS", DDS file layout]. A legacy file's first level begins at
+/// 128, so the last 20 bytes fetched are pixel data then, which [`DdsLayout::from_header`]
+/// leaves alone.
+pub const HEADER_FETCH_LEN: usize = HEADER_LEN + DX10_HEADER_LEN;
+
 fn u32_at(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
@@ -548,6 +555,110 @@ impl<'a> Dds<'a> {
     /// [`DdsHeader::alpha_opaque`].
     pub fn alpha_opaque(&self) -> bool {
         self.header.alpha_opaque()
+    }
+
+    /// The first face's levels from level `first` down (all of them for 0), as
+    /// [`DdsLevels::from_parts`] builds them from a file read in part: the same header,
+    /// format and slices. A `first` past the chain keeps no level.
+    pub fn tail(&self, first: u32) -> DdsLevels<'a> {
+        let face = self.levels.first().map_or(&[][..], Vec::as_slice);
+        let first = (first as usize).min(face.len());
+        DdsLevels { header: self.header.clone(), format: self.format, first: first as u32, levels: face[first..].to_vec() }
+    }
+}
+
+/// Where each level of a file lies, worked out from its headers alone (the first
+/// [`HEADER_FETCH_LEN`] bytes are enough), so a reader can fetch the levels it wants and no
+/// others. A file stores its largest level first and the smallest last, face after face
+/// [documented: MS "Programming Guide for DDS", DDS file layout]; the offsets are
+/// [`Dds::parse`]'s, taken from the same sizes ([`Format::level_size`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdsLayout {
+    pub header: DdsHeader,
+    pub format: Format,
+    /// `levels[face][mip]`: the bytes of each level, counted from the file's first byte (the
+    /// magic), as [`Dds::parse`] slices them.
+    pub levels: Vec<Vec<std::ops::Range<u64>>>,
+    /// Bytes the file needs: the headers and every level. More is taken and left alone, as
+    /// [`Dds::parse`] does (dds.md §3, #2164).
+    pub needed_len: u64,
+}
+
+impl DdsLayout {
+    /// The layout of a file from its first bytes `head` (at least the headers: the 128-byte
+    /// one, and the DX10 extension when the FourCC names one). With `file_len` every check of
+    /// [`Dds::parse`] is made for a file of that length and a refusal is the error the parse
+    /// gives; without it the file is taken to hold every level, and all the other checks are
+    /// made (format, shape, sizes, the chain's length).
+    pub fn from_header(head: &[u8], file_len: Option<u64>) -> Result<DdsLayout, DdsError> {
+        let header = DdsHeader::parse(head)?;
+        let start = header.data_offset() as u64;
+        let payload = match file_len {
+            // `DdsHeader::parse` of the whole file gives this error for a file this short.
+            Some(n) if n < start => return Err(DdsError::Truncated(usize::try_from(n).unwrap_or(usize::MAX))),
+            Some(n) => n - start,
+            // Long enough for whatever the header's format needs: the other checks decide. A
+            // format that is not known fails on it first, whatever the length.
+            None => header.format().map_or(0, |f| header.expected_size(f) as u64),
+        };
+        let format = header.check_layout(payload)?;
+        let mut levels = Vec::new();
+        let mut at = start;
+        for _ in 0..header.faces() {
+            let mut face = Vec::new();
+            for i in 0..header.levels() {
+                let (w, h) = header.level_dims(i);
+                let n = format.level_size(w, h) as u64;
+                face.push(at..at + n);
+                at += n;
+            }
+            levels.push(face);
+        }
+        Ok(DdsLayout { header, format, levels, needed_len: at })
+    }
+}
+
+/// The levels of a flat texture from one level down: what a reader that fetched only the
+/// smaller levels of a file has, and what the engine's texture loader decodes (the whole
+/// file is the case `first` = 0, [`Dds::tail`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdsLevels<'a> {
+    pub header: DdsHeader,
+    pub format: Format,
+    /// The file's index of the first level held: the levels above it were not read.
+    pub first: u32,
+    /// Levels `first..` of the file's only face, largest first.
+    pub levels: Vec<&'a [u8]>,
+}
+
+impl<'a> DdsLevels<'a> {
+    /// Build from the file's first bytes `head` ([`DdsLayout::from_header`] without a length)
+    /// and `body`, the file's bytes from the start of level `first` to the end of the last
+    /// level ([`DdsLayout::levels`]). The result equals [`Dds::parse`] of the whole file with
+    /// [`Dds::tail`] of `first`. Bytes in `body` past the last level are left alone; fewer
+    /// than the levels need is [`DdsError::SizeMismatch`] (counted over those levels only).
+    /// Only a file of one face is read so (a cube map's faces each hold a whole chain, so
+    /// their smaller levels do not lie together), and `first` must name one of its levels.
+    pub fn from_parts(head: &[u8], first: u32, body: &'a [u8]) -> Result<DdsLevels<'a>, DdsError> {
+        let layout = DdsLayout::from_header(head, None)?;
+        let [face] = layout.levels.as_slice() else {
+            return Err(DdsError::Unsupported(format!("{} faces (only a single face is read in part)", layout.levels.len())));
+        };
+        let Some(from) = face.get(first as usize) else {
+            return Err(DdsError::Unsupported(format!("level {first} of a chain of {}", face.len())));
+        };
+        let base = from.start;
+        let expected = face.last().map_or(0, |l| (l.end - base) as usize);
+        if body.len() < expected {
+            return Err(DdsError::SizeMismatch { expected, actual: body.len() });
+        }
+        let levels = face[first as usize..].iter().map(|l| &body[(l.start - base) as usize..(l.end - base) as usize]).collect();
+        Ok(DdsLevels { header: layout.header, format: layout.format, first, levels })
+    }
+
+    /// Levels in the file: those left out and those held.
+    pub fn file_levels(&self) -> u32 {
+        self.first + self.levels.len() as u32
     }
 }
 
@@ -1134,6 +1245,78 @@ mod tests {
         d
     }
 
+    /// The layout read from a file's first [`HEADER_FETCH_LEN`] bytes is the parse's level
+    /// slices, with and without the file's length; for every level, the levels from it down
+    /// built from the head and those bytes alone are the parse's tail, and a byte fewer is
+    /// reported as the parse reports a cut-off file.
+    pub(super) fn layout_matches_parse(data: &[u8]) {
+        let full = Dds::parse(data).unwrap();
+        let head = &data[..data.len().min(HEADER_FETCH_LEN)];
+        let layout = DdsLayout::from_header(head, Some(data.len() as u64)).unwrap();
+        assert_eq!(layout, DdsLayout::from_header(head, None).unwrap());
+        assert_eq!((&layout.header, layout.format), (&full.header, full.format));
+        let base = data.as_ptr() as usize;
+        let spans: Vec<Vec<std::ops::Range<u64>>> = full
+            .levels
+            .iter()
+            .map(|face| face.iter().map(|l| (l.as_ptr() as usize - base) as u64..(l.as_ptr() as usize - base + l.len()) as u64).collect())
+            .collect();
+        assert_eq!(layout.levels, spans);
+        assert_eq!(layout.needed_len, spans.last().and_then(|f| f.last()).unwrap().end);
+        for first in 0..full.header.levels() {
+            let start = layout.levels[0][first as usize].start as usize;
+            let part = DdsLevels::from_parts(head, first, &data[start..]).unwrap();
+            assert_eq!(part, full.tail(first), "level {first}");
+            assert_eq!(part.file_levels(), full.header.levels());
+            let exact = &data[start..layout.needed_len as usize];
+            assert_eq!(DdsLevels::from_parts(head, first, exact).unwrap(), part, "level {first}, nothing after the last level");
+            let short = DdsLevels::from_parts(head, first, &exact[..exact.len() - 1]).unwrap_err();
+            assert_eq!(short, DdsError::SizeMismatch { expected: exact.len(), actual: exact.len() - 1 });
+        }
+        assert!(matches!(DdsLevels::from_parts(head, full.header.levels(), &[]), Err(DdsError::Unsupported(_))), "a level past the chain");
+    }
+
+    /// The header-only layout and the build from the smaller levels alone match the whole
+    /// parse for BC1, BC3 and uncompressed files, with bytes after the last level too.
+    #[test]
+    fn levels_read_in_part_match_the_whole_parse() {
+        let argb = [0xFF_0000, 0xFF00, 0xFF, 0xFF00_0000];
+        for d in [
+            build(8, 4, 4, PF_FOURCC, b"DXT1", 0, [0; 4], 0, 40),
+            // 64 x 64 down to 1 x 1: 256, 64, 16, 4, 1, 1, 1 blocks of 8 bytes.
+            build(64, 64, 7, PF_FOURCC, b"DXT1", 0, [0; 4], 0, 343 * 8),
+            build(16, 16, 5, PF_FOURCC, b"DXT5", 0, [0; 4], 0, 23 * 16),
+            build(16, 16, 5, PF_FOURCC, b"DXT5", 0, [0; 4], 0, 23 * 16 + 9),
+            build(8, 8, 4, PF_RGB | PF_ALPHA_PIXELS, &[0; 4], 32, argb, 0, (64 + 16 + 4 + 1) * 4),
+            build(4, 2, 3, PF_RGB, &[0; 4], 24, [0xFF_0000, 0xFF00, 0xFF, 0], 0, (8 + 2 + 1) * 3),
+            build(4, 4, 0, PF_FOURCC, b"DXT1", 0, [0; 4], 0, 8),
+        ] {
+            layout_matches_parse(&d);
+        }
+    }
+
+    /// A cut-off chain, a file shorter than its header and a format not read are refused by
+    /// the header-only layout given the file's length exactly as the parse refuses them; a
+    /// cube map's layout is the parse's, but it is not built in part.
+    #[test]
+    fn a_layout_refuses_what_the_parse_refuses() {
+        let d = build(8, 4, 4, PF_FOURCC, b"DXT1", 0, [0; 4], 0, 40);
+        let head = &d[..HEADER_FETCH_LEN];
+        for len in [d.len() - 1, HEADER_LEN, HEADER_LEN + 3] {
+            assert_eq!(DdsLayout::from_header(head, Some(len as u64)).unwrap_err(), Dds::parse(&d[..len]).unwrap_err(), "{len} bytes");
+        }
+        assert_eq!(DdsLayout::from_header(&d[..100], Some(100)).unwrap_err(), Dds::parse(&d[..100]).unwrap_err());
+        let odd = build(8, 4, 4, PF_FOURCC, b"ATI3", 0, [0; 4], 0, 40);
+        assert_eq!(DdsLayout::from_header(&odd, None).unwrap_err(), Dds::parse(&odd).unwrap_err());
+        let mut wide = d.clone();
+        wide[16..20].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+        assert_eq!(DdsLayout::from_header(&wide, None).unwrap_err(), Dds::parse(&wide).unwrap_err());
+        let cube = build(4, 4, 2, PF_FOURCC, b"DXT3", 0, [0; 4], CAPS2_CUBEMAP | CAPS2_ALL_FACES, 6 * 32);
+        let layout = DdsLayout::from_header(&cube, Some(cube.len() as u64)).unwrap();
+        assert_eq!((layout.levels.len(), layout.needed_len), (6, cube.len() as u64));
+        assert!(matches!(DdsLevels::from_parts(&cube, 1, &cube[HEADER_LEN + 16..]), Err(DdsError::Unsupported(w)) if w.contains("6 faces")));
+    }
+
     #[test]
     fn dxt1_chain() {
         // 8×4: levels 8×4 (2 blocks), 4×2 (1), 2×1 (1), 1×1 (1) = 5 blocks × 8 bytes.
@@ -1548,6 +1731,28 @@ mod dx10_tests {
         legacy[16..20].copy_from_slice(&4u32.to_le_bytes());
         legacy[84..88].copy_from_slice(b"ATI3");
         assert!(matches!(Dds::parse(&legacy), Err(DdsError::Unsupported(_))));
+    }
+
+    /// The header-only layout and the build in part behind a DX10 header (pixel data at
+    /// 148): BC1, BC3, BC7 and uncompressed R8G8B8A8, and a cut-off chain or headers
+    /// reported as the parse reports them.
+    #[test]
+    fn dx10_levels_read_in_part_match_the_whole_parse() {
+        for d in [
+            dx10(ext(71), 16, 16, 5, 0, 23 * 8),
+            dx10(ext(77), 16, 16, 5, 0, 23 * 16),
+            dx10(ext(98), 8, 4, 4, 0, 80),
+            dx10(ext(28), 8, 8, 4, 0, (64 + 16 + 4 + 1) * 4 + 3),
+        ] {
+            super::tests::layout_matches_parse(&d);
+        }
+        let d = dx10(ext(71), 16, 16, 5, 0, 23 * 8);
+        let head = &d[..HEADER_FETCH_LEN];
+        assert_eq!(DdsLayout::from_header(head, None).unwrap().levels[0][0].start, 148);
+        for len in [d.len() - 1, 148, 140] {
+            assert_eq!(DdsLayout::from_header(head, Some(len as u64)).unwrap_err(), Dds::parse(&d[..len]).unwrap_err(), "{len} bytes");
+        }
+        assert_eq!(DdsLayout::from_header(&d[..140], None).unwrap_err(), DdsError::Truncated(140));
     }
 
     #[test]

@@ -104,13 +104,22 @@ pub fn probe_transform(room: &RoomBox) -> Transform {
 /// Also the count of lamps in reach of the box (taken or left out).
 pub fn probe_inputs(light: &InteriorLight, id: u32, room: RoomBox, eye: Vec3, lamps: &[(u64, Lamp)]) -> (Inputs, usize) {
     let at = clamp_into(&room, eye);
+    let t0 = crate::lamp_probe::on().then(std::time::Instant::now);
     let reach = lamps.iter().filter(|(_, l)| l.colour.max_element() > COLOUR_STEP && l.radius > 0.0 && l.position.distance(at) <= LAMP_DISTANCE && l.reaches(&room)).count();
+    let t1 = t0.map(|t| (t, std::time::Instant::now()));
     let inputs = Inputs::Indoors {
         cell: light.cell,
         ambient: light.ambient,
         fog: light.fog,
         room: room_inputs(at, BoxSource::Marker(id), room, lamps, light.sun, light.sun_dir, light.fog_range),
     };
+    if let Some((t0, t1)) = t1 {
+        use crate::lamp_probe::{add, K};
+        add(K::ProbePasses, 1);
+        add(K::ProbeLamps, lamps.len() as u64);
+        add(K::ProbeReachNs, (t1 - t0).as_nanos() as u64);
+        add(K::ProbeInputsNs, t1.elapsed().as_nanos() as u64);
+    }
     (inputs, reach)
 }
 
@@ -142,11 +151,16 @@ pub(super) fn update(
         let reason = match &probe.last {
             Some(last) => match inputs.change(last) {
                 Some(r) => Some(r),
-                None => continue,
+                None => {
+                    // The reach just counted is thrown away (#7558).
+                    crate::lamp_probe::add(crate::lamp_probe::K::ProbeDiscarded, 1);
+                    continue;
+                }
             },
             None => None,
         };
         probe.in_reach = reach;
+        crate::lamp_probe::add(crate::lamp_probe::K::ProbeRefills, 1);
         ask(state, &mut probe, entity, inputs, reason, profile);
     }
     let cell = light.and_then(|l| l.cell);

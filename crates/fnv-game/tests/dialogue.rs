@@ -1355,6 +1355,60 @@ fn an_attack_mid_line_ends_the_line_then_the_conversation_in_co_op() {
     assert!(s.dialogue.is_some(), "single player goes on as before");
 }
 
+/// Co-op, #7792: the player walks away while the speaker says a line (the world's
+/// `Game::break_off_after_line`, nvf-play `coop_talk`): the line finishes and its end script
+/// runs, and the conversation closes after it, before what follows. Before, the walk-away cut
+/// the line and lost its end script: Sunny's reward line (INFO 0x0010B3DB) at response 3 of 4,
+/// and VCG02 never went on.
+#[test]
+fn walking_away_mid_line_ends_the_line_then_the_conversation_in_co_op() {
+    let f = staging_fixture();
+    let mut g = game(&f);
+    g.coop_game = true;
+    g.world_runs_in_menu = true;
+    assert_eq!(g.start_dialogue(actor(), Some(FormId(T_STAGE))), Ok(FormId(L_STAGE)));
+    g.frames(5);
+    assert!(g.is_talking(actor()));
+    assert!(!g.break_off_after_line("walked away"), "a line is being said: it waits");
+    assert!(g.dialogue.is_some());
+    assert_eq!(g.breaks_off_after_line(), Some("walked away"));
+    assert_eq!(g.world.global(FormId(G_GATE)).unwrap(), 0.0, "the line is still being said");
+    // Asked again each frame while it waits: nothing changes.
+    assert!(!g.break_off_after_line("walked away"));
+    for _ in 0..2000 {
+        if g.dialogue.is_none() {
+            break;
+        }
+        g.tick();
+    }
+    assert!(g.dialogue.is_none(), "the conversation closed after the line");
+    assert_eq!(g.world.global(FormId(G_GATE)).unwrap(), 7.0, "the line's end script ran");
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::LineEnded { cut: true, .. })), "no line was cut");
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::DialogueEnded { reason, .. } if reason == "broken")));
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::ChoicesOffered { .. })), "nothing followed the line");
+    assert_eq!(g.breaks_off_after_line(), None);
+    // The next talk is not ended by what the last one's world asked.
+    assert_eq!(g.start_dialogue(actor(), Some(FormId(T_STAGE))), Ok(FormId(L_STAGE)), "it talks again");
+    listen(&mut g);
+    assert!(g.dialogue.is_some(), "the next talk goes on");
+    assert!(offered(&g).contains(&T_UNLOCKED), "from the stage the end script reached");
+}
+
+/// Co-op: walking away between lines (the player choosing) closes the conversation at once.
+#[test]
+fn walking_away_between_lines_closes_the_conversation_at_once_in_co_op() {
+    let f = staging_fixture();
+    let mut g = game(&f);
+    g.coop_game = true;
+    g.world_runs_in_menu = true;
+    assert_eq!(g.start_dialogue(actor(), Some(FormId(T_STAGE))), Ok(FormId(L_STAGE)));
+    listen(&mut g);
+    assert!(g.dialogue.as_ref().is_some_and(|c| !c.choices.is_empty()), "the player is choosing");
+    assert!(g.break_off_after_line("walked away"), "closed now");
+    assert!(g.dialogue.is_none());
+    assert!(!g.break_off_after_line("walked away"), "nothing left to close");
+}
+
 /// Co-op: a third actor fights the player while the speaker is not in combat: the line
 /// finishes (its end script runs) and the conversation breaks off after it. Single player
 /// does not break it off.
@@ -3459,6 +3513,8 @@ fn lines_said_to_someone_turn_the_two_to_each_other() {
 /// SayTo with `noTargetLookFlag` 1 turns the speaker to its target, and the target does
 /// not look back, whoever the target is (observer check 218, #3989,
 /// docs/design/dialogue-play.md §9.2).
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: say-to-no-target-look [observed: o31_218_sayto_flag, o31_218b_sayto_flag] [documented: GECK wiki SayTo, the target not made to look]
 #[test]
 fn say_to_with_no_target_look_turns_the_speaker_alone() {
     let f = fixture();

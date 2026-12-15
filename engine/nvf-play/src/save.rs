@@ -93,6 +93,7 @@ use std::sync::{
 };
 
 mod death_recovery;
+mod null_floats;
 #[cfg(test)]
 mod codemod_tests;
 
@@ -843,6 +844,11 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     }
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
+    // Test aid: this save reads as one a nightly of this release made (smoke
+    // `save-nightly-warning`, docs/design/nightly-channel.md §6).
+    if std::env::var("NVF_PLAY_TEST_SAVE_NIGHTLY").is_ok_and(|n| n == name) {
+        header.build = Some(format!("{}+nightly.20261210.1", nvf_build::VERSION));
+    }
     // A co-op guest's save: its own game, with the character as it is now.
     let (game, engine) = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => {
@@ -858,11 +864,17 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             if !undone.is_empty() {
                 info!("save: the host's story taken off the guest's save: {}", undone.join(", "));
             }
-            let e = guest_engine(&solo.engine, &engine, &mut now.player);
+            // The markers this game found by walking near them since it was kept (#7744).
+            let found_here = world.get_resource::<crate::pipboy::data::DataState>().map(|d| d.found_since_kept().clone()).unwrap_or_default();
+            let e = guest_engine(&solo.engine, &engine, &mut now.player, &found_here);
             (solo.game.clone().with_character_of(&now), e)
         }
         None => (game, engine),
     };
+    // What extender state the save holds, as it is written (a co-op guest's is its own
+    // game's), so a load can tell none from lost (#7912).
+    let mut game = game;
+    game.mark_extender_saved();
     let refs = game.sim.refs.len();
     header.codemods = codemods.iter().map(|(id, state)| (id.clone(), state.version.clone())).collect();
     let mut body = SaveBody::new(game, engine);
@@ -1425,11 +1437,21 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
 }
 
 /// A co-op guest's save's engine part: its own game's (`solo`), with the view and the
-/// weapon as they are now (`live`) and the map markers the character found while visiting
-/// (`now`'s claims: taken out, so its next load does not add them again).
-fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState) -> EngineSnapshot {
+/// weapon as they are now (`live`) and the map markers the character found while visiting:
+/// `now`'s claims (taken out, so its next load does not add them again) and every marker
+/// this game found by walking near it since its own game was kept (`found_here`,
+/// `DataState::found_since_kept`, cleared by `keep_solo`). The second covers a marker found
+/// without a claim: the claim is taken only while the game is flagged a guest, which it is
+/// not between its own game being kept and the host's world reaching it (the trip beside
+/// the host comes then, and the markers around the host were found there) (#7744). Neither
+/// holds a marker only the host found, nor one found in this run before the kept game was
+/// loaded (another save's or character's): `found_here` is this game's own walking since it
+/// was kept, never a save's set nor the host's (#6221).
+fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState, found_here: &std::collections::BTreeSet<u32>) -> EngineSnapshot {
     let mut e = solo.clone();
-    carry_found_markers(&mut e, std::mem::take(&mut now.claims.markers));
+    let mut found = std::mem::take(&mut now.claims.markers);
+    found.extend(found_here.iter().map(|&f| fnv_sim::FormId(f)));
+    carry_found_markers(&mut e, found);
     (e.third_person, e.distance, e.sneak, e.always_run, e.flashlight, e.magazine) = (live.third_person, live.distance, live.sneak, live.always_run, live.flashlight, live.magazine);
     e
 }
@@ -1509,6 +1531,11 @@ fn keep_solo(world: &mut World) {
     let header = header(world, SaveKind::Auto, &game, &engine);
     info!("save: this game kept as the co-op guest's own: {} at {:?}; its saves come back here", header.location, header.place.feet);
     world.insert_resource(SoloBase(Some(Box::new(Solo { game, engine, header }))));
+    // Its guest saves add only what it finds from here on, never what an earlier save of
+    // this run found (#7744).
+    if let Some(mut data) = world.get_resource_mut::<crate::pipboy::data::DataState>() {
+        data.mark_kept();
+    }
 }
 
 /// Put back the engine's part once the runtime holds the restored game.
@@ -1598,6 +1625,15 @@ pub fn missing_content_text(missing: &[String]) -> String {
     trf("This save relies on content that is no longer present: {missing}. What came from it was removed.", &[("missing", &missing.join(", "))])
 }
 
+/// Say which extender sections the save holds that did not load (#7912): not loaded as
+/// empty without a word, as a lost section would be. The load goes on (the rest of the save
+/// is good); the log names them.
+fn extender_gaps_said(path: &std::path::Path, gaps: &[String]) {
+    if !gaps.is_empty() {
+        eprintln!("load: {}: extender state was saved but did not load, so it starts empty: {}", path.display(), gaps.join(", "));
+    }
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
 /// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
@@ -1606,9 +1642,21 @@ pub fn missing_content_text(missing: &[String]) -> String {
 /// when the remap would move its lambda index (callable-identity.md). Called before the log
 /// is set up: its lines go straight to the output, as nvforever's first `load:` line.
 pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
-    let f = fnv_save::read(path).map_err(|e| e.to_string())?;
+    let mut f = fnv_save::read(path).map_err(|e| e.to_string())?;
+    // A newer build's save: the Load page asked first; `--load` and the console's load
+    // only say so here. Its state this build does not know is dropped (#7912).
+    if let Some(w) = f.header.load_warning(nvf_build::this()) {
+        eprintln!("load: {}: {w} Loading it anyway: what this build does not know of it is dropped, and the next save leaves it out", path.display());
+    }
     let remap = fnv_save::PluginRemap::new(&f.header.plugins, current);
-    let with_path = |e: serde_json::Error| format!("{}: {e}", path.display());
+    let with_path = |e: String| format!("{}: {e}", path.display());
+    // Number fields a NaN or an infinity was written into as `null` (#7649): read as 0.
+    let mut repaired = Vec::new();
+    let said = |repaired: &[String]| {
+        if !repaired.is_empty() {
+            eprintln!("load: {} held no number in {} field(s), read as 0 (a NaN or an infinity when saved): {}", path.display(), repaired.len(), repaired.join(", "));
+        }
+    };
     let checked = |body: SaveBody| -> Result<SaveBody, String> {
         check_body(&body).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(body)
@@ -1617,10 +1665,15 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body = serde_json::from_slice(&f.body).map_err(with_path)?;
+        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        said(&repaired);
+        extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
     }
-    let mut split: fnv_save::RemappableSaveBody = serde_json::from_slice(&f.body).map_err(with_path)?;
+    let mut split: fnv_save::RemappableSaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+    // The extender sections, read before the remap, which can drop a section's entries of a
+    // missing plugin and leave it empty on purpose.
+    extender_gaps_said(path, &fnv_game::game::GameSnapshot::extender_gaps_in(&split.game));
     // Retired aliases are reserved identities, not plugin-indexed records. This
     // first persistence format supports identical/appended load orders only;
     // refuse before the generic walker can remap or discard their provenance.
@@ -1655,7 +1708,8 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     fields.insert("engine".into(), split.engine);
     let mut raw = serde_json::Value::Object(fields);
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
-    let mut body = checked(serde_json::from_value(raw).map_err(with_path)?)?;
+    let mut body = checked(null_floats::from_value(&mut raw, &mut repaired).map_err(with_path)?)?;
+    said(&repaired);
     body.codemods = code_mods;
     body.runtime_forms_v1 = runtime_forms_v1;
     body.codemod_world_v1 = codemod_world_v1;
@@ -1776,7 +1830,7 @@ mod tests {
         let live = engine_with_found(&[0x20, 0x30]);
         let mut now = fnv_game::game::PlayerState::default();
         now.claims.markers.insert(fnv_sim::FormId(0x30));
-        let e = guest_engine(&solo, &live, &mut now);
+        let e = guest_engine(&solo, &live, &mut now, &Default::default());
         assert_eq!(found_of(&e), vec![0x10, 0x30], "the host's 0x20 is not the guest's");
         // Carried once: not left in the character for the next load to replay too.
         assert!(now.claims.markers.is_empty());
@@ -1857,6 +1911,117 @@ mod tests {
         assert_eq!(body.game.player.xp, 4321.0, "the XP");
         assert_eq!(body.game.player.level, Some(7), "the level");
         assert_eq!(body.game.player.perks.get(&fnv_sim::FormId(0x4242)), Some(&1), "the perk chosen");
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// The guest's save of a world made by `csty_save_world` with the found markers' save
+    /// part: its engine part's found markers and its character's waiting marker claims.
+    fn guest_save_markers(world: &mut World) -> (Vec<u32>, usize) {
+        let n = world.resource::<SaveWrites>().waiting.len();
+        save_now(world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        let writes = world.resource::<SaveWrites>();
+        let body: SaveBody = serde_json::from_slice(&writes.waiting[n].body.to_bytes()).unwrap();
+        (found_of(&body.engine), body.game.player.claims.markers.len())
+    }
+
+    /// Join a host: this game kept as the guest's own (`keep_solo`), then flagged a guest.
+    fn join(world: &mut World) {
+        world.insert_resource(KeepSolo);
+        keep_solo(world);
+        assert!(world.get_resource::<SoloBase>().is_some_and(|s| s.0.is_some()), "the guest's own game is kept");
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = true;
+    }
+
+    /// A co-op guest keeps its own map markers across joining a host, finding places beside
+    /// it, leaving, loading its own save and joining again (#7744): the markers its own game
+    /// had, those it found while visiting with a claim and those it found before it was
+    /// flagged a guest (the trip beside the host, no claim taken), but never a marker only
+    /// the host's world knew (#6221).
+    #[test]
+    fn a_guests_map_markers_survive_joining_leaving_and_joining_again() {
+        use crate::pipboy::data::DataState;
+        use std::collections::BTreeSet;
+        const OWN: [u32; 2] = [0x10, 0x20];
+        const FOUND_UNFLAGGED: u32 = 0x30;
+        const FOUND_CLAIMED: u32 = 0x40;
+        const HOSTS_ONLY: u32 = 0x50;
+        let setup = || {
+            let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+            world.resource_mut::<SaveHooks>().0.push(crate::compass::SAVE_HOOK);
+            world.init_resource::<crate::loading::Loading>();
+            (world, path)
+        };
+        let (mut world, first) = setup();
+        // Its own game as its save put it back.
+        DataState::restore_discovered(&mut world, BTreeSet::from(OWN));
+        world.insert_resource(KeepSolo);
+        keep_solo(&mut world);
+        assert!(world.resource::<SoloBase>().0.is_some());
+        // Taken beside the host before it is flagged a guest: found, no claim.
+        world.resource_mut::<DataState>().find_for_test(FOUND_UNFLAGGED);
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = true;
+        // Found as a guest: found and claimed (`compass::discover`).
+        world.resource_mut::<DataState>().find_for_test(FOUND_CLAIMED);
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.player.claims.markers.insert(fnv_sim::FormId(FOUND_CLAIMED));
+        // A marker the live set holds that this game did not find by walking.
+        let mut live = world.resource::<DataState>().discovered().clone();
+        live.insert(HOSTS_ONLY);
+        DataState::restore_discovered(&mut world, live);
+        let want = vec![OWN[0], OWN[1], FOUND_UNFLAGGED, FOUND_CLAIMED];
+        let (found, claims) = guest_save_markers(&mut world);
+        assert_eq!(found, want, "its own markers and those it found while visiting, not the host's");
+        assert_eq!(claims, 0, "the claims are in the found set, not left for a later load");
+        // A second save in the same visit (a followed save) keeps the same set.
+        assert_eq!(guest_save_markers(&mut world).0, want);
+        // Leave: the autosave loads in a new run, whose found set is that save's.
+        let saved = {
+            let writes = world.resource::<SaveWrites>();
+            let body: SaveBody = serde_json::from_slice(&writes.waiting.last().unwrap().body.to_bytes()).unwrap();
+            body.engine.extra["map_markers_found"].clone()
+        };
+        drop(world);
+        let (mut world, second) = setup();
+        (crate::compass::SAVE_HOOK.load)(&mut world, &saved);
+        assert_eq!(world.resource::<DataState>().discovered().iter().copied().collect::<Vec<_>>(), want, "back in its own game with every marker");
+        // Join again: nothing new found, and a host's marker in the live set again.
+        join(&mut world);
+        let mut live = world.resource::<DataState>().discovered().clone();
+        live.insert(HOSTS_ONLY);
+        DataState::restore_discovered(&mut world, live);
+        assert_eq!(guest_save_markers(&mut world).0, want, "a rejoin loses none and takes none of the host's");
+        drop(world);
+        for path in [first, second] {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_dir(path.parent().unwrap());
+        }
+    }
+
+    /// A marker found in this run before another save was loaded (another character, or an
+    /// older save of the same one) never reaches the guest's save made after that load
+    /// (#7744 review): only what was found since the game was kept as the guest's own.
+    #[test]
+    fn a_guests_save_takes_no_markers_found_before_another_save_was_loaded() {
+        use crate::pipboy::data::DataState;
+        use std::collections::BTreeSet;
+        const FIRST_SAVES_OWN: u32 = 0x60;
+        const FIRST_SAVE_WALKED: u32 = 0x61;
+        const SECOND_SAVES_OWN: u32 = 0x70;
+        const FOUND_VISITING: u32 = 0x71;
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        world.resource_mut::<SaveHooks>().0.push(crate::compass::SAVE_HOOK);
+        world.init_resource::<crate::loading::Loading>();
+        // The first save loaded, and a place found walking in it.
+        DataState::restore_discovered(&mut world, BTreeSet::from([FIRST_SAVES_OWN]));
+        world.resource_mut::<DataState>().find_for_test(FIRST_SAVE_WALKED);
+        // The second save loaded in the same run, then a host joined.
+        DataState::restore_discovered(&mut world, BTreeSet::from([SECOND_SAVES_OWN]));
+        assert!(world.resource::<DataState>().found_this_run().contains(&FIRST_SAVE_WALKED), "the run's own set stays whole (the tweak reads it)");
+        join(&mut world);
+        world.resource_mut::<DataState>().find_for_test(FOUND_VISITING);
+        let (found, _) = guest_save_markers(&mut world);
+        assert_eq!(found, vec![SECOND_SAVES_OWN, FOUND_VISITING], "the first save's finds are not the guest's");
         drop(world);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(path.parent().unwrap());
@@ -2087,6 +2252,30 @@ mod tests {
         assert_eq!(cfg.path_of("Before Primm").unwrap(), PathBuf::from("saves").join("Before Primm.nvfsave"));
         assert_eq!(cfg.path_of("C:/x/y.nvfsave").unwrap(), PathBuf::from("C:/x/y.nvfsave"));
         assert!(cfg.path_of("bad:name").is_err());
+    }
+
+    /// A NaN saved into a number field is written as `null` by JSON; the save still loads,
+    /// with the field read as 0, under the same and under another load order (#7649).
+    #[test]
+    fn a_save_with_a_nan_written_as_null_loads() {
+        let st = ScriptState::over_no_plugins();
+        let mut body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
+        body.game.time = f64::NAN;
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"time\":null"));
+        let dir = std::env::temp_dir().join(format!("nvf-null-float-save-{}", std::process::id()));
+        let path = dir.join("nan.nvfsave");
+        let plugin = |name: &str| PluginEntry { name: name.into(), size: 1 };
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.plugins = vec![plugin("A.esm")];
+        fnv_save::write(&path, &header, &[], &bytes, false).unwrap();
+        let (_, loaded, order) = read_for_load(&path, &[plugin("A.esm")]).unwrap();
+        assert!(order.is_none());
+        assert_eq!(loaded.game.time, 0.0);
+        let (_, loaded, order) = read_for_load(&path, &[plugin("B.esm"), plugin("A.esm")]).unwrap();
+        assert!(order.is_some(), "another load order: the remapping path");
+        assert_eq!(loaded.game.time, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A change that spoils a save's body.

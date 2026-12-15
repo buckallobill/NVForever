@@ -179,7 +179,7 @@ fn follow_sun(
             let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
             let haze = range.map_or(0.0, |(_, far, s)| haze(far, s));
             let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
-            let preset_shafts = presets.as_deref().map_or(1.0, |t| t.effective_values(in_studio).atmosphere.shafts);
+            let preset_shafts = presets.as_deref().map_or(1.0, |t| t.effective_atmosphere(in_studio, sky.interior.is_some(), elev).shafts);
             strength = (STRENGTH_CLEAR + STRENGTH_HAZE * haze) * on_screen * up;
             if preset_shafts != 1.0 {
                 strength *= preset_shafts;

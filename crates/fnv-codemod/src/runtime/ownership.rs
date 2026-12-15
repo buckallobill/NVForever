@@ -21,6 +21,24 @@ use crate::phase2b1::{Phase2b1Action, Phase2b1Command, Phase2b1Host};
 use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost};
 use crate::phase2c1::{Phase2c1Action, Phase2c1Command, Phase2c1Host};
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
+use crate::phase3_1_world::Phase3_1AssetsHost;
+use crate::phase3b::{Phase3bAction, Phase3bCommand, Phase3bHost};
+use crate::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost};
+use crate::phase3e::{Phase3eAction, Phase3eCommand, Phase3eHost};
+use crate::phase3f::{
+    Phase3fAction, Phase3fCommand, Phase3fHost, UiMenuEvent, MAX_GLOBAL_PREVIEW_3D,
+    MAX_PREVIEW_3D_PER_PANEL, MAX_WIDGETS_PER_PANEL,
+};
+use crate::phase4a::{Phase4aAction, Phase4aCommand, Phase4aHost};
+use crate::phase3h::{
+    ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPresetParams,
+    SimAgentEvent, SimAgentSnapshot, SimAgentState, MAX_GLOBAL_REVERB_ZONES,
+    MAX_REVERB_ZONES_PER_MOD,
+};
+use crate::phase3_1_audio::{
+    AudioLiveAction, AudioLiveCommand, AudioLiveHost, AudioLiveRuleTracker, CategoryAudioRule,
+};
+use crate::phase3d::{ExportedFnInfo, InteropRegistry, InteropTopicDelivery, InteropUndo};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -41,6 +59,8 @@ pub enum RetireReason {
     VisualFault,
     /// Gameplay reclaimed the visual store's memory.
     VisualEviction,
+    /// The motion store failed too many calls in a row.
+    MotionFault,
     /// `Host::shutdown`.
     Shutdown,
     /// A save restore started a new session.
@@ -117,6 +137,9 @@ enum Undo {
     LayerRemove(ScopeTarget, LayerName),
     HandleRestore(HandleToken, OwnedEntry),
     HandleRemove(HandleToken),
+    AudioLiveRuleRestore(String),
+    AudioLiveRuleRemove(String),
+    Interop(InteropUndo),
 }
 
 enum ScopeAction {
@@ -129,8 +152,43 @@ enum ScopeAction {
         owner: OwnerScope,
         command: Phase2dCommand,
     },
+    Phase3b {
+        owner: OwnerScope,
+        command: Phase3bCommand,
+    },
+    Phase3c {
+        owner: OwnerScope,
+        command: Phase3cCommand,
+    },
+    Phase3e {
+        owner: OwnerScope,
+        command: Phase3eCommand,
+    },
+    Phase3f {
+        owner: OwnerScope,
+        command: Phase3fCommand,
+    },
+    Phase3h {
+        owner: OwnerScope,
+        command: Phase3hCommand,
+    },
+    AudioLive {
+        owner: OwnerScope,
+        command: AudioLiveCommand,
+    },
+    Phase4a {
+        owner: OwnerScope,
+        command: Phase4aCommand,
+    },
+    InteropPublish {
+        publisher_mod_id: String,
+        topic: String,
+        payload: Vec<u8>,
+    },
     Scope(ScopeEvent),
 }
+
+type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 
 /// Changes staged by one guest call. Commit publishes the events; rollback
 /// restores the registries and drops the events.
@@ -138,6 +196,31 @@ enum ScopeAction {
 struct Transaction {
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
+    staged_interior_cells: BTreeSet<String>,
+    staged_door_portals: BTreeSet<String>,
+    staged_navmesh_regions: BTreeMap<HandleToken, String>,
+    staged_sculpt_sets: BTreeSet<String>,
+    staged_sculpt_clears: BTreeSet<String>,
+    staged_post_shaders: BTreeMap<HandleToken, String>,
+    staged_removed_post_shaders: BTreeSet<HandleToken>,
+    staged_render_cameras: BTreeMap<HandleToken, String>,
+    staged_removed_render_cameras: BTreeSet<HandleToken>,
+    staged_material_sets: BTreeSet<String>,
+    staged_material_clears: BTreeSet<String>,
+    staged_ik_sets: BTreeSet<String>,
+    staged_ik_clears: BTreeSet<String>,
+    staged_ik_cleared_all: bool,
+    staged_ragdoll_sets: BTreeSet<String>,
+    staged_ragdoll_clears: BTreeSet<String>,
+    staged_ui_upserts: BTreeMap<(HandleToken, String), bool>,
+    staged_ui_removes: BTreeSet<(HandleToken, String)>,
+    staged_ui_destroyed_panels: BTreeSet<HandleToken>,
+    staged_sim_agents: BTreeMap<HandleToken, SimAgentSnapshot>,
+    staged_sim_updates: BTreeMap<HandleToken, StagedSimUpdate>,
+    staged_removed_sim_agents: BTreeSet<HandleToken>,
+    staged_reverb_sets: BTreeSet<String>,
+    staged_reverb_clears: BTreeSet<String>,
+    staged_reverb_cleared_all: bool,
 }
 
 /// Registries and adapter shared by every store of one host.
@@ -151,6 +234,19 @@ pub struct ScopeState {
     phase2c: Option<Arc<dyn Phase2cHost>>,
     phase2c1: Option<Arc<dyn Phase2c1Host>>,
     phase2d: Option<Arc<dyn Phase2dHost>>,
+    phase3b: Option<Arc<dyn Phase3bHost>>,
+    phase3c: Option<Arc<dyn Phase3cHost>>,
+    phase3e: Option<Arc<dyn Phase3eHost>>,
+    phase3f: Option<Arc<dyn Phase3fHost>>,
+    phase3h: Option<Arc<dyn Phase3hHost>>,
+    phase3_1_assets: Option<Arc<dyn Phase3_1AssetsHost>>,
+    audio_live: Option<Arc<dyn AudioLiveHost>>,
+    audio_live_rules: AudioLiveRuleTracker,
+    new_sounds_this_frame: BTreeMap<String, usize>,
+    phase4a: Option<Arc<dyn Phase4aHost>>,
+    committed_sim_agent_keys: BTreeMap<OwnerScope, BTreeMap<HandleToken, String>>,
+    committed_reverb_layers: BTreeMap<OwnerScope, BTreeSet<String>>,
+    interop: InteropRegistry,
     open: BTreeMap<OwnerScope, Transaction>,
     // Only stores register owners. Absence denies stale producers and duplicate retirement.
     active: BTreeSet<OwnerScope>,
@@ -174,6 +270,19 @@ impl ScopeState {
             phase2c: None,
             phase2c1: None,
             phase2d: None,
+            phase3b: None,
+            phase3c: None,
+            phase3e: None,
+            phase3f: None,
+            phase3h: None,
+            phase3_1_assets: None,
+            audio_live: None,
+            audio_live_rules: AudioLiveRuleTracker::default(),
+            new_sounds_this_frame: BTreeMap::new(),
+            phase4a: None,
+            committed_sim_agent_keys: BTreeMap::new(),
+            committed_reverb_layers: BTreeMap::new(),
+            interop: InteropRegistry::default(),
             open: BTreeMap::new(),
             active: BTreeSet::new(),
         }
@@ -225,6 +334,962 @@ impl ScopeState {
 
     pub(super) fn phase2d(&self) -> Option<Arc<dyn Phase2dHost>> {
         self.phase2d.clone()
+    }
+
+    pub(super) fn set_phase3b(&mut self, host: Arc<dyn Phase3bHost>) {
+        self.phase3b = Some(host);
+    }
+
+    pub(super) fn phase3b(&self) -> Option<Arc<dyn Phase3bHost>> {
+        self.phase3b.clone()
+    }
+
+    pub(super) fn set_phase3c(&mut self, host: Arc<dyn Phase3cHost>) {
+        self.phase3c = Some(host);
+    }
+
+    pub(super) fn set_phase3e(&mut self, host: Arc<dyn Phase3eHost>) {
+        self.phase3e = Some(host);
+    }
+
+    pub(super) fn set_phase3f(&mut self, host: Arc<dyn Phase3fHost>) {
+        self.phase3f = Some(host);
+    }
+
+    pub(super) fn drain_phase3f_events(&self) -> Vec<UiMenuEvent> {
+        self.phase3f
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.drain_events())
+    }
+
+    pub(super) fn set_phase3h(&mut self, host: Arc<dyn Phase3hHost>) {
+        self.phase3h = Some(host);
+    }
+
+    pub(super) fn set_phase4a(&mut self, host: Arc<dyn Phase4aHost>) {
+        self.phase4a = Some(host);
+    }
+
+    pub(super) fn phase4a(&self) -> Option<Arc<dyn Phase4aHost>> {
+        self.phase4a.clone()
+    }
+
+    pub(super) fn drain_phase3h_events(&self) -> Vec<SimAgentEvent> {
+        self.phase3h
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.drain_events())
+    }
+
+    pub(super) fn set_phase3_1_assets(&mut self, host: Arc<dyn Phase3_1AssetsHost>) {
+        self.phase3_1_assets = Some(host);
+    }
+
+    pub(super) fn phase3_1_assets(&self) -> Option<Arc<dyn Phase3_1AssetsHost>> {
+        self.phase3_1_assets.clone()
+    }
+
+    pub(super) fn drain_phase3_1_events(&self) -> Vec<crate::phase3_1_world::ExtensionEvent> {
+        let mut out = self
+            .phase3_1_assets
+            .as_ref()
+            .map_or_else(Vec::new, |h| h.drain_events());
+        if let Some(p3b) = &self.phase3b {
+            out.extend(p3b.drain_v031_events());
+        }
+        out
+    }
+
+    pub(super) fn get_active_reverb_zone(&self) -> Option<ActiveReverbInfo> {
+        self.phase3h
+            .as_ref()
+            .and_then(|h| h.get_active_reverb_zone())
+    }
+
+    pub(super) fn preset_at(&self, pos: [f32; 3]) -> Option<ReverbPresetParams> {
+        self.phase3h.as_ref().and_then(|h| h.preset_at(pos))
+    }
+
+    pub(super) fn set_audio_live(&mut self, host: Arc<dyn AudioLiveHost>) {
+        self.audio_live = Some(host);
+    }
+
+    pub(super) fn audio_live(&self) -> Option<Arc<dyn AudioLiveHost>> {
+        self.audio_live.clone()
+    }
+
+    pub(super) fn is_sound_playing(&self, owner: &OwnerScope, token: HandleToken) -> bool {
+        if self
+            .handles
+            .get(owner, token, HandleKind::Sound)
+            .is_err()
+        {
+            return false;
+        }
+        self.phase2a
+            .as_ref()
+            .is_none_or(|h| h.is_sound_playing(owner, token))
+    }
+
+    pub(super) fn reset_frame_sound_rate(&mut self) {
+        self.new_sounds_this_frame.clear();
+    }
+
+    pub(super) fn check_and_bump_new_sound_rate(&mut self, mod_id: &str) -> Result<(), String> {
+        let count = self
+            .new_sounds_this_frame
+            .entry(mod_id.to_string())
+            .or_insert(0);
+        if *count >= crate::phase2a::MAX_NEW_SOUNDS_PER_MOD_PER_FRAME {
+            return Err(format!(
+                "audio-3d per-frame start rate limit exceeded (max {} new sounds/frame)",
+                crate::phase2a::MAX_NEW_SOUNDS_PER_MOD_PER_FRAME
+            ));
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    pub(super) fn record_audio_live_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: AudioLiveCommand,
+    ) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => transaction.actions.push(ScopeAction::AudioLive {
+                owner: owner.clone(),
+                command,
+            }),
+            None => {
+                if let Some(host) = &self.audio_live {
+                    host.apply_actions(&[AudioLiveAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_audio_live_rule(
+        &mut self,
+        owner: &OwnerScope,
+        load_ordinal: u32,
+        category: String,
+        rule: CategoryAudioRule,
+    ) {
+        let newly_added = self.audio_live_rules.set_rule(owner, &category);
+        if newly_added {
+            if let Some(transaction) = self.open.get_mut(owner) {
+                transaction
+                    .undo
+                    .push(Undo::AudioLiveRuleRemove(category.clone()));
+            }
+        }
+        self.record_audio_live_command(
+            owner,
+            AudioLiveCommand::SetCategoryRule {
+                load_ordinal,
+                category,
+                rule,
+            },
+        );
+    }
+
+    pub(super) fn clear_audio_live_rule(&mut self, owner: &OwnerScope, category: String) -> bool {
+        if !self.audio_live_rules.clear_rule(owner, &category) {
+            return false;
+        }
+        if let Some(transaction) = self.open.get_mut(owner) {
+            transaction
+                .undo
+                .push(Undo::AudioLiveRuleRestore(category.clone()));
+        }
+        self.record_audio_live_command(owner, AudioLiveCommand::ClearCategoryRule { category });
+        true
+    }
+
+    pub(super) fn retire_audio_live_mod(&mut self, mod_id: &str) {
+        self.audio_live_rules.retire_mod(mod_id);
+        if let Some(host) = &self.audio_live {
+            host.retire_mod(mod_id);
+        }
+        if let Some(phase3h) = &self.phase3h {
+            phase3h.clear_listener_override_for_mod(mod_id);
+        }
+    }
+
+    pub(super) fn inspect_modifiers(&self) -> Vec<crate::phase3g::ModifierLayerSnapshot> {
+        self.layers
+            .iter_all()
+            .map(|(target, id, entry)| {
+                let mode = match entry.layer.mode {
+                    crate::modifiers::BlendMode::Add => "add",
+                    crate::modifiers::BlendMode::Multiply => "multiply",
+                    crate::modifiers::BlendMode::Override => "override",
+                };
+                crate::phase3g::ModifierLayerSnapshot {
+                    mod_id: id.owner.mod_id.to_string(),
+                    target: target.clone(),
+                    layer: id.name.as_str().to_owned(),
+                    priority: entry.layer.priority,
+                    weight: entry.layer.weight,
+                    mode,
+                    value: entry.layer.value,
+                }
+            })
+            .collect()
+    }
+
+    pub(super) fn inspect_handles(&self) -> (Vec<crate::phase3g::OwnedHandleSummary>, usize) {
+        let total = self.handles.len();
+        let summary = self
+            .handles
+            .counts_by_owner_kind()
+            .into_iter()
+            .map(|((mod_id, kind), count)| crate::phase3g::OwnedHandleSummary {
+                mod_id,
+                kind,
+                domain: kind.domain(),
+                count,
+            })
+            .collect();
+        (summary, total)
+    }
+
+    pub(super) fn inspect_interop(&self) -> crate::phase3g::InteropInspectorSnapshot {
+        let exports = self
+            .interop
+            .list_exports(None)
+            .into_iter()
+            .map(|e| (e.mod_id, e.fn_name, e.schema_hint))
+            .collect();
+        let subscriptions = self.interop.list_subscriptions();
+        crate::phase3g::InteropInspectorSnapshot {
+            exports,
+            subscriptions,
+        }
+    }
+
+    pub(super) fn has_sim_agent_key(&self, owner: &OwnerScope, key: &str) -> bool {
+        let tx = self.open.get(owner);
+        if let Some(tx) = tx {
+            if tx.staged_sim_agents.values().any(|s| s.agent_key == key) {
+                return true;
+            }
+        }
+        if let Some(committed) = self.committed_sim_agent_keys.get(owner) {
+            for (tok, k) in committed {
+                if k == key
+                    && !tx.is_some_and(|t| t.staged_removed_sim_agents.contains(tok))
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    pub(super) fn get_sim_agent_effective(
+        &self,
+        owner: &OwnerScope,
+        token: HandleToken,
+    ) -> Option<SimAgentSnapshot> {
+        let tx = self.open.get(owner);
+        if let Some(tx) = tx {
+            if tx.staged_removed_sim_agents.contains(&token) {
+                return None;
+            }
+            if let Some(snap) = tx.staged_sim_agents.get(&token) {
+                return Some(snap.clone());
+            }
+        }
+        let mut snap = self.phase3h.as_ref()?.get_sim_agent(owner, token)?;
+        if let Some(tx) = tx {
+            if let Some((pos, payload)) = tx.staged_sim_updates.get(&token) {
+                if let Some(p) = pos {
+                    snap.pos = *p;
+                }
+                if let Some(pl) = payload {
+                    snap.payload = pl.clone();
+                }
+            }
+        }
+        Some(snap)
+    }
+
+    pub(super) fn list_sim_agents_effective(&self, owner: &OwnerScope) -> Vec<SimAgentSnapshot> {
+        let tx = self.open.get(owner);
+        let mut by_token: BTreeMap<HandleToken, SimAgentSnapshot> = BTreeMap::new();
+        if let Some(phase3h) = &self.phase3h {
+            for mut snap in phase3h.list_sim_agents(owner) {
+                if tx.is_some_and(|t| t.staged_removed_sim_agents.contains(&snap.token)) {
+                    continue;
+                }
+                if let Some(tx) = tx {
+                    if let Some((pos, payload)) = tx.staged_sim_updates.get(&snap.token) {
+                        if let Some(p) = pos {
+                            snap.pos = *p;
+                        }
+                        if let Some(pl) = payload {
+                            snap.payload = pl.clone();
+                        }
+                    }
+                }
+                by_token.insert(snap.token, snap);
+            }
+        }
+        if let Some(tx) = tx {
+            for (tok, snap) in &tx.staged_sim_agents {
+                if !tx.staged_removed_sim_agents.contains(tok) {
+                    by_token.insert(*tok, snap.clone());
+                }
+            }
+        }
+        let mut out: Vec<SimAgentSnapshot> = by_token.into_values().collect();
+        out.sort_by(|a, b| a.agent_key.cmp(&b.agent_key).then(a.token.cmp(&b.token)));
+        out
+    }
+
+    pub(super) fn can_insert_reverb_layer(
+        &self,
+        owner: &OwnerScope,
+        layer: &str,
+    ) -> Result<(), String> {
+        let tx = self.open.get(owner);
+        let cleared_all = tx.is_some_and(|t| t.staged_reverb_cleared_all);
+        let committed_owner = self.committed_reverb_layers.get(owner);
+        let committed_exists = !cleared_all
+            && committed_owner.is_some_and(|s| s.contains(layer));
+        let staged_set = tx.is_some_and(|t| t.staged_reverb_sets.contains(layer));
+        let staged_clear = tx.is_some_and(|t| t.staged_reverb_clears.contains(layer));
+        if staged_set || (committed_exists && !staged_clear) {
+            return Ok(());
+        }
+        let committed_owner_count = if cleared_all {
+            0
+        } else {
+            committed_owner.map_or(0, BTreeSet::len)
+        };
+        let added = tx.map_or(0, |t| {
+            t.staged_reverb_sets
+                .iter()
+                .filter(|k| cleared_all || committed_owner.is_none_or(|s| !s.contains(k.as_str())))
+                .count()
+        });
+        let removed = if cleared_all {
+            0
+        } else {
+            tx.map_or(0, |t| {
+                t.staged_reverb_clears
+                    .iter()
+                    .filter(|k| committed_owner.is_some_and(|s| s.contains(k.as_str())))
+                    .count()
+            })
+        };
+        let effective_owner = committed_owner_count
+            .saturating_add(added)
+            .saturating_sub(removed);
+        if effective_owner >= MAX_REVERB_ZONES_PER_MOD {
+            return Err(format!(
+                "reverb zone quota exceeded (max {MAX_REVERB_ZONES_PER_MOD} per mod)"
+            ));
+        }
+        let other_global: usize = self
+            .committed_reverb_layers
+            .iter()
+            .filter(|(k, _)| *k != owner)
+            .map(|(_, s)| s.len())
+            .sum();
+        if other_global.saturating_add(effective_owner) >= MAX_GLOBAL_REVERB_ZONES {
+            return Err(format!(
+                "global reverb zone quota exceeded (max {MAX_GLOBAL_REVERB_ZONES} total)"
+            ));
+        }
+        Ok(())
+    }
+
+    fn apply_committed_phase3h_tracking(
+        committed_sim_agent_keys: &mut BTreeMap<OwnerScope, BTreeMap<HandleToken, String>>,
+        committed_reverb_layers: &mut BTreeMap<OwnerScope, BTreeSet<String>>,
+        owner: &OwnerScope,
+        command: &Phase3hCommand,
+    ) {
+        match command {
+            Phase3hCommand::RegisterSimAgent { token, spec } => {
+                committed_sim_agent_keys
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(*token, spec.agent_key.clone());
+            }
+            Phase3hCommand::UnregisterSimAgent { token } => {
+                if let Some(map) = committed_sim_agent_keys.get_mut(owner) {
+                    map.remove(token);
+                    if map.is_empty() {
+                        committed_sim_agent_keys.remove(owner);
+                    }
+                }
+            }
+            Phase3hCommand::UpdateSimAgent { .. } => {}
+            Phase3hCommand::SetReverbZone { layer, .. } => {
+                committed_reverb_layers
+                    .entry(owner.clone())
+                    .or_default()
+                    .insert(layer.as_str().to_owned());
+            }
+            Phase3hCommand::ClearReverbZone { layer } => {
+                if let Some(set) = committed_reverb_layers.get_mut(owner) {
+                    set.remove(layer.as_str());
+                    if set.is_empty() {
+                        committed_reverb_layers.remove(owner);
+                    }
+                }
+            }
+            Phase3hCommand::ClearAllReverbZones => {
+                committed_reverb_layers.remove(owner);
+            }
+            Phase3hCommand::SetListenerOverride { .. } => {}
+        }
+    }
+
+    /// Check per-panel widget (`<= 128`), per-panel 3D preview (`<= 2`), and global
+    /// 3D preview (`<= 4`) quotas, accounting for same-tick staged upserts/removes.
+    pub(super) fn check_ui_widget_quotas(
+        &self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        widget_id: &str,
+        is_preview: bool,
+    ) -> Result<(), String> {
+        let tx = self.open.get(owner);
+        let key = (token, widget_id.to_owned());
+
+        // Determine whether this widget already exists on the panel (and if it was a preview).
+        let existing_preview: Option<bool> = if let Some(tx) = tx {
+            if tx.staged_ui_destroyed_panels.contains(&token) {
+                None
+            } else if let Some(&staged_is_preview) = tx.staged_ui_upserts.get(&key) {
+                Some(staged_is_preview)
+            } else if tx.staged_ui_removes.contains(&key) {
+                None
+            } else {
+                self.phase3f
+                    .as_ref()
+                    .and_then(|h| h.panel_widget_info(owner, token, widget_id))
+            }
+        } else {
+            self.phase3f
+                .as_ref()
+                .and_then(|h| h.panel_widget_info(owner, token, widget_id))
+        };
+
+        // Compute effective widget count on this panel.
+        let mut effective_widgets = if tx.is_some_and(|t| t.staged_ui_destroyed_panels.contains(&token)) {
+            0usize
+        } else {
+            self.phase3f
+                .as_ref()
+                .map_or(0, |h| h.panel_widget_count(owner, token))
+        };
+        if let Some(tx) = tx {
+            if !tx.staged_ui_destroyed_panels.contains(&token) {
+                for (t, wid) in &tx.staged_ui_removes {
+                    if *t == token
+                        && self
+                            .phase3f
+                            .as_ref()
+                            .and_then(|h| h.panel_widget_info(owner, token, wid))
+                            .is_some()
+                    {
+                        effective_widgets = effective_widgets.saturating_sub(1);
+                    }
+                }
+                for (t, wid) in tx.staged_ui_upserts.keys() {
+                    if *t == token
+                        && self
+                            .phase3f
+                            .as_ref()
+                            .and_then(|h| h.panel_widget_info(owner, token, wid))
+                            .is_none()
+                    {
+                        effective_widgets += 1;
+                    }
+                }
+            }
+        }
+        if existing_preview.is_none() && effective_widgets >= MAX_WIDGETS_PER_PANEL {
+            return Err(format!(
+                "panel widget quota exceeded (max {MAX_WIDGETS_PER_PANEL} widgets per panel)"
+            ));
+        }
+
+        if is_preview && existing_preview != Some(true) {
+            let mut panel_previews = if tx.is_some_and(|t| t.staged_ui_destroyed_panels.contains(&token)) {
+                0usize
+            } else {
+                self.phase3f
+                    .as_ref()
+                    .map_or(0, |h| h.panel_preview_count(owner, token))
+            };
+            let mut global_previews = self
+                .phase3f
+                .as_ref()
+                .map_or(0, |h| h.global_preview_count());
+            if let Some(tx) = tx {
+                for &destroyed in &tx.staged_ui_destroyed_panels {
+                    let count = self
+                        .phase3f
+                        .as_ref()
+                        .map_or(0, |h| h.panel_preview_count(owner, destroyed));
+                    global_previews = global_previews.saturating_sub(count);
+                }
+                for (t, wid) in &tx.staged_ui_removes {
+                    if !tx.staged_ui_destroyed_panels.contains(t)
+                        && self
+                            .phase3f
+                            .as_ref()
+                            .and_then(|h| h.panel_widget_info(owner, *t, wid))
+                            == Some(true)
+                    {
+                        global_previews = global_previews.saturating_sub(1);
+                        if *t == token {
+                            panel_previews = panel_previews.saturating_sub(1);
+                        }
+                    }
+                }
+                for ((t, wid), &staged_is_preview) in &tx.staged_ui_upserts {
+                    if tx.staged_ui_destroyed_panels.contains(t) {
+                        continue;
+                    }
+                    let was_preview = self
+                        .phase3f
+                        .as_ref()
+                        .and_then(|h| h.panel_widget_info(owner, *t, wid))
+                        == Some(true);
+                    if staged_is_preview && !was_preview {
+                        global_previews += 1;
+                        if *t == token {
+                            panel_previews += 1;
+                        }
+                    } else if !staged_is_preview && was_preview {
+                        global_previews = global_previews.saturating_sub(1);
+                        if *t == token {
+                            panel_previews = panel_previews.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+            if panel_previews >= MAX_PREVIEW_3D_PER_PANEL {
+                return Err(format!(
+                    "panel 3D preview quota exceeded (max {MAX_PREVIEW_3D_PER_PANEL} per panel)"
+                ));
+            }
+            if global_previews >= MAX_GLOBAL_PREVIEW_3D {
+                return Err(format!(
+                    "global 3D preview quota exceeded (max {MAX_GLOBAL_PREVIEW_3D} active globally)"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn interop(&self) -> &InteropRegistry {
+        &self.interop
+    }
+
+    pub(super) fn interop_mut(&mut self) -> &mut InteropRegistry {
+        &mut self.interop
+    }
+
+    pub(super) fn interop_export_function(
+        &mut self,
+        owner: &OwnerScope,
+        fn_name: String,
+        schema_hint: String,
+    ) -> Result<(), String> {
+        if self.is_retired(owner) {
+            return Err("the owner scope has been retired".into());
+        }
+        let undo = self
+            .interop
+            .export_function(&owner.mod_id, fn_name, schema_hint)?;
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.undo.push(Undo::Interop(undo));
+        }
+        Ok(())
+    }
+
+    pub(super) fn interop_unexport_function(
+        &mut self,
+        owner: &OwnerScope,
+        fn_name: &str,
+    ) -> Result<(), String> {
+        if self.is_retired(owner) {
+            return Err("the owner scope has been retired".into());
+        }
+        let undo = self.interop.unexport_function(&owner.mod_id, fn_name)?;
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.undo.push(Undo::Interop(undo));
+        }
+        Ok(())
+    }
+
+    pub(super) fn interop_subscribe_topic(
+        &mut self,
+        owner: &OwnerScope,
+        publisher_mod_id: String,
+        topic: String,
+    ) -> Result<(), String> {
+        if self.is_retired(owner) {
+            return Err("the owner scope has been retired".into());
+        }
+        let undo = self
+            .interop
+            .subscribe_topic(&owner.mod_id, publisher_mod_id, topic)?;
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.undo.push(Undo::Interop(undo));
+        }
+        Ok(())
+    }
+
+    pub(super) fn interop_unsubscribe_topic(
+        &mut self,
+        owner: &OwnerScope,
+        publisher_mod_id: &str,
+        topic: &str,
+    ) -> Result<(), String> {
+        if self.is_retired(owner) {
+            return Err("the owner scope has been retired".into());
+        }
+        let undo = self
+            .interop
+            .unsubscribe_topic(&owner.mod_id, publisher_mod_id, topic)?;
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.undo.push(Undo::Interop(undo));
+        }
+        Ok(())
+    }
+
+    pub(super) fn interop_publish_topic(
+        &mut self,
+        owner: &OwnerScope,
+        topic: String,
+        payload: Vec<u8>,
+    ) -> Result<u32, String> {
+        if self.is_retired(owner) {
+            return Err("the owner scope has been retired".into());
+        }
+        let cost = topic.len().saturating_add(payload.len());
+        if !self.interop.check_topic_rate(&owner.mod_id, cost) {
+            return Err("interop topic publish rate limit exceeded".into());
+        }
+        let sub_count = self.interop.subscribers_for(&owner.mod_id, &topic).len();
+        let queued = match self.open.get_mut(owner) {
+            Some(tx) => {
+                tx.actions.push(ScopeAction::InteropPublish {
+                    publisher_mod_id: owner.mod_id.to_string(),
+                    topic,
+                    payload,
+                });
+                sub_count
+            }
+            None => self
+                .interop
+                .enqueue_topic_deliveries(&owner.mod_id, &topic, &payload),
+        };
+        Ok(u32::try_from(queued).unwrap_or(u32::MAX))
+    }
+
+    pub(super) fn interop_list_exports(&self, target_mod_id: Option<&str>) -> Vec<ExportedFnInfo> {
+        self.interop.list_exports(target_mod_id)
+    }
+
+    pub(super) fn drain_interop_topics(&mut self) -> Vec<InteropTopicDelivery> {
+        self.interop.drain_pending_topics()
+    }
+
+    pub(super) fn shader_budget(&self) -> crate::phase3c::ShaderBudget {
+        self.phase3c.as_deref().map(|host| host.shader_budget()).unwrap_or_default()
+    }
+
+    pub(super) fn has_effective_post_shader(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        shader_key: &str,
+    ) -> bool {
+        let tx = self.open.get(owner);
+        if tx.is_some_and(|t| t.staged_post_shaders.values().any(|k| k == shader_key)) {
+            return true;
+        }
+        if let Some(tok) = self
+            .phase3c
+            .as_deref()
+            .and_then(|h| h.post_shader_token(mod_id, shader_key))
+        {
+            return !tx.is_some_and(|t| t.staged_removed_post_shaders.contains(&tok));
+        }
+        false
+    }
+
+    pub(super) fn has_effective_render_camera(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        camera_key: &str,
+    ) -> bool {
+        let tx = self.open.get(owner);
+        if tx.is_some_and(|t| t.staged_render_cameras.values().any(|k| k == camera_key)) {
+            return true;
+        }
+        if let Some(tok) = self
+            .phase3c
+            .as_deref()
+            .and_then(|h| h.render_camera_token(mod_id, camera_key))
+        {
+            return !tx.is_some_and(|t| t.staged_removed_render_cameras.contains(&tok));
+        }
+        false
+    }
+
+    pub(super) fn can_insert_material_layer(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        layer: &str,
+    ) -> bool {
+        let committed_exists = self
+            .phase3c
+            .as_deref()
+            .is_some_and(|h| h.has_material_layer(mod_id, layer));
+        let tx = self.open.get(owner);
+        let staged_set = tx.is_some_and(|t| t.staged_material_sets.contains(layer));
+        let staged_clear = tx.is_some_and(|t| t.staged_material_clears.contains(layer));
+        if staged_set || (committed_exists && !staged_clear) {
+            return true;
+        }
+        let committed_count = self
+            .phase3c
+            .as_deref()
+            .map_or(0, |h| h.material_layer_count(mod_id));
+        let added = tx.map_or(0, |t| {
+            t.staged_material_sets
+                .iter()
+                .filter(|k| {
+                    self.phase3c
+                        .as_deref()
+                        .is_none_or(|h| !h.has_material_layer(mod_id, k))
+                })
+                .count()
+        });
+        let removed = tx.map_or(0, |t| {
+            t.staged_material_clears
+                .iter()
+                .filter(|k| {
+                    self.phase3c
+                        .as_deref()
+                        .is_some_and(|h| h.has_material_layer(mod_id, k))
+                })
+                .count()
+        });
+        let effective = committed_count.saturating_add(added).saturating_sub(removed);
+        effective < crate::phase3c::MAX_MATERIAL_LAYERS_PER_MOD
+    }
+
+    pub(super) fn can_insert_ik_layer(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        layer: &str,
+    ) -> bool {
+        let tx = self.open.get(owner);
+        let cleared_all = tx.is_some_and(|t| t.staged_ik_cleared_all);
+        let committed_exists = !cleared_all
+            && self
+                .phase3e
+                .as_deref()
+                .is_some_and(|h| h.has_ik_layer(mod_id, layer));
+        let staged_set = tx.is_some_and(|t| t.staged_ik_sets.contains(layer));
+        let staged_clear = tx.is_some_and(|t| t.staged_ik_clears.contains(layer));
+        if staged_set || (committed_exists && !staged_clear) {
+            return true;
+        }
+        let committed_count = if cleared_all {
+            0
+        } else {
+            self.phase3e
+                .as_deref()
+                .map_or(0, |h| h.ik_layer_count(mod_id))
+        };
+        let added = tx.map_or(0, |t| {
+            t.staged_ik_sets
+                .iter()
+                .filter(|k| {
+                    cleared_all
+                        || self
+                            .phase3e
+                            .as_deref()
+                            .is_none_or(|h| !h.has_ik_layer(mod_id, k))
+                })
+                .count()
+        });
+        let removed = if cleared_all {
+            0
+        } else {
+            tx.map_or(0, |t| {
+                t.staged_ik_clears
+                    .iter()
+                    .filter(|k| {
+                        self.phase3e
+                            .as_deref()
+                            .is_some_and(|h| h.has_ik_layer(mod_id, k))
+                    })
+                    .count()
+            })
+        };
+        let effective = committed_count.saturating_add(added).saturating_sub(removed);
+        effective < crate::phase3e::MAX_IK_LAYERS_PER_MOD
+    }
+
+    pub(super) fn can_insert_ragdoll_layer(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        layer: &str,
+    ) -> bool {
+        let committed_exists = self
+            .phase3e
+            .as_deref()
+            .is_some_and(|h| h.has_ragdoll_layer(mod_id, layer));
+        let tx = self.open.get(owner);
+        let staged_set = tx.is_some_and(|t| t.staged_ragdoll_sets.contains(layer));
+        let staged_clear = tx.is_some_and(|t| t.staged_ragdoll_clears.contains(layer));
+        if staged_set || (committed_exists && !staged_clear) {
+            return true;
+        }
+        let committed_count = self
+            .phase3e
+            .as_deref()
+            .map_or(0, |h| h.ragdoll_layer_count(mod_id));
+        let added = tx.map_or(0, |t| {
+            t.staged_ragdoll_sets
+                .iter()
+                .filter(|k| {
+                    self.phase3e
+                        .as_deref()
+                        .is_none_or(|h| !h.has_ragdoll_layer(mod_id, k))
+                })
+                .count()
+        });
+        let removed = tx.map_or(0, |t| {
+            t.staged_ragdoll_clears
+                .iter()
+                .filter(|k| {
+                    self.phase3e
+                        .as_deref()
+                        .is_some_and(|h| h.has_ragdoll_layer(mod_id, k))
+                })
+                .count()
+        });
+        let effective = committed_count.saturating_add(added).saturating_sub(removed);
+        effective < crate::phase3e::MAX_RAGDOLL_LAYERS_PER_MOD
+    }
+
+    pub(super) fn has_effective_interior_cell(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        cell_key: &str,
+    ) -> bool {
+        if self
+            .open
+            .get(owner)
+            .is_some_and(|t| t.staged_interior_cells.contains(cell_key))
+        {
+            return true;
+        }
+        self.phase3b
+            .as_deref()
+            .is_some_and(|h| h.has_interior_cell(mod_id, cell_key))
+    }
+
+    pub(super) fn has_effective_door_portal(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        portal_key: &str,
+    ) -> bool {
+        if self
+            .open
+            .get(owner)
+            .is_some_and(|t| t.staged_door_portals.contains(portal_key))
+        {
+            return true;
+        }
+        self.phase3b
+            .as_deref()
+            .is_some_and(|h| h.has_door_portal(mod_id, portal_key))
+    }
+
+    pub(super) fn has_effective_navmesh_region(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        region_key: &str,
+    ) -> bool {
+        if self
+            .open
+            .get(owner)
+            .is_some_and(|t| t.staged_navmesh_regions.values().any(|k| k == region_key))
+        {
+            return true;
+        }
+        self.phase3b
+            .as_deref()
+            .is_some_and(|h| h.has_navmesh_region(mod_id, region_key))
+    }
+
+    pub(super) fn can_insert_sculpt_layer(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        layer: &str,
+    ) -> bool {
+        let committed_exists = self
+            .phase3b
+            .as_deref()
+            .is_some_and(|h| h.has_sculpt_layer(mod_id, layer));
+        let tx = self.open.get(owner);
+        let staged_set = tx.is_some_and(|t| t.staged_sculpt_sets.contains(layer));
+        let staged_clear = tx.is_some_and(|t| t.staged_sculpt_clears.contains(layer));
+        if staged_set || (committed_exists && !staged_clear) {
+            return true;
+        }
+        let committed_count = self
+            .phase3b
+            .as_deref()
+            .map_or(0, |h| h.committed_sculpt_layer_count(mod_id));
+        let added = tx.map_or(0, |t| {
+            t.staged_sculpt_sets
+                .iter()
+                .filter(|k| {
+                    self.phase3b
+                        .as_deref()
+                        .is_none_or(|h| !h.has_sculpt_layer(mod_id, k))
+                })
+                .count()
+        });
+        let removed = tx.map_or(0, |t| {
+            t.staged_sculpt_clears
+                .iter()
+                .filter(|k| {
+                    self.phase3b
+                        .as_deref()
+                        .is_some_and(|h| h.has_sculpt_layer(mod_id, k))
+                })
+                .count()
+        });
+        let effective = committed_count.saturating_add(added).saturating_sub(removed);
+        effective < crate::phase3b::MAX_TERRAIN_SCULPT_LAYERS_PER_MOD
     }
 
     pub(super) fn weather_state(&self) -> WeatherStateSnapshot {
@@ -296,7 +1361,89 @@ impl ScopeState {
                             phase2d.apply_actions(&[Phase2dAction::Command { owner, command }]);
                         }
                     }
+                    ScopeAction::Phase3b { owner, command } => {
+                        if let Some(phase3b) = &self.phase3b {
+                            phase3b.apply_actions(&[Phase3bAction::Command { owner, command }]);
+                        }
+                    }
+                    ScopeAction::Phase3c { owner, command } => {
+                        if let Some(phase3c) = &self.phase3c {
+                            phase3c.apply_actions(&[Phase3cAction::Command { owner, command }]);
+                        }
+                    }
+                    ScopeAction::Phase3e { owner, command } => {
+                        if let Some(phase3e) = &self.phase3e {
+                            phase3e.apply_actions(&[Phase3eAction::Command { owner, command }]);
+                        }
+                    }
+                    ScopeAction::Phase4a { owner, command } => {
+                        if let Some(phase4a) = &self.phase4a {
+                            phase4a.apply_actions(&[Phase4aAction::Command { owner, command }]);
+                        }
+                    }
+                    ScopeAction::Phase3f { owner, command } => {
+                        if let Some(phase3f) = &self.phase3f {
+                            phase3f.apply_actions(&[Phase3fAction::Command { owner, command }]);
+                        }
+                    }
+                    ScopeAction::Phase3h { owner, command } => {
+                        Self::apply_committed_phase3h_tracking(
+                            &mut self.committed_sim_agent_keys,
+                            &mut self.committed_reverb_layers,
+                            &owner,
+                            &command,
+                        );
+                        if let Some(phase3h) = &self.phase3h {
+                            phase3h.apply_actions(&[Phase3hAction::Command { owner, command }]);
+                        }
+                    }
+                    ScopeAction::AudioLive { owner, command } => {
+                        if let Some(audio_live) = &self.audio_live {
+                            audio_live.apply_actions(&[AudioLiveAction::Command {
+                                owner,
+                                command,
+                            }]);
+                        }
+                    }
+                    ScopeAction::InteropPublish {
+                        publisher_mod_id,
+                        topic,
+                        payload,
+                    } => {
+                        self.interop
+                            .enqueue_topic_deliveries(&publisher_mod_id, &topic, &payload);
+                    }
                     ScopeAction::Scope(event) => {
+                        match &event {
+                            ScopeEvent::HandlesReleased { owner, released } => {
+                                if let Some(map) = self.committed_sim_agent_keys.get_mut(owner) {
+                                    for (tok, res) in released {
+                                        if res.kind == HandleKind::SimAgent {
+                                            map.remove(tok);
+                                        }
+                                    }
+                                    if map.is_empty() {
+                                        self.committed_sim_agent_keys.remove(owner);
+                                    }
+                                }
+                            }
+                            ScopeEvent::LayersCleared {
+                                owner,
+                                name,
+                                targets,
+                            } if targets.iter().any(|t| {
+                                t.starts_with(crate::phase3h::REVERB_LAYER_TARGET_PREFIX)
+                            }) =>
+                            {
+                                if let Some(set) = self.committed_reverb_layers.get_mut(owner) {
+                                    set.remove(name.as_str());
+                                    if set.is_empty() {
+                                        self.committed_reverb_layers.remove(owner);
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
                         self.adapter.apply(&event);
                         if let Some(phase2a) = &self.phase2a {
                             phase2a.apply_action(Phase2aAction::Scope(event.clone()));
@@ -314,7 +1461,25 @@ impl ScopeState {
                             phase2c1.apply_actions(&[Phase2c1Action::Scope(event.clone())]);
                         }
                         if let Some(phase2d) = &self.phase2d {
-                            phase2d.apply_actions(&[Phase2dAction::Scope(event)]);
+                            phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase3b) = &self.phase3b {
+                            phase3b.apply_actions(&[Phase3bAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase3c) = &self.phase3c {
+                            phase3c.apply_actions(&[Phase3cAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase3e) = &self.phase3e {
+                            phase3e.apply_actions(&[Phase3eAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase3f) = &self.phase3f {
+                            phase3f.apply_actions(&[Phase3fAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase4a) = &self.phase4a {
+                            phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
+                        }
+                        if let Some(phase3h) = &self.phase3h {
+                            phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
                         }
                     }
                 }
@@ -356,6 +1521,42 @@ impl ScopeState {
                 released_count += self.handles.release_any(&owner, token).len();
             }
         }
+        if let Some(phase3b) = &self.phase3b {
+            for (owner, token) in phase3b.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase3c) = &self.phase3c {
+            for (owner, token) in phase3c.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase3e) = &self.phase3e {
+            for (owner, token) in phase3e.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase3f) = &self.phase3f {
+            for (owner, token) in phase3f.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase4a) = &self.phase4a {
+            for (owner, token) in phase4a.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase3h) = &self.phase3h {
+            for (owner, token) in phase3h.drain_finished_handles() {
+                if let Some(map) = self.committed_sim_agent_keys.get_mut(&owner) {
+                    map.remove(&token);
+                    if map.is_empty() {
+                        self.committed_sim_agent_keys.remove(&owner);
+                    }
+                }
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
         released_count
     }
 
@@ -374,6 +1575,13 @@ impl ScopeState {
                 }
                 Undo::HandleRestore(token, entry) => self.handles.restore(token, entry),
                 Undo::HandleRemove(token) => self.handles.remove_uncommitted(owner, token),
+                Undo::AudioLiveRuleRestore(category) => {
+                    self.audio_live_rules.set_rule(owner, &category);
+                }
+                Undo::AudioLiveRuleRemove(category) => {
+                    self.audio_live_rules.clear_rule(owner, &category);
+                }
+                Undo::Interop(undo) => self.interop.apply_undo(undo),
             }
         }
     }
@@ -402,7 +1610,25 @@ impl ScopeState {
                     phase2c1.apply_actions(&[Phase2c1Action::Scope(event.clone())]);
                 }
                 if let Some(phase2d) = &self.phase2d {
-                    phase2d.apply_actions(&[Phase2dAction::Scope(event)]);
+                    phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
+                }
+                if let Some(phase3b) = &self.phase3b {
+                    phase3b.apply_actions(&[Phase3bAction::Scope(event.clone())]);
+                }
+                if let Some(phase3c) = &self.phase3c {
+                    phase3c.apply_actions(&[Phase3cAction::Scope(event.clone())]);
+                }
+                if let Some(phase3e) = &self.phase3e {
+                    phase3e.apply_actions(&[Phase3eAction::Scope(event.clone())]);
+                }
+                if let Some(phase3f) = &self.phase3f {
+                    phase3f.apply_actions(&[Phase3fAction::Scope(event.clone())]);
+                }
+                if let Some(phase4a) = &self.phase4a {
+                    phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
+                }
+                if let Some(phase3h) = &self.phase3h {
+                    phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
                 }
             }
         }
@@ -504,6 +1730,328 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn record_phase3b_command(&mut self, owner: &OwnerScope, command: Phase3bCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => {
+                match &command {
+                    Phase3bCommand::DefineInteriorCell { spec, .. } => {
+                        transaction.staged_interior_cells.insert(spec.cell_key.clone());
+                    }
+                    Phase3bCommand::RegisterDoorPortal { spec, .. } => {
+                        transaction.staged_door_portals.insert(spec.portal_key.clone());
+                    }
+                    Phase3bCommand::BakeNavmeshRegion { token, spec } => {
+                        transaction
+                            .staged_navmesh_regions
+                            .insert(*token, spec.region_key.clone());
+                    }
+                    Phase3bCommand::ClearNavmeshRegion { token } => {
+                        transaction.staged_navmesh_regions.remove(token);
+                    }
+                    Phase3bCommand::SetTerrainSculptLayer { layer, .. } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_sculpt_clears.remove(&name);
+                        transaction.staged_sculpt_sets.insert(name);
+                    }
+                    Phase3bCommand::ClearTerrainSculptLayer { layer } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_sculpt_sets.remove(&name);
+                        transaction.staged_sculpt_clears.insert(name);
+                    }
+                    Phase3bCommand::TeleportToInterior { .. } | Phase3bCommand::ExitInterior => {}
+                }
+                transaction.actions.push(ScopeAction::Phase3b {
+                    owner: owner.clone(),
+                    command,
+                });
+            }
+            None => {
+                if let Some(phase3b) = &self.phase3b {
+                    phase3b.apply_actions(&[Phase3bAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase3c_command(&mut self, owner: &OwnerScope, command: Phase3cCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => {
+                match &command {
+                    Phase3cCommand::RegisterPostShader { token, spec } => {
+                        transaction.staged_removed_post_shaders.remove(token);
+                        transaction
+                            .staged_post_shaders
+                            .insert(*token, spec.shader_key.clone());
+                    }
+                    Phase3cCommand::RemovePostShader { token } => {
+                        transaction.staged_post_shaders.remove(token);
+                        transaction.staged_removed_post_shaders.insert(*token);
+                    }
+                    Phase3cCommand::CreateRenderCamera { token, spec } => {
+                        transaction.staged_removed_render_cameras.remove(token);
+                        transaction
+                            .staged_render_cameras
+                            .insert(*token, spec.camera_key.clone());
+                    }
+                    Phase3cCommand::DestroyRenderCamera { token } => {
+                        transaction.staged_render_cameras.remove(token);
+                        transaction.staged_removed_render_cameras.insert(*token);
+                    }
+                    Phase3cCommand::SetMaterialOverrideLayer { layer, .. } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_material_clears.remove(&name);
+                        transaction.staged_material_sets.insert(name);
+                    }
+                    Phase3cCommand::ClearMaterialOverrideLayer { layer } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_material_sets.remove(&name);
+                        transaction.staged_material_clears.insert(name);
+                    }
+                    Phase3cCommand::UpdatePostShaderUniforms { .. }
+                    | Phase3cCommand::UpdateRenderCamera { .. }
+                    | Phase3cCommand::BindRenderCameraToHud { .. }
+                    | Phase3cCommand::BindRenderCameraToMesh { .. } => {}
+                }
+                transaction.actions.push(ScopeAction::Phase3c {
+                    owner: owner.clone(),
+                    command,
+                });
+            }
+            None => {
+                if let Some(phase3c) = &self.phase3c {
+                    phase3c.apply_actions(&[Phase3cAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase3e_command(&mut self, owner: &OwnerScope, command: Phase3eCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => {
+                match &command {
+                    Phase3eCommand::SetIkTarget { layer, .. } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_ik_clears.remove(&name);
+                        transaction.staged_ik_sets.insert(name);
+                    }
+                    Phase3eCommand::ClearIkTarget { layer } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_ik_sets.remove(&name);
+                        transaction.staged_ik_clears.insert(name);
+                    }
+                    Phase3eCommand::ClearAllIkTargets => {
+                        transaction.staged_ik_sets.clear();
+                        transaction.staged_ik_clears.clear();
+                        transaction.staged_ik_cleared_all = true;
+                    }
+                    Phase3eCommand::SetActiveRagdoll { layer, .. } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_ragdoll_clears.remove(&name);
+                        transaction.staged_ragdoll_sets.insert(name);
+                    }
+                    Phase3eCommand::ClearActiveRagdoll { layer } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_ragdoll_sets.remove(&name);
+                        transaction.staged_ragdoll_clears.insert(name);
+                    }
+                    Phase3eCommand::SpawnSkinnedRig { .. }
+                    | Phase3eCommand::SetRigTransform { .. }
+                    | Phase3eCommand::PlayRigClip { .. }
+                    | Phase3eCommand::StopRigClip { .. }
+                    | Phase3eCommand::SetRigJointOverride { .. }
+                    | Phase3eCommand::ClearRigJointOverride { .. }
+                    | Phase3eCommand::DestroySkinnedRig { .. }
+                    | Phase3eCommand::ImpulseActiveRagdoll { .. } => {}
+                }
+                transaction.actions.push(ScopeAction::Phase3e {
+                    owner: owner.clone(),
+                    command,
+                });
+            }
+            None => {
+                if let Some(phase3e) = &self.phase3e {
+                    phase3e.apply_actions(&[Phase3eAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase4a_command(&mut self, owner: &OwnerScope, command: Phase4aCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => transaction.actions.push(ScopeAction::Phase4a {
+                owner: owner.clone(),
+                command,
+            }),
+            None => {
+                if let Some(phase4a) = &self.phase4a {
+                    phase4a.apply_actions(&[Phase4aAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase3f_command(&mut self, owner: &OwnerScope, command: Phase3fCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => {
+                match &command {
+                    Phase3fCommand::UpsertWidget { token, widget } => {
+                        let key = (*token, widget.widget_id.clone());
+                        transaction.staged_ui_removes.remove(&key);
+                        transaction
+                            .staged_ui_upserts
+                            .insert(key, widget.kind.is_preview_3d());
+                    }
+                    Phase3fCommand::RemoveWidget { token, widget_id } => {
+                        let key = (*token, widget_id.clone());
+                        transaction.staged_ui_upserts.remove(&key);
+                        transaction.staged_ui_removes.insert(key);
+                    }
+                    Phase3fCommand::DestroyPanel { token } => {
+                        transaction.staged_ui_destroyed_panels.insert(*token);
+                        transaction.staged_ui_upserts.retain(|(t, _), _| t != token);
+                        transaction.staged_ui_removes.retain(|(t, _)| t != token);
+                    }
+                    Phase3fCommand::CreatePanel { .. }
+                    | Phase3fCommand::SetPanelVisible { .. }
+                    | Phase3fCommand::SetWidgetValue { .. } => {}
+                }
+                transaction.actions.push(ScopeAction::Phase3f {
+                    owner: owner.clone(),
+                    command,
+                });
+            }
+            None => {
+                if let Some(phase3f) = &self.phase3f {
+                    phase3f.apply_actions(&[Phase3fAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase3h_command(&mut self, owner: &OwnerScope, command: Phase3hCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => {
+                match &command {
+                    Phase3hCommand::RegisterSimAgent { token, spec } => {
+                        transaction.staged_removed_sim_agents.remove(token);
+                        transaction.staged_sim_agents.insert(
+                            *token,
+                            SimAgentSnapshot {
+                                token: *token,
+                                agent_key: spec.agent_key.clone(),
+                                kind: spec.kind,
+                                state: SimAgentState::VirtualOffscreen,
+                                world_id: spec.world_id,
+                                pos: spec.pos,
+                                yaw: 0.0,
+                                waypoint_index: 0,
+                                materialized_ref: None,
+                                payload: spec.payload.clone(),
+                            },
+                        );
+                    }
+                    Phase3hCommand::UpdateSimAgent {
+                        token,
+                        pos,
+                        payload,
+                        ..
+                    } => {
+                        if let Some(snap) = transaction.staged_sim_agents.get_mut(token) {
+                            if let Some(p) = pos {
+                                snap.pos = *p;
+                            }
+                            if let Some(pl) = payload {
+                                snap.payload = pl.clone();
+                            }
+                        } else {
+                            let entry = transaction
+                                .staged_sim_updates
+                                .entry(*token)
+                                .or_insert((None, None));
+                            if let Some(p) = pos {
+                                entry.0 = Some(*p);
+                            }
+                            if let Some(pl) = payload {
+                                entry.1 = Some(pl.clone());
+                            }
+                        }
+                    }
+                    Phase3hCommand::UnregisterSimAgent { token } => {
+                        transaction.staged_sim_agents.remove(token);
+                        transaction.staged_sim_updates.remove(token);
+                        transaction.staged_removed_sim_agents.insert(*token);
+                    }
+                    Phase3hCommand::SetReverbZone { layer, .. } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_reverb_clears.remove(&name);
+                        transaction.staged_reverb_sets.insert(name);
+                    }
+                    Phase3hCommand::ClearReverbZone { layer } => {
+                        let name = layer.as_str().to_owned();
+                        transaction.staged_reverb_sets.remove(&name);
+                        transaction.staged_reverb_clears.insert(name);
+                    }
+                    Phase3hCommand::ClearAllReverbZones => {
+                        transaction.staged_reverb_sets.clear();
+                        transaction.staged_reverb_clears.clear();
+                        transaction.staged_reverb_cleared_all = true;
+                    }
+                    Phase3hCommand::SetListenerOverride { .. } => {}
+                }
+                transaction.actions.push(ScopeAction::Phase3h {
+                    owner: owner.clone(),
+                    command,
+                });
+            }
+            None => {
+                Self::apply_committed_phase3h_tracking(
+                    &mut self.committed_sim_agent_keys,
+                    &mut self.committed_reverb_layers,
+                    owner,
+                    &command,
+                );
+                if let Some(phase3h) = &self.phase3h {
+                    phase3h.apply_actions(&[Phase3hAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn clear_all_layers_prefix(&mut self, owner: &OwnerScope, prefix: &str) -> bool {
+        let removed = self
+            .layers
+            .remove_owner_matching(owner, |t| t.starts_with(prefix));
+        if removed.is_empty() {
+            return false;
+        }
+        if let Some(transaction) = self.open.get_mut(owner) {
+            for (target, name, entry) in removed {
+                transaction
+                    .undo
+                    .push(Undo::LayerRestore(target, name, entry));
+            }
+        }
+        true
+    }
+
     /// Remove `owner`'s layer named `name` on one specific target (for subsystem
     /// `clear-*-layer` calls without disturbing same-named layers in other subsystems).
     pub(super) fn clear_layer_target(
@@ -555,7 +2103,18 @@ impl ScopeState {
         if removed.is_empty() {
             return false;
         }
-        let targets = removed.iter().map(|(target, _)| target.clone()).collect();
+        let targets: Vec<ScopeTarget> = removed.iter().map(|(target, _)| target.clone()).collect();
+        if targets
+            .iter()
+            .any(|t| t.starts_with(crate::phase3h::REVERB_LAYER_TARGET_PREFIX))
+        {
+            if let Some(transaction) = self.open.get_mut(owner) {
+                transaction.staged_reverb_sets.remove(name.as_str());
+                transaction
+                    .staged_reverb_clears
+                    .insert(name.as_str().to_owned());
+            }
+        }
         let undo = removed
             .into_iter()
             .map(|(target, entry)| Undo::LayerRestore(target, name.clone(), entry))
@@ -580,6 +2139,26 @@ impl ScopeState {
         kind: HandleKind,
     ) -> Result<(), HandleError> {
         let released = self.handles.release(owner, token, kind)?;
+        if let Some(transaction) = self.open.get_mut(owner) {
+            for (rel_tok, entry) in &released {
+                match entry.resource.kind {
+                    HandleKind::PostShader => {
+                        transaction.staged_post_shaders.remove(rel_tok);
+                        transaction.staged_removed_post_shaders.insert(*rel_tok);
+                    }
+                    HandleKind::RenderCamera => {
+                        transaction.staged_render_cameras.remove(rel_tok);
+                        transaction.staged_removed_render_cameras.insert(*rel_tok);
+                    }
+                    HandleKind::SimAgent => {
+                        transaction.staged_sim_agents.remove(rel_tok);
+                        transaction.staged_sim_updates.remove(rel_tok);
+                        transaction.staged_removed_sim_agents.insert(*rel_tok);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let summary = released
             .iter()
             .map(|(token, entry)| (*token, entry.resource))
@@ -642,7 +2221,41 @@ impl ScopeState {
             phase2c1.apply_actions(&[Phase2c1Action::Scope(event.clone())]);
         }
         if let Some(phase2d) = &self.phase2d {
-            phase2d.apply_actions(&[Phase2dAction::Scope(event)]);
+            phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
+        }
+        if let Some(phase3b) = &self.phase3b {
+            phase3b.apply_actions(&[Phase3bAction::Scope(event.clone())]);
+        }
+        if let Some(phase3c) = &self.phase3c {
+            phase3c.apply_actions(&[Phase3cAction::Scope(event.clone())]);
+        }
+        if let Some(phase3e) = &self.phase3e {
+            phase3e.apply_actions(&[Phase3eAction::Scope(event.clone())]);
+        }
+        if let Some(phase3f) = &self.phase3f {
+            phase3f.apply_actions(&[Phase3fAction::Scope(event.clone())]);
+        }
+        self.committed_sim_agent_keys.remove(owner);
+        self.committed_reverb_layers.remove(owner);
+        if let Some(phase4a) = &self.phase4a {
+            phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
+        }
+        if let Some(phase3h) = &self.phase3h {
+            phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
+        }
+        if let Some(assets) = &self.phase3_1_assets {
+            assets.retire_owner(owner);
+        }
+        self.audio_live_rules.retire_owner(owner);
+        if let Some(audio_live) = &self.audio_live {
+            audio_live.apply_actions(&[AudioLiveAction::RetireOwner { owner: owner.clone() }]);
+        }
+        if owner.tier == TierKind::Gameplay {
+            if reason == RetireReason::Restore {
+                self.interop.clear_pending_topics_for_mod(&owner.mod_id);
+            } else {
+                self.interop.retire_mod(&owner.mod_id);
+            }
         }
         true
     }
@@ -757,6 +2370,10 @@ impl TierScope {
         self.state().commit(&self.owner);
     }
 
+    pub(super) fn rollback(&self) {
+        self.state().rollback(&self.owner);
+    }
+
     pub(super) fn retire(&self, reason: RetireReason) -> bool {
         self.state().retire_owner(&self.owner, reason)
     }
@@ -789,6 +2406,7 @@ impl super::Host {
         let module = self.mods.iter().find(|m| m.id == id)?;
         match tier {
             TierKind::Gameplay => Some(module.gameplay.as_ref()?.store.data().scope.owner.clone()),
+            TierKind::Motion => Some(module.motion.as_ref()?.store.data().scope.owner.clone()),
             TierKind::Visual => Some(
                 module
                     .visual
@@ -896,7 +2514,12 @@ impl super::Host {
             }
         }
         *module.visual.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        module.motion = None;
         self.loaded
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        self.loaded_api
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(id);

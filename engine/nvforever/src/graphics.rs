@@ -287,6 +287,10 @@ pub struct Graphics {
     /// switch; `NVF_SSGI=1`/`0`/`debug` overrides it in a build with the developer aids)
     /// [design, #3827].
     pub ssgi: bool,
+    /// Screen-space reflections on authored materials (surface_buffer/reflect.rs; off in every
+    /// preset, fixed at the start, the row on with a reflection cube puts the thin surface buffer
+    /// on and keeps the world view HDR) [design, #6151].
+    pub screen_space_reflections: bool,
     /// The sun's light in the air (medium_air_demand.rs; a prototype, off in every preset)
     /// [design, #3032 stage 3].
     pub volumetric_light: bool,
@@ -347,7 +351,7 @@ impl Reflections {
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
 /// shadow-filter, full-detail, distant-object, cloud-level, reflection and bounce-look choices
 /// that are not vanilla's, in the order of [`Graphics::describe`].
-pub const KEYS: [&str; 41] = [
+pub const KEYS: [&str; 42] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -382,6 +386,7 @@ pub const KEYS: [&str; 41] = [
     "physical-pbr",
     "subsurface-scattering",
     "ssgi",
+    "screen-space-reflections",
     "distant-lights",
     "authored-reflections-scene",
     "rt-bounce-light",
@@ -475,6 +480,9 @@ impl Graphics {
             physical_pbr: false,
             subsurface_scattering: false,
             ssgi: false,
+            // Off in every preset: an experiment of our own [design, #6151; the fork owner's
+            // decision, 2026-12-12].
+            screen_space_reflections: false,
             // Off in every preset: a prototype of our own [design, #3032 stage 3].
             volumetric_light: false,
             // Off in every preset: additions of our own that need ray tracing [design, #3009].
@@ -535,6 +543,7 @@ impl Graphics {
             "physical-pbr" => &mut self.physical_pbr,
             "subsurface-scattering" => &mut self.subsurface_scattering,
             "ssgi" => &mut self.ssgi,
+            crate::surface_buffer::reflect::KEY => &mut self.screen_space_reflections,
             AUTHORED_MATERIALS_KEY => &mut self.authored_materials,
             "distant-lights" => &mut self.distant_lights,
             "volumetric-light" => &mut self.volumetric_light,
@@ -635,6 +644,7 @@ impl Graphics {
             (self.physical_pbr, "physical PBR lighting"),
             (self.subsurface_scattering, "subsurface scattering"),
             (self.ssgi, "screen-space global illumination"),
+            (self.screen_space_reflections, "screen-space reflections on authored materials"),
             (self.distant_lights, "distant lights"),
             (self.rt_bounce_light, "ray-traced bounce light"),
             (self.rt_bounce_light && self.rt_bounce_outdoors, "ray-traced bounce light outdoors"),
@@ -1251,7 +1261,7 @@ fn apply(
     fsr_support: Res<crate::fsr::FsrSupport>,
     status: Option<Res<UpscalerStatus>>,
     mut sky: ResMut<SkyState>,
-    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
+    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Option<&crate::upscaler::scale::BilinearUpscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
     suns: Query<(Entity, &DirectionalLight), With<Sun>>,
     eye: Res<crate::eye_adapt::EyeCurve>,
     cutouts: Option<ResMut<nvf_assets::nif_material::BlendedCutouts>>,
@@ -1269,17 +1279,21 @@ fn apply(
     let upscaler = crate::upscaler::effective_temporal(g.upscaler, fsr_support.0, status.as_deref());
     // FSR's preparation and pass draw FSR and MetalFX alike (`metalfx` picks the reconstruction).
     let (fsr, dlss, sgsr2, metalfx) = (upscaler.fsr_pipeline(), upscaler.dlss(), upscaler.sgsr2(), upscaler.metalfx().is_some());
-    let temporal = upscaler != UpscalerChoice::Off;
+    let temporal = upscaler.is_temporal();
+    // The Upscaler row's Bilinear (#2414, upscaler/scale.rs): the plain render scale at the
+    // mode's size. Not temporal: no motion vectors, jitter or history; FXAA and SMAA stay.
+    let bilinear = upscaler.bilinear();
     // A plain render scale (upscaler/scale.rs, macOS full screen below the display's size):
-    // only without a temporal upscaler, which already draws below the window's size. It needs
-    // the single-sampled HDR view the upscalers' common preparation needs.
+    // only without an upscaler (temporal or Bilinear), which already draws below the window's
+    // size. It needs the single-sampled HDR view the upscalers' common preparation needs.
     let asked_scale = scale_wanted.and_then(|w| w.0);
-    let scale = asked_scale.filter(|_| !temporal);
+    let upscaling = upscaler != UpscalerChoice::Off;
+    let scale = asked_scale.filter(|_| !upscaling);
     // Said when a temporal upscaler takes the render scale's place, since `window_mode`
     // announced the scale without knowing the upscaler.
     // (A static: `apply` is at Bevy's limit of system parameters.)
     static SET_ASIDE: std::sync::Mutex<Option<(UVec2, UpscalerChoice)>> = std::sync::Mutex::new(None);
-    let aside = asked_scale.filter(|_| temporal).map(|s| (s, upscaler));
+    let aside = asked_scale.filter(|_| upscaling).map(|s| (s, upscaler));
     if let Ok(mut said) = SET_ASIDE.lock() {
         if *said != aside {
             if let Some((s, u)) = aside {
@@ -1288,7 +1302,7 @@ fn apply(
             *said = aside;
         }
     }
-    let single_sampled = temporal || scale.is_some();
+    let single_sampled = temporal || scale.is_some() || bilinear.is_some();
     // TAA steps aside under the render scale as under an upscaler: its jitter and mip bias
     // would be the scale's zeros (`scale::policy`), and it would resolve the stretched picture.
     let taa_on = g.screen_aa == ScreenAa::Taa && !single_sampled;
@@ -1298,9 +1312,10 @@ fn apply(
         cutouts.set_if_neq(nvf_assets::nif_material::BlendedCutouts(temporal));
     }
     let want_msaa = if g.screen_aa == ScreenAa::Off && !single_sampled { msaa.0 } else { Msaa::Off };
-    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, taa, fxaa, smaa)| {
+    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, actual_bilinear, taa, fxaa, smaa)| {
         *actual_msaa == want_msaa && actual_fsr.map(|f| (f.quality, f.metalfx)) == fsr.map(|q| (q, metalfx)) && actual_dlss.map(|d| d.quality) == dlss
             && actual_sgsr2.map(|s| s.0) == sgsr2
+            && actual_bilinear.map(|b| b.0) == bilinear
             && taa == taa_on
             && fxaa == (g.screen_aa == ScreenAa::Fxaa && !temporal)
             && smaa == (g.screen_aa == ScreenAa::Smaa && !temporal)
@@ -1324,6 +1339,7 @@ fn apply(
     let sgsr2_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.sgsr2() != sgsr2);
     let fsr_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.fsr_pipeline() != fsr);
     let dlss_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.dlss() != dlss);
+    let bilinear_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.bilinear() != bilinear);
     *done = Some((*g, msaa.0, fsr_support.0, upscaler, entities, air, hdr, scale));
     if let Some(mut work) = work {
         work.graphics += 1;
@@ -1362,7 +1378,9 @@ fn apply(
         // the glow and the upscaler say [design, #3032 decision 10]; the light in the air of
         // stage 3 likewise.
         // Physical lighting works on linear light up to the tonemapper (§3.25).
-        if temporal || g.volumetric_clouds || scale.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) {
+        // The screen-space reflections (#6151) read the surface buffer, which HDR views alone get
+        // (surface_buffer.rs `decide`), and add to the picture in linear light.
+        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
             e.insert(bevy::camera::Hdr);
         }
         // Eye adaptation (eye_adapt.rs) and the bright pass need the HDR view; each has
@@ -1412,6 +1430,16 @@ fn apply(
             e.insert((crate::upscaler::sgsr2::Sgsr2Upscaling(quality), TemporalJitter::default(), MipBias(-1.0)));
         } else {
             e.remove::<crate::upscaler::sgsr2::Sgsr2Upscaling>();
+        }
+        match bilinear {
+            Some(quality) => {
+                // As the render scale below: the common preparation's view query needs the
+                // jitter and mip bias, both zero (`scale::bilinear_policy`).
+                e.insert((crate::upscaler::scale::BilinearUpscaling(quality), TemporalJitter::default(), MipBias(0.0)));
+            }
+            None => {
+                e.remove::<crate::upscaler::scale::BilinearUpscaling>();
+            }
         }
         if !temporal {
             e.remove::<bevy::core_pipeline::prepass::MotionVectorPrepass>();
@@ -1482,6 +1510,9 @@ fn apply(
     }
     if let Some(quality) = sgsr2.filter(|_| sgsr2_changed) {
         info!("graphics: SGSR 2 {} active; native anti-aliasing off", quality.name());
+    }
+    if let Some(quality) = bilinear.filter(|_| bilinear_changed) {
+        info!("graphics: Bilinear {} active; no motion vectors or temporal pass, multisampling and TAA off", quality.name());
     }
 }
 
@@ -1581,6 +1612,80 @@ mod tests {
             assert!(!app.world().entity(camera).contains::<RenderScale>());
             assert_native_aa(&app, camera, selected);
         }
+    }
+
+    /// The Upscaler row's Bilinear (#2414): single-sampled and HDR with zero jitter and mip bias,
+    /// no motion vectors and no temporal upscaler's component, TAA set aside but FXAA and SMAA
+    /// kept; it is not temporal; Off restores the native choice exactly, nothing left behind.
+    #[test]
+    fn bilinear_has_no_motion_vectors_or_temporal_pass_and_off_restores_the_native_choice() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::upscaler::scale::BilinearUpscaling;
+        use crate::upscaler::prep::{self, UpscaleSettings};
+        use crate::upscaler::{Session, Unavailable};
+        // A session where nothing temporal can run: Bilinear draws all the same.
+        let none = Session {
+            streamline_loaded: false,
+            dlss: crate::upscaler::DlssState::Unavailable(Unavailable::NotWindows),
+            fsr: Some(Unavailable::FsrUnsupported),
+            sgsr2: Some(Unavailable::Sgsr2Unsupported),
+            metalfx: Some(Unavailable::MetalFxUnsupported),
+        };
+        for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
+            for quality in [UpscaleQuality::Quality, UpscaleQuality::Performance] {
+                let (mut app, camera) = aa_app(selected, false);
+                app.insert_resource(UpscalerStatus::new(none));
+                app.update();
+                assert_native_aa(&app, camera, selected);
+
+                let requested = UpscalerChoice::Bilinear(quality);
+                app.world_mut().resource_mut::<Graphics>().upscaler = requested;
+                app.world_mut().resource_mut::<UpscalerStatus>().update(requested);
+                app.update();
+                let entity = app.world().entity(camera);
+                assert_eq!(entity.get::<BilinearUpscaling>(), Some(&BilinearUpscaling(quality)), "{selected:?}");
+                assert!(!entity.contains::<bevy::core_pipeline::prepass::MotionVectorPrepass>(), "no motion vectors");
+                assert!(!entity.contains::<FsrUpscaling>() && !entity.contains::<DlssUpscaling>() && !entity.contains::<crate::upscaler::sgsr2::Sgsr2Upscaling>(), "no temporal pass");
+                assert!(!entity.contains::<crate::taa::TemporalAa>(), "TAA steps aside");
+                assert!(!entity.contains::<crate::upscaler::scale::RenderScale>());
+                assert_eq!(entity.get::<TemporalJitter>().map(|j| j.offset), Some(Vec2::ZERO), "no jitter");
+                assert_eq!(entity.get::<MipBias>().map(|m| m.0), Some(0.0), "no mip bias");
+                assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Off);
+                assert!(entity.contains::<bevy::camera::Hdr>());
+                assert_eq!(entity.contains::<Fxaa>(), selected == ScreenAa::Fxaa, "FXAA stays");
+                assert_eq!(entity.contains::<Smaa>(), selected == ScreenAa::Smaa, "SMAA stays");
+                assert!(!crate::upscaler::temporal_active(app.world()) && !fsr_active(app.world()));
+                assert_eq!(app.world().resource::<Graphics>().screen_aa, selected, "the saved native AA choice is kept");
+                // The render world's settings for this camera: Bilinear, at FSR's size, no jitter.
+                let settings = prep::camera_settings(None, None, None, false).or(entity.get::<BilinearUpscaling>().map(|b| UpscaleSettings::Bilinear(b.0))).unwrap();
+                let policy = prep::policy(settings, UVec2::new(1920, 1080), &wgpu::Limits::default(), |_| panic!("not DLSS")).unwrap();
+                assert_eq!((policy.render_size, policy.jitter_phases, policy.mip_bias), (quality.render_size(UVec2::new(1920, 1080)), 0, 0.0));
+
+                app.world_mut().resource_mut::<Graphics>().upscaler = UpscalerChoice::Off;
+                app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Off);
+                app.update();
+                assert!(!app.world().entity(camera).contains::<BilinearUpscaling>());
+                assert_native_aa(&app, camera, selected);
+            }
+        }
+    }
+
+    /// Bilinear wins over the macOS render scale, as a temporal upscaler does.
+    #[test]
+    fn bilinear_sets_the_render_scale_aside() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::upscaler::scale::{BilinearUpscaling, RenderScale, RenderScaleWanted};
+        let (mut app, camera) = aa_app(ScreenAa::Off, true);
+        app.insert_resource(RenderScaleWanted(Some(UVec2::new(1920, 1080))));
+        let requested = UpscalerChoice::Bilinear(crate::upscaler::UpscaleQuality::Balanced);
+        app.world_mut().resource_mut::<Graphics>().upscaler = requested;
+        let mut status = UpscalerStatus::new(crate::upscaler::Session::default());
+        status.update(requested);
+        app.insert_resource(status);
+        app.update();
+        let entity = app.world().entity(camera);
+        assert!(entity.contains::<BilinearUpscaling>());
+        assert!(!entity.contains::<RenderScale>());
     }
 
     /// A temporal upscaler wins over the render scale: no `RenderScale` while FSR draws.

@@ -7,7 +7,8 @@
 //! (`fnv_game::terminal::opening`). Winning the hacking game is the lock picking's
 //! crime when someone else owns the terminal (`crate::lockpick::LockOpened`). The menu
 //! lists the items whose conditions hold; choosing one runs its result script, shows its
-//! result text at the bottom, shows its note or opens its sub menu.
+//! result text at the bottom, shows its note or opens its sub menu. A result script that
+//! opens the barter menu (ShowBarterMenu) closes the terminal first ([`leave_for_barter`]).
 //!
 //! The screen is drawn into a picture ([`TerminalImage`]) that the engine puts on the
 //! screen of the game's monitor model (nvforever `terminal_view.rs`), as the original
@@ -520,7 +521,7 @@ impl Plugin for TerminalPlugin {
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, backdrop, touch::input, (keys, mouse, apply, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                (run_aid, follow_open, open, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
@@ -942,6 +943,20 @@ fn mouse(
                 out.write(TerminalInput::Back);
             }
         }
+    }
+}
+
+/// A script asked for the barter menu while the terminal is up (a result script's
+/// ShowBarterMenu: the Lucky 38 suite's "Upgrade Suite?", #7737): the terminal closes,
+/// and the barter menu opens over the world once it has (`crate::menu` holds the request
+/// while a terminal is open) [hypothesis: the owner's recollection that the original
+/// closes the terminal; an observer check can confirm].
+pub(crate) fn leave_for_barter(screen: Res<TerminalScreen>, script: Option<Res<ScriptState>>, mut next: ResMut<NextState<PlayState>>) {
+    if screen.0.is_none() {
+        return;
+    }
+    if script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.barter_requests.is_empty()) {
+        leave(&mut next, "a script opens the barter menu");
     }
 }
 
@@ -1416,7 +1431,7 @@ fn fade_out(mut commands: Commands, time: Res<Time<Real>>, mut fading: Query<(En
 }
 
 #[allow(clippy::too_many_arguments)]
-fn close(
+pub(crate) fn close(
     mut commands: Commands,
     mut screen: ResMut<TerminalScreen>,
     roots: Query<Entity, With<screen::ScreenRoot>>,

@@ -6,6 +6,16 @@ default). A page of its own rather than a section of `generated-lod.md`: that pa
 the distant meshes' bake, while this feature has its own height source, a GPU producer and
 a lighting term, and draws on the generated LOD only as one possible height source.
 
+**Beyond this map's window** (about 45,000 to 82,000 units away) a second, coarser map takes
+over with the row on, in both lighting modes: the far map of [far-shadows.md](far-shadows.md)
+(the same side, four times the texel, 128 × 128 cells, objects from the Level-4 blocks within
+their drawn reach; marched by the same pass into rows `side..2·side` of the same target, and
+read by the same receivers as `T = mix(T_all, min(T_near, T_out), w)`). This page describes the near map; what
+it says of the map's edge is the near map's edge. `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off`
+(dev-aids builds) leaves the far map out. With the row on the near map's cells are also raised by
+the placed statics' full models, in both lighting modes (far-shadows.md §9, with the same cut
+out of the cascades' cells); `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` leaves them out.
+
 Stages: T0 the height source (`engine/nvforever/src/sun_heightfield.rs`), T1 the
 shadow-height producer (`engine/nvforever/src/terrain_shadows.rs`, `terrain_shadows.wesl`),
 T2 the receivers (`engine/nvforever/src/sun_visibility.wesl`, through the sun visibility of
@@ -191,7 +201,8 @@ at the full diagonal) could step over a caster narrower than its step.
   stand up to one texel's relief above the receiver's own ground (test
   `slope_overshoot_is_within_a_texel_of_relief`): T2 needs a slope-scaled bias of about
   `texel · |slope|` (as built: "The bias" under T2).
-- Rays end at the map's edge: a ridge beyond it casts nothing. With T0's recentring the
+- Rays end at the map's edge: a ridge beyond it casts nothing into this map (the far map's
+  S_out brings it in, far-shadows.md). With T0's recentring the
   camera stays at least 11 cells (45,056 units) from the edge.
 
 **Cadence** [engineering choice, #2671 plan]. A new map only when T0's version changes or
@@ -350,8 +361,12 @@ would shorten every shadow by its factor times a texel. The relief costs the pro
 more loads a texel per map and widens the output from `Rg32Float` to `Rgba32Float` (4 MB a
 target at 512 × 512, two targets).
 
-**Edges.** T fades to 1 over the map's last 4 texels (1,024 units; smoothstep of the
-distance to the nearest edge) and is 1 outside the map, before any texture read
+**Edges.** Without a far map, the near term fades to 1 over the map's last 4 texels (1,024
+units; smoothstep of the distance to the nearest edge) and is 1 outside the map, before any
+texture read; with the far map published, that same edge weight `w` combines the two maps as
+`T = mix(T_all, min(T_near, T_out), w)`, so near shadows fade toward the far map's
+every-caster term rather than toward 1, and past the near map `T_all` alone shades
+(far-shadows.md §4)
 [engineering choice: marches end at the edge, so near it nothing is known]. Texels with no
 terrain hold S = −1e30 and shade nothing (test `invalid_texels_shade_nothing`); the bilinear
 filter fades a shadow into such a hole over one texel. Test `map_edge_fades_out`.

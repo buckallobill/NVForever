@@ -15,6 +15,13 @@ Microsoft or Obsidian Entertainment. See [LEGAL.md](LEGAL.md).
 3. Run `nvforever.exe` (or `./nvforever.sh` on Linux) and point it at your game folder
    when asked.
 
+The Windows programs are not code-signed yet, so the first start may bring up SmartScreen's
+**Windows protected your PC** with an unknown publisher. That is about the missing
+signature, not a detection. Download only from the releases page above and, if you want to
+be sure, compare the archive's checksum with `SHA256SUMS.txt` on the same release
+(`Get-FileHash` in PowerShell). If they match, open the prompt's details and choose to run
+the program.
+
 NVForever never writes into the game folder. Its settings, saves and logs live in
 `Documents\My Games\NVForever`. To keep them elsewhere (another drive, or out of a
 OneDrive-synced Documents), use **Home folder → Change…** on the launcher's Game folder

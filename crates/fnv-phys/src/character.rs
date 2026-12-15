@@ -303,6 +303,11 @@ pub struct Character {
     pub free_when_pinned: bool,
     /// Seconds the character has been pinned by the feet so far.
     pinned_for: f32,
+    /// The head is tucked by [`HEAD_GIVE`] (issue #6053): a step-up took the character
+    /// under a ceiling its whole height does not fit under, and the controller moves the
+    /// shorter shape until the whole character fits again ([`PhysWorld::plan_move`]). The
+    /// body's own collider keeps the whole height.
+    tucked: bool,
     /// The last time it was freed ([`Self::free_when_pinned`]), for the caller to report
     /// and take: where it was pinned and where it was put.
     pub freed: Option<Freed>,
@@ -543,6 +548,25 @@ impl Character {
         (vec3(self.feet) + Vector::Z * (self.params.height / 2.0)) * k
     }
 
+    /// Whether the head can be tucked by [`HEAD_GIVE`]: the shorter shape keeps both ends.
+    fn can_tuck(&self) -> bool {
+        self.params.height - HEAD_GIVE > 2.0 * self.params.radius
+    }
+
+    /// Give the character the shape with the head tucked by [`HEAD_GIVE`], the feet where
+    /// they are; returns the whole height and shape for [`Self::untuck`].
+    fn tuck(&mut self, k: f32) -> (f32, SharedShape) {
+        let full = (self.params.height, self.shape.clone());
+        self.params.height -= HEAD_GIVE;
+        self.shape = capsule(&self.params, k);
+        full
+    }
+
+    fn untuck(&mut self, (height, shape): (f32, SharedShape)) {
+        self.params.height = height;
+        self.shape = shape;
+    }
+
     fn controller(&self, k: f32) -> KinematicCharacterController {
         let p = &self.params;
         KinematicCharacterController {
@@ -649,6 +673,7 @@ impl PhysWorld {
             held_steps: 0,
             free_when_pinned: false,
             pinned_for: 0.0,
+            tucked: false,
             freed: None,
             modifiers: crate::movement_mod::CharacterModifiers::default(),
             ground_info: crate::movement_mod::GroundInfo::default(),
@@ -731,6 +756,7 @@ impl PhysWorld {
             air_top_z: moved(c.air_top_z),
             perch_base: moved(c.perch_base),
             held: None,
+            tucked: false,
             ..c
         }
     }
@@ -784,6 +810,7 @@ impl PhysWorld {
         c.held = None;
         c.perch_base = None;
         c.pinned_for = 0.0;
+        c.tucked = false;
         c.pending_velocity = None;
         c.pending_impulse = None;
         c.ground_info = crate::movement_mod::GroundInfo::default();
@@ -1108,9 +1135,28 @@ impl PhysWorld {
         if let Some(held) = self.held_move(c, &input) {
             return held;
         }
-        CONTACT_SCRATCH.with_borrow_mut(|scratch| {
+        // The whole shape, given back after a step planned with the head tucked (tucked
+        // before it, or by its step-up).
+        let full = (c.params.height, c.shape.clone());
+        if c.tucked {
+            c.tuck(self.k);
+        }
+        let planned = CONTACT_SCRATCH.with_borrow_mut(|scratch| {
             self.plan_sweeps(c, input, scratch, #[cfg(test)] false)
-        })
+        });
+        if c.params.height != full.0 {
+            c.untuck(full);
+        }
+        if c.tucked {
+            // Untucked as soon as the whole character fits where the step left it, with the
+            // controller's skin to spare above the head.
+            let k = self.k;
+            let solid = solid_for(c.ignore_layers, c.passes_characters);
+            let filter = QueryFilter::default().exclude_sensors().exclude_rigid_body(c.body).predicate(&solid);
+            let q = self.w.query_pipeline_with_filter(filter);
+            c.tucked = !fits(&q, c.shape.as_ref(), &Pose::from_translation(c.center(k) + Vector::Z * (c.params.skin * k)), k);
+        }
+        planned
     }
 
     fn plan_sweeps(
@@ -1576,18 +1622,68 @@ impl PhysWorld {
             let lift = q
                 .cast_shape(&pos, Vector::Z, c.shape.as_ref(), opts)
                 .map_or(c.params.step_height, |(_, hit)| (hit.time_of_impact / k - STEP_UP_MARGIN).clamp(0.0, c.params.step_height));
+            let want = Vector::new(desired.x, desired.y, 0.0) * k;
+            let further = |t: Vector| t.x * want.x + t.y * want.y > moved.translation.x * want.x + moved.translation.y * want.y + 1e-3 * k;
+            let mut stepped = None;
             if lift >= MIN_STEP_UP {
-                let want = Vector::new(desired.x, desired.y, 0.0) * k;
                 let base = crest_base(&q, c, walkable, k);
                 if let Some(t) = step_up_move(&q, &kcc, c, &pos, want, lift, walkable, base, k, dt, step_hits) {
-                    if t.x * want.x + t.y * want.y > moved.translation.x * want.x + moved.translation.y * want.y + 1e-3 * k {
-                        std::mem::swap(collisions, step_hits);
-                        touched_handles.extend(collisions.iter().map(|h| h.handle));
-                        moved.translation = t;
-                        moved.grounded = true;
-                        c.stepped += 1;
-                        c.perch_base.get_or_insert(base);
+                    if further(t) {
+                        stepped = Some((t, base));
                     }
+                }
+            }
+            // The head's give (issue #6053): a step the headroom held back is tried again
+            // with the head tucked by `HEAD_GIVE`; the character then stays tucked until its
+            // whole height fits (`plan_move`). A plank's upper end under a mobile home's
+            // door header is climbed so, as the original's player does (physics.md §6.9.4).
+            if stepped.is_none() && !c.tucked && lift < c.params.step_height && c.can_tuck() {
+                let full = c.tuck(k);
+                let tucked_pos = Pose::from_translation(c.center(k));
+                let tucked_lift = q
+                    .cast_shape(&tucked_pos, Vector::Z, c.shape.as_ref(), opts)
+                    .map_or(c.params.step_height, |(_, hit)| (hit.time_of_impact / k - STEP_UP_MARGIN).clamp(0.0, c.params.step_height));
+                if tucked_lift >= MIN_STEP_UP && tucked_lift > lift {
+                    let base = crest_base(&q, c, walkable, k);
+                    if let Some(t) = step_up_move(&q, &kcc, c, &tucked_pos, want, tucked_lift, walkable, base, k, dt, step_hits) {
+                        // A step up, not a slide under a lintel into the support's shell.
+                        if further(t) && t.z >= MIN_STEP_RISE * k {
+                            stepped = Some((t, base));
+                        }
+                    }
+                }
+                if stepped.is_some() {
+                    // Tucked for the rest of the step; `plan_move` gives the shape back.
+                    c.tucked = true;
+                } else {
+                    c.untuck(full);
+                }
+            }
+            if let Some((t, base)) = stepped {
+                std::mem::swap(collisions, step_hits);
+                touched_handles.extend(collisions.iter().map(|h| h.handle));
+                moved.translation = t;
+                moved.grounded = true;
+                c.stepped += 1;
+                c.perch_base.get_or_insert(base);
+            } else if !c.tucked && lift < MIN_STEP_UP && c.can_tuck() && lower_ahead(&q, c, [desired.x, desired.y], walkable, k) {
+                // A step down held back the same way: walking in over the plank's upper end,
+                // the head meets the header before the feet are off the end (issue #6053).
+                // A level floor under a low lintel still stops the character.
+                let full = c.tuck(k);
+                let tucked_pos = Pose::from_translation(c.center(k));
+                let flat = KinematicCharacterController { autostep: None, snap_to_ground: None, ..kcc };
+                step_hits.clear();
+                let m = flat.move_shape(dt, &q, c.shape.as_ref(), &tucked_pos, want, |hit| step_hits.push(hit));
+                if m.translation.x * want.x + m.translation.y * want.y > moved.translation.x * want.x + moved.translation.y * want.y + 1e-3 * k {
+                    std::mem::swap(collisions, step_hits);
+                    touched_handles.extend(collisions.iter().map(|h| h.handle));
+                    moved.translation = m.translation;
+                    moved.grounded = true;
+                    // Tucked for the rest of the step; `plan_move` gives the shape back.
+                    c.tucked = true;
+                } else {
+                    c.untuck(full);
                 }
             }
             #[cfg(test)]
@@ -1716,9 +1812,14 @@ impl PhysWorld {
             // Walked off an edge: the keys held now decide the air target.
             c.air_full = !air::is_zero(key);
             c.air_time = 0.0;
-            c.walked_off_z = Some(c.feet[2]);
+            // A launch (a mod's upward velocity or impulse) is not a walk off: taken for
+            // one, its fall back was pulled onto the ground it left once within
+            // `step_height` of it, the arc's last third lost in one step (#8100).
+            if !launched_up {
+                c.walked_off_z = Some(c.feet[2]);
+            }
         }
-        if c.grounded || jumping || c.swimming {
+        if c.grounded || jumping || launched_up || c.swimming {
             c.walked_off_z = None;
         }
         let top = c.air_top_z.unwrap_or(c.feet[2]);
@@ -2109,6 +2210,12 @@ const WALL_GAP: f32 = 0.7;
 /// step worth trying, game units [engineering choice].
 const STEP_UP_MARGIN: f32 = 0.1;
 const MIN_STEP_UP: f32 = 1.0;
+/// How far a step-up may tuck the head under a ceiling it would meet (issue #6053)
+/// [hypothesis: the original's player walks out of Ranger Station Charlie's mobile home
+/// onto the plank under its door header with the feet at 6864-6870, its head of about 130
+/// reaching up to about 5 above the header's lip (6994.7 by `fnvtool phys cell --ray`),
+/// physics.md §6.9.4; how the original gives its head the room is not measured].
+const HEAD_GIVE: f32 = 6.0;
 
 /// A step's horizontal motion counts as blocked below this share of what was asked
 /// [engineering choice].
@@ -2218,6 +2325,33 @@ fn step_up_move(
     // The step's contacts, for pushing and the touched list.
     Some(lowered)
 }
+
+/// Whether walkable ground [`STEP_PROBE`] ahead of `c`'s feet along `v` lies a step
+/// below what they rest on (the feet less their gap): more than [`MIN_STEP_UP`] and at
+/// most `step_height` lower.
+fn lower_ahead(q: &rapier3d::pipeline::QueryPipeline, c: &Character, v: [f32; 2], walkable: f32, k: f32) -> bool {
+    horizontal_dir(v).is_some_and(|d| {
+        let from = Vector::new(c.feet[0] + d[0] * STEP_PROBE, c.feet[1] + d[1] * STEP_PROBE, c.feet[2] - c.gap) * k;
+        let ray = rapier3d::geometry::Ray::new(from, -Vector::Z);
+        q.cast_ray_and_get_normal(&ray, c.params.step_height * k, true)
+            .is_some_and(|(_, r)| r.normal.z >= walkable && r.time_of_impact / k > MIN_STEP_UP)
+    })
+}
+
+/// Whether `shape` at `pose` overlaps nothing the query sees by more than [`FIT_DEPTH`]:
+/// resting on a support or touching a wall still fits.
+fn fits(q: &rapier3d::pipeline::QueryPipeline, shape: &dyn rapier3d::parry::shape::Shape, pose: &Pose, k: f32) -> bool {
+    q.intersect_shape(*pose, shape).all(|(_, co)| {
+        rapier3d::parry::query::contact(pose, shape, co.position(), co.shape(), 0.0)
+            .ok()
+            .flatten()
+            .is_none_or(|ct| ct.dist >= -FIT_DEPTH * k)
+    })
+}
+
+/// Overlap [`fits`] still takes for contact (game units) [engineering choice: well above
+/// the solver's rounding, well below any shell].
+const FIT_DEPTH: f32 = 0.01;
 
 /// Whether the shape [`step_up_move`] put down rests on a crest: an edge with no walkable
 /// top behind it, such as the zero-thickness lip of a caravan's threshold (issue #2494,

@@ -155,7 +155,7 @@ StartCombat is called 938 times in the masters' scripts: quest fights now start 
   (36, 62), run up and stop about 60–70 units off (bodies just apart), about 20 blows,
   4 run/stop lines in all, and the player's step changed by actors about 12 times.
 
-- Smoke scenarios (`tools/smoke/scenarios.toml`): `combat-violet`, `combat-dogs`,
+- Smoke scenarios (`tools/smoke/scenarios/`): `combat-violet`, `combat-dogs`,
   `combat-sights` (§10.6), `provoked-yield` (§10.1–§10.2); the Fiends' `alert-fiend`
   and `cook-cook-camp` forbid or show no Combat ↔ Lost flicker (alert.md §8).
 
@@ -420,7 +420,7 @@ FalloutNV.esm sets the middle three), scaled by a confidence modifier drawn per 
 from fCombatConfidenceModifierMin −0.25 to Max 1.0, not for the foolhardy [documented:
 GECK wiki Confidence; how the modifier applies, threshold × (1 − modifier):
 hypothesis]. Damage per second is the weapon's damage times its shots or blows per
-second [design]; armour is not counted yet. Fleeing was not built when this was written (the engine
+second [design]; health counts armour since #5542 (§12.2). Fleeing was not built when this was written (the engine
 logged `npc combat: … would flee …` and counted it); it is now, §12.2.
 
 ### 10.6 Aiming down the sights (NPCs)
@@ -545,7 +545,7 @@ for a later workstream (2026-10-12). Every behaviour in the second column is
 | Combat Style | Ignore Threats; Ignore Damaging Self / Group / Spectators; iAvoidHurtingNonTargetsResponsibility | have | §17.6, §17.7: live grenades only; the setting's value guessed |
 | Combat Style | Flee Based on Personal Survival | missing | read; next with fleeing |
 | Confidence | Ratings and thresholds; threat ratio from health × DPS | have | §10.5, the decision only |
-| Confidence | Health counts armour | partial | armour not counted yet |
+| Confidence | Health counts armour | have | §12.2 (#5542); the armour rating read as DR: hypothesis |
 | Confidence | Checks every 0–fCombatThreatRatioUpdateTime, only after damage; a confidence modifier per combat | have | §10.5 |
 | Confidence | Group threat ratio; the personal survival check | missing | next (combat groups) |
 | Confidence | Avoiding threats out of combat | missing | next |
@@ -681,8 +681,16 @@ a way that stops short.
   2,315 units within 1 s in procedure 16, Frenzied with Confidence 1 to 4 fought on]
   (`Game::flee_check`); whether it also flees unhurt from the start, as other cowards do,
   is not measured, so `Game::always_flees` leaves it out [hypothesis]. Each fighter's strength goes to
-  `Tactics::strengths` every frame. Health does not count armour yet (the gap row stays
-  partial).
+  `Tactics::strengths` every frame, its target's too (`Game::combat_strength`).
+- **Health counts armour** (#5542): the health in every threat ratio (group, personal
+  survival, alarm confidence) is `health / (1 − armour rating / 100)`, the rating capped
+  at 95 [documented: GECK wiki Confidence, Health Calculation;
+  `fnv_game::combat_style::effective_health`; the cap: design]. The armour rating is the
+  summed DR of the armour the actor has equipped, what `GetArmorRating` returns
+  (`Game::armour_rating`) [hypothesis: the formula's percentage is DR, not New Vegas's
+  DT]. Most New Vegas armour has DR 0 and protects by DT [observed: `fnvtool esm
+  decode`], so in the shipped data this changes few ratios; counting DT instead would be
+  an owner's decision.
 - **Where to**: in the wiki's order, a door within fCombatFleeMaxDoorDistance (FalloutNV.esm
   1,400) that is not nearer the attacker than the actor is; cover between
   fCombatFleeMinCoverDistance and fCombatFleeMaxCoverDistance (1,000–2,000) from the
@@ -694,13 +702,34 @@ a way that stops short.
   within fCombatFleeBoostConfidenceTargetRadius (512), its confidence rises one level for
   the rest of the fight and it checks again: it turns to fight, or flees on to a new
   spot. After fCombatFleeWaitTime (30 s) at the spot it checks again without a boost
-  [hypothesis: the wiki lists the setting without saying what it does]. Healing is not
-  built, so the wiki's third case does not happen.
+  [hypothesis: the wiki lists the setting without saying what it does]. **Healed there**
+  (its health above what it had at the spot, by more than half a point: a stimpak,
+  `npc_stimpaks.rs`, which an NPC may use in any combat state) it checks again at once,
+  its confidence not raised [documented: Confidence, Flee Behavior, "In this case,
+  Confidence is NOT modified"] (#5542): it fights again if the check passes, else it
+  stays hidden at the same spot and its wait goes on [design]
+  (`fnv_game::combat_group::spot_check`, `Game::recheck_at_flee_spot`). Before, it hid
+  until fCombatFleeWaitTime was over.
+- **Cornered is an event**, the target coming within the radius [documented: Confidence,
+  Flee Behavior, "An enemy comes within (gamesetting) distance"], not a check repeated
+  every update: an actor that stays cornered (flees on, finds no way and stands where it
+  is) is cornered again only after fCombatFleeWaitTime since the last time, a fresh hit
+  (which counts as that cornering: one hit, one boost) or the target leaving the radius
+  and coming back (`Game::cornered_anew`, `Flight::cornered`) [design, #7053: before, a
+  coward boosted every update turned to fight within four, and a child searched for a
+  way out every update]. **Leaving is distance, not sight** [design, #7930]: a target
+  still within the radius that the actor briefly cannot see (a pillar, a doorway)
+  corners it on none of those updates, and the last cornering stands, so sight coming
+  back is no new cornering; only the target out of the radius, or the fight gone Lost
+  (its detection's memory over) or the target gone from the drawn area
+  (`Game::threat_gone`), ends it. Before, one unseen update ended the cornering and the
+  next seen one boosted it again at once.
 - It does not attack while it flees.
 - **Children never fight** [owner decision 2026-11-13, #2438]: an actor whose race has
   the Child flag (`Game::never_fights`) fails every flee check, whatever its confidence,
   aggression or style, and makes its first one at once, unhurt (it takes no damage, so
-  the "once hurt" rule would never start it). At its flee spot it only flees on, and its
+  the "once hurt" rule would never start it). At its flee spot it only flees on (cornered,
+  once per fCombatFleeWaitTime or hit, as above), and its
   weapon stays away (`Game::wants_weapon_out`). It still turns hostile, so crime,
   faction and reputation rules are unchanged. Smoke `child-flees-never-fights`; what the
   original does is observer check 178. **Except a scripted fight** [owner decision
@@ -711,7 +740,8 @@ a way that stops short.
   still only flees. Smoke `child-fights-startcombat-target`.
 - Log: `npc combat: … flees from … : group threat ratio … below its confidence …`,
   `ai … flees from … away / to cover / through door …`, `reached its flee spot`,
-  `is cornered`, `turns to fight … again (hurt at its flee spot …)`, `flees on`.
+  `is cornered`, `turns to fight … again (hurt at its flee spot …)` (or `healed at its
+  flee spot`), `flees on`.
 
 ### 12.2.1 Running and hiding (owner request 2026-10-17)
 
@@ -1091,7 +1121,7 @@ Unit tests: `fnv-nav` (`cover_edges_are_the_outline_of_listed_triangles_facing_o
 the search test now looks midway), nvforever (`combat_tactics` flank places, line of fire,
 peek points).
 
-Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-12:
+Smoke scenarios (`tools/smoke/scenarios/`), observed on this branch 2026-10-12:
 
 - `battle-ncr-fiends`, `combat-cover`, `allies-alerted` (one run): six NCR troopers put
   1,900 units south of Cook-Cook's camp, the player unseen. The troopers notice the camp
@@ -1119,8 +1149,8 @@ Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-
 | Confidence | Group threat ratio; the personal survival check | have (§12.2) |
 | Confidence | Alarms by Alarm Confidence | have (§12.3) |
 | Confidence | Frenzied actors never flee (a frenzied coward does, once hurt) | have (§12.2) |
-| Confidence | Health counts armour | partial (not counted) |
-| Combat Flee | Door, cover or run away; at the flee spot wait, more confident when hurt or cornered | have (§12.2); healing not built |
+| Confidence | Health counts armour | have (§12.2, #5542) |
+| Combat Flee | Door, cover or run away; at the flee spot wait, more confident when hurt or cornered, a check without a boost when healed | have (§12.2; healing #5542) |
 | Combat Style | Flee Based on Personal Survival | have (§12.2) |
 | Combat Style | Cover: search radius, take-cover chance, wait / wait-to-fire / fire timers | have (§12.6) |
 | Combat Search | The combat group's searches; iCombatTargetLostRemoveSearchCount | have, by sectors (§12.5); fCombatSearchTargetHiddenRemoveTime/MaxTime: alert.md §2's timers stand in |
@@ -1130,8 +1160,8 @@ Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-
 
 Left for later: grenades and threats, blocking, dodging and power attacks, combat barks
 other than Flee, Combat Radius and Max Targeting FOV, Follow and Guard radii in combat,
-Pretend In Combat, weapon choice and ammunition, armour in the threat ratio, healing in
-combat, crouching behind low cover (NPCs do not sneak), cover on a Continue During Combat
+Pretend In Combat, weapon choice and ammunition (armour in the threat ratio and healing
+in combat were built later: §12.2, §21), crouching behind low cover (NPCs do not sneak), cover on a Continue During Combat
 travel, the navmesh cover field's heights.
 
 ## 13. Creature data: aggro radius, cowards, template data (playtest list 4, 2026-10-13)
@@ -1513,7 +1543,7 @@ charges … across open ground: no cover on the way`, `… guards … against �
   chance from FalloutNV.esm's default style (80 % and 40 %), no block against a gunman,
   the attack chance's recoil and during-block terms, a block from the front only, the
   guard post and its release, a bound's rules (gain, lane).
-- Smoke scenarios (`tools/smoke/scenarios.toml`): `combat-crouch` (the NCR troopers and
+- Smoke scenarios (`tools/smoke/scenarios/`): `combat-crouch` (the NCR troopers and
   the Fiends of §12.9 crouch to fire, and stand up), `combat-block` (the same two groups
   with `--actor-weapons none`: fists against fists, blocks and recoils), and
   `combat-bound` (melee fighters against gunmen at a distance: bounds or a charge, no
@@ -1764,8 +1794,19 @@ beyond that distance. Log: `npc combat: … rushes … from … units (… %)`.
 
 [documented: Combat Style, Advanced]: base + mult × fatigue percent is added to the
 power attack chance, for people (§10.4, with the recoil and unconscious bonuses) and for
-creatures (their style's chance). The masters' 5 and −10 make a rested actor's chance 5
-points higher than before.
+creatures, with the same bonuses (#7371). The masters' 5 and −10 make a rested actor's
+chance 5 points higher than before. A style's Power Attack % Chance of 0 is never, for
+creatures as for people (#7371): FalloutNV.esm's fire ants, raven, street securitron,
+Protectrons, Mister Gutsies, turrets, Liberty Prime and `VCSUnaggressive` set 0
+[observed: `fnvtool esm decode`, 11 of the 84 CSTY records]. All of them but
+`VCSUnaggressive` carry a non-zero Power Attack Fatigue Modifier, and most the recoil and
+unconscious bonuses too [observed: `fnvtool esm decode --edid`, the same 11 records,
+2026-12-13], so a 0 that only started the sum would still make them power attack about one
+blow in twenty. We read the 0 as never instead: neither the modifier nor the bonuses are
+added to it (`combat_style::power_attack_chance`) [hypothesis: those are fighters with no
+power attack of their own; an observer check could settle it]. Before, a creature read a
+style's 0 as no style and took the 25 % fallback, which is now only for a creature with
+no style record at all.
 
 ### 17.4 Combat Radius
 
@@ -2004,7 +2045,9 @@ bloatfly and protectron folders also keep stance clips there.
 
 - A creature without a drawable weapon gets as its arms each embedded weapon it carries
   whose stance its skeleton has (root or `specialanims`), and its own attack where its
-  folder has `h2hattack…` clips (a fire gecko bites and breathes fire).
+  folder has `h2hattack…` clips (a fire gecko bites and breathes fire). Only weapons its
+  weapon list (CREA LNAM) holds count (#6656, spec-notes/creature-weapon-list.md): the
+  golden geckos carry the fire geckos' breath with no list, and only bite.
 - The arm in use is drawn as a weapon without a model (its stance's draw cycle and aim);
   `npc_combat` fights with it as with any weapon: a gun shoots its projectile from the
   WEAP NNAM node, a melee weapon strikes with its damage and reach, its clips are the
@@ -2229,6 +2272,22 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   no ammunition for counts only with a source of that ammunition within the same reach:
   ammunition on the ground, in a dead actor's inventory or in a container that is not
   locked. With no way there (navmesh) the item is given up for this fight.
+- **Armed, it stays in the fight** (#7228: in Tale of Two Wastelands a tribal holding a
+  combat knife set off for an axe logged "580 units" away, which lay a floor below, and
+  never struck the player, who came within 37 units of it [observed: the player's log]).
+  For an actor that holds a usable weapon, all [design] (`fnv_ai::rearm`):
+  - it looks for no weapon while its target is within 512 units (`ENGAGED_DISTANCE`,
+    about 7 m; a melee blow begins within about 150-209, §10), and a fetch under way is
+    given up when its target comes that near (`rearm: gives up on …: its target is near`);
+  - a weapon of the class it holds counts only at 1.25 times its damage per second or more
+    (`ARMED_GAIN`; the report's axe was 4.1 against a combat knife's 2.7, which this
+    alone would still allow); one of its own class over one that is not counts whatever
+    its damage;
+  - the way is measured along the navmesh, to the first stop and then straight on to
+    the others, and must be within 1,536 units (`ARMED_WAY`, half again the 1,024 flat
+    reach, room for a door or a corner); a longer one is given up for this fight (`too
+    far by the way`). The fetch's log line gives this length.
+  An actor with no usable weapon keeps the plain rule above.
 - **The target's distance** (owner 2026-10-25: "the incinerator would be better at a
   distance and the flamer up close"). A weapon with a flame or an explosive projectile
   fires only within its reach (WEAP Max Range times the style's Ranged Weapon Max Range
@@ -2281,7 +2340,10 @@ class); `crates/fnv-ai/tests/carry.rs` (an unarmed fighter fetches a gun and a c
 rounds; a gunman takes a weak gun over a strong knife, and the knife only with no rounds
 anywhere; a gun with no rounds is left; the weapon held is kept over other carried ones
 until lost; a cornered incinerator user takes up its knife, and with nothing else its
-fists until the target is clear or the fight ends, #2745); smoke `combat-npc-rearm`. Observed 2026-10-25: Violet, stripped of her items,
+fists until the target is clear or the fight ends, #2745; a knife fighter with its target
+beside it does not go for a better axe a floor below, an unarmed one does, a weapon only
+1.1 times as good is left, and a fetch is given up when the target comes near, #7228);
+smoke `combat-npc-rearm`. Observed 2026-10-25: Violet, stripped of her items,
 ran 1,638 units, copied a 5.56mm round from a placed `LootAmmoBox556mm` (nearer than the
 box laid for her), picked up the service rifle and fired with it; in `battle-ncr-fiends`
 seven fetches, none given up, and Cook-Cook kept his Incinerator.

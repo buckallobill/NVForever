@@ -71,7 +71,18 @@ pub struct Forms {
     /// An item's enchantment (EITM).
     item_ench: HashMap<u32, Option<u32>>,
     /// The hints' items from the DOBJ list ([`Forms::hint_items`]), read once.
-    hint_items: Option<[Option<u32>; 4]>,
+    hint_items: Option<[DobjSlot; 4]>,
+}
+
+/// One entry read from the winning DOBJ `DATA` table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DobjSlot {
+    /// Absent or null (0): eligible for vanilla Editor ID fallback.
+    Empty,
+    /// Populated with a nonzero FormID mapped into the load order.
+    Form(u32),
+    /// Populated with a nonzero FormID whose master plugin is unmapped.
+    Unmapped,
 }
 
 fn fields(lo: &'static LoadOrder<'static>, schema: &'static Schema, id: u32) -> Option<(usize, Fields<'static>)> {
@@ -89,6 +100,11 @@ fn zstring(b: &[u8], page: fnv_util::text::CodePage) -> String {
 impl Forms {
     pub fn new(lo: &'static LoadOrder<'static>, schema: &'static Schema) -> Forms {
         Forms { lo, schema, texts: HashMap::new(), perks: HashMap::new(), enchs: HashMap::new(), effects: HashMap::new(), item_ench: HashMap::new(), hint_items: None }
+    }
+
+    /// Whether this cache belongs to the exact same `LoadOrder` and `Schema` instances.
+    pub fn matches(&self, lo: &'static LoadOrder<'static>, schema: &'static Schema) -> bool {
+        std::ptr::eq(self.lo, lo) && std::ptr::eq(self.schema, schema)
     }
 
     /// FULL, DESC, ICON (and ANAM) of a record.
@@ -165,11 +181,19 @@ impl Forms {
         out
     }
 
+    /// The hints' DOBJ entries ([`HINT_PLACES`]), read once.
+    fn hint_slots(&mut self) -> [DobjSlot; 4] {
+        let lo = self.lo;
+        *self.hint_items.get_or_insert_with(|| default_objects(lo, HINT_PLACES))
+    }
+
     /// The hints' items: the DOBJ list's Stimpak, Doctor's Bag, RadAway and RadX
     /// ([`HINT_PLACES`]), each `None` when the list names none there.
     pub fn hint_items(&mut self) -> [Option<u32>; 4] {
-        let lo = self.lo;
-        *self.hint_items.get_or_insert_with(|| default_objects(lo, HINT_PLACES))
+        self.hint_slots().map(|slot| match slot {
+            DobjSlot::Form(id) => Some(id),
+            DobjSlot::Empty | DobjSlot::Unmapped => None,
+        })
     }
 
     /// An item's enchantment (EITM) [observed: ARMO records carry it, e.g. the Vault 21
@@ -192,18 +216,35 @@ const HINT_ITEMS: [&str; 4] = ["Stimpak", "NVDoctorBag", "RadAway", "RadX"];
 const HINT_PLACES: [usize; 4] = [0, 21, 3, 2];
 
 /// The default objects (DOBJ `DATA`, the winning definition of the last plugin that has
-/// one) at `places`, as global FormIDs; `None` where the list names nothing.
-fn default_objects(lo: &LoadOrder, places: [usize; 4]) -> [Option<u32>; 4] {
-    let mut list: Vec<u32> = Vec::new();
+/// one) at `places`, preserving whether a slot was empty (`0` / absent), mapped to a
+/// global FormID, or populated with an unmapped nonzero FormID.
+fn default_objects(lo: &LoadOrder, places: [usize; 4]) -> [DobjSlot; 4] {
+    let mut list: Vec<DobjSlot> = Vec::new();
     for (pi, records) in lo.records.iter().enumerate() {
         for r in records.iter().filter(|r| &r.header.sig == b"DOBJ" && r.header.flags & fnv_world::placed::ref_flags::DELETED == 0) {
             let Ok(subs) = r.subrecords() else { continue };
             if let Some(d) = subs.iter().find(|s| &s.sig == b"DATA") {
-                list = d.data.as_chunks::<4>().0.iter().map(|c| global(lo, pi, u32::from_le_bytes(*c)).filter(|&x| x != 0).unwrap_or(0)).collect();
+                list = d
+                    .data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| {
+                        let local = u32::from_le_bytes(*c);
+                        if local == 0 {
+                            DobjSlot::Empty
+                        } else {
+                            match global(lo, pi, local).filter(|&x| x != 0) {
+                                Some(id) => DobjSlot::Form(id),
+                                None => DobjSlot::Unmapped,
+                            }
+                        }
+                    })
+                    .collect();
             }
         }
     }
-    places.map(|i| list.get(i).copied().filter(|&x| x != 0))
+    places.map(|i| list.get(i).copied().unwrap_or(DobjSlot::Empty))
 }
 
 /// The player's base form (NPC_ 0x7) [documented: GECK wiki, the player is 0x14 placed
@@ -217,9 +258,9 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
     // The hints' counts.
     let mut texts: [String; 4] = Default::default();
     let mut counts = [0; 4];
-    let dobj = forms.hint_items();
+    let dobj = forms.hint_slots();
     for (i, edid) in HINT_ITEMS.iter().enumerate() {
-        let id = dobj[i].map(FormId).or_else(|| sim.forms.by_edid(edid));
+        let id = resolve_hint_item(dobj, i, sim);
         counts[i] = id.and_then(|id| sim.world.item_count(FormId::PLAYER_REF, id).ok()).unwrap_or(0);
         let name = id.and_then(|id| sim.name(id)).as_deref().unwrap_or(edid).to_string();
         texts[i] = model::hint_text(&name, counts[i]);
@@ -358,7 +399,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             }
             let scale = g.data.reputations.get(&rep).copied().unwrap_or(0.0) as f64;
             let t = forms.text(rep.0).clone();
-            let title = model::reputation_title(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale));
+            let title = crate::reputation::title_shown(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale), |n| crate::reputation::string_setting(&sim.forms.settings, n));
             // The player's tweak shows fame and infamy [design: docs/design/tweaks.md].
             let name = if g.tweaks.show_fame_infamy { format!("{} (fame {fame:.0}, infamy {infamy:.0})", t.name) } else { t.name };
             standings.push(Standing { form: rep, name, title, fame, infamy, icon: t.icon });
@@ -493,9 +534,32 @@ pub fn condition(sim: &mut SimState, script: Option<&mut ScriptState>) -> Option
     }))
 }
 
-/// The hint's item (Stimpak, Doctor's Bag, RadAway, Rad-X), by its Editor ID.
-pub fn hint_item(sim: &SimState, hint: usize) -> Option<FormId> {
-    HINT_ITEMS.get(hint).and_then(|e| sim.forms.by_edid(e))
+/// Whether `id` resolves to a loaded ingestible (`ALCH`) record in the simulation's form store.
+fn is_alch(sim: &SimState, id: FormId) -> bool {
+    sim.forms.get(id).is_some_and(|b| {
+        b.sig == *b"ALCH"
+            && matches!(&b.data, fnv_sim::forms::BaseData::Item(it) if it.kind == fnv_sim::forms::ItemKind::Aid)
+    })
+}
+
+/// The hint's item (`hint` in `0..4`: Stimpak, Doctor's Bag, RadAway, Rad-X): the DOBJ
+/// slot first (`dobj`), else its vanilla Editor ID strictly when the DOBJ slot is empty
+/// or absent. A populated DOBJ target must resolve to a loaded `ALCH` record; invalid or
+/// missing populated targets yield `None` without falling back to the vanilla Editor ID.
+fn resolve_hint_item(dobj: [DobjSlot; 4], hint: usize, sim: &SimState) -> Option<FormId> {
+    let edid = HINT_ITEMS.get(hint)?;
+    match dobj.get(hint).copied()? {
+        DobjSlot::Form(raw) => Some(FormId(raw)).filter(|&id| is_alch(sim, id)),
+        DobjSlot::Unmapped => None,
+        DobjSlot::Empty => sim.forms.by_edid(edid).filter(|&id| is_alch(sim, id)),
+    }
+}
+
+/// The hint's item (Stimpak, Doctor's Bag, RadAway, Rad-X): the DOBJ slot first when
+/// plugin records are available, else its vanilla Editor ID.
+pub fn hint_item(forms: Option<&mut Forms>, sim: &SimState, hint: usize) -> Option<FormId> {
+    let dobj = forms.map_or([DobjSlot::Empty; 4], Forms::hint_slots);
+    resolve_hint_item(dobj, hint, sim)
 }
 
 /// An actor value of the player: what the page shows (base, permanent and temporary

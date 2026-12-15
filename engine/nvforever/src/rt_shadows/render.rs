@@ -750,16 +750,25 @@ fn prepare(
             }
         }
         let totals = fragment_totals(&device, &layouts, &mesh.mesh_layouts);
+        // The bounce light's known-crash rule (#8069), after the ray queries (the device's
+        // features, nothing made), before anything of the effects is made.
+        let rule = crate::rtgi_volume::driver_rule(&adapter.get_info());
+        let known_crash = rule == crate::rtgi_volume::DriverRule::KnownCrash && device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY);
         let answer = match state.refuse {
             Some(Refuse::Rays) => Err(Refusal::NoRayQueries),
             Some(Refuse::Limit) => Err(Refusal::Limit(format!("test aid {}", super::REFUSE_AID))),
+            _ if known_crash => Err(Refusal::KnownCrash),
             _ => admit(device.features(), &device.limits(), &totals).and_then(|c| nvf_rtgi_live::supported(device.wgpu_device()).map(|()| c).map_err(Refusal::Limit)),
         };
+        if let Some(line) = rule.admitted_anyway().filter(|_| answer.is_ok()) {
+            info!("rt shadows: {line}");
+        }
         let limits = device.limits();
         // For the settings page (rt_settings.rs): a refusal of the device greys the row.
         crate::rt_settings::heard(crate::rt_settings::Feature::Effects, match &answer {
             Ok(_) => crate::rt_settings::Answer::Admitted,
             Err(Refusal::NoRayQueries) => crate::rt_settings::Answer::NoRayTracing,
+            Err(Refusal::KnownCrash) => crate::rt_settings::Answer::KnownCrash,
             Err(_) => crate::rt_settings::Answer::Short,
         });
         match answer {

@@ -205,6 +205,12 @@ pub struct PlacedRef {
     /// traps.md §2] (not written to JSON).
     #[serde(skip)]
     pub parent_activate_only: bool,
+    /// XIBS "Ignored By Sandbox": sandboxing actors do not use this reference
+    /// [documented: xEdit wbDefinitionsFNV.pas REFR; GECK wiki Reference, which adds that
+    /// it "appears not to work" in New Vegas; design: honoured here, #7351, observer
+    /// check 7351-ignored-by-sandbox] (not written to JSON).
+    #[serde(skip)]
+    pub ignored_by_sandbox: bool,
     /// XATO Activation Prompt: the text under the crosshair in place of the action
     /// (docs/spec-notes/cells-refs.md §3) (not written to JSON).
     #[serde(skip)]
@@ -267,6 +273,16 @@ impl PlacedHot {
 
 const _: () = assert!(std::mem::size_of::<PlacedHot>() == 12);
 
+/// The placed references by record type ([`PlacedRefs::of_sig`],
+/// [`PlacedRefs::persistent_of_sig`]), each list in FormID order.
+#[derive(Default)]
+struct SigIndex {
+    all: HashMap<[u8; 4], Vec<FormId>>,
+    /// Only those whose record makes them persistent: the Persistent flag
+    /// ([`FLAG_PERSISTENT`]) or a place in a persistent-children group.
+    persistent: HashMap<[u8; 4], Vec<FormId>>,
+}
+
 /// Ordered placement storage. The map-style accessors also support fixture edits.
 #[derive(Default)]
 pub struct PlacedRefs {
@@ -274,6 +290,8 @@ pub struct PlacedRefs {
     entries: Vec<PlacedRef>,
     index: FormMap<u32>,
     hot: std::sync::OnceLock<Vec<PlacedHot>>,
+    /// [design] Built on first use and dropped by every edit, like `hot`.
+    by_sig: std::sync::OnceLock<SigIndex>,
 }
 
 impl Clone for PlacedRefs {
@@ -283,6 +301,7 @@ impl Clone for PlacedRefs {
             entries: self.entries.clone(),
             index: self.index.clone(),
             hot: std::sync::OnceLock::new(),
+            by_sig: std::sync::OnceLock::new(),
         }
     }
 }
@@ -322,7 +341,37 @@ impl PlacedRefs {
     pub fn get_mut(&mut self, id: &FormId) -> Option<&mut PlacedRef> {
         let slot = *self.index.get(id)? as usize;
         self.hot.take();
+        self.by_sig.take();
         Some(&mut self.entries[slot])
+    }
+
+    /// The placed references of record type `sig` (REFR, ACHR, ACRE …), in FormID order:
+    /// the same as a walk of [`PlacedRefs::iter`] keeping that type, without the walk.
+    /// Scripts ask for these every few frames, and a walk touches every placed reference
+    /// of the load order [observed: 2026-12-12, the script profiler, 244 plugins:
+    /// GetActorsByProcessingLevel and GetLoadedTypeArray walking every placed reference].
+    pub fn of_sig(&self, sig: &[u8; 4]) -> &[FormId] {
+        self.sig_index().all.get(sig).map_or(&[], Vec::as_slice)
+    }
+
+    /// The placed references of record type `sig` whose record makes them persistent
+    /// (the Persistent flag or a persistent-children group), in FormID order. Run-time
+    /// changes (SetPersistent) are not in it: the caller applies those.
+    pub fn persistent_of_sig(&self, sig: &[u8; 4]) -> &[FormId] {
+        self.sig_index().persistent.get(sig).map_or(&[], Vec::as_slice)
+    }
+
+    fn sig_index(&self) -> &SigIndex {
+        self.by_sig.get_or_init(|| {
+            let mut ix = SigIndex::default();
+            for (&id, p) in self.iter() {
+                ix.all.entry(p.sig).or_default().push(id);
+                if p.flags & FLAG_PERSISTENT != 0 || p.in_persistent_group {
+                    ix.persistent.entry(p.sig).or_default().push(id);
+                }
+            }
+            ix
+        })
     }
 
     fn reindex_from(&mut self, start: usize) {
@@ -336,6 +385,7 @@ impl PlacedRefs {
             return Some(std::mem::replace(entry, value));
         }
         self.hot.take();
+        self.by_sig.take();
         let slot = if self.keys.last().is_none_or(|&last| last < id) {
             self.keys.len()
         } else {
@@ -350,6 +400,7 @@ impl PlacedRefs {
     pub fn remove(&mut self, id: &FormId) -> Option<PlacedRef> {
         let slot = self.index.remove(id)? as usize;
         self.hot.take();
+        self.by_sig.take();
         self.keys.remove(slot);
         let value = self.entries.remove(slot);
         self.reindex_from(slot);
@@ -866,6 +917,7 @@ fn load_ref(
             .filter_map(|v| Some(ActivateParent { reference: fid(v.get("reference"), "XAPR", issues)?, delay: num(v, "delay").unwrap_or(0.0) as f32 }))
             .collect(),
         parent_activate_only: first(&d, b"XAPD").is_some_and(truthy),
+        ignored_by_sandbox: first(&d, b"XIBS").is_some(),
         prompt: first(&d, b"XATO").and_then(text).filter(|t| !t.trim().is_empty()),
         radiation: first(&d, b"XRAD").and_then(serde_json::Value::as_f64).map(|x| x as f32),
         radius: first(&d, b"XRDS").and_then(serde_json::Value::as_f64).map(|x| x as f32),
@@ -936,7 +988,7 @@ mod tests {
             open_by_default: false,
             primitive: None,
             activate_parents: Vec::new(),
-            parent_activate_only: false,
+            parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None,
             radiation: None,
             radius: None,
@@ -975,7 +1027,7 @@ mod tests {
             health: None, owner: None, lock: None,
             teleport: to.map(|d| Teleport { door: FormId(d), pos: [10.0, 10.0, 0.0], rot: [0.0; 3], no_alarm: false }),
             enable_parent: None, linked: None, patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
-            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, prompt: None, radiation: None,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false, prompt: None, radiation: None,
             radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         }
     }

@@ -2,17 +2,26 @@
 //! window with a bilinear filter, with no jitter, motion vectors or history (#2414's shape).
 //! The HUD and menus stay at the window's size.
 //!
-//! **Prototype, macOS only for now** (`window_mode.rs`): on macOS a full-screen resolution
-//! below the display's own used to switch the display's video mode (exclusive full screen),
-//! which drops the whole desktop to that mode and, when the mode's aspect is not the
-//! display's (1920x1080 on a 3440x1440 ultrawide), shows the game as a box in the middle.
-//! There, the window stays borderless at the display's size and the chosen resolution
-//! becomes this render scale instead ([`RenderScaleWanted`]).
+//! Two ways ask for it:
+//!
+//! - **The Upscaler row's Bilinear** (#2414, [`BilinearUpscaling`], `UpscaleSettings::Bilinear`):
+//!   the player's choice on every GPU and platform, for GPUs too weak for a temporal upscaler.
+//!   The Upscaling mode row's quality sets the render size by FSR's ratios
+//!   (`fsr::FsrQuality::render_size`: Quality 1.5, Balanced 1.7, Performance 2, Ultra
+//!   Performance 3 on each side; Native AA draws at the window's size, nothing to stretch).
+//!   [design: the issue asks for the FSR steps, so the mode row means the same for every choice]
+//! - **macOS full screen below the display's size** (`window_mode.rs`): on macOS a
+//!   full-screen resolution below the display's own used to switch the display's video mode
+//!   (exclusive full screen), which drops the whole desktop to that mode and, when the mode's
+//!   aspect is not the display's (1920x1080 on a 3440x1440 ultrawide), shows the game as a box
+//!   in the middle. There, the window stays borderless at the display's size and the chosen
+//!   resolution becomes this render scale instead ([`RenderScaleWanted`]).
 //!
 //! It runs on the temporal upscalers' common preparation (`prep.rs`: the render-size
-//! override, the resolution uniform, the expanded depth) as [`UpscaleSettings::Scale`], and
-//! its pass is the common spatial fallback (`prep::Pipelines::fallback`). A temporal
-//! upscaler, when one is on, wins: it already draws below the window's size.
+//! override, the resolution uniform, the expanded depth) as [`UpscaleSettings::Bilinear`] or
+//! [`UpscaleSettings::Scale`], and its pass is the common spatial fallback
+//! (`prep::Pipelines::fallback`). A temporal upscaler, or Bilinear, when one is on, wins over
+//! the macOS scale: it already draws below the window's size.
 
 use bevy::camera::Hdr;
 use bevy::core_pipeline::{prepass::ViewPrepassTextures, Core3d, Core3dSystems};
@@ -30,6 +39,14 @@ use super::prep::{Policy, PreparedUpscale, UpscaleRenderer, UpscaleSettings};
 /// size. Written by `window_mode::apply_display` (macOS), read by `graphics::apply`.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderScaleWanted(pub Option<UVec2>);
+
+/// On the main camera while the Upscaler row's Bilinear draws it (`graphics::apply`), at the
+/// Upscaling mode row's quality. The common preparation needs a single-sampled HDR view, so
+/// `graphics::apply` turns multisampling off with it and takes the motion vectors away (no
+/// history to use them).
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+#[require(Hdr)]
+pub(crate) struct BilinearUpscaling(pub(crate) crate::upscaler::UpscaleQuality);
 
 /// On the main camera while the scene is drawn at a render scale: the size it is asked to
 /// cost ([`RenderScaleWanted`]). The common preparation needs a single-sampled HDR view, so
@@ -80,6 +97,28 @@ pub(crate) fn policy(asked: UVec2, output: UVec2, limits: &wgpu::Limits) -> Opti
     render_size(asked, output).map(|render_size| Policy { render_size, jitter_phases: 0, mip_bias: 0.0 })
 }
 
+/// Bilinear's policy (#2414): FSR's render size for the quality, no jitter, no mip bias, as
+/// [`policy`]. `None` at Native AA (the window's size: nothing to stretch) and for an output
+/// larger than a texture may be.
+pub(crate) fn bilinear_policy(quality: crate::upscaler::UpscaleQuality, output: UVec2, limits: &wgpu::Limits) -> Option<Policy> {
+    if output.min_element() == 0 || output.max_element() > limits.max_texture_dimension_2d {
+        return None;
+    }
+    let render_size = quality.render_size(output).min(output);
+    (render_size != output).then_some(Policy { render_size, jitter_phases: 0, mip_bias: 0.0 })
+}
+
+/// The log line [`scale_pass`] says once per size and kind: Bilinear names itself and its mode
+/// (the smoke scenario `bilinear-upscaler` expects it), the macOS render scale its sizes.
+pub(crate) fn active_line(settings: UpscaleSettings, render: UVec2, output: UVec2) -> Option<String> {
+    let sizes = format!("{}x{} -> {}x{}", render.x, render.y, output.x, output.y);
+    match settings {
+        UpscaleSettings::Bilinear(quality) => Some(format!("bilinear upscaling active: {} {sizes}", quality.name())),
+        UpscaleSettings::Scale(_) => Some(format!("render scale active: {sizes}")),
+        UpscaleSettings::Fsr(_) | UpscaleSettings::Dlss(_) | UpscaleSettings::Sgsr2(_) => None,
+    }
+}
+
 /// The render rectangle stretched over the view (the common spatial fallback, which keeps the
 /// scene's alpha, so the Pip-Boy screen's mark still reaches the post passes), then the depth
 /// expanded for the screen-space effects after it.
@@ -90,9 +129,7 @@ pub(crate) fn scale_pass(
     mut ctx: RenderContext,
 ) {
     let (target, prepared, prepass) = view.into_inner();
-    if !matches!(prepared.camera.settings, UpscaleSettings::Scale(_)) {
-        return;
-    }
+    let Some(line) = active_line(prepared.camera.settings, prepared.render_size, prepared.output_size) else { return };
     let Some(common) = &shared.0 else { return };
     let device = device.wgpu_device();
     let encoder = ctx.command_encoder();
@@ -100,13 +137,12 @@ pub(crate) fn scale_pass(
     if let Some(depth) = prepass.and_then(|prepass| prepass.depth.as_ref()) {
         common.expand_depth(device, encoder, prepared, &depth.texture.texture);
     }
-    // Said once per size, as SGSR 2 says its first dispatch.
-    static SAID: std::sync::Mutex<Option<(UVec2, UVec2)>> = std::sync::Mutex::new(None);
-    let sizes = (prepared.render_size, prepared.output_size);
+    // Said once per size and kind, as SGSR 2 says its first dispatch.
+    static SAID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     if let Ok(mut said) = SAID.lock() {
-        if *said != Some(sizes) {
-            info!("render scale active: {}x{} -> {}x{}", sizes.0.x, sizes.0.y, sizes.1.x, sizes.1.y);
-            *said = Some(sizes);
+        if said.as_deref() != Some(line.as_str()) {
+            info!("{line}");
+            *said = Some(line);
         }
     }
 }
@@ -161,6 +197,48 @@ mod tests {
             }
         }
         assert!(checked >= 2, "the occlusion and the caustics are found");
+    }
+
+    /// Bilinear (#2414) draws at FSR's render size for the mode, with no jitter or mip bias, and
+    /// not at all at Native AA (the window's size: nothing to stretch).
+    #[test]
+    fn bilinear_draws_at_fsr_sizes_without_jitter_or_mip_bias() {
+        use crate::upscaler::UpscaleQuality::*;
+        let limits = wgpu::Limits::default();
+        let output = UVec2::new(1920, 1080);
+        for (quality, size) in [(Quality, (1280, 720)), (Balanced, (1129, 635)), (Performance, (960, 540)), (UltraPerformance, (640, 360))] {
+            let p = bilinear_policy(quality, output, &limits).unwrap();
+            assert_eq!(p.render_size, UVec2::new(size.0, size.1), "{quality:?}");
+            assert_eq!(p.render_size, quality.render_size(output), "FSR's own size");
+            assert_eq!((p.jitter_phases, p.mip_bias), (0, 0.0), "{quality:?}");
+            for frame in [0, 1, 7, 1000] {
+                assert_eq!(crate::upscaler::prep::camera_jitter(frame, p.jitter_phases), Vec2::ZERO);
+            }
+        }
+        assert_eq!(bilinear_policy(NativeAa, output, &limits), None);
+        assert_eq!(bilinear_policy(Quality, UVec2::ZERO, &limits), None);
+        let too_big = UVec2::new(limits.max_texture_dimension_2d + 1, 1080);
+        assert_eq!(bilinear_policy(Quality, too_big, &limits), None);
+        // Through the common preparation's policy, as the render world asks it.
+        let common = super::super::prep::policy(UpscaleSettings::Bilinear(Performance), output, &limits, |_| panic!("not DLSS"));
+        assert_eq!(common.map(|p| p.render_size), Some(UVec2::new(960, 540)));
+    }
+
+    /// The choice the prepared view reports (the performance overlay, the history's cuts) is
+    /// the row's Bilinear, and the log line names it with its mode and sizes.
+    #[test]
+    fn bilinear_is_its_own_choice_and_says_so() {
+        use crate::upscaler::{UpscaleQuality::Balanced, UpscalerChoice};
+        let bilinear = UpscaleSettings::Bilinear(Balanced);
+        assert_eq!(bilinear.choice(), UpscalerChoice::Bilinear(Balanced));
+        assert_eq!(UpscaleSettings::Scale(UVec2::new(1920, 1080)).choice(), UpscalerChoice::Off);
+        let (render, output) = (UVec2::new(752, 423), UVec2::new(1280, 720));
+        assert_eq!(active_line(bilinear, render, output).as_deref(), Some("bilinear upscaling active: Balanced 752x423 -> 1280x720"));
+        assert_eq!(active_line(UpscaleSettings::Scale(render), render, output).as_deref(), Some("render scale active: 752x423 -> 1280x720"));
+        assert_eq!(active_line(UpscaleSettings::Sgsr2(Balanced), render, output), None, "the temporal upscalers draw in their own passes");
+        // Under the Sharp Pip-Boy screen it draws at the window's size, with no preparation.
+        assert!(crate::upscaler::pipboy_native::settings(bilinear, true).is_none());
+        assert_eq!(crate::upscaler::pipboy_native::settings(bilinear, false).map(|s| s.choice()), Some(bilinear.choice()));
     }
 
     #[test]

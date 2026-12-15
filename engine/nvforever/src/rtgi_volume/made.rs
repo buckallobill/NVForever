@@ -10,6 +10,10 @@
 //! are the ones that read; afterwards the made one takes its place (the same key). It stands around
 //! the camera, and everywhere else the light is the one without support (rtgi-volume.md): what is
 //! seen means nothing.
+//!
+//! Not asked of the known-crash rule (#8069, admit.rs `driver_rule`): a developer's aid alone, in a
+//! build with the aids, which traces no rays (its volume is made by hand on the CPU and read once on
+//! the GPU).
 
 use super::gpu::RtgiGpu;
 use super::plan::Key;

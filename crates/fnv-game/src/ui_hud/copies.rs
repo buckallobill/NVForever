@@ -27,6 +27,12 @@ pub struct CompassMark {
 /// Prompt details shared with the drawing [design]. Height 42/80 gives the two
 /// captured subtitle positions; other heights follow the same rule [hypothesis:
 /// hud.md §14.3]. Text widths use the game's fonts [design: hud.md §14.8].
+/// `height` is the name's measured height at the name tile's font and `wrapwidth`
+/// ([`super::prompt_name_tile`]): a text tile's height is its font's tallest glyph and
+/// a line pitch for each line after the first, 42 and 80 for one and two lines of font
+/// 7 [observed: menu-xml.md §3.1.2], so a long name that wraps is two lines high and
+/// what stands under it (the `[EMPTY]` line, a mod's weight row) stays clear of its
+/// second line (#6229).
 #[derive(Clone, Debug)]
 pub struct Prompt {
     pub name: String,
@@ -182,6 +188,13 @@ pub(super) fn find_under(ui: &Ui, parent: TileId, path: &str) -> Option<TileId> 
 /// Uncaptured copy names retain template names [hypothesis: hud.md §14.6];
 /// template identifiers/names [documented: menus/prefabs/hudtemplates.xml].
 pub fn build(ui: &mut Ui) {
+    build_named(ui, &|_, ours| ours.to_string());
+}
+
+/// [`build`], each word the code writes asked of `word` (a game setting's name and
+/// NVForever's own word): the load order's setting when it defines one, else ours in the
+/// language shown, as `crate::ui_loading::load` does it (#5956) [design].
+pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
     // Seed engine-owned `x`/`y` layout traits on `Info`, `InfoWrap`, and `ReticleCenter`
     // when omitted from `hud_main_menu.xml`, so startup scripts
     // (`SetUIFloatMultiple "HUDMainMenu/Info" "x" -5000`) running before the first HUD
@@ -260,20 +273,34 @@ pub fn build(ui: &mut Ui) {
     }
     if let Some(tile) = find(ui, "ReticleCenter/reticle_center") {
         num(ui, tile, "depth", 1.0);
+        // [design] The crosshair's own alpha, there to be read when the template leaves it
+        // out, as the ammo copy's below: the renderer already draws the picture at 255,
+        // and an absent trait otherwise reads -999. A mod crosshair that hides this
+        // picture and draws its own copies this alpha to its tiles every frame, so at
+        // -999 no crosshair showed at all [hypothesis: the original keeps a readable
+        // alpha here, 255 while the crosshair shows; hud.md §14.4]. A template's own
+        // alpha wins, and later script writes stay: this runs only when copies are built.
+        if ui.tile(tile).trait_index("alpha").is_none() {
+            num(ui, tile, "alpha", 255.0);
+        }
     }
-    for (path, text) in [
-        ("HitPoints/justify_left_text", "HP"),
-        ("ActionPoints/justify_right_text:0", "CND"),
-        ("ActionPoints/justify_right_text:2", "AP"),
-        ("Info/justify_left_text:0", "VAL"),
-        ("Info/justify_right_text:0", "--"),
-        ("Info/justify_left_text:1", "WG"),
-        ("Info/justify_right_text:1", "--"),
-        ("Info/justify_center_text:0", "[EMPTY]"),
-        ("Info/justify_center_text:1", "Locked"),
+    // The settings a localized install's language plugin defines for these words
+    // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
+    // hypothesis: which setting is which word, by their names, as the menu file names none].
+    for (path, setting, text) in [
+        ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
+        ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
+        ("ActionPoints/justify_right_text:2", "sActionPointsShort", "AP"),
+        ("Info/justify_left_text:0", "", "VAL"),
+        ("Info/justify_right_text:0", "", "--"),
+        ("Info/justify_left_text:1", "", "WG"),
+        ("Info/justify_right_text:1", "", "--"),
+        ("Info/justify_center_text:0", "sEmpty", "[EMPTY]"),
+        ("Info/justify_center_text:1", "sLocked", "Locked"),
     ] {
         if let Some(tile) = find(ui, path) {
-            string(ui, tile, text);
+            let text = if setting.is_empty() { text.to_string() } else { word(setting, text) };
+            string(ui, tile, &text);
         }
     }
     if let Some(tile) = find(ui, "ActionPoints/justify_right_text:1") {

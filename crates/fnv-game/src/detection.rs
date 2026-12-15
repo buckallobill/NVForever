@@ -279,12 +279,16 @@ impl Settings {
             + if s.detector_asleep { self.sleep_bonus } else { 0.0 }
             + if s.in_combat_with_someone_else { self.combat_mod } else { 0.0 };
         let detector_skill = a * perception_skill * state;
-        // The target's Sneak counts only against an actor that sees it, or hears it: an
-        // unseen, silent target reads the same sneaking or standing, by distance alone
-        // [observed: jip_detection, observer-jip-audit-2026-10-25.md §3.2: -12 to -14
-        // within 500, -32 to -33 at 3,000-4,000, standing or sneaking; #969]. Kept when
-        // there is sound [hypothesis: no unseen, noisy case was captured].
-        let target_skill = if s.sneaking && (seen || sound > 0.0) {
+        // The target's Sneak counts whenever it sneaks, seen or not, heard or not
+        // [documented: GECK wiki Category:Detection, TargetSkill = sneaking · (...)]: behind
+        // an interior wall standing -27, sneaking at Sneak 15 -62 and at Sneak 100 -97;
+        // outside the field of view standing -14, sneaking at Sneak 50 -67 [observed: probes
+        // w7_s1_03_fov_cone_and_wall_los and w7_s2_02_sound_levels_and_unseen_sneak,
+        // 1.4.0.525; #7031]. This revises #969, which read unseen, silent targets the same
+        // sneaking or standing [observed then: jip_detection,
+        // observer-jip-audit-2026-10-25.md §3.2; docs/design/detection.md §2 keeps it as
+        // history].
+        let target_skill = if s.sneaking {
             let penalty = match p.target_armor_class {
                 ArmorClass::Heavy => self.heavy_armor_penalty,
                 ArmorClass::Medium => self.medium_armor_penalty,
@@ -698,6 +702,12 @@ impl Game<'_> {
         // read against the clock of the game's world (the engine's round runs on the
         // played world, `with_world`).
         self.expire_crimes();
+        // GetActorLightAmount serves what this round measures: an actor no pair measures
+        // now (out of reach, or left behind in another cell) reads 0 as one never
+        // measured, not its last value. The player's is told every round before this
+        // (`Game::set_player_light`) and stays [design: as the sibling IsMoving and
+        // IsSneaking forget the actors no longer measured, #7045].
+        self.other.jip11.light.retain(|r, _| *r == FormId::PLAYER_REF);
         self.detection_round = Some(Round { hostile: Some(HashMap::new()), ..Default::default() });
     }
 
@@ -908,24 +918,37 @@ mod tests {
         assert_eq!(sneaking.band, Band::Hidden);
     }
 
-    /// An unseen, silent target reads the same sneaking or standing: its Sneak counts only
-    /// against an actor that sees or hears it (#969; observer-jip-audit-2026-10-25.md §3.2).
+    /// The target's Sneak counts whenever it sneaks, unseen and silent too (#7031,
+    /// revising #969): behind the detector's back or a wall, a still player at Sneak 100
+    /// stays hidden where Sneak 15 is noticed; standing, the value is unchanged.
     #[test]
-    fn an_unseen_silent_target_reads_the_same_sneaking_or_standing() {
+    fn an_unseen_silent_sneaking_target_counts_its_sneak() {
         let s = Settings::default();
-        let p = Pair { target_sneak: 15.0, ..Pair::default() };
-        for distance in [500.0, 3000.0, 5000.0] {
-            let unseen = Situation { distance, in_view: false, ..outdoors(50.0) };
-            let standing = s.evaluate(&p, &unseen);
-            let sneaking = s.evaluate(&p, &Situation { sneaking: true, ..unseen });
-            assert!(near(standing.value, sneaking.value), "{distance}: {} vs {}", standing.value, sneaking.value);
-            assert_eq!(sneaking.target_skill, 0.0);
+        // Level 10 both: no level bonus and no start bonus, the Sneak skill alone.
+        let pair = |sneak: f64| Pair { target_sneak: sneak, target_level: 10.0, detector_level: 10.0, ..Pair::default() };
+        let behind = Situation { distance: 100.0, in_view: false, ..outdoors(50.0) };
+        let wall = Situation { line_of_sight: false, in_view: true, ..behind };
+        for unseen in [behind, wall] {
+            // a = (4900/5000)² = 0.9604; detector skill 0.9604 · 50 = 48.02.
+            let standing = s.evaluate(&pair(100.0), &unseen);
+            assert_eq!(standing.target_skill, 0.0);
+            assert!(near(standing.value, -35.0 + 0.5 * 48.02));
+            assert_eq!(standing.band, Band::Noticed);
+            let low = s.evaluate(&pair(15.0), &Situation { sneaking: true, ..unseen });
+            assert!(near(low.target_skill, 15.0));
+            assert!(near(low.value, -35.0 + 0.5 * (48.02 - 15.0)));
+            assert_eq!(low.band, Band::Noticed, "Sneak 15 is noticed");
+            let high = s.evaluate(&pair(100.0), &Situation { sneaking: true, ..unseen });
+            assert!(near(high.target_skill, 100.0));
+            assert!(near(high.value, -35.0 + 0.5 * (48.02 - 100.0)));
+            assert_eq!(high.band, Band::Hidden, "Sneak 100 stays unnoticed");
         }
-        // Seen, sneaking still lowers it; heard while unseen too (see production `evaluate` above).
+        // Seen and heard, sneaking lowers it as before.
+        let p = pair(15.0);
         let seen = outdoors(50.0);
         assert!(s.evaluate(&p, &Situation { sneaking: true, ..seen }).value < s.evaluate(&p, &seen).value);
         let heard = Situation { in_view: false, moving: true, ..outdoors(50.0) };
-        assert!(s.evaluate(&p, &Situation { sneaking: true, ..heard }).target_skill > 0.0);
+        assert!(near(s.evaluate(&p, &Situation { sneaking: true, ..heard }).target_skill, 15.0));
     }
 
     #[test]
@@ -963,8 +986,8 @@ mod tests {
         assert!(heard.sound > 0.0 && heard.target_skill > 0.0);
         let covered = s.evaluate(&p, &Situation { sound_cover: 40.0, ..walk });
         assert_eq!(covered.sound, 0.0, "a walk under a 40 cover is not heard");
-        assert_eq!(covered.target_skill, 0.0, "unseen and unheard: as a silent target");
-        assert!(near(covered.value, heard.value - heard.sound - s.skill_mult * (0.0 - heard.target_skill)));
+        assert!(near(covered.target_skill, heard.target_skill), "unseen and unheard, the Sneak skill still counts (#7031)");
+        assert!(near(covered.value, heard.value - heard.sound));
         let run = s.evaluate(&p, &Situation { running: true, sound_cover: 40.0, ..walk });
         assert!(near(run.sound, 0.81 * 1.6 * 33.0), "a run over the cover is heard whole");
         // Equal is not under; a shot over the cover is heard with the footsteps.
@@ -992,16 +1015,14 @@ mod tests {
     fn a_shot_is_heard_through_walls_nearby() {
         let s = Settings::default();
         let p = Pair::default();
-        // Sneaking at Sneak 0 behind a wall indoors, unseen and silent: −35 + 0.5 · 0.7744
-        // · 50, the Sneak skill left out (#969): noticed, as the original's unseen targets
-        // within 500 units (−12 to −14, observer-jip-audit-2026-10-25.md §3.2).
+        // Sneaking at Sneak 0, level 1, behind a wall indoors, unseen and silent: −35 + 0.5 ·
+        // (0.7744 · 50 − 40), the start bonus counted (#7031): hidden.
         let quiet = Situation { distance: 300.0, sneaking: true, ..Default::default() };
         let q = s.evaluate(&p, &quiet);
-        assert!(near(q.value, -35.0 + 0.5 * 0.7744 * 50.0));
-        assert_eq!(q.band, Band::Noticed);
+        assert!(near(q.value, -35.0 + 0.5 * (0.7744 * 50.0 - 40.0)));
+        assert_eq!(q.band, Band::Hidden);
         let shot = Situation { action_sound: s.firing_sound("Loud"), ..quiet };
-        // a = (2200/2500)² = 0.7744; sound 0.7744 · 0.1 · 1.6 · 200 ≈ 24.8; heard, the
-        // Sneak skill counts again (see production `evaluate` above).
+        // a = (2200/2500)² = 0.7744; sound 0.7744 · 0.1 · 1.6 · 200 ≈ 24.8: heard.
         let d = s.evaluate(&p, &shot);
         assert!(near(d.sound, 0.7744 * 0.1 * 1.6 * 200.0));
         assert!(near(d.value, -35.0 + d.sound + 0.5 * (0.7744 * 50.0 - 40.0)));

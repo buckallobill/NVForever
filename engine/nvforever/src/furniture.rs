@@ -204,6 +204,14 @@ pub struct Furnishings {
     startup: Vec<String>,
 }
 
+impl Furnishings {
+    /// The references of the actors on a piece of furniture now (getting on, on it or
+    /// getting off).
+    pub fn users_now(&self) -> impl Iterator<Item = u32> + '_ {
+        self.users.values().flatten().map(|&(_, user)| user)
+    }
+}
+
 /// Why a clip does not fit the actor's skeleton (`missing_body_nodes`), if it does not.
 fn misfit(rig: &ActorRig, path: &str, clip: &Clip) -> Option<String> {
     let tracks = clip.tracks.iter().map(|(n, _)| n.as_str());
@@ -336,9 +344,10 @@ impl Furnishings {
 
     /// Decide how `who`, standing at `from` (game space), uses `furniture`. `game`
     /// answers the idle conditions that are about the game's state ([`game_value`]).
-    fn plan(&mut self, world: &WorldData, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
+    #[allow(clippy::too_many_arguments)]
+    fn plan(&mut self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
         let missing = |what: &str| refused(Refusal::MissingContent, what);
-        let placed = world.index.placement(world.lo, world.schema, furniture).ok_or_else(|| missing("no such reference"))?;
+        let placed = placed_at(world, sim, furniture).ok_or_else(|| missing("no such reference"))?;
         let base = placed.base.ok_or_else(|| missing("no base"))?;
         let record = self.bases.get(&base).ok_or_else(|| missing("not furniture"))?.clone();
         let model = record.model.clone().ok_or_else(|| missing("the furniture has no model"))?;
@@ -409,6 +418,31 @@ impl Furnishings {
             }
         }
     }
+}
+
+/// Where `furniture` stands: its placement in the plugins, else, for a reference the game
+/// made at run time (the arm-wrestling table's chairs, `nvf_play::armwrestle`), the
+/// simulation's own pose and base [design: created furniture is used as placed].
+fn placed_at(world: &WorldData, sim: Option<&nvf_play::sim::SimState>, furniture: u32) -> Option<fnv_world::placed::Placement> {
+    if let Some(p) = world.index.placement(world.lo, world.schema, furniture) {
+        return Some(p);
+    }
+    let s = sim?.world.peek(FormId(furniture))?;
+    Some(fnv_world::placed::Placement {
+        form_id: furniture,
+        sig: *b"REFR",
+        flags: 0,
+        base: Some(s.base.0),
+        position: s.pos,
+        rotation: s.rot,
+        scale: s.scale.unwrap_or(1.0),
+        enable_parent: None,
+        open_by_default: false,
+        teleport: false,
+        emittance: None,
+        imposter: false,
+        primitive: false,
+    })
 }
 
 pub fn log_startup(mut f: ResMut<Furnishings>) {
@@ -563,6 +597,16 @@ impl OnFurniture {
         matches!(self.stage, Stage::Using(_))
     }
 
+    /// On it, neither getting on nor getting off.
+    pub fn on(&self) -> bool {
+        matches!(&self.stage, Stage::Using(u) if u.state() == state::ON)
+    }
+
+    /// Getting off it (its getting-off clip playing).
+    pub fn getting_off(&self) -> bool {
+        matches!(&self.stage, Stage::Using(u) if u.state() == state::GETTING_OFF)
+    }
+
     /// Getting off it, or asked to while still getting on.
     pub fn leaving(&self) -> bool {
         matches!(&self.stage, Stage::Using(u) if u.phase == Phase::GettingOff || u.leave_wanted)
@@ -633,6 +677,13 @@ type Starting = (Entity, &'static ActorRig, &'static mut Transform, &'static Glo
 /// What [`drive_actors`] reads and writes of an actor on furniture.
 type Seated = (Entity, &'static ActorRig, &'static mut Transform, &'static mut OnFurniture, Option<&'static mut Locomotion>, Has<GetUp>, Has<LeaveNow>);
 
+/// An actor shown dead, or knocked out until it has got up (`deaths.rs`,
+/// `knockouts.rs`): off its furniture at once, without the getting-off clip, and no use
+/// begins for it (#7043). The engine's side of `Game::lets_go_of_furniture`: an actor
+/// only SetUnconscious holds gets none of these, so a scheduled sleeper stays in bed
+/// (docs/spec-notes/unconscious.md §5.1-§5.2) [hypothesis, from those scripts].
+pub(crate) type Fallen = Or<(With<crate::locomotion::Dying>, With<crate::ragdoll::Corpse>, With<crate::knockouts::KnockedOut>)>;
+
 /// Whether the furniture pose needs publishing in the active simulation world.
 fn actor_place_changed(game: &Game<'_>, world: &fnv_sim::World<'_>, actor: FormId, frame: Frame) -> bool {
     // A guest's poses come from the host. Leave any pending scripted move for the AI.
@@ -665,9 +716,10 @@ pub fn drive_actors(
     mut script: Option<ResMut<ScriptState>>,
     mut nav: Option<ResMut<NavState>>,
     (mut sim, mut residents): (Option<ResMut<SimState>>, Option<ResMut<crate::residents::Residents>>),
+    fallen: Query<(), Fallen>,
 ) {
     let dt = time.delta_secs().min(0.1);
-    let mut place_actor = |script: &mut Option<ResMut<ScriptState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
+    let place_actor = |script: &mut Option<ResMut<ScriptState>>, sim: &mut Option<ResMut<SimState>>, residents: &mut Option<ResMut<crate::residents::Residents>>, reference, t: &mut Mut<Transform>, origin: Vec3, frame: Frame| {
         let translation = Vec3::from_array(frame.pos) - origin;
         let rotation = rotation(frame.heading);
         if t.translation != translation || t.rotation != rotation {
@@ -696,11 +748,17 @@ pub fn drive_actors(
     }
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
     for (e, rig, mut t, global, sit, before) in &mut starting {
+        // Dead or knocked out: no use begins, and the order goes, so that one given before
+        // it fell does not seat it once it is up again (#7043).
+        if fallen.contains(e) {
+            commands.entity(e).remove::<(SitOn, GetUp)>();
+            continue;
+        }
         let at = to_game(global.translation());
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
         let game = GameAnswers::new(&mut script, who.reference);
-        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
+        let plan = f.plan(&world, sim.as_deref(), &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -741,7 +799,7 @@ pub fn drive_actors(
                 // update has the actor on, in the loop (scripts are told as for any use).
                 let (stage, pose) = if at_once {
                     tell_scripts(&mut script, rig.reference, Some((&plan, state::GETTING_ON)));
-                    place_actor(&mut script, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
+                    place_actor(&mut script, &mut sim, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
                     (Stage::Using(Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, 0.0)), Some((get_on.clone(), 0.999)))
                 } else {
                     (Stage::Approach(Approach::new(from, Frame { pos: plan.entry.pos, heading: plan.entry.heading })), None)
@@ -759,8 +817,10 @@ pub fn drive_actors(
                         info!("furniture: {:08X} starts its {} loop {:.0}% in (the loop gets it on)", rig.reference, c.name, start.get_on_from * 100.0);
                     }
                 }
-                // Its body is the furniture's now: a conversation turns only its head.
-                commands.entity(e).remove::<SitRefused>().insert(crate::dialogue_look::BodyHeld).insert(OnFurniture {
+                // Its body is the furniture's now: a conversation turns only its head. A
+                // `GetUp` left from a use that ended without getting off (dead or knocked
+                // out while its owner asked it up) is not for this one (#7043).
+                commands.entity(e).remove::<(SitRefused, GetUp)>().insert(crate::dialogue_look::BodyHeld).insert(OnFurniture {
                     plan,
                     who,
                     stage,
@@ -788,14 +848,23 @@ pub fn drive_actors(
 
     for (e, rig, mut t, mut on, mut lo, get_up, leave_now) in &mut using {
         let on = &mut *on;
-        if leave_now {
+        // Dead or knocked out on it: off at once, as for the wait menu, and the body is no
+        // longer placed on the seat, so the ragdoll or death pose takes it from where it
+        // sat. Before, a corpse or a knocked-out actor kept its seat, scripts read it
+        // sitting, and the seat was in use for everyone else (#7043).
+        let down = fallen.contains(e);
+        if leave_now || down {
             if let Some(lo) = lo.as_deref_mut() {
                 lo.velocity = [0.0; 2];
                 lo.turn = 0.0;
             }
-            f.stats.stood += 1;
             f.release(on.plan.furniture, on.who.reference);
-            info!("furniture: {:08X} is off {:08X} at once (hours passed in the wait menu)", on.who.reference, on.plan.furniture);
+            if down {
+                info!("furniture: {:08X} is off {:08X} at once (dead or knocked out)", on.who.reference, on.plan.furniture);
+            } else {
+                f.stats.stood += 1;
+                info!("furniture: {:08X} is off {:08X} at once (hours passed in the wait menu)", on.who.reference, on.plan.furniture);
+            }
             tell_scripts(&mut script, on.who.reference, None);
             commands.entity(e).remove::<(OnFurniture, SitOn, GetUp, LeaveNow, crate::dialogue_look::BodyHeld)>();
             continue;
@@ -937,7 +1006,7 @@ pub fn drive_actors(
             }
         }
         if let Some(frame) = placed {
-            place_actor(&mut script, &mut residents, on.who.reference, &mut t, on.origin, frame);
+            place_actor(&mut script, &mut sim, &mut residents, on.who.reference, &mut t, on.origin, frame);
         }
     }
 }
@@ -1014,6 +1083,7 @@ pub fn drive_player(
     mut models: ModelCtx,
     mut script: Option<ResMut<ScriptState>>,
     (mut hud, mut rest): (ResMut<nvf_play::activate::HudMessage>, MessageWriter<nvf_play::wait::OpenWait>),
+    sim: Option<Res<nvf_play::sim::SimState>>,
 ) {
     let Some(mut f) = f else { return };
     let dt = time.delta_secs().min(0.1);
@@ -1027,7 +1097,7 @@ pub fn drive_player(
             // Doesn't Stand Up tweak, docs/design/tweaks.md).
             Some(u) if u.plan.furniture == reference => seat.leave |= !nvf_play::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed),
             Some(_) => {}
-            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
+            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).
                 Ok(plan) => {
@@ -1323,6 +1393,54 @@ mod tests {
             let (_, feet, heading) = app.world().resource::<crate::residents::Residents>().walker_of(ACTOR.0).unwrap();
             assert_eq!((feet, heading), (ENTRY.pos, ENTRY.heading));
             assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.teleported.is_empty());
+        }
+
+        /// Shown dead (`Dying`) or lying as a ragdoll (`Corpse`) on its seat: off it at
+        /// once, the seat free, scripts told it no longer sits, and its body not put on
+        /// the seat again (#7043).
+        #[test]
+        fn a_sitter_shown_dead_or_knocked_out_is_off_its_seat_at_once() {
+            for corpse in [false, true] {
+                let (mut app, _files) = crate::outfits::tests::asset_fixture();
+                let mut script = ScriptState::over_plugins(&[]);
+                let seat = fnv_game::game::FurnitureUse { reference: FormId(0x405), marker_id: ENTRY.marker_id, state: 3 };
+                script.rt.as_mut().unwrap().game.set_furniture_use(ACTOR, Some(seat));
+                app.insert_resource(script).init_resource::<Time>().insert_resource(crate::outfits::tests::empty_world_data()).insert_resource(Furnishings {
+                    bases: HashMap::new(), tree: UseIdles::default(), markers: HashMap::new(), orders: Vec::new(),
+                    users: HashMap::from([(0x405, vec![(ENTRY.index, ACTOR.0)])]), stats: Stats::default(), startup: Vec::new(),
+                });
+                let (rig, clip) = app.world_mut().run_system_once(|mut cache: ResMut<ActorParts>, mut models: ModelCtx| {
+                    let mut ctx = ActorCtx { cache: &mut cache, models: &mut models };
+                    let skel = ctx.skeleton(SKELETON).expect("authored furniture test skeleton");
+                    let clip = ctx.clip(CLIP).expect("authored furniture test clip");
+                    (ActorRig { reference: ACTOR.0, base: 0x404, body: 0x404, skeleton: SKELETON.into(), skel, nodes: Vec::new(), base_scale: 1.0 }, clip)
+                }).unwrap();
+                let bound = Arc::new(bind_clip(&rig.skel, clip.clone()));
+                let plan = Plan {
+                    furniture: 0x405, base: 0x406, entry: ENTRY, get_on: clip.clone(), get_on_path: CLIP.into(),
+                    stay: Some(clip), stay_path: Some(CLIP.into()),
+                    frames: UseFrames { clip: Frame { pos: ENTRY.pos, heading: ENTRY.heading }, on: SEAT },
+                    travel: Vec3::ZERO, standing_yaw: 0.0,
+                };
+                let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), ENTRY, 0.0);
+                let on = OnFurniture {
+                    plan, who: Who { reference: ACTOR.0, base: rig.base, female: false }, stage: Stage::Using(usage),
+                    pose: None, get_on: bound.clone(), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
+                };
+                let entity = app.world_mut().spawn((rig, Transform::default(), on, crate::dialogue_look::BodyHeld)).id();
+                if corpse {
+                    app.world_mut().entity_mut(entity).insert(crate::ragdoll::Corpse::default());
+                } else {
+                    app.world_mut().entity_mut(entity).insert(crate::locomotion::Dying { clip: None, t: 0.0 });
+                }
+                app.world_mut().run_system_once(drive_actors).unwrap();
+                let world = app.world();
+                assert!(world.get::<OnFurniture>(entity).is_none(), "corpse {corpse}");
+                assert!(world.get::<crate::dialogue_look::BodyHeld>(entity).is_none(), "corpse {corpse}");
+                assert!(world.resource::<Furnishings>().users.is_empty(), "corpse {corpse}");
+                assert_eq!(*world.get::<Transform>(entity).unwrap(), Transform::default(), "not put on the seat: corpse {corpse}");
+                assert_eq!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.furniture_use(ACTOR), None, "corpse {corpse}");
+            }
         }
 
         fn assert_pose(app: &App, entity: Entity, expected: Frame) {

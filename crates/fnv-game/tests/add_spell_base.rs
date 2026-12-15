@@ -485,3 +485,29 @@ fn add_spell_syncs_cached_jip8_and_generic_base_spell_lists_in_same_session() {
     );
     assert_eq!(n(&mut g, "GenericGetForm 6 TemplatedNpc 1"), f64::from(BUFF_ABILITY));
 }
+
+#[test]
+fn add_spell_add_spell_ns_and_remove_spell_return_the_observed_codes() {
+    // #4615 (`w6d12_01_addspell_addspellns_removespell_returns_and_pools`):
+    // add(1,0,is=1)|rem(1,1,is=1)|ns(1,0,is=1,r=1).
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "Player.AddSpell BuffAbility"), 1.0);
+    assert_eq!(n(&mut g, "Player.AddSpell BuffAbility"), 0.0, "already had it");
+    assert_eq!(n(&mut g, "Player.IsSpellTarget BuffAbility"), 1.0);
+    assert_eq!(n(&mut g, "Player.RemoveSpell BuffAbility"), 1.0);
+    assert_eq!(n(&mut g, "Player.RemoveSpell BuffAbility"), 1.0, "a second removal still reads 1");
+    assert_eq!(n(&mut g, "Player.IsSpellTarget BuffAbility"), 0.0);
+    assert_eq!(n(&mut g, "Player.AddSpellNS BuffAbility"), 1.0);
+    assert_eq!(n(&mut g, "Player.AddSpellNS BuffAbility"), 0.0, "already had it");
+    assert_eq!(n(&mut g, "Player.IsSpellTarget BuffAbility"), 1.0);
+    assert_eq!(n(&mut g, "Player.RemoveSpell BuffAbility"), 1.0);
+    // An enchantment or ingestible is no SPEL: 0.
+    for form in ["TestEnch", "TestAlch"] {
+        assert_eq!(n(&mut g, &format!("Player.AddSpell {form}")), 0.0, "{form}");
+        assert_eq!(n(&mut g, &format!("Player.AddSpellNS {form}")), 0.0, "{form}");
+    }
+    // A non-player actor: newly added 1, then 0.
+    assert_eq!(n(&mut g, "RefA.AddSpell ExtraAbility"), 1.0);
+    assert_eq!(n(&mut g, "RefA.AddSpell ExtraAbility"), 0.0);
+}

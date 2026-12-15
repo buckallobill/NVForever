@@ -778,6 +778,59 @@ it acts only with Authored materials on, and changes no picture without a pack.
   fragment, terrain, grass and tree leaves in a view with a cube: only the opted-in NIF
   fragment reads the cube, and only it compiles the metal base colour's lift.
 
+### Measuring the environment light (#6467 slice S0)
+
+[design] Under Physical lighting with a pack the world camera's environment map holds two
+sources in different units: its diffuse half is the sky's light in physical units
+(`engine/nvforever/src/physical_ibl.rs`), its specular half the synthetic cube in display
+units (Units, above). #6467 plans to give both halves one radiance; before any slice changes
+a picture, a developer aid measures them side by side and two smoke scenarios pin what the
+code does today. Nothing here changes a picture, and nothing is [observed] yet.
+
+- **The aid.** [design] `NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1` in a build with the developer aids
+  (`cargo build --release -p nvforever --features dev-aids`; tests and debug builds have them
+  too; `engine/nvforever/src/dev_aids.rs`). With the variable unset, or in a build without
+  the aids, no system is added. It logs one line `env light: ...` each time a source of the
+  world camera changes: the place (outdoors or the interior cell), a source's content (a
+  rebuild of the sky's cubes, a fill of the synthetic cube; never during the synthetic cube's
+  fade, so a fade logs once, at its end), or the camera's maps or intensity. A start line
+  `env light log: on (...)` says the aid is on (`engine/nvforever/src/env_light_log.rs`).
+- **What a line holds.** [design] The hour; which map the world camera binds for its diffuse
+  and specular halves (the sky's, the synthetic cube's, none); the light's intensity,
+  `light_unit()` and the visual preset's raw scale on the sky's light ("raw sky preset
+  scale", up to 4: the preset's own number, before the view's bound; what is applied is the
+  intensity over `light_unit()`, never above 1, `physical_ibl.rs` `view_ibl_intensity`);
+  then each source's value
+  toward up, the horizon (Bevy's +X, as the reflection sky's first-fill line takes it) and
+  down, as RGB and Rec. 709 luminance, in one unit: the diffuse map's, irradiance / pi (the
+  cosine-weighted mean of the radiance over the hemisphere: a constant radiance c gives c;
+  on screen Bevy multiplies it by the intensity and the exposure, with no 1/pi). The sources:
+  - the sky's diffuse cube: the rebuild's own convolution (`convolve_diffuse`) toward the
+    direction, from the CPU table, before the GPU cloud pass, which may rewrite the cube
+    outdoors (`physical_ibl.rs` `compute_cloud_ibl`); physical units;
+  - the sky's specular cube, level 0, through the cosine mean of its texels: the same sky as
+    radiance, with the sun's aureole and disc and without the diffuse cube's 0.85;
+  - the synthetic cube's level 0, the same cosine mean of the texels the cube holds on the
+    CPU (`nvf_assets` `ReflectionCube::levels`); display units;
+  - the ratio of the synthetic cube to each sky source by luminance, per direction;
+  - the scene capture (`scene_cube.rs`): it is captured, filtered and blended on the GPU
+    only, and the aid makes no read-back, so the line says it is not available (or that the
+    run has none: under Physical lighting it is never installed, `scene_cube.rs` `run_mode`).
+  Every value is read on the CPU; no texture comes back from the GPU.
+- **What the scenarios pin.** [design] `physical-authored-reflections-sky` (Goodsprings,
+  12:00) and `physical-authored-reflections-room` (Doc Mitchell's house) run Physical
+  lighting with the generated sets of `authored-reflections-sky` in the mount and expect
+  today's lines for that combination: the run's reflections on with the Physical wording
+  (`main.rs`), the physical light loop and its reflection pairing instead of the
+  display-value gate (`lights.rs`), the sky's image-based light on the world camera
+  (`physical_ibl.rs`), the synthetic cube's first fill and, indoors, the analytic room's
+  first lamp-lit fill and a summary with no room probe. They forbid the synthetic pair's own
+  light on the world camera (its black diffuse in place of the sky's), a room probe, a
+  capture and any line of the aid. A later slice that changes one of these changes the
+  scenario with it, in its pull request. `physical-authored-env-light-log` (a build with the
+  aids, `NVF_SMOKE_DEV_AIDS`) checks the aid's start line and one full line with the sky's
+  diffuse beside the synthetic specular.
+
 ### The captured scene (Reflections on authored materials: Scene, #6035)
 
 [design] With the setting Reflections on authored materials on Scene (`authored-reflections`,

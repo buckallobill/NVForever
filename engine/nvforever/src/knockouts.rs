@@ -55,6 +55,8 @@ pub struct KnockedOut {
     stood: Transform,
     /// The side it lies on, once seen: face up.
     face_up: Option<bool>,
+    /// Its left side up, once seen (IsLeftUp).
+    left_up: Option<bool>,
     phase: Phase,
 }
 
@@ -103,6 +105,38 @@ pub(crate) fn face_up(rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Opti
     Some(front.z > 0.0)
 }
 
+/// The skeleton's bones that come in a left and right pair, named alike but for " L " and
+/// " R " (`Bip01 L Thigh`, `Bip01 R Thigh`), left first [design: the creature skeletons'
+/// limbs use the biped naming; which ones a skeleton has varies, so all are taken].
+pub(crate) fn side_pairs<'a>(names: impl Iterator<Item = &'a str>) -> Vec<(String, String)> {
+    let names: Vec<&str> = names.collect();
+    let mut pairs: Vec<(String, String)> = names
+        .iter()
+        .filter(|n| n.contains(" L "))
+        .map(|n| (n.to_string(), n.replacen(" L ", " R ", 1)))
+        .filter(|(_, right)| names.contains(&right.as_str()))
+        .collect();
+    pairs.sort();
+    pairs
+}
+
+/// Whether the left side faces up from paired left and right points in game space (z up):
+/// the sum of left − right points up [documented: GECK wiki IsLeftUp, "knocked down with
+/// its left side facing up"; design: measured over all the side pairs]. `None` without
+/// pairs, or when they lie level.
+pub(crate) fn left_side_up(pairs: &[(Vec3, Vec3)]) -> Option<bool> {
+    let lateral: Vec3 = pairs.iter().map(|(l, r)| *l - *r).sum();
+    (lateral.z != 0.0).then_some(lateral.z > 0.0)
+}
+
+/// Whether the body lies with its left side up ([`side_pairs`], [`left_side_up`]): IsLeftUp,
+/// the quadrupeds' side, measured for every skeleton. `None` for one without paired bones.
+pub(crate) fn left_up(rig: &ActorRig, globals: &Query<&GlobalTransform>) -> Option<bool> {
+    let g = |n: &str| bone(rig, globals, n).map(|p| Vec3::from(nvf_play::space::to_game(p)));
+    let points: Vec<(Vec3, Vec3)> = side_pairs(rig.skel.by_name.keys().map(String::as_str)).iter().filter_map(|(l, r)| Some((g(l)?, g(r)?))).collect();
+    left_side_up(&points)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn show_knockouts(
     time: Res<Time>,
@@ -148,7 +182,7 @@ fn show_knockouts(
             shows.fell += 1;
             shows.ragdolls += usize::from(falls);
             let mut ec = commands.entity(e);
-            ec.insert((Dying { clip, t: 0.0 }, KnockedOut { stood, face_up: None, phase: Phase::Down }));
+            ec.insert((Dying { clip, t: 0.0 }, KnockedOut { stood, face_up: None, left_up: None, phase: Phase::Down }));
             ec.remove::<Flinch>();
             if let Some(mut c) = body {
                 // Not falling, it lies without its ragdoll already (`ragdoll::unbuilt`).
@@ -194,6 +228,13 @@ fn show_knockouts(
                     if ko.face_up != Some(up) {
                         ko.face_up = Some(up);
                         rt.game.set_knocked_side(id, up);
+                    }
+                }
+                // And whether its left side is up, for IsLeftUp (#7380).
+                if let Some(up) = left_up(rig, &globals) {
+                    if ko.left_up != Some(up) {
+                        ko.left_up = Some(up);
+                        rt.game.set_knocked_left_up(id, up);
                     }
                 }
             }
@@ -336,5 +377,31 @@ mod got_up_tests {
         assert!(!got_up_elsewhere(130.0, 100.0));
         assert!(got_up_elsewhere(-150.0, 100.0));
         assert!(got_up_elsewhere(160.0, 100.0));
+    }
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+
+    #[test]
+    fn side_pairs_match_left_and_right_bones() {
+        let names = ["Bip01", "Bip01 L Thigh", "Bip01 R Thigh", "Bip01 L UpperArm", "Bip01 R UpperArm", "Bip01 L Ear", "Bip01 Head"];
+        assert_eq!(
+            side_pairs(names.into_iter()),
+            vec![("Bip01 L Thigh".into(), "Bip01 R Thigh".into()), ("Bip01 L UpperArm".into(), "Bip01 R UpperArm".into())]
+        );
+    }
+
+    /// IsLeftUp's side apart from IsFacingUp's front: on its right side (left up), on its
+    /// left side, and on its back (level: no answer) (#7380).
+    #[test]
+    fn the_left_side_is_up_when_the_left_bones_are_higher() {
+        let on_right_side = [(Vec3::new(0.0, 0.0, 20.0), Vec3::ZERO), (Vec3::new(5.0, 0.0, 22.0), Vec3::new(5.0, 0.0, 1.0))];
+        assert_eq!(left_side_up(&on_right_side), Some(true));
+        let on_left_side: Vec<_> = on_right_side.iter().map(|&(l, r)| (r, l)).collect();
+        assert_eq!(left_side_up(&on_left_side), Some(false));
+        assert_eq!(left_side_up(&[(Vec3::new(-10.0, 0.0, 3.0), Vec3::new(10.0, 0.0, 3.0))]), None, "on its back: level");
+        assert_eq!(left_side_up(&[]), None);
     }
 }

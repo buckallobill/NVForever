@@ -71,7 +71,7 @@ fn scene(mobile: bool, size: UVec2, density: f32) -> App {
     app.insert_resource(safe).insert_resource(Owner(Frame { window, camera, size: size.as_vec2() / density, safe, ui_scale: 1.0, density,
         admitted: true, fresh: false, neutral: true })).insert_resource(SettingsTouch { enabled: mobile, ..default() });
     app.insert_resource(Paused(true)).insert_resource(Page::Settings { selected: Some(RowId::Setting(0)) })
-        .insert_resource(PauseView { scope: SettingsScope::Tab("Fixture"), ..default() });
+        .insert_resource(PauseView { scope: SettingsScope::Tab("Fixture"), view_mode: crate::pause::tests::CLASSIC_VIEW, ..default() });
     app.add_systems(PreUpdate, publish.after(InputSystems).before(UiSystems::Focus));
     app.add_systems(Update, (choose, draw).chain());
     app.add_systems(PostUpdate, (ApplyDeferred, propagate_ui_target_cameras,

@@ -1034,7 +1034,7 @@ fn apply_given(g: &mut Game, gv: &Given) -> Result<(), String> {
         }
         Given::Name { of, name } => {
             let f = resolve(g, of)?;
-            g.name_overrides.insert(f, name.clone());
+            g.set_name_override(f, name.clone());
         }
         Given::ActiveQuest { quest: name } => {
             let q = quest(g, name)?;

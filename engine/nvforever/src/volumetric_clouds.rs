@@ -2427,16 +2427,19 @@ fn follow_volume(
     mut proxy: Query<&mut Transform, (With<CloudVolumeProxy>, Without<FlyCam>)>,
     mut active: ResMut<VolumeActive>,
     streamer: Option<Res<crate::world::Streamer>>,
-    (noise_set, mut state, presets, creator): (
+    (noise_set, mut state, presets, creator, governed): (
         Option<Res<CloudNoise>>,
         Local<Follow>,
         Option<Res<crate::tone_presets::TonePresets>>,
         Option<Res<nvf_play::creator::CreatorMenu>>,
+        Option<Res<crate::quality_governor::QualityOverrides>>,
     ),
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     tune: Option<Res<crate::volumetric_clouds_tune::CloudTune>>,
 ) {
     let (on, level) = graphics.map_or((false, CloudLevel::default()), |g| (g.volumetric_clouds, g.volumetric_clouds_level));
+    // The adaptive quality governor's level in force, never above the row's (the row is kept).
+    let level = governed.as_deref().map_or(level, |g| g.0.cloud_level(level));
     if wanted.0 != on {
         wanted.0 = on;
     }
@@ -2637,8 +2640,9 @@ fn follow_volume(
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let cloud_preset = presets.as_deref().map_or([1.0, 1.0, 1.0, 1.0], |t| {
         let v = t.effective_values(in_studio);
-        let l = v.lighting.resolve(false, sky.sun_elevation());
-        [l.sky, v.atmosphere.sky_saturation, l.sun, l.ambient]
+        let sun_elev = sky.sun_elevation();
+        let l = v.lighting.resolve(false, sun_elev);
+        [l.sky, v.atmosphere.resolve(false, sun_elev).sky_saturation, l.sun, l.ambient]
     });
     // The live tuning's effective aids on top of the start values (#3032 stage 2e).
     let input = inputs(sky, c, &blended, temporal, cloud_preset);

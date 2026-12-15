@@ -204,6 +204,11 @@ struct AlbedoPlaceholder {
     spec: TextureView,
 }
 
+/// The set of the pass that draws the blurred skin over the main texture, for the passes that read
+/// the picture after it (the screen-space reflections, surface_buffer/reflect.rs).
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScreenSssPass;
+
 pub struct ScreenSssPlugin;
 
 impl Plugin for ScreenSssPlugin {
@@ -233,6 +238,7 @@ impl Plugin for ScreenSssPlugin {
                 Core3d,
                 screen_sss_pass
                     .in_set(Core3dSystems::MainPass)
+                    .in_set(ScreenSssPass)
                     .after(main_opaque_pass_3d)
                     .before(bevy::pbr::main_transmissive_pass_3d)
                     .before(crate::fsr::capture_opaque),
@@ -563,6 +569,93 @@ struct SsssBindGroupCache {
     views: EntityHashMap<SsssViewBindGroupCache<SsssBlurHScope, TextureViewId, SsssBlurVKey, BindGroup>>,
 }
 
+/// Why [`screen_sss_pass`] drew nothing in a frame whose view had the pass prepared
+/// ([`SsssView`]): the view's skin pipelines split their light all the same (nif_material.rs
+/// `skin_split_applies` reads only the pipeline key), so the skin drawn in that frame is left as
+/// its diffuse light with its colour divided out (sss/hook.rs `SKIN_MARK_TEXT`): bright, flat,
+/// untextured, as if unlit. One such frame on a settings change goes unseen; a run of them
+/// is a figure that glows, which is one candidate for #5450 [hypothesis: not reproduced,
+/// read from the code].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipReason {
+    /// The view's format and its main texture disagree (`ssao::format_matches`).
+    Format,
+    /// The main texture or the prepass depth is multisampled.
+    Multisampled,
+    /// No depth prepass texture, or no depth-only view of it.
+    NoDepth,
+    /// The depth, the blur target or the skin buffers are not the main texture's size.
+    Size,
+    /// A blur pipeline is not compiled (yet, or it failed).
+    Pipelines,
+}
+
+impl SkipReason {
+    fn describe(self) -> &'static str {
+        match self {
+            SkipReason::Format => "the view's format and its picture disagree",
+            SkipReason::Multisampled => "the picture or its depth is multisampled",
+            SkipReason::NoDepth => "no depth prepass to read",
+            SkipReason::Size => "the depth or the skin buffers are not the picture's size",
+            SkipReason::Pipelines => "the blur pipelines are not ready",
+        }
+    }
+}
+
+/// Frames in a row the pass may skip before [`SkipLog`] reports it: about two seconds at 60
+/// frames a second, far longer than the frame or two a settings change or a pipeline's
+/// compilation takes [engineering choice].
+const SKIP_REPORT_FRAMES: u32 = 120;
+
+/// The diagnostic of #5450: counts the frames in a row the pass skipped and says, once a run
+/// reaches [`SKIP_REPORT_FRAMES`] and again when it ends, how long it was and why, so a run
+/// log tells whether glowing figures were skin left unrecombined.
+#[derive(Default)]
+struct SkipLog {
+    streak: u32,
+    reason: Option<SkipReason>,
+    detail: String,
+}
+
+impl SkipLog {
+    /// A frame skipped for `reason`; the line to log, if one is due.
+    fn skipped(&mut self, reason: SkipReason, detail: impl FnOnce() -> String) -> Option<String> {
+        self.streak = self.streak.saturating_add(1);
+        if self.reason != Some(reason) {
+            self.reason = Some(reason);
+            self.detail = detail();
+        }
+        (self.streak == SKIP_REPORT_FRAMES).then(|| {
+            format!(
+                "screen-space skin scattering: skipped {} frames in a row ({}{}); skin drawn meanwhile shows its light without its colour, bright and flat (#5450)",
+                self.streak,
+                reason.describe(),
+                self.suffix(),
+            )
+        })
+    }
+
+    /// A frame drawn; the line to log when it ends a reported run.
+    fn drew(&mut self) -> Option<String> {
+        let line = (self.streak >= SKIP_REPORT_FRAMES).then(|| {
+            format!(
+                "screen-space skin scattering: drawing again after {} skipped frames (last: {}{})",
+                self.streak,
+                self.reason.map_or("unknown", SkipReason::describe),
+                self.suffix(),
+            )
+        });
+        self.streak = 0;
+        self.reason = None;
+        self.detail.clear();
+        line
+    }
+
+    fn suffix(&self) -> String {
+        if self.detail.is_empty() { String::new() } else { format!(": {}", self.detail) }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn screen_sss_pass(
     view: ViewQuery<(&ViewTarget, &ViewPrepassTextures, &SsssView)>,
@@ -573,19 +666,29 @@ fn screen_sss_pass(
     mut ctx: RenderContext,
     mut active_logged: Local<bool>,
     mut error_logged: Local<bool>,
+    mut skips: Local<SkipLog>,
 ) {
     let view_entity = view.entity();
     let (target, prepass, ssss) = view.into_inner();
+    let mut skip = |reason: SkipReason, detail: &dyn Fn() -> String| {
+        if let Some(line) = skips.skipped(reason, detail) {
+            warn!("{line}");
+        }
+    };
     // Checked against this frame's textures: in the frame the anti-aliasing changes the
     // view's settings and its textures may disagree (ssao.rs `depth_multisampled`).
-    if !crate::ssao::format_matches(target, ssss.format)
-        || target.sampled_main_texture().is_some()
-        || crate::ssao::depth_multisampled(prepass) != Some(false)
-    {
+    if !crate::ssao::format_matches(target, ssss.format) {
+        skip(SkipReason::Format, &|| format!("view {:?}, picture {:?}", ssss.format, target.main_texture_format()));
+        bg_cache.views.remove(&view_entity);
+        return;
+    }
+    if target.sampled_main_texture().is_some() || crate::ssao::depth_multisampled(prepass) == Some(true) {
+        skip(SkipReason::Multisampled, &String::new);
         bg_cache.views.remove(&view_entity);
         return;
     }
     let Some(depth_tex) = prepass.depth.as_ref() else {
+        skip(SkipReason::NoDepth, &String::new);
         bg_cache.views.remove(&view_entity);
         return;
     };
@@ -595,6 +698,17 @@ fn screen_sss_pass(
         || ssss.albedo.texture.size() != size
         || ssss.spec.texture.size() != size
     {
+        skip(SkipReason::Size, &|| {
+            let wh = |e: Extent3d| format!("{}x{}", e.width, e.height);
+            format!(
+                "picture {}, depth {}, blur {}, colour {}, specular {}",
+                wh(size),
+                wh(depth_tex.texture.texture.size()),
+                wh(ssss.blurred_x.texture.size()),
+                wh(ssss.albedo.texture.size()),
+                wh(ssss.spec.texture.size()),
+            )
+        });
         bg_cache.views.remove(&view_entity);
         return;
     }
@@ -609,13 +723,18 @@ fn screen_sss_pass(
                 }
             }
         }
+        skip(SkipReason::Pipelines, &String::new);
         bg_cache.views.remove(&view_entity);
         return;
     };
     let Some(depth_view) = prepass.depth_only_view() else {
+        skip(SkipReason::NoDepth, &|| "no depth-only view".to_string());
         bg_cache.views.remove(&view_entity);
         return;
     };
+    if let Some(line) = skips.drew() {
+        info!("{line}");
+    }
     if !*active_logged {
         info!("screen-space skin scattering: active (separable 17-tap diffusion profile blur after the opaque pass)");
         *active_logged = true;
@@ -715,6 +834,44 @@ fn screen_sss_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5450's diagnostic: a frame or two skipped (a settings change, a pipeline compiling)
+    /// says nothing; a run of skips is reported once, with its reason and detail, and its end
+    /// once; a new run starts counting again.
+    #[test]
+    fn skip_log_reports_long_runs_once_and_their_end() {
+        let mut log = SkipLog::default();
+        assert!(log.skipped(SkipReason::Format, String::new).is_none());
+        assert!(log.drew().is_none(), "a short run ends unreported");
+        let mut lines = Vec::new();
+        for _ in 0..SKIP_REPORT_FRAMES * 3 {
+            lines.extend(log.skipped(SkipReason::Size, || "picture 3840x2160, depth 1920x1080".to_string()));
+        }
+        assert_eq!(lines.len(), 1, "one line for the run: {lines:?}");
+        assert!(lines[0].contains(&format!("skipped {SKIP_REPORT_FRAMES} frames")), "{}", lines[0]);
+        assert!(lines[0].contains(SkipReason::Size.describe()) && lines[0].contains("depth 1920x1080"), "{}", lines[0]);
+        assert!(lines[0].contains("#5450"), "{}", lines[0]);
+        let end = log.drew().expect("the end of a reported run");
+        assert!(end.contains(&format!("after {} skipped frames", SKIP_REPORT_FRAMES * 3)), "{end}");
+        assert!(log.drew().is_none(), "said once");
+        for _ in 0..SKIP_REPORT_FRAMES - 1 {
+            assert!(log.skipped(SkipReason::Pipelines, String::new).is_none());
+        }
+        let line = log.skipped(SkipReason::Pipelines, String::new).expect("a new run counts from 0");
+        assert!(line.contains(SkipReason::Pipelines.describe()) && !line.contains(": )"), "{line}");
+    }
+
+    /// The detail is the latest reason's: a run that changes reason reports the one it has
+    /// when it is reported.
+    #[test]
+    fn skip_log_keeps_the_latest_reason() {
+        let mut log = SkipLog::default();
+        for _ in 0..SKIP_REPORT_FRAMES - 1 {
+            assert!(log.skipped(SkipReason::Format, || "view Rgba16Float, picture Rgba8UnormSrgb".to_string()).is_none());
+        }
+        let line = log.skipped(SkipReason::NoDepth, String::new).expect("reported at the threshold");
+        assert!(line.contains(SkipReason::NoDepth.describe()) && !line.contains("Rgba8"), "{line}");
+    }
 
     #[test]
     fn the_kernel_adds_to_one_per_channel_is_symmetric_and_red_reaches_farthest() {

@@ -8,7 +8,10 @@
 //! - Bone-attached props ([`CodemodAnimState::attach_prop_to_bone`] / [`CodemodAnimState::detach_prop`])
 //!   follow [`crate::anim_objects`] conventions, parenting spawned mesh roots to resolved live
 //!   bone entities with automatic rebind on rig replacement and auto-despawn on detach or
-//!   owner retirement.
+//!   owner retirement. A prop's mesh is the mod's own `assets/....nif`, read from the
+//!   mod's registered package root through [`Phase2aBridge::read_mod_asset`] (never from
+//!   the game's archives; #7980, docs/design/code-mods-0.2.md "Bone-attached prop meshes")
+//!   and prepared once per (owner, path) ([`CodemodAnimState::prop_meshes`]).
 
 // Stage 1 engine subsystem: public API entry points are consumed by Stage 2 WIT bindings.
 #![allow(dead_code)]
@@ -21,7 +24,8 @@ use fnv_sim::FormId;
 use nvf_assets::actor::{ActorCtx, ActorParts, PreparedSkeleton, bind_clip};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Clip, ScriptLayer};
 use nvf_assets::bone_overrides::BoneOverrideSystems;
-use nvf_assets::model::ModelCtx;
+use nvf_assets::model::{ModelCtx, PreparedModel};
+use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p2b::{Phase2bEventQueue, Phase2bHook};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -135,6 +139,8 @@ impl ActiveAnim {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttachPropRequest {
     pub owner: String,
+    /// The owning mod's id: whose registered package root the mesh is read from.
+    pub mod_id: String,
     pub target_ref: FormId,
     pub bone_name: String,
     pub mesh_asset: String,
@@ -147,6 +153,8 @@ pub struct AttachedProp {
     #[allow(dead_code)]
     pub handle: u64,
     pub owner: String,
+    /// The owning mod's id (its package root holds `mesh_asset`).
+    pub mod_id: String,
     pub target_ref: FormId,
     pub bone_name: String,
     pub mesh_asset: String,
@@ -188,6 +196,10 @@ pub struct CodemodAnimState {
     /// codemod-owned layers by pointer identity without ever touching vanilla
     /// `ActivateAnim` / `idles::play_npc_sequences` layers.
     pub touched_rigs: HashMap<Entity, Vec<Arc<BoundClip>>>,
+    /// Prop meshes read from the mods' packages, by (owner key, `assets/...` path):
+    /// prepared once, `None` remembering a failure (warned once, never read again for that
+    /// owner; a reloaded mod is a new owner and reads it afresh). Dropped with the owner.
+    pub prop_meshes: HashMap<(String, String), Option<Arc<PreparedModel>>>,
 }
 
 impl CodemodAnimState {
@@ -294,6 +306,7 @@ impl CodemodAnimState {
             AttachedProp {
                 handle,
                 owner: req.owner,
+                mod_id: req.mod_id,
                 target_ref: req.target_ref,
                 bone_name: req.bone_name,
                 mesh_asset: req.mesh_asset,
@@ -344,6 +357,7 @@ impl CodemodAnimState {
                 removed += 1;
             }
         }
+        self.prop_meshes.retain(|(o, _), _| o != owner);
         removed
     }
 }
@@ -354,14 +368,31 @@ fn resolve_live_rig(
     rigs: &Query<(Entity, &ActorRig)>,
     player_body: Option<&PlayerBody>,
 ) -> Option<(Entity, ActorRig, bool)> {
+    let t0 = crate::codemod_probe::start();
+    crate::codemod_probe::add(crate::codemod_probe::K::Resolves, 1);
     if target_ref == FormId::PLAYER_REF {
         if let Some((e, rig)) = player_body.and_then(PlayerBody::third_rig) {
+            crate::codemod_probe::time(crate::codemod_probe::K::ResolveNs, t0);
             return Some((e, rig, true));
         }
     }
-    rigs.iter()
-        .find(|(_, r)| r.reference == target_ref.0)
-        .map(|(e, r)| (e, r.clone(), false))
+    let mut compared = 0u64;
+    let found = rigs
+        .iter()
+        .find(|(_, r)| {
+            compared += 1;
+            r.reference == target_ref.0
+        })
+        .map(|(e, r)| (e, r.clone(), false));
+    if t0.is_some() {
+        crate::codemod_probe::add(crate::codemod_probe::K::RigCompares, compared);
+        crate::codemod_probe::add(crate::codemod_probe::K::RigsLive, rigs.iter().count() as u64);
+        if found.is_none() {
+            crate::codemod_probe::add(crate::codemod_probe::K::ResolveMisses, 1);
+        }
+        crate::codemod_probe::time(crate::codemod_probe::K::ResolveNs, t0);
+    }
+    found
 }
 
 /// Core animation layer driver (shared by [`drive_codemod_anims`] and headless tests).
@@ -404,6 +435,9 @@ pub fn apply_codemod_anim_layers(
         return;
     }
 
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::AnimNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::AnimPasses, 1);
+    crate::codemod_probe::add(crate::codemod_probe::K::AnimHandles, state.anims.len() as u64);
     let dt = dt.max(0.0);
     let mut finished = Vec::new();
     let mut newly_touched: HashMap<Entity, Vec<Arc<BoundClip>>> = HashMap::new();
@@ -433,8 +467,12 @@ pub fn apply_codemod_anim_layers(
             continue;
         };
         let bound = match anim.bound.as_ref() {
-            Some((cached_entity, b)) if *cached_entity == rig_entity => b.clone(),
+            Some((cached_entity, b)) if *cached_entity == rig_entity => {
+                crate::codemod_probe::add(crate::codemod_probe::K::AnimReuse, 1);
+                b.clone()
+            }
             _ => {
+                crate::codemod_probe::add(crate::codemod_probe::K::AnimBinds, 1);
                 let b = Arc::new(bind_clip(&rig.skel, Arc::clone(clip)));
                 anim.bound = Some((rig_entity, Arc::clone(&b)));
                 b
@@ -505,6 +543,7 @@ pub fn drive_codemod_props(
     mut commands: Commands,
     mut state: ResMut<CodemodAnimState>,
     mut models: ModelCtx,
+    bridge: Option<Res<Phase2aBridge>>,
     player_body: Option<Res<PlayerBody>>,
     rigs: Query<(Entity, &ActorRig)>,
     mut prop_transforms: Query<&mut Transform>,
@@ -513,6 +552,7 @@ pub fn drive_codemod_props(
         &mut commands,
         &mut state,
         Some(&mut models),
+        bridge.as_deref(),
         player_body.as_deref(),
         &rigs,
         &mut prop_transforms,
@@ -524,6 +564,7 @@ fn sync_codemod_props(
     commands: &mut Commands,
     state: &mut CodemodAnimState,
     mut models: Option<&mut ModelCtx>,
+    bridge: Option<&Phase2aBridge>,
     player_body: Option<&PlayerBody>,
     rigs: &Query<(Entity, &ActorRig)>,
     prop_transforms: &mut Query<&mut Transform>,
@@ -537,10 +578,13 @@ fn sync_codemod_props(
     if state.props.is_empty() {
         return;
     }
+    crate::codemod_probe::add(crate::codemod_probe::K::PropPasses, 1);
+    crate::codemod_probe::add(crate::codemod_probe::K::PropHandles, state.props.len() as u64);
 
     let third_layer = player_body.map(PlayerBody::third_person_layer);
 
-    for prop in state.props.values_mut() {
+    let CodemodAnimState { props, prop_meshes, .. } = state;
+    for prop in props.values_mut() {
         let Some((rig_entity, rig, is_player_third)) =
             resolve_live_rig(prop.target_ref, rigs, player_body)
         else {
@@ -584,41 +628,27 @@ fn sync_codemod_props(
             .and_then(|n| n.clone())
             .unwrap_or_else(|| "<root>".to_string());
 
-        let spawned_root = if let Some(prepared) = models.as_deref_mut().and_then(|m| m.model(&prop.mesh_asset)) {
-            if let Some(part) = prepared.rig.as_ref() {
-                let (root, _, _, all_entities) = part.spawn_indexed(
-                    commands,
-                    bone_entity,
-                    prop.local_transform,
-                    &prop.mesh_asset,
-                    0.0,
-                    part.idle.as_ref(),
-                );
-                if is_player_third {
-                    if let Some(ref layer) = third_layer {
-                        for &e in &all_entities {
-                            commands.entity(e).insert((layer.clone(), PlayerThirdLayer));
-                        }
-                    }
-                }
-                root
-            } else {
+        let prepared = models
+            .as_deref_mut()
+            .and_then(|m| prop_model(prop_meshes, m, bridge, prop));
+        let (spawned_root, drawn) = match prepared.as_deref() {
+            Some(prepared) => spawn_prop(commands, bone_entity, prop.local_transform, &prop.mesh_asset, prepared),
+            // A procedural mesh, a mesh that failed (warned once), or headless without
+            // models: a bare node still follows the bone.
+            None => {
                 let root = commands
                     .spawn((prop.local_transform, Visibility::Inherited, ChildOf(bone_entity)))
                     .id();
-                if is_player_third {
-                    if let Some(ref layer) = third_layer {
-                        commands.entity(root).insert((layer.clone(), PlayerThirdLayer));
-                    }
-                }
-                root
+                (root, Vec::new())
             }
-        } else {
-            // Headless/mock mode without loaded VFS models: still parent a live Transform node under the bone!
-            commands
-                .spawn((prop.local_transform, Visibility::Inherited, ChildOf(bone_entity)))
-                .id()
         };
+        if is_player_third {
+            if let Some(ref layer) = third_layer {
+                for &e in drawn.iter().chain(std::iter::once(&spawned_root)) {
+                    commands.entity(e).insert((layer.clone(), PlayerThirdLayer));
+                }
+            }
+        }
 
         prop.bound_rig = Some((rig_entity, bone_entity));
         prop.spawned_root = Some(spawned_root);
@@ -626,10 +656,83 @@ fn sync_codemod_props(
     }
 }
 
-/// Compute quantized game-minute step from `(days_passed, hour)` for deterministic `weather-tick`.
-pub fn weather_clock_quantum(days_passed: f32, hour: f32) -> u64 {
-    let total_hours = (f64::from(days_passed.max(0.0)) * 24.0 + f64::from(hour.clamp(0.0, 24.0))).max(0.0);
-    (total_hours * 60.0 + 1e-4).floor() as u64
+/// The prepared mesh of `prop`: the owning mod's own `assets/....nif`, read through its
+/// registered package root with [`Phase2aBridge::read_mod_asset`]'s confinement (the `.nif`
+/// extension only, at most [`MAX_MOD_ASSET_BYTES`], no `..`, no way out of the folder) and
+/// prepared as a model of the game's archives is ([`ModelCtx::model_from_bytes`]). Never
+/// looked up in the game's archives [design, #7980]. Cached per (owner, path): a mesh
+/// that fails is warned about once and not read again. `procedural:` meshes have no file.
+fn prop_model(
+    cache: &mut HashMap<(String, String), Option<Arc<PreparedModel>>>,
+    models: &mut ModelCtx,
+    bridge: Option<&Phase2aBridge>,
+    prop: &AttachedProp,
+) -> Option<Arc<PreparedModel>> {
+    if prop.mesh_asset.starts_with("procedural:") {
+        return None;
+    }
+    let key = (prop.owner.clone(), prop.mesh_asset.clone());
+    if let Some(cached) = cache.get(&key) {
+        return cached.clone();
+    }
+    let loaded = bridge
+        .ok_or_else(|| "no code-mod package bridge".to_string())
+        .and_then(|b| b.read_mod_asset(&prop.mod_id, &prop.mesh_asset, &[".nif"], MAX_MOD_ASSET_BYTES))
+        .and_then(|bytes| models.model_from_bytes(&format!("codemod[{}]:{}", prop.mod_id, prop.mesh_asset), &bytes));
+    let model = match loaded {
+        Ok(m) => Some(Arc::new(m)),
+        Err(e) => {
+            warn!("codemod[{}]: bone prop mesh {} not loaded: {e}", prop.mod_id, prop.mesh_asset);
+            None
+        }
+    };
+    cache.insert(key, model.clone());
+    model
+}
+
+/// Spawn `prepared` under `bone` at `local`: its rig, playing its idle clip, when it has
+/// one (`anim_objects::attach_model`), else its node tree with its shapes. Returns the
+/// root and every entity spawned.
+fn spawn_prop(
+    commands: &mut Commands,
+    bone: Entity,
+    local: Transform,
+    source: &str,
+    prepared: &PreparedModel,
+) -> (Entity, Vec<Entity>) {
+    if let Some(part) = prepared.rig.as_ref() {
+        let (root, _, _, all) = part.spawn_indexed(commands, bone, local, source, 0.0, part.idle.as_ref());
+        return (root, all);
+    }
+    let root = commands.spawn((local, Visibility::Inherited, ChildOf(bone))).id();
+    let to_t = |a: &bevy::math::Affine3A| Transform::from_matrix(Mat4::from(*a));
+    // The file's root node (not among `nodes`, which are below it), at its transform.
+    let file_root = commands.spawn((to_t(&prepared.root), Visibility::Inherited, ChildOf(root))).id();
+    let nodes: Vec<Entity> = prepared
+        .nodes
+        .iter()
+        .map(|n| commands.spawn((to_t(&n.local), Visibility::Inherited)).id())
+        .collect();
+    for (n, &e) in prepared.nodes.iter().zip(&nodes) {
+        commands.entity(n.parent.map_or(file_root, |p| nodes[p])).add_child(e);
+    }
+    let mut all = vec![root, file_root];
+    all.extend(&nodes);
+    for shape in &prepared.shapes {
+        let e = commands
+            .spawn((Mesh3d(shape.mesh.clone()), MeshMaterial3d(shape.material.clone()), to_t(&shape.own), Visibility::Inherited))
+            .id();
+        commands.entity(shape.node.map_or(file_root, |n| nodes[n])).add_child(e);
+        all.push(e);
+    }
+    (root, all)
+}
+
+/// The whole game minute of the clock `game_hours` (`SkyState::clock_hours`, which runs on
+/// through noon and midnight: in a played game the calendar's day count times 24 plus the
+/// hour) for a deterministic `weather-tick`; a clock below 0 counts as 0 [design, #7924].
+pub fn weather_clock_quantum(game_hours: f64) -> u64 {
+    (game_hours.max(0.0) * 60.0 + 1e-4).floor() as u64
 }
 
 /// Observe effective sky weather at quantized game-minute boundaries without editing `sky.rs`.
@@ -646,7 +749,7 @@ pub fn observe_weather_tick(
     }
     let worldspace = location.as_deref().map_or(0, |l| l.world);
     let real_hour = sky.real_hour();
-    let quantum = weather_clock_quantum(sky.days_passed, real_hour);
+    let quantum = weather_clock_quantum(sky.clock_hours());
     queue.record_weather_quantum(
         worldspace,
         sky.weather.form_id,
@@ -738,6 +841,7 @@ pub fn sync_phase2b_anim_bridge(
                     };
                     if let Ok(h) = state.attach_prop_to_bone(AttachPropRequest {
                         owner: okey,
+                        mod_id: owner.mod_id.to_string(),
                         target_ref: FormId(target),
                         bone_name,
                         mesh_asset,
@@ -931,7 +1035,7 @@ mod tests {
             rigs: Query<(Entity, &ActorRig)>,
             mut prop_transforms: Query<&mut Transform>,
         ) {
-            sync_codemod_props(&mut commands, &mut state, None, None, &rigs, &mut prop_transforms);
+            sync_codemod_props(&mut commands, &mut state, None, None, None, &rigs, &mut prop_transforms);
         }
 
         let mut app = App::new();
@@ -972,6 +1076,7 @@ mod tests {
             .resource_mut::<CodemodAnimState>()
             .attach_prop_to_bone(AttachPropRequest {
                 owner: "web_mod".into(),
+                mod_id: "web_mod".into(),
                 target_ref: FormId(0x14),
                 bone_name: "bip01 r hand".into(), // case-insensitive lookup!
                 mesh_asset: "meshes/web_shooter.nif".into(),
@@ -1026,12 +1131,201 @@ mod tests {
         assert!(app.world().resource::<CodemodAnimState>().is_empty());
     }
 
+    /// A minimal valid NIF 20.2.0.7 holding one named `NiNode` (the shape of
+    /// `nvf_play::chargen::vigor`'s test file): a synthetic mesh, no game data.
+    fn minimal_nif(node_name: &str) -> Vec<u8> {
+        let words = |out: &mut Vec<u8>, xs: &[u32]| {
+            for &x in xs {
+                out.extend(x.to_le_bytes());
+            }
+        };
+        let string = |out: &mut Vec<u8>, s: &str| {
+            words(out, &[s.len() as u32]);
+            out.extend(s.as_bytes());
+        };
+        let mut node = Vec::new();
+        words(&mut node, &[0, 0, u32::MAX, 14]);
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0] {
+            node.extend(f.to_le_bytes());
+        }
+        words(&mut node, &[0, u32::MAX, 0, 0]);
+        let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+        words(&mut out, &[0x1402_0007]);
+        out.push(1);
+        words(&mut out, &[11, 1, 34]);
+        out.extend([1, 0, 1, 0, 1, 0]);
+        out.extend(1u16.to_le_bytes());
+        string(&mut out, "NiNode");
+        out.extend(0u16.to_le_bytes());
+        words(&mut out, &[node.len() as u32]);
+        words(&mut out, &[1, node_name.len() as u32]);
+        string(&mut out, node_name);
+        words(&mut out, &[0]);
+        out.extend(&node);
+        words(&mut out, &[1, 0]);
+        out
+    }
+
+    /// An app driving props with real models (`ModelCtx` over an empty game data folder)
+    /// and a `Phase2aBridge` with `package` registered as mod `prop_mod`; a rig with a
+    /// `Bip01 R Hand` bone. Returns the app, the rig and its hand bone.
+    fn prop_app(package: &std::path::Path, game: &std::path::Path) -> (App, Entity, Entity) {
+        use bevy::math::Affine3A;
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+
+        fn drive(
+            mut commands: Commands,
+            mut state: ResMut<CodemodAnimState>,
+            mut models: ModelCtx,
+            bridge: Res<Phase2aBridge>,
+            rigs: Query<(Entity, &ActorRig)>,
+            mut prop_transforms: Query<&mut Transform>,
+        ) {
+            sync_codemod_props(&mut commands, &mut state, Some(&mut models), Some(&bridge), None, &rigs, &mut prop_transforms);
+        }
+
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let vfs = fnv_vfs::Vfs::open(game, &[]).unwrap();
+        let bridge = Phase2aBridge::default();
+        bridge.register_package_root("prop_mod", package.to_path_buf());
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(nvf_assets::GameData::new(Arc::new(vfs), Arc::new(schema)))
+            .insert_resource(bridge)
+            .init_resource::<nvf_assets::model::ModelCache>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<nvf_assets::NifMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .init_resource::<nvf_assets::TextureCache>()
+            .init_resource::<CodemodAnimState>()
+            .add_systems(Update, drive);
+        let root_bone = app.world_mut().spawn(Transform::IDENTITY).id();
+        let hand = app.world_mut().spawn(Transform::IDENTITY).id();
+        let skel = Arc::new(PreparedSkeleton {
+            names: vec![Some("Root".into()), Some("Bip01 R Hand".into())],
+            parents: vec![None, Some(0)],
+            locals: vec![Transform::IDENTITY; 2],
+            bind_world: vec![Affine3A::IDENTITY; 2],
+            by_name: HashMap::from([("Root".to_string(), 0), ("Bip01 R Hand".to_string(), 1)]),
+            bbx_half_width: None,
+        });
+        let rig = app
+            .world_mut()
+            .spawn(ActorRig {
+                reference: 0x14,
+                base: 0x07,
+                body: 0x07,
+                skeleton: "skeleton.nif".into(),
+                skel,
+                nodes: vec![root_bone, hand],
+                base_scale: 1.0,
+            })
+            .id();
+        (app, rig, hand)
+    }
+
+    fn attach(app: &mut App, mesh: &str) -> u64 {
+        app.world_mut()
+            .resource_mut::<CodemodAnimState>()
+            .attach_prop_to_bone(AttachPropRequest {
+                owner: "prop_mod#1".into(),
+                mod_id: "prop_mod".into(),
+                target_ref: FormId(0x14),
+                bone_name: "Bip01 R Hand".into(),
+                mesh_asset: mesh.into(),
+                local_transform: Transform::from_xyz(0.0, 5.0, 0.0),
+            })
+            .unwrap()
+    }
+
+    /// #7980: a prop's mesh is the mod's own `assets/....nif`, read from its package root
+    /// (not the game's archives) and drawn under the bone as its node tree.
+    #[test]
+    fn bone_prop_mesh_loads_from_the_mods_package() {
+        let package = tempfile::tempdir().unwrap();
+        let game = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(package.path().join("assets")).unwrap();
+        std::fs::write(package.path().join("assets/x.nif"), minimal_nif("PropRoot")).unwrap();
+        let (mut app, _rig, hand) = prop_app(package.path(), game.path());
+        let handle = attach(&mut app, "assets/x.nif");
+        app.update();
+
+        let st = app.world().resource::<CodemodAnimState>();
+        let model = st.prop_meshes.get(&("prop_mod#1".to_string(), "assets/x.nif".to_string()));
+        let model = model.expect("read once").as_ref().expect("prepared from the package");
+        assert!(model.rig.is_none() && model.nodes.is_empty(), "one root NiNode, nothing below it");
+        let root = st.props[&handle].spawned_root.expect("prop root spawned");
+        assert_eq!(app.world().get::<ChildOf>(root).map(|c| c.parent()), Some(hand));
+        let children = app.world().get::<Children>(root).map(|c| c.len()).unwrap_or(0);
+        assert_eq!(children, 1, "the file's root node hangs under the prop root");
+    }
+
+    /// #7980: a missing mesh is warned about once and not read again (a later rebind
+    /// keeps the remembered failure even once the file exists), and still gets a bare
+    /// root on the bone; the owner's retirement drops the remembered failure.
+    #[test]
+    fn missing_bone_prop_mesh_fails_once_and_is_not_retried() {
+        let package = tempfile::tempdir().unwrap();
+        let game = tempfile::tempdir().unwrap();
+        let (mut app, rig, hand) = prop_app(package.path(), game.path());
+        let handle = attach(&mut app, "assets/missing.nif");
+        app.update();
+
+        let key = ("prop_mod#1".to_string(), "assets/missing.nif".to_string());
+        {
+            let st = app.world().resource::<CodemodAnimState>();
+            assert!(matches!(st.prop_meshes.get(&key), Some(None)), "the failure is remembered");
+            let root = st.props[&handle].spawned_root.expect("a bare root still follows the bone");
+            assert_eq!(app.world().get::<ChildOf>(root).map(|c| c.parent()), Some(hand));
+        }
+
+        // The file appears and the rig is replaced (a rebind): the failure is not retried.
+        std::fs::create_dir_all(package.path().join("assets")).unwrap();
+        std::fs::write(package.path().join("assets/missing.nif"), minimal_nif("Late")).unwrap();
+        let nodes = app.world().get::<ActorRig>(rig).unwrap().clone();
+        app.world_mut().entity_mut(rig).despawn();
+        let new_hand = app.world_mut().spawn(Transform::IDENTITY).id();
+        app.world_mut().spawn(ActorRig { nodes: vec![nodes.nodes[0], new_hand], ..nodes });
+        app.update();
+        {
+            let st = app.world().resource::<CodemodAnimState>();
+            assert!(matches!(st.prop_meshes.get(&key), Some(None)), "not read again");
+            let root = st.props[&handle].spawned_root.unwrap();
+            assert_eq!(app.world().get::<ChildOf>(root).map(|c| c.parent()), Some(new_hand));
+        }
+
+        assert_eq!(app.world_mut().resource_mut::<CodemodAnimState>().retire_owner("prop_mod#1"), 1);
+        assert!(app.world().resource::<CodemodAnimState>().prop_meshes.is_empty());
+    }
+
+    /// #7980: confinement is `read_mod_asset`'s: only `.nif`, nothing outside the package.
+    #[test]
+    fn bone_prop_mesh_reads_are_confined_to_the_package() {
+        let outer = tempfile::tempdir().unwrap();
+        let package = outer.path().join("pkg");
+        std::fs::create_dir_all(package.join("assets")).unwrap();
+        std::fs::write(outer.path().join("secret.nif"), minimal_nif("Secret")).unwrap();
+        std::fs::write(package.join("assets/x.dds"), minimal_nif("NotAMesh")).unwrap();
+        let game = tempfile::tempdir().unwrap();
+        let (mut app, _, _) = prop_app(&package, game.path());
+        let escape = attach(&mut app, "assets/../../secret.nif");
+        let wrong_ext = attach(&mut app, "assets/x.dds");
+        app.update();
+        let st = app.world().resource::<CodemodAnimState>();
+        for (h, path) in [(escape, "assets/../../secret.nif"), (wrong_ext, "assets/x.dds")] {
+            assert!(matches!(st.prop_meshes.get(&("prop_mod#1".to_string(), path.to_string())), Some(None)), "{path}");
+            assert!(st.props[&h].spawned_root.is_some());
+        }
+    }
+
     #[test]
     fn weather_clock_quantum_is_deterministic_per_game_minute() {
-        assert_eq!(weather_clock_quantum(0.0, 12.0), 720);
-        assert_eq!(weather_clock_quantum(0.0, 12.0 + 0.4 / 60.0), 720);
-        assert_eq!(weather_clock_quantum(0.0, 12.0 + 1.0 / 60.0), 721);
-        assert_eq!(weather_clock_quantum(2.0, 0.0), 2880);
+        assert_eq!(weather_clock_quantum(12.0), 720);
+        assert_eq!(weather_clock_quantum(12.0 + 0.4 / 60.0), 720);
+        assert_eq!(weather_clock_quantum(12.0 + 1.0 / 60.0), 721);
+        assert_eq!(weather_clock_quantum(48.0), 2880);
+        assert_eq!(weather_clock_quantum(-3.0), 0);
     }
 
     #[test]

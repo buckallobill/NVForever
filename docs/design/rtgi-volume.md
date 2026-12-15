@@ -122,6 +122,79 @@ being 94/255 or 122/255. See [the lamp shadow settings](rt-shadows.md#the-settin
 
 No value of b, g, pay, least, thin, pull or the offset is in this code: all come with the uniform.
 
+## The look (#7082)
+
+[design, decided from stills on 13 Dec 2026] #7082 asks three questions about the look, and all
+three are decided below. None of the three rows (Ray-traced bounce light, Bounce light outdoors,
+Bounce light look) carries an "(experimental)" mark in its label today (rt_settings.rs,
+docs/settings-reference.md); of the RT rows only Ray-traced lamp shadows does. What remains open
+on #7082 is only the frame times, on a discrete and on an integrated GPU.
+
+1. **The contrast curve and its amount: today's values, indoors and outdoors.** In a room, k's
+   ramp as fitted (`least + (1 - least) min(pay v, 1)`, the knee 1: `pay` as the even fit makes
+   it) with each look's fit: Faithful share 0.75, least 0.25, pull 0.7, cap 10 (nvf_rtgi
+   `FitConfig::default`); Softer share 0.93, least 0.72, pull 0.25, directional spill 0.16;
+   Pronounced share 0.95, least 0.8, pull 0.15, no spill (both cap 20, rt_settings.rs `LOOKS`).
+   Outdoors the window as it is: the sky's strength 0.6, the sun's gain 1, the openness 0 / 0.5 / 1
+   for Faithful / Softer / Pronounced ("The exterior window", "The exterior window: the sun").
+2. **The ambient steps back while the bounce is on.** In a room the kept share of the cell's flat
+   ambient, b (`light.x`: what stays where k is 1), is halved after the fit (rt_settings.rs
+   `KEPT_SCALE` 0.5, applied by rtgi_volume.rs `scaled` as the uniform takes it), in every look:
+   Faithful's 0.25 (1 - share, uncapped) becomes 0.125, Softer's 0.07 0.035, Pronounced's 0.05
+   0.025. The bounce (g) and the rest of the fit are as fitted, and the fit is not run again, so
+   the room's mean is not kept. The exterior window's constants (b 1) are left alone. The entry's
+   line keeps the fit's own b (`fit b .. g ..`); F8's k view shows k, which b is not in. Under
+   Physical lighting nothing changes: a Physical room's uniform is the fitted one, bit for bit
+   (rtgi_volume.rs `factors`; the physical hook reads no b anyway).
+3. **A light split among spread lamps: one light, as today.** The lamps in sight stay summed and
+   are then treated as one light: the display source is `lit(a, base + lamps) - lit(a, base)`, the
+   sum before the 2.2 power (the kernel and gather.rs). Decided from stills of a room lit by
+   several lamps placed apart: the bounce-only view (F8) is even, with no hot patch where the
+   lamps' light overlaps. No code changes for it; the lamp-by-lamp source stays unbuilt.
+
+What the halving costs in brightness [design, worked from the formula in "The light"; not
+measured]: it takes a further `(b / 2) k A` from the display sum, so with Faithful's b at most
+0.125 A where k is 1 and 0.031 A where k is `least`. That bound is met where the bounce adds
+little (a lamp-lit surface keeps its lamp's light and loses an eighth of the ambient more). Where
+the bounce pays for what is taken (k 1 and the light the stock light, as the fit aims on average),
+an ambient-lit surface loses 3.7 % of its linear light (its remnant `(0.25 A)^2.2` becomes
+`(0.125 A)^2.2`), 1.7 % of A in display value. A room with strong bounce everywhere therefore
+darkens by about that, not by the bound. Softer and Pronounced, whose b is already small, lose
+at most 0.035 A and 0.025 A (0.2 % and 0.1 % of linear light at the balance point). Eye adaptation
+meters the picture and reads none of the fit; nothing downstream assumes the mean is kept.
+
+## Look development aids
+
+[design, for #7082, which settles the look in pictures] Three developer aids (builds with the
+developer aids only, `rt_settings.rs`). Unset, the knee and the bounce scale leave the light as it
+is to the bit and the kept scale is the decided 0.5 ("The look"). Display lighting only: under
+Physical lighting none of the three is applied or said (the physical hook reads none of the display
+fit), and a Physical room's uniform stays as fitted. Each is read once a run.
+
+- `NVF_PLAY_DEBUG_RTGI_FIT_KNEE` (1/16..16): a factor on the fitted `pay` (nvf_rtgi
+  `FitConfig::knee`), so the shape of k's ramp: above 1 a dimmer bounce around a surface already
+  takes the whole share, below 1 only a strong one does. The mean is kept as with any fit
+  (g fitted again). On the look's fit where a look sets one, else on the default (Faithful) fit;
+  the entry says it once a run, at the first display room (`rtgi entry: test aid
+  NVF_PLAY_DEBUG_RTGI_FIT_KNEE: the fit's pay x ...`).
+- `NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE` (0..4) and `NVF_PLAY_DEBUG_RTGI_KEPT_SCALE` (0..1): after
+  the fit, factors on a room's g and on its b (the share of the flat ambient that stays where k
+  is 1) as the uniform takes them (`rtgi_volume.rs` `scaled`): the bounce steps back while the
+  ambient it was fitted against stays, or the other way round. The room's mean is not kept. The
+  exterior window's constants are left alone. The kept scale, where set, replaces the default 0.5
+  (1 gives the light as fitted, the look before the decision). A bounce scaled to 0 counts as no
+  bounce for the contact rays' gate (`RtgiRequest::shows_bounce`), so they are not traced for it.
+  Said once (`rtgi: test aids after the fit: ...`).
+
+With the look's own aids (`NVF_PLAY_DEBUG_RTGI_FIT_SHARE`, `_LEAST`, `_PULL`, read only where a look
+sets a fit: the Softer or Pronounced row, or `NVF_PLAY_DEBUG_RTGI_LOOK=pronounced`, whose cap is
+20 where the default fit's is 10) and the window's (`NVF_PLAY_DEBUG_RTGI_SKY_STRENGTH`, `_SUN_GAIN`,
+`_SUN_OPEN`) they are what a shoot of the look varies. Not built: an exponent on the window's
+sky shadowing (`removed` in `nvf_rtgi_sky_light`, a line held word for word by
+`nvf-shader-tests` rtgi_sky.rs) and a lamp-by-lamp source (the kernel's and gather.rs's display
+source sums the lamps in sight before the 2.2 power, `lit(a, base + lamps) - lit(a, base)`; kept
+so by "The look", question 3).
+
 ## Who reads it
 
 A NIF surface's main-pass pipeline in a view with the bit (`nif_material.rs` `reads_rtgi_volume`),
@@ -406,6 +479,9 @@ bounce light on leaves it off until the player turns it on, so the bounce light 
 only [design: owner decision 2026-12-11 on #4992: outdoor bounce light is opt-in]. Off, no
 resource, system, thread or request exists and nothing changes. A refusal of the device greys the
 outdoors row for the run while it is off (an On row stays switchable off, rt_settings.rs `refused_status`). Not beside `NVF_PLAY_DEBUG_RTGI_MADE`.
+The entry's known-crash rule (#8069, rtgi-entry.md "The device": AMD integrated graphics on AMD's
+Windows driver) refuses the window too, after the ray queries and before the rest of its answer
+(render.rs `answer`), and the player's INI key `rt-ignore-known-crash` admits it there too.
 Under Physical lighting the rows do not make the window (`rtgi_window.rs` `wanted_of`) and the
 outdoors row is greyed (`nvf_settings_layout::NEEDS_CHOICE`): the physical hook gives the cube's
 light exactly wherever the window is bound ("Under Physical lighting"), so the window would cost

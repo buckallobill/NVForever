@@ -14,13 +14,20 @@ permissions = ["events", "script.functions", "save"]
 script-permissions = ["events", "script.functions", "save"]
 ```
 
-Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts. Set `runtime = "luau"`, or
-`runtime = "script-host"` to select the bundled host automatically from the script
-extensions. List additional scripts in the order they should load. Use forward
-slashes for paths within the package. A package can list 32 scripts with up to
-128 KiB per file and 512 KiB total. IDE type declarations ship alongside the
+Write UTF-8 Luau/Lua (`.luau` / `.lua`) scripts.
+Set `runtime = "luau"` or `runtime = "script-host"` (both select the bundled
+Luau host). List additional scripts in the order they
+should load. Use forward slashes for paths within the package. A package can list 32 scripts
+with up to 128 KiB per file and 512 KiB total. IDE type declarations ship alongside the
 bundled host (`crates/fnv-codemod/assets/nvforever.d.luau`), and
-`fnvtool codemod init` with `--runtime luau` scaffolds a starter project with them.
+`fnvtool codemod init <id> --runtime luau` (or `--api <VERSION>` for `0.1`,
+`0.2`, `0.3`, or `0.3.1`, defaulting to the latest supported version `0.3.1`
+[design]) scaffolds a starter project with them.
+Declare the capability tokens your script needs in `script-permissions = [...]`
+matching `permissions = [...]`: any declared capability missing from `permissions`
+(or unapproved in `codemods.ini`) fails load before `on_init()` runs, and runtime
+permission checks remain active per call. API `0.1` is frozen; APIs `0.2` and `0.3`
+are unstable until a named release freezes them.
 
 1. Run `fnvtool codemod check <folder>` to check manifest fields (including
    `script-permissions` against `permissions`) and compile Luau syntax in the
@@ -63,6 +70,13 @@ Luau runs in sandbox mode (`table`, `string`, `math`, `bit32`, `utf8`, `buffer`,
 `tostring`, `tonumber`) with `math.random` routed through the mod's deterministic host RNG
 and wall-clock/OS/I/O globals removed. Use `random.next_u32()` or `random.next_f32()` for
 the mod's deterministic random stream.
+
+Under APIs 0.3 and 0.3.1, Luau exposes `world_builder`, `render_fx`,
+`mod_interop`, `anim_ik`, `ui_menus`, `world_sim`, and `events_v03` plus
+callbacks `on_event_v03(kind, data)` and `on_interop_call(caller, fn_name, payload)`.
+Launch with `--codemod-dev` for live hot-reload. Press `F8` when it is unbound in
+Controls to open DevTools and use the sandboxed
+Luau REPL; see the [API 0.3 authoring guide](api-0.3.md).
 
 ## Host bindings and permissions
 

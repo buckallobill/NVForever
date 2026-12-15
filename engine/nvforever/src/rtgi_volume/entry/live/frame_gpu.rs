@@ -9,6 +9,10 @@
 //! texture or uniform was written at extraction, before the opening, counts as one without a
 //! timestamp. A frame's line ends in ` batch` where the live updates dispatched a batch in that
 //! render frame (the lane's, or a round's), so a cost run can split its frames without the lines aid.
+//!
+//! Not asked of the known-crash rule (#8069, admit.rs `driver_rule`): a developer's aid alone, in a
+//! build with the aids, that writes timestamps around the frame and traces no rays; on an adapter
+//! the rule refuses the entry makes no room, so there is nothing of the bounce light's to time.
 
 use super::super::super::{Did, RtgiCounts, FRAME_GPU_OUTSIDE};
 use std::sync::atomic::Ordering;

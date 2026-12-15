@@ -226,6 +226,13 @@ impl Item {
             weapon_traits: None,
         }
     }
+
+    /// Whether this weapon can hurt anything ([`weapon_can_hurt`]: damage or a
+    /// projectile); an item whose damage is unknown (`weapon_damage` `None`, as a Code
+    /// Mods weapon's [`Item::minimal`]) counts as one that can.
+    pub fn can_hurt(&self) -> bool {
+        self.weapon_damage.is_none_or(|d| weapon_can_hurt(d, self.projectile.is_some()))
+    }
 }
 
 /// A weapon's WEAP fields that its damage per second and its use by an actor depend on
@@ -1283,6 +1290,20 @@ pub const THROWN_ANIM_TYPES: [&str; 4] = ["Grenade Throw (1 Hand)", "Thrown (1 H
 pub fn weapon_choice_damage(base: f32, explosion: f32, anim_type: Option<&str>, skill: Option<&str>) -> f32 {
     let thrown = anim_type.is_some_and(|a| THROWN_ANIM_TYPES.contains(&a));
     base + if thrown || skill == Some(EXPLOSIVES_SKILL) { 0.0 } else { explosion }
+}
+
+/// Whether a weapon can hurt anything: some base damage (WEAP DATA "Base Damage", or the
+/// choice damage of [`weapon_choice_damage`], which only adds to it) or a projectile (WEAP
+/// DNAM "Projectile"). No actor's own weapon choice takes one that cannot, so an actor
+/// carrying nothing else fights unarmed (issue #7803; docs/spec-notes/actors.md §9.3).
+/// The binoculars are such a weapon: base damage 0, no projectile [observed:
+/// fnvtool esm decode, FalloutNV.esm WEAP 0x000E6346 `WeapNVBinoculars`]. A weapon
+/// whose damage is all in what it fires (base 0, a projectile that explodes) is kept
+/// [hypothesis: the projectile is the only other way the record gives a weapon damage
+/// that the choice reads; that the original passes over a weapon that does no damage
+/// and fires nothing is the issue's hypothesis too].
+pub fn weapon_can_hurt(damage: f32, has_projectile: bool) -> bool {
+    damage > 0.0 || has_projectile
 }
 
 /// WEAP DNAM "Skill" of grenade rifles, launchers and other explosive weapons, as the

@@ -701,6 +701,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   copy on a triangle of no area in every render layer (`TransmissionAnchor`); otherwise
   the shader would read a white stand-in. Cost: one copy of the frame per view and frame.
 
+  The sum is right only where the copy is the frame the shape is drawn over. The
+  shape's own inputs are white for the light beams of #6248 (`FXSoftGlowBeamMulti.dds`,
+  white vertex colours and emissive), yet players saw red cones there. A copy brighter in
+  red than the picture would do that, since the linear light added to reach a fixed
+  display step grows with the value behind [hypothesis, #6248; the input is not yet
+  named]. A channel of the copy, or of the colour or alpha, that is NaN or infinite adds
+  nothing [design, #6248]. The developer aid `NVF_ADD_DISPLAY=copy` draws the copy where
+  an additive shape would add, so the shapes vanish where the copy matches the frame;
+  `NVF_ADD_DISPLAY=linear` adds in linear light without reading it
+  (`nif_material::AddDisplayAid`).
+
   Why the fixed power (alpha^1.5, `ADD_ALPHA_POWER`, fitted in the Saloon) was replaced
   [observed, `nvforever` against the original's frames, `C:\fnv-private\references\owb`
   and `fx_audit`, 2026-10-23]:
@@ -1387,9 +1398,18 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   The static models' renderer uses them so (`nvf_assets::tangents`): a sign left open
   takes the remainder's (+ without one); a shape with a zero vector, a bitangent along
   its normal, a value that is not finite or arrays of the wrong length at a vertex a
-  triangle uses generates its tangents, as do actor parts [design]. That the original's
-  shader reads its normal maps in this stored frame is a [hypothesis]; it is the frame
-  the files carry. The models whose vertices differ most from the generator's (to look at
+  triangle uses generates its tangents [design]. Actor parts (skinned bodies, armour,
+  heads, creatures; `nvf_assets::actor`) take them the same way, with the same checks
+  [design]: a skinned shape's data block is the same block with the same flag, and the
+  engine draws it from that block's own vertices: the skin adds joint weights per vertex,
+  the dismemberment partitions only choose triangles over those vertices
+  (`actor::shape_partitions`, through each partition's vertex map), and a cut body or a
+  FaceGen head copies or moves vertices with their tangents. That those files' arrays
+  follow the frame above is a [hypothesis]: the sample above holds no `characters`,
+  `armor` or `creatures` models. A run logs the actor parts' counts apart
+  (`actor parts: normal-map tangents of …`). That the original's shader reads its normal
+  maps in this stored frame is a [hypothesis]; it is the frame the files carry. The
+  models whose vertices differ most from the generator's (to look at
   in game): Novac's `novac_home04burned.nif` (18 %), `novac_bungalow*.nif` (13-14 %),
   `novac_dino.nif` (10 %), `novac_motel02.nif`; Goodsprings' `scol\scolgshouse02.nif` and
   `06` (14 %, `NVRanchHouse01`), `noso\nv_noso_ranchhouse0*.nif`, the Nellis AFB sign, the

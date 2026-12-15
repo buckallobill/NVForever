@@ -31,7 +31,7 @@ class Controls(unittest.TestCase):
     def test_rename_out_of_watched_directory_is_a_deletion(self):
         workflow = (HERE.parent.parent/'.github/workflows/ci.yml').read_text(encoding='utf-8')
         self.assertIn('git diff --no-renames --name-only -z "$base" HEAD', workflow)
-        self.assertIn('needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, tools]', workflow)
+        self.assertIn('needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, windows-play-tests, tools]', workflow)
         self.assertNotIn('codemod-wasm', workflow.split('needs: [changes, core')[1].split('\n')[0])
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -74,6 +74,13 @@ class Controls(unittest.TestCase):
         build = (HERE/'build.sh').read_text(encoding='utf-8')
         self.assertIn('for suffix in p2a p2b p2b1 p2c p2c1 p2d; do', build)
         self.assertIn('CARGO_PROFILE_RELEASE_STRIP=symbols cargo build', build)
+
+    def test_api_04_fixtures_are_explicitly_mapped(self):
+        self.assertEqual(verify.ARTIFACTS['m1_fixture.wasm'], 'crates/fnv-codemod/tests/fixtures/rust-sdk-v04-m1/m1_fixture.wasm')
+        self.assertEqual(verify.ARTIFACTS['motion_bench.wasm'], 'crates/fnv-codemod/tests/fixtures/motion-bench/motion_bench.wasm')
+        build = (HERE/'build.sh').read_text(encoding='utf-8')
+        self.assertIn('"rust-sdk-v04-m1 rust_sdk_v04_m1_fixture m1_fixture"', build)
+        self.assertIn('"motion-bench motion_bench_fixture motion_bench"', build)
 
     def test_notice_mapping_rejects_missing_terms_and_bad_source(self):
         lock = '[[package]]\nname="foldhash"\nversion="0.2.0"\nchecksum="' + verify.FOLDHASH_ARCHIVE_SHA + '"\n'

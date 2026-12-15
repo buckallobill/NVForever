@@ -717,11 +717,8 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
         release.info.authors.join(", "),
         release.info.license
     ));
-    if !release.compatible() {
-        ui.colored_label(
-            theme::p().bad,
-            format!("Incompatible with NVForever code-mod API {API}."),
-        );
+    if let Some(reason) = release.unsupported() {
+        ui.colored_label(theme::p().bad, reason);
     }
     ui.separator();
     ui.strong("Permissions");
@@ -732,6 +729,9 @@ fn inspect_release(ui: &mut egui::Ui, release: &Release, local: &Local) {
         if release.info.permissions.contains(*permission) {
             ui.label(*words).on_hover_text(*permission);
         }
+    }
+    for permission in release.unknown_permissions() {
+        ui.colored_label(theme::p().bad, format!("Unknown permission: {permission}"));
     }
     if !release.requires.is_empty() {
         ui.strong("Required code mods");

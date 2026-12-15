@@ -920,6 +920,14 @@ fn objects(
         script_sounds.paths.append(&mut jg9.new_paths);
         script_sounds.fades_in.append(&mut jg9.fades_in);
         script_sounds.fades_out.append(&mut jg9.fades_out);
+        {
+            use crate::audio_probe::{add, most, K};
+            let n = rt.game.sound_requests.len() as u64;
+            add(K::QueueDrains, 1);
+            add(K::QueueDrained, n);
+            add(K::QueueFull, (n as usize >= fnv_game::sound::MAX_PENDING) as u64);
+            most(K::QueueMost, n);
+        }
         ws.held.append(&mut rt.game.sound_requests);
     }
     let in_game = *state.get() == PlayState::Playing;

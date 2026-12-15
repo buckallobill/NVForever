@@ -123,7 +123,7 @@ pub struct ChargenMenus {
     /// How many lines the trait description reached past its box when last drawn: how far
     /// [`Op::ScrollText`] may go (`lists::spawn`).
     text_most: usize,
-    kit: Option<draw::Kit>,
+    kit: crate::interface::Kept<draw::Kit>,
 }
 impl ChargenMenus {
     /// The name (or a script's text input) field is open and not yet answered.
@@ -289,7 +289,7 @@ impl Plugin for ChargenPlugin {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChargenSet;
 
-fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: Option<ResMut<SimState>>) {
+fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: Option<ResMut<SimState>>, vigor: Option<Res<vigor::VigorMenu>>) {
     let (Some(mut script), Some(mut sim)) = (script, sim) else { return };
     // SetTextInputString on a script's text input menu (`fnv_game::nvse_jip12`).
     if matches!(&st.open, Some(OpenMenu::Name(n)) if n.script.is_some()) {
@@ -308,7 +308,11 @@ fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: 
             }
         }
     }
-    let code = open_code(&script).filter(|&c| has_own_menu(c) && c != menus::LOVE_TESTER);
+    // The Vigor Tester's menu is the machine's (`vigor`), unless its model could not be
+    // drawn: then its attributes page is drawn here in its place, so the opening's script
+    // is answered and goes on (#6085).
+    let vigor_fell_back = vigor.as_deref().is_some_and(vigor::VigorMenu::fell_back);
+    let code = open_code(&script).filter(|&c| has_own_menu(c) && (c != menus::LOVE_TESTER || vigor_fell_back));
     if st.open.as_ref().map(OpenMenu::code) == code {
         return;
     }
@@ -331,6 +335,9 @@ fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: 
             OpenMenu::Name(m)
         } else {
             let m = ListMenu::open(code, g);
+            if code == menus::LOVE_TESTER {
+                warn!("chargen: the Vigor Tester's machine could not be drawn; its S.P.E.C.I.A.L. page opens as a list in its place");
+            }
             let what = if m.attributes() {
                 "attributes menu open, points"
             } else if code == menus::TAG_SKILLS {
@@ -586,7 +593,7 @@ fn input(
 
 /// The tag-skill or the trait menu, for its sounds.
 fn list_menu(code: u16) -> UiMenu {
-    if code == menus::TAG_SKILLS {
+    if code == menus::TAG_SKILLS || code == menus::LOVE_TESTER {
         UiMenu::TagSkills
     } else {
         UiMenu::Traits
@@ -763,6 +770,11 @@ enum View {
     List(ListView),
 }
 
+/// What a menu drawn over the view is drawn for: the view's logical size, the safe insets,
+/// the units' scale and the view's pixels (`crate::interface::view_px`); the level-up menu's
+/// too.
+pub(crate) type FrameKey = (Vec2, crate::touch_safe_area::SafeInsets, f32, (f32, f32));
+
 #[allow(clippy::too_many_arguments)]
 fn draw_menus(
     mut commands: Commands,
@@ -778,7 +790,7 @@ fn draw_menus(
     tags: Option<Res<crate::tiles::tag_menu::TagTiles>>,
     soft_keyboard: Option<Res<crate::soft_keyboard::SoftKeyboard>>,
     (windows, safe): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
-    mut last_frame: Local<Option<(Vec2, crate::touch_safe_area::SafeInsets, f32)>>,
+    mut last_frame: Local<Option<FrameKey>>,
 ) {
     // The drawing's own decision, this frame's (`crate::tiles::trait_menu::drawn`): the menu
     // goes the frame its tiles draw, and comes back whole, its sheet as it stands, when they
@@ -792,7 +804,10 @@ fn draw_menus(
     }
     let view_px = windows.single().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
-    let frame_key = (view_px, safe_insets, crate::interface::unit_scale());
+    // The view's pixels too: the whole-pixel lines (`crate::interface::line`) and the Sharp
+    // drawings are made for them, and a new resolution of the same logical size (another
+    // monitor's scaling) keeps the rest.
+    let frame_key = (view_px, safe_insets, crate::interface::unit_scale(), crate::interface::view_px());
     if st.open.is_some() && *last_frame != Some(frame_key) {
         st.dirty = true;
     }
@@ -824,7 +839,7 @@ fn draw_menus(
     };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let st = st.into_inner();
-    let kit = st.kit.get_or_insert_with(|| draw::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = st.kit.get_or_make(|| draw::Kit::load(data.as_deref(), &mut images, bc));
     let mut c = draw::Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
     let ime = soft_keyboard.is_some_and(|k| k.enabled);
     let fit = match &view {

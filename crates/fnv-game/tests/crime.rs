@@ -5,7 +5,7 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::crime::{Alignment, Kind, Note};
+use fnv_game::crime::{Alignment, Kind, Note, TAKE_BACK_SECONDS};
 use fnv_game::detection::{Band, Detection};
 use fnv_game::functions::Ctx;
 use fnv_game::game::{Game, GameConfig};
@@ -143,7 +143,8 @@ const QUEST: u32 = 0x910;
 /// A script naming Town and Market to SetPCEnemyOfFaction: their flags may be a quest's
 /// (`Game::script_flaggable_factions`); Gang's and the others' only a crime's (#3335).
 const HOSTILITY_SCRIPT: u32 = 0x911;
-const NO_CRIME_TOPICS: [(u32, &str); 2] = [(0xA00, "StealNoCrime"), (0xA01, "AssaultNoCrime")];
+/// The Combat-tab topics the fixture says: the NoCrime lines (#974) and Steal (#5551).
+const NO_CRIME_TOPICS: [(u32, &str); 3] = [(0xA00, "StealNoCrime"), (0xA01, "AssaultNoCrime"), (0xA02, "Steal")];
 
 /// A topic of type Combat (the GECK's Combat tab) with one line, no conditions.
 fn topic(id: u32, edid: &str) -> Vec<u8> {
@@ -368,6 +369,24 @@ fn ownership_comes_from_the_reference_then_the_cell() {
 }
 
 #[test]
+fn a_co_op_players_stand_in_owns_like_the_player_and_another_actor_does_not() {
+    let f = fixture();
+    let mut g = game(&f);
+    // The stranger's reference stands in for another player: what it owns is not another's.
+    g.world.get(FormId(TRINKET_REF)).unwrap().extra.owner = Some(FormId(STRANGER_REF));
+    assert!(g.owned_by_other(FormId(TRINKET_REF)).is_some(), "in single player it is another's");
+    assert!(g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1));
+    let before = karma(&mut g);
+    g.coop_actors.insert(FormId(STRANGER_REF), "B".into());
+    assert!(g.owned_by_other(FormId(TRINKET_REF)).is_none());
+    assert!(!g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1));
+    assert_eq!(karma(&mut g), before, "no karma lost");
+    // An NPC's own is still theft.
+    g.world.get(FormId(TRINKET_REF)).unwrap().extra.owner = Some(FormId(SHOPKEEPER_REF));
+    assert!(g.owned_by_other(FormId(TRINKET_REF)).is_some());
+}
+
+#[test]
 fn an_unseen_theft_costs_karma_and_turns_nobody() {
     let f = fixture();
     let mut g = game(&f);
@@ -391,7 +410,10 @@ fn the_owner_who_sees_a_theft_turns_on_the_player() {
     sees(&mut g, TOWNSMAN_REF);
     assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
     g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1);
-    assert_eq!(crimes(&mut g), vec![(Kind::Theft, vec![FormId(SHOPKEEPER_REF)])]);
+    // It tries to take the trinket back first (#5551), then attacks.
+    assert_eq!(crimes(&mut g), vec![(Kind::Theft, vec![])]);
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert_eq!(take_back_runs_out(&mut g), 1);
     assert!(g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
     assert!(!g.would_attack(FormId(TOWNSMAN_REF), FormId::PLAYER_REF));
     assert_eq!(call(&mut g, GET_ACTOR_CRIME_PLAYER_ENEMY, Some(SHOPKEEPER_REF), &[]), 1.0);
@@ -399,6 +421,13 @@ fn the_owner_who_sees_a_theft_turns_on_the_player() {
     // StopCombat calms it.
     g.stop_combat(FormId(SHOPKEEPER_REF));
     assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+}
+
+/// The take-backs' time runs out ([`TAKE_BACK_SECONDS`] of game time) and they are judged;
+/// the witnesses that turned.
+fn take_back_runs_out(g: &mut Game) -> usize {
+    g.time += TAKE_BACK_SECONDS;
+    g.take_back_tick()
 }
 
 fn infamy(g: &mut Game) -> Vec<(FormId, f64, f64)> {
@@ -852,6 +881,7 @@ fn a_later_crime_restarts_the_count() {
     let mut g = game(&f);
     sees(&mut g, SHOPKEEPER_REF);
     g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1);
+    take_back_runs_out(&mut g);
     assert!(g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
     pass_hours(&mut g, 48.0);
     sees(&mut g, SHOPKEEPER_REF);
@@ -1202,7 +1232,9 @@ fn set_owning_faction_required_rank_drives_ownership_theft_and_session_transfer(
     sees(&mut g, FIEND_REF);
     assert!(!g.would_attack(FormId(FIEND_REF), FormId::PLAYER_REF));
     assert!(g.player_stole(Some(FormId(GANG_TRINKET_REF)), None, FormId(TRINKET), 1));
-    assert_eq!(crimes(&mut g), vec![(Kind::Theft, vec![FormId(FIEND_REF)])]);
+    assert_eq!(crimes(&mut g), vec![(Kind::Theft, vec![])]);
+    assert_eq!(take_back_runs_out(&mut g), 1);
+    assert_eq!(crimes(&mut g), vec![]);
     assert!(g.would_attack(FormId(FIEND_REF), FormId::PLAYER_REF));
 
     // Fresh-run restore without put_session resets session-only rank override back to authored XRNK = 1.
@@ -1421,4 +1453,145 @@ fn a_paid_sip_after_the_holds_crime_does_not_count_another() {
     g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(TOWN));
     assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
     assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(TOWN), &[]), 1.0);
+}
+
+// ---- #5551: a witness of a theft tries to take the item back before it attacks ----------
+
+const GET_CURRENT_AI_PROCEDURE: u16 = 0x108F;
+
+fn procedure(g: &mut Game, actor: u32) -> f64 {
+    call(g, GET_CURRENT_AI_PROCEDURE, Some(actor), &[])
+}
+
+/// The player takes the shop's trinket in front of the shopkeeper: it is in the player's
+/// inventory, as the engine reports a theft once the item is picked up.
+fn steal_in_view(g: &mut Game) {
+    sees(g, SHOPKEEPER_REF);
+    g.world.add_item(FormId::PLAYER_REF, FormId(TRINKET), 1).unwrap();
+    assert!(g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1));
+}
+
+fn take_backs(g: &mut Game) -> Vec<Note> {
+    g.crimes.take_notes().into_iter().filter(|n| matches!(n, Note::TakeBack { .. } | Note::TakeBackEnded { .. })).collect()
+}
+
+/// The original's owner ran procedure 47 (TAKE_BACK_ITEM) for 20 s with IsInCombat 0, then
+/// attacked [observed: npc-behaviour-compare.md §15.5, §16.9].
+#[test]
+fn a_seen_theft_is_taken_back_for_twenty_seconds_then_the_owner_attacks() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    g.player_entered(Some(FormId(SHOP)));
+    steal_in_view(&mut g);
+    // The theft counts at once: karma, the crime count; the owner is no enemy yet.
+    assert_eq!(karma(&mut g), -5.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER_REF), &[]), 1.0);
+    assert_eq!(take_backs(&mut g), vec![Note::TakeBack { actor: FormId(SHOPKEEPER_REF), item: FormId(TRINKET) }]);
+    assert!(g.taking_back(FormId(SHOPKEEPER_REF)));
+    assert_eq!(procedure(&mut g, SHOPKEEPER_REF), 47.0);
+    assert_eq!(call(&mut g, GET_ACTOR_CRIME_PLAYER_ENEMY, Some(SHOPKEEPER_REF), &[]), 0.0);
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert_eq!(g.awareness.state(FormId(SHOPKEEPER_REF)), fnv_game::awareness::State::Normal, "not in combat");
+    assert!(said(&mut g, SHOPKEEPER_REF).is_empty(), "no Steal line yet");
+    // 19.9 s on, at a crime tick: still taking it back.
+    g.time += TAKE_BACK_SECONDS - 0.1;
+    assert_eq!(g.crime_tick(), 0);
+    assert_eq!(procedure(&mut g, SHOPKEEPER_REF), 47.0);
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    // At 20 s it gives up and attacks, saying Steal.
+    g.time += 0.1;
+    assert_eq!(g.crime_tick(), 1);
+    assert_eq!(take_backs(&mut g), vec![Note::TakeBackEnded { actor: FormId(SHOPKEEPER_REF), given_back: false, attacked: true }]);
+    assert_eq!(said(&mut g, SHOPKEEPER_REF), vec!["Steal"]);
+    assert!(!g.taking_back(FormId(SHOPKEEPER_REF)));
+    assert!(g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert_eq!(call(&mut g, GET_ACTOR_CRIME_PLAYER_ENEMY, Some(SHOPKEEPER_REF), &[]), 1.0);
+    assert_ne!(procedure(&mut g, SHOPKEEPER_REF), 47.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER_REF), &[]), 1.0, "counted once");
+}
+
+/// The player drops or gives the item back during the take-back: no fight [hypothesis].
+#[test]
+fn giving_the_item_up_ends_the_take_back_without_a_fight() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world.add_item(FormId::PLAYER_REF, FormId(TRINKET), 2).unwrap();
+    steal_in_view(&mut g);
+    take_backs(&mut g);
+    // The player's own two and the stolen one held: nothing given back yet.
+    g.time += 5.0;
+    assert_eq!(g.take_back_tick(), 0);
+    assert!(g.taking_back(FormId(SHOPKEEPER_REF)));
+    // One trinket dropped: back to what the player had.
+    assert_eq!(g.world.remove_item(FormId::PLAYER_REF, FormId(TRINKET), 1).unwrap(), 1);
+    assert_eq!(g.take_back_tick(), 0);
+    assert_eq!(take_backs(&mut g), vec![Note::TakeBackEnded { actor: FormId(SHOPKEEPER_REF), given_back: true, attacked: false }]);
+    assert!(!g.taking_back(FormId(SHOPKEEPER_REF)));
+    g.time += TAKE_BACK_SECONDS;
+    assert_eq!(g.take_back_tick(), 0);
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    // The theft still stands: karma and the count.
+    assert_eq!(karma(&mut g), -5.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(SHOPKEEPER_REF), &[]), 1.0);
+}
+
+/// A second theft the owner sees while it takes the first back: it attacks at once
+/// [hypothesis: GECK wiki Category:Crime, "subsequent thefts"].
+#[test]
+fn a_second_theft_during_the_take_back_is_attacked_at_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    steal_in_view(&mut g);
+    g.time += 3.0;
+    steal_in_view(&mut g);
+    assert!(!g.taking_back(FormId(SHOPKEEPER_REF)));
+    assert!(g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert_eq!(crimes(&mut g), vec![(Kind::Theft, vec![]), (Kind::Theft, vec![FormId(SHOPKEEPER_REF)])]);
+    // An owner already hostile gets no take-back either.
+    steal_in_view(&mut g);
+    assert!(!g.taking_back(FormId(SHOPKEEPER_REF)));
+}
+
+/// A take-back is saved: after a load the owner still reads procedure 47, and attacks when
+/// the rest of its 20 s has passed.
+#[test]
+fn a_take_back_survives_a_save() {
+    let f = fixture();
+    let mut g = game(&f);
+    steal_in_view(&mut g);
+    g.time += 12.0;
+    let snap = g.snapshot();
+    let mut h = restore(&f, &snap);
+    assert!(h.taking_back(FormId(SHOPKEEPER_REF)));
+    assert_eq!(h.player.take_backs, g.player.take_backs);
+    assert_eq!(procedure(&mut h, SHOPKEEPER_REF), 47.0);
+    assert!(!h.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    h.time += 7.9;
+    assert_eq!(h.take_back_tick(), 0);
+    h.time += 0.1;
+    assert_eq!(h.take_back_tick(), 1);
+    assert!(h.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    // A save from before #5551 has none.
+    let mut old = serde_json::to_value(g.snapshot()).unwrap();
+    assert!(old["player"].as_object_mut().unwrap().remove("take_backs").is_some(), "take_backs is saved");
+    let old: fnv_game::game::GameSnapshot = serde_json::from_value(old).unwrap();
+    assert!(restore(&f, &old).player.take_backs.is_empty());
+}
+
+/// A witness that dies during the take-back ends it with nothing; StopCombat forgives it.
+#[test]
+fn a_take_back_ends_with_its_witness() {
+    let f = fixture();
+    let mut g = game(&f);
+    steal_in_view(&mut g);
+    g.stop_combat(FormId(SHOPKEEPER_REF));
+    assert!(!g.taking_back(FormId(SHOPKEEPER_REF)));
+    steal_in_view(&mut g);
+    assert!(g.taking_back(FormId(SHOPKEEPER_REF)));
+    g.extra.entry(FormId(SHOPKEEPER_REF)).or_default().ignore_crime = true;
+    take_backs(&mut g);
+    assert_eq!(g.take_back_tick(), 0);
+    assert_eq!(take_backs(&mut g), vec![Note::TakeBackEnded { actor: FormId(SHOPKEEPER_REF), given_back: false, attacked: false }]);
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
 }

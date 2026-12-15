@@ -78,6 +78,9 @@ fn spawn_model_entity(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    pbr_materials: Option<&mut Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
+    asset_cache: Option<&mut crate::codemod_gltf_pbr::CodemodAssetCache>,
+    inverse_bindposes: Option<&mut Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     images: &mut Assets<Image>,
     bridge2a: Option<&Phase2aBridge>,
     mod_id: &str,
@@ -113,17 +116,22 @@ fn spawn_model_entity(
     }
     if (lower.ends_with(".glb") || lower.ends_with(".gltf")) && bridge2a.is_some() {
         if let Some(b2a) = bridge2a {
-            match crate::codemod_gltf::load_mod_gltf(b2a, mod_id, model_asset, None) {
-                Ok(parsed) => {
-                    let root = crate::codemod_gltf::spawn_parsed_gltf(
-                        commands,
-                        meshes,
-                        materials,
-                        images,
-                        parsed,
-                        transform,
-                        Visibility::Inherited,
-                    );
+            match crate::codemod_gltf::load_and_spawn_gltf(
+                commands,
+                b2a,
+                mod_id,
+                model_asset,
+                None,
+                transform,
+                Visibility::Inherited,
+                asset_cache,
+                meshes,
+                materials,
+                pbr_materials,
+                images,
+                inverse_bindposes,
+            ) {
+                Ok((root, _)) => {
                     commands.entity(root).insert(CodemodContentVisual);
                     if let Some(rid) = attach_ref_visual {
                         commands.entity(root).insert(RefVisual(rid));
@@ -168,6 +176,7 @@ pub fn drive_codemod_content(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut ref_visuals: Query<
         (Entity, &RefVisual, &GlobalTransform, &mut Visibility),
         Without<CodemodContentVisual>,
@@ -226,6 +235,9 @@ pub fn drive_codemod_content(
                 &mut commands,
                 &mut meshes,
                 &mut materials,
+                pbr_materials.as_deref_mut(),
+                asset_cache.as_deref_mut(),
+                inverse_bindposes.as_deref_mut(),
                 &mut images,
                 bridge2a.as_deref(),
                 &entry.mod_id,
@@ -311,6 +323,9 @@ pub fn drive_codemod_content(
             &mut commands,
             &mut meshes,
             &mut materials,
+            pbr_materials.as_deref_mut(),
+            asset_cache.as_deref_mut(),
+            inverse_bindposes.as_deref_mut(),
             &mut images,
             bridge2a.as_deref(),
             &swap.mod_id,

@@ -23,6 +23,12 @@ const MOMENTS: u64 = 64;
 const REACH: u64 = 8;
 const MEETING: u64 = 32;
 const ANSWER: u64 = 80;
+/// Bytes after the corners' last, zero: the highest vertex wgpu gives a geometry of the structure is its corners' count,
+/// one past its last [documented: wgpu-hal 30.0.1 `vulkan/command.rs` `build_acceleration_structures`,
+/// `max_vertex(vertex_count)`], and every address from a geometry's first corner to that vertex's end is to be within
+/// the vertex buffer [documented: Vulkan spec, `vkCmdBuildAccelerationStructuresKHR`, the `maxVertex` valid usage]; the
+/// alpha-tested geometry's last corner is the buffer's last (#7974).
+pub const SPARE_CORNER: u64 = 12;
 /// Bytes of a point's word of [`Target::Texture`]: whether it was not written.
 const SKIPPED: u64 = 4;
 
@@ -210,7 +216,9 @@ impl Room {
         let accel = Accel::new(device, tables)?;
         let storage = wgpu::BufferUsages::STORAGE;
         scoped(device, "the scene's tables", || Ok(Room {
-            corners: held(device, "rtgi_live_corners", tables.corners(), storage | wgpu::BufferUsages::BLAS_INPUT)?,
+            // One spare corner after the last (#7974): wgpu gives each geometry's highest vertex as its count, one past
+            // its last corner, and Vulkan holds every address up to it within the buffer.
+            corners: held_parts(device, "rtgi_live_corners", bytemuck::cast_slice(tables.corners()), SPARE_CORNER as usize, &[], storage | wgpu::BufferUsages::BLAS_INPUT)?,
             faces: held(device, "rtgi_live_faces", tables.faces(), storage)?,
             data: if window {
                 let (head, tail) = tables.data().split_at(tables.data().len() - 256);

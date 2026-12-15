@@ -31,15 +31,28 @@ fn magic_item(g: &Game, a: &Args) -> Result<fnv_sim::FormId, String> {
 /// unique non-player actors are included alongside non-unique actors while the player
 /// remains per-reference [design]. Adding a spell the actor already has does nothing
 /// [hypothesis].
+///
+/// Returns 1 when it gave the actor a SPEL it did not have, 0 when the actor already had
+/// it or the form is an enchantment or ingestible [observed: #4615,
+/// `w6d12_01_addspell_addspellns_removespell_returns_and_pools`, `add(1,0,is=1)`;
+/// docs/spec-notes/aid-items.md]. Called on a base form, 0 [hypothesis: not measured].
 pub fn add_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = magic_item(g, a)?;
-    if g.data.sig(g.unclone(s)) == Some(*b"SPEL") {
+    let spel = g.data.sig(g.unclone(s)) == Some(*b"SPEL");
+    let actor = super::base_of(g, r).is_some();
+    // Whether the actor had it before: its listed abilities are synced first, so an
+    // authored one counts as had [hypothesis].
+    let had = actor && {
+        g.sync_actor_effects(r);
+        g.extra.get(&r).is_some_and(|x| x.spells.contains(&s))
+    };
+    if spel {
         if let Some(own) = g.own_spells_base(r) {
             g.record_base_spell(own, s);
         }
     }
-    if super::base_of(g, r).is_none() {
+    if !actor {
         return none();
     }
     g.sync_actor_effects(r);
@@ -55,7 +68,7 @@ pub fn add_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // An ability added to an actor out of the loaded area waits for it, and a listed one
     // a Dispel took off comes back (`crate::abilities`) [hypothesis].
     g.sync_actor_effects(r);
-    none()
+    Ok(Value::Num(if spel && !had { 1.0 } else { 0.0 }))
 }
 
 /// `actor.RemoveSpell spell`: the spell is removed with its active effects (their
@@ -69,6 +82,10 @@ pub fn add_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// player's Jet withdrawal [observed: o5_03, 2026-10-31, observer check 42; issue
 /// #1110]. The same in a quest script [hypothesis: the player is the default reference,
 /// script-language.md §1.2].
+///
+/// Returns 1 for a SPEL, also when the actor no longer has it (a second RemoveSpell
+/// reads 1 again) [observed: #4615, `w6d12_01_addspell_addspellns_removespell_returns_and_pools`,
+/// `rem(1,1,is=1)`; docs/spec-notes/aid-items.md]; 0 for another form [hypothesis].
 pub fn remove_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let s = a.form(0)?;
@@ -83,7 +100,7 @@ pub fn remove_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     }
     g.note_removed_base_spell(r, s);
     g.dispel(r, ctx.inst, |e| e.source == s && e.worn.is_none());
-    none()
+    Ok(Value::Num(if g.data.sig(g.unclone(s)) == Some(*b"SPEL") { 1.0 } else { 0.0 }))
 }
 
 /// `ref.CastImmediateOnSelf spell`: the spell's effects apply to the caller at once,

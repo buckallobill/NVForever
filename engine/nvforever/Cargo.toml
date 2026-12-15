@@ -34,6 +34,8 @@ fnv-install.workspace = true
 fnv-util.workspace = true
 # The DLSS download, its checks and the DLSS folder, shared with the launcher (#2765).
 nvf-dlss-files.workspace = true
+# Which build this is: stable or nightly, and the nightly's id (docs/design/nightly-channel.md §3).
+nvf-build.workspace = true
 fnv-save.workspace = true
 texpresso.workspace = true
 fnv-spt.workspace = true
@@ -163,6 +165,8 @@ objc2-metal-fx = { version = "0.3", default-features = false, features = ["std",
 [target.'cfg(target_os = "android")'.dependencies]
 bevy = { workspace = true, features = ["android-native-activity"] }
 jni = "0.21"
+# Reuse the libc version used on Linux for Android CPU clocks and RAM sizing.
+libc = "0.2"
 
 [build-dependencies]
 # The program icon in the Windows executable (build.rs); MIT.

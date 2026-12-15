@@ -106,6 +106,8 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         cycle: None,
         kick: Kick::default(),
         flying: Vec::new(),
+        launched: Vec::new(),
+        remote: Default::default(),
         dropped_live: Vec::new(),
         settled: Vec::new(),
         landed: Vec::new(),

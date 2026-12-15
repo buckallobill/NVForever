@@ -79,11 +79,26 @@ pub struct PerformanceShadows(pub bool);
 /// written while the row was an on/off switch (`1`/`0`) reads back as Quality or Off.
 pub const SUN_SHADOW_CHOICES: [&str; 3] = ["Off", "Performance", "Quality"];
 
-/// The Sun shadows row's choice now (an index into [`SUN_SHADOW_CHOICES`]).
+/// The adaptive quality governor's hold on the mode (quality_governor.rs): `Some(chosen)`
+/// while it keeps Performance in force, `chosen` being whether the player's Sun shadows row
+/// says Performance. The row reads and writes the player's choice through it, so the page and
+/// `NVForever.ini` never take the governor's Performance for the player's; [`PerformanceShadows`]
+/// stays what is in force, which every consumer reads as before.
+#[derive(Resource, Default, Clone, Copy, PartialEq, Eq, Debug)]
+pub struct GovernedShadows(pub Option<bool>);
+
+/// Whether the player's row says Performance: the governor's record of it while it holds the
+/// mode ([`GovernedShadows`]), else the mode in force.
+fn chosen_performance(world: &World) -> bool {
+    world.get_resource::<GovernedShadows>().and_then(|g| g.0).unwrap_or_else(|| world.resource::<PerformanceShadows>().0)
+}
+
+/// The Sun shadows row's choice now (an index into [`SUN_SHADOW_CHOICES`]): the player's,
+/// not a mode the adaptive quality governor holds in force.
 pub fn sun_shadow_choice(world: &World) -> usize {
     if !world.resource::<SkyState>().shadows {
         0
-    } else if world.resource::<PerformanceShadows>().0 {
+    } else if chosen_performance(world) {
         1
     } else {
         2
@@ -91,16 +106,55 @@ pub fn sun_shadow_choice(world: &World) -> usize {
 }
 
 /// Set the Sun shadows row's choice: Off turns the sun's shadows off and leaves the mode
-/// as it was; Performance and Quality set the mode, then turn the shadows on.
+/// as it was; Performance and Quality set the mode, then turn the shadows on. While the
+/// adaptive quality governor holds Performance in force, the choice is kept as the player's
+/// and takes effect when it lets go ([`govern_performance`]).
 pub fn set_sun_shadow_choice(world: &mut World, choice: usize) {
     if choice > 0 {
         let performance = choice == 1;
-        if world.resource::<PerformanceShadows>().0 != performance {
+        let governed = world.get_resource::<GovernedShadows>().is_some_and(|g| g.0.is_some());
+        if governed {
+            world.resource_mut::<GovernedShadows>().0 = Some(performance);
+            // Held while the shadows were off: Performance comes in force as they come on.
+            if !world.resource::<PerformanceShadows>().0 {
+                set_performance(world, true);
+            }
+        } else if world.resource::<PerformanceShadows>().0 != performance {
             set_performance(world, performance);
         }
     }
     if world.resource::<SkyState>().shadows != (choice > 0) {
         crate::sky::set_shadows(world, choice > 0);
+    }
+}
+
+/// The adaptive quality governor (quality_governor.rs) puts Performance in force (`on`) or lets
+/// go of it, the way the Sun shadows row switches the mode live ([`set_performance`]), without
+/// touching the player's choice: letting go gives back Quality only where the player's row
+/// says Quality. Nothing happens without the shadow resources (a run without sun shadows).
+/// With the sun's shadows off the hold is only recorded: the mode, its log line and the far
+/// trees stay as they are, and Performance comes in force if the row turns them on while it
+/// holds ([`set_sun_shadow_choice`]).
+pub fn govern_performance(world: &mut World, on: bool) {
+    if !world.contains_resource::<PerformanceShadows>() || !world.contains_resource::<SkyState>() {
+        return;
+    }
+    let held = world.get_resource::<GovernedShadows>().and_then(|g| g.0);
+    match (on, held) {
+        (true, None) => {
+            let chosen = world.resource::<PerformanceShadows>().0;
+            world.get_resource_or_init::<GovernedShadows>().0 = Some(chosen);
+            if !chosen && world.resource::<SkyState>().shadows {
+                set_performance(world, true);
+            }
+        }
+        (false, Some(chosen)) => {
+            world.resource_mut::<GovernedShadows>().0 = None;
+            if !chosen && world.resource::<PerformanceShadows>().0 {
+                set_performance(world, false);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -578,6 +632,7 @@ impl Plugin for ShadowRatePlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(PerformanceShadows(self.performance))
             .insert_resource(CascadesBeforePerformance(self.performance.then_some(CascadeLayout::Quality)))
+            .init_resource::<GovernedShadows>()
             .init_resource::<HoldDirectionalShadowMaps>()
             .init_resource::<bevy::pbr::NvfReuseDirectionalShadowMaps>()
             .init_resource::<MirrorShadowShare>()

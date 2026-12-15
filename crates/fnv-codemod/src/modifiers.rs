@@ -33,6 +33,8 @@ pub struct InstanceGeneration(pub u64);
 pub enum TierKind {
     Gameplay,
     Visual,
+    /// The 0.4 character motion instance.
+    Motion,
 }
 
 /// The owner of every layer and handle.
@@ -42,6 +44,9 @@ pub struct OwnerScope {
     pub mod_id: Arc<str>,
     pub generation: InstanceGeneration,
     pub tier: TierKind,
+    /// Which of the mod's parallel motion instances (code-mods-0.4-animation.md
+    /// §5.4, §19); 0 for every other store.
+    pub worker: u8,
 }
 
 impl OwnerScope {
@@ -56,6 +61,15 @@ impl OwnerScope {
             mod_id: mod_id.into(),
             generation,
             tier,
+            worker: 0,
+        }
+    }
+
+    /// The same owner as motion worker `worker`.
+    pub fn with_worker(&self, worker: u8) -> Self {
+        Self {
+            worker,
+            ..self.clone()
         }
     }
 
@@ -72,8 +86,16 @@ impl fmt::Display for OwnerScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}#{}@{}/{:?}",
-            self.mod_id, self.generation.0, self.session.0, self.tier
+            "{}#{}@{}/{:?}{}",
+            self.mod_id,
+            self.generation.0,
+            self.session.0,
+            self.tier,
+            if self.worker > 0 {
+                format!("+w{}", self.worker)
+            } else {
+                String::new()
+            }
         )
     }
 }
@@ -281,6 +303,13 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
         self.by_target.contains_key(target)
     }
 
+    /// Iterate over every active `(target, layer_id, entry)` in deterministic order.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&K, &ModifierLayerId, &LayerEntry<T>)> {
+        self.by_target.iter().flat_map(|(target, map)| {
+            map.iter().map(move |(id, entry)| (target, id, entry))
+        })
+    }
+
     /// Insert or replace each `(target, owner, name)` row. Every row is
     /// validated against values, weights and quotas before any change.
     pub fn upsert_batch(
@@ -441,6 +470,34 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
             .filter_map(|(target, name)| {
                 let entry = self.take(&target, owner, name)?;
                 Some((target, entry))
+            })
+            .collect()
+    }
+
+    /// Remove all of `owner`'s layers whose target satisfies `pred`.
+    pub fn remove_owner_matching(
+        &mut self,
+        owner: &OwnerScope,
+        mut pred: impl FnMut(&K) -> bool,
+    ) -> Vec<(K, LayerName, LayerEntry<T>)> {
+        let Some(set) = self.by_owner.get_mut(owner) else {
+            return Vec::new();
+        };
+        let keys: Vec<_> = set
+            .iter()
+            .filter(|(target, _)| pred(target))
+            .cloned()
+            .collect();
+        for key in &keys {
+            set.remove(key);
+        }
+        if set.is_empty() {
+            self.by_owner.remove(owner);
+        }
+        keys.into_iter()
+            .filter_map(|(target, name)| {
+                let entry = self.take(&target, owner, name.clone())?;
+                Some((target, name, entry))
             })
             .collect()
     }

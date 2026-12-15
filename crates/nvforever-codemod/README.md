@@ -10,6 +10,9 @@ Rust guest API for NVForever code mods targeting `wasm32-wasip2`.
   `v02::mod_scope` / `v02::modifier_types` helpers (`BlendMode`, `LayerSpec`,
   `HandleKind`, `OwnedHandle`, `clear_layer`, `release_handle`) alongside the
   shared `0.1` modules (`events`, `hooks`, `script`, `storage`, etc.).
+- **API `0.3.1` (`api = "0.3.1"`):** Enable `features = ["v031"]` on the SDK dependency,
+  implement `v031::CodeModV031` and call `export_codemod_v031!(YourType)`. Leave
+  this feature off in older guests so they do not import the 0.3.1 interfaces.
 - **API stability:** APIs `0.2` and `0.3` are unstable until a named release
   freezes them; expect breaking changes between releases. API `0.1` is the
   frozen compatibility surface.

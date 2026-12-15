@@ -1,4 +1,4 @@
-//! The Settings rail's package-driven tab. Its rows belong to codemods.ini.
+//! Package rows in the Code Mods tab. Only these rows belong to codemods.ini.
 
 use super::*;
 use crate::codemods::{self, config_value_text, Launch};
@@ -9,8 +9,6 @@ pub(super) const SCOPE: SettingsScope = SettingsScope::Tab(TAB);
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Panel {
-    selected: usize,
-    first: usize,
     modal: Option<Modal>,
     status: Option<&'static str>,
 }
@@ -124,58 +122,22 @@ impl Panel {
         matches!(self.modal, Some(Modal::Edit { .. }))
     }
 
-    fn select(&mut self, index: usize, len: usize, lines: usize) {
-        self.selected = index.min(len.saturating_sub(1));
-        self.first = crate::menu::model::keep_in_view(self.first, self.selected, len, lines.max(1));
-    }
+    pub(super) fn modal_open(&self) -> bool { self.modal.is_some() }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn input(
-        &mut self,
-        launch: &Launch,
-        focus: SettingsFocus,
-        lines: usize,
-        pressed: &Pressed,
-        clicked: Option<PauseButton>,
-        typed: &[SearchKey],
-        wheel: i32,
-        commands: &mut Commands,
-    ) -> bool {
-        if self.modal.is_some() {
-            self.modal_input(pressed, clicked, typed, commands);
-            return true;
-        }
-        if focus != SettingsFocus::Rows {
-            return false;
-        }
-        let step = match clicked {
-            Some(PauseButton::CodeModsMove(step)) => step * lines as i32,
-            _ if pressed.just(KeyCode::PageUp) => -(lines as i32),
-            _ if pressed.just(KeyCode::PageDown) => lines as i32,
-            _ if pressed.just(KeyCode::ArrowUp) => -1,
-            _ if pressed.just(KeyCode::ArrowDown) => 1,
-            _ => wheel,
-        };
-        let take = pressed.any([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]);
-        let clicked_row = match clicked {
-            Some(PauseButton::CodeModsRow(index)) => Some(index),
-            _ => None,
-        };
-        if clicked_row.is_none() && step == 0 && (!take || clicked.is_some()) {
-            return false;
-        }
-        let rows = rows(launch);
-        let index =
-            clicked_row.unwrap_or_else(|| self.selected.saturating_add_signed(step as isize));
-        self.select(index, rows.len(), lines);
-        if let Some(row) = rows
-            .get(self.selected)
-            .filter(|row| step == 0 && row.available)
-        {
+    pub(super) fn activate_row(&mut self, launch: &Launch, i: usize, commands: &mut Commands) {
+        if let Some(row) = rows(launch).get(i).filter(|row| row.available) {
             self.status = None;
             self.activate(launch, row, commands);
         }
-        true
+    }
+
+    pub(super) fn note(&self, row: &Row) -> String {
+        let mut note = row.detail.clone();
+        if let Some(status) = self.status {
+            note.push('\n');
+            note.push_str(tr(status));
+        }
+        note
     }
 
     fn activate(&mut self, launch: &Launch, row: &Row, commands: &mut Commands) {
@@ -212,7 +174,7 @@ impl Panel {
         }
     }
 
-    fn modal_input(
+    pub(super) fn modal_input(
         &mut self,
         pressed: &Pressed,
         clicked: Option<PauseButton>,
@@ -298,76 +260,42 @@ fn report(world: &mut World, result: std::io::Result<()>, success: &'static str)
     world.resource_mut::<PauseView>().code_mods.status = Some(status);
 }
 
-pub(super) fn draw(
-    root: &mut ChildSpawnerCommands,
-    d: &Drawn,
-    look: &PauseLook,
-    lb: ListBox,
-    panel: &Panel,
-    rows: &[Row],
-) {
-    let f = &look.faces;
-    let lines = d.lines.max(1);
-    let first = panel.first.min(rows.len().saturating_sub(lines));
-    let mut note_top = OPTIONS_TOP;
-    for (i, row) in rows.iter().enumerate().skip(first).take(lines) {
-        let selected = d.focus == SettingsFocus::Rows && panel.selected == i;
-        let value = match row.kind {
-            Kind::Bool => tr(if row.value == "true" { "On" } else { "Off" }),
-            _ => &row.value,
-        };
-        let value_room = (lb.width * 0.36).max(1.0);
-        let value = fit_text(|t| f.entry.font.width(t), value, value_room);
-        let label = fit_text(
-            |t| f.entry.font.width(t),
-            &row.label,
-            lb.width - value_room - 32.0,
-        );
-        let shade = color(if row.available {
-            Shade::Bright
-        } else {
-            Shade::Dim
+pub(super) fn draw_row(root: &mut ChildSpawnerCommands, f: &Faces, lb: ListBox, row: &Row, i: usize, y: f32, selected: bool) {
+    let value = match row.kind {
+        Kind::Bool => tr(if row.value == "true" { "On" } else { "Off" }),
+        _ => &row.value,
+    };
+    let value_room = (lb.width * 0.36).max(1.0);
+    let value = fit_text(|t| f.entry.font.width(t), value, value_room);
+    let label = fit_text(
+        |t| f.entry.font.width(t),
+        &row.label,
+        lb.width - value_room - 32.0,
+    );
+    let shade = color(if row.available {
+        Shade::Bright
+    } else {
+        Shade::Dim
+    });
+    let node = boxed(
+        from_middle(lb.left, y, lb.width, OPTION_ROW),
+        selected,
+    );
+    root.spawn((Button, PauseButton::Row(RowId::Package(i)), node))
+        .with_children(|r| {
+            sm_text(r, &f.entry, &label, 10.0, BASE, shade);
+            sm_text(
+                r,
+                &f.entry,
+                &value,
+                lb.width - 10.0 - f.entry.font.width(&value),
+                BASE,
+                shade,
+            );
         });
-        let node = boxed(
-            from_middle(lb.left, note_top, lb.width, OPTION_ROW),
-            selected,
-        );
-        root.spawn((Button, PauseButton::CodeModsRow(i), node))
-            .with_children(|r| {
-                sm_text(r, &f.entry, &label, 10.0, BASE, shade);
-                sm_text(
-                    r,
-                    &f.entry,
-                    &value,
-                    lb.width - 10.0 - f.entry.font.width(&value),
-                    BASE,
-                    shade,
-                );
-            });
-        note_top += OPTION_ROW;
-    }
-    if rows.len() > lines {
-        for (label, step, x) in [
-            ("<", -1, lb.left),
-            (">", 1, lb.left + lb.width - OPTION_ROW),
-        ] {
-            root.spawn((
-                Button,
-                PauseButton::CodeModsMove(step),
-                boxed(from_middle(x, note_top, OPTION_ROW, OPTION_ROW), false),
-            ))
-            .with_children(|r| sm_text(r, &f.entry, label, 16.0, BASE, color(Shade::Bright)));
-        }
-        note_top += OPTION_ROW;
-    }
-    let mut note = rows
-        .get(panel.selected)
-        .map_or_else(String::new, |row| row.detail.clone());
-    if let Some(status) = panel.status {
-        note.push('\n');
-        note.push_str(tr(status));
-    }
-    note_lines(root, f, &note, lb, note_top + 10.0);
+}
+
+pub(super) fn draw_prompt(root: &mut ChildSpawnerCommands, f: &Faces, lb: ListBox, panel: &Panel) {
     if let Some(modal) = &panel.modal {
         draw_modal(root, f, lb, modal);
     }
@@ -502,10 +430,13 @@ mod tests {
             world.run_system_once(move |mut view: ResMut<PauseView>, launch: Res<Launch>, mut commands: Commands| {
                 let keys = ButtonInput::default();
                 let pressed = Pressed { keys: &keys, extra: Vec::new() };
-                assert!(view.code_mods.input(&launch, SettingsFocus::Rows, 6, &pressed, Some(button), &[], 0, &mut commands));
+                match button {
+                    PauseButton::Row(RowId::Package(i)) => view.code_mods.activate_row(&launch, i, &mut commands),
+                    _ => view.code_mods.modal_input(&pressed, Some(button), &[], &mut commands),
+                }
             }).unwrap();
         };
-        click(world, PauseButton::CodeModsRow(2));
+        click(world, PauseButton::Row(RowId::Package(2)));
         click(world, PauseButton::CodeModsAnswer(true));
         let script = world.resource::<ScriptState>();
         assert_eq!(script.rt.as_ref().unwrap().game.ui_tree.get_float("globals()/x"), Some(2536.0));
@@ -596,10 +527,13 @@ mod tests {
             world.run_system_once(move |mut view: ResMut<PauseView>, launch: Res<Launch>, mut commands: Commands| {
                 let keys = ButtonInput::default();
                 let pressed = Pressed { keys: &keys, extra: Vec::new() };
-                assert!(view.code_mods.input(&launch, SettingsFocus::Rows, 6, &pressed, Some(button), &[], 0, &mut commands));
+                match button {
+                    PauseButton::Row(RowId::Package(i)) => view.code_mods.activate_row(&launch, i, &mut commands),
+                    _ => view.code_mods.modal_input(&pressed, Some(button), &[], &mut commands),
+                }
             }).unwrap();
         };
-        click(world, PauseButton::CodeModsRow(2));
+        click(world, PauseButton::Row(RowId::Package(2)));
         assert!(!world.resource::<Launch>().enabled("b-toggle"));
         check_state(world);
         {
@@ -610,7 +544,7 @@ mod tests {
             assert_eq!(saved["b-toggle"].storage["shutdown-count"], [1]);
             assert!(!saved["a-survivor"].storage.contains_key("shutdown-count"));
         }
-        click(world, PauseButton::CodeModsRow(2));
+        click(world, PauseButton::Row(RowId::Package(2)));
         click(world, PauseButton::CodeModsAnswer(true));
         assert!(world.resource::<Launch>().enabled("b-toggle"));
         check_state(world);
@@ -640,21 +574,15 @@ mod tests {
                             keys: &keys,
                             extra: Vec::new(),
                         };
-                        assert!(view.code_mods.input(
-                            &launch,
-                            SettingsFocus::Rows,
-                            6,
-                            &pressed,
-                            Some(button),
-                            &[],
-                            0,
-                            &mut commands
-                        ));
+                        match button {
+                    PauseButton::Row(RowId::Package(i)) => view.code_mods.activate_row(&launch, i, &mut commands),
+                    _ => view.code_mods.modal_input(&pressed, Some(button), &[], &mut commands),
+                }
                     },
                 )
                 .unwrap();
         };
-        click(&mut world, PauseButton::CodeModsRow(0));
+        click(&mut world, PauseButton::Row(RowId::Package(0)));
         assert!(matches!(&world.resource::<PauseView>().code_mods.modal,
             Some(Modal::Permission { id, permissions, confirm: false }) if id == "new-mod" && permissions == "ui"));
         assert!(!prefs.exists());
@@ -662,7 +590,7 @@ mod tests {
         click(&mut world, PauseButton::CodeModsAnswer(false));
         assert!(!prefs.exists());
 
-        click(&mut world, PauseButton::CodeModsRow(0));
+        click(&mut world, PauseButton::Row(RowId::Package(0)));
         click(&mut world, PauseButton::CodeModsAnswer(true));
         assert!(std::fs::read_to_string(&prefs)
             .unwrap()
@@ -677,21 +605,49 @@ mod tests {
         std::fs::write(&manifest, text).unwrap();
         assert!(!discover(&home).enabled("new-mod"));
 
-        click(&mut world, PauseButton::CodeModsRow(0));
+        click(&mut world, PauseButton::Row(RowId::Package(0)));
         assert!(!world.resource::<Launch>().enabled("new-mod"));
     }
 
     #[test]
-    fn no_code_mods_keeps_the_vanilla_settings_rail() {
+    fn player_settings_and_packages_share_one_tab() {
+        use crate::settings::{add_setting, Setting, Settings};
+        use crate::settings_view::{project, Folding, Found, Visibility};
+
         let mut layout = SettingsLayout::default();
-        let layout = layout.refresh(&[]);
-        let vanilla = crate::settings_view::rail(layout);
-        assert_eq!(
-            settings_rail(layout, false, SettingsScope::default()),
-            vanilla
+        let stock = settings_rail(layout.refresh(&[]), &[], &Visibility::default(), false, SettingsScope::default());
+        assert!(!stock.contains(&RailItem::Tab(TAB)));
+        assert!(stock.contains(&RailItem::Defaults));
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = fnv_install::EngineHome::new(temp.path());
+        installed(&home, "asset-pack", &["ui"], &[]);
+        let mut app = App::new();
+        app.insert_resource(discover(&home));
+        add_setting(&mut app, Setting {
+            key: "codemod-asset-budget",
+            group: TAB,
+            label: "Preset",
+            note: "",
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        });
+        let world = app.world();
+        let list = world.resource::<Settings>().list();
+        let layout = layout.refresh(list);
+        let rail = settings_rail(layout, list, &Visibility::default(), false, SCOPE);
+        assert_eq!(rail.iter().filter(|r| **r == RailItem::Tab(TAB)).count(), 1);
+        assert!(!rail.contains(&RailItem::Defaults));
+        assert_eq!(layout.placement_of(0).unwrap().heading, Some("Asset budget"));
+        let entries = project(
+            layout, list, SCOPE, &Visibility::of_world(world), &Found::default(), &Folding::default(),
         );
-        let with_mods = settings_rail(layout, true, SettingsScope::default());
-        assert_eq!(with_mods.len(), vanilla.len() + 1);
-        assert!(with_mods.contains(&RailItem::Tab(TAB)));
+        let rows: Vec<_> = entries.iter().filter_map(|entry| match entry {
+            ViewEntry::Row(row) => Some(*row),
+            _ => None,
+        }).collect();
+        assert_eq!(rows, [RowId::Setting(0), RowId::Package(0)]);
     }
 }

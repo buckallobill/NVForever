@@ -213,6 +213,74 @@ fn an_enable_parents_children_collide_by_the_parents_state() {
     assert!(untouched(&sim));
 }
 
+/// A save of [`parented_sim`]'s world with its enable parent enabled as `enabled`. The
+/// parent has state of its own in the save (set off and back for `true`); its children
+/// have none.
+fn parented_save(rt: &mut crate::script::Runtime, enabled: bool) -> fnv_game::game::GameSnapshot {
+    let mut played = parented_sim();
+    played.world.set_enabled(FormId(ENABLE_PARENT), false).unwrap();
+    if enabled {
+        played.world.set_enabled(FormId(ENABLE_PARENT), true).unwrap();
+    }
+    let save = crate::script::with_world(rt, &mut played, |rt| rt.game.snapshot());
+    for i in [0, 1, 3] {
+        assert!(!save.sim.refs.contains_key(&FormId(fake_ref(0, 0, i))), "child {i} has no state of its own");
+    }
+    assert!(save.sim.refs.contains_key(&FormId(ENABLE_PARENT)));
+    save
+}
+
+/// Issue #7225: a load builds the cell's collision before the save is put back, as the
+/// plugins place the world; after the restore the children of an enable parent the save
+/// changed collide by the parent's saved state, though only the parent has state in it
+/// (Point Lookout's bookcase, hidden through its parent, kept blocking a doorway).
+#[test]
+fn after_a_load_an_enable_parents_children_collide_by_its_saved_state() {
+    let d = play_data();
+    let (child, opposite, alone, plain) = (fake_ref(0, 0, 0), fake_ref(0, 0, 1), fake_ref(0, 0, 2), fake_ref(0, 0, 3));
+    let cell = PhysCell::Exterior(0, 0);
+    let load = |sim: &mut SimState, save: fnv_game::game::GameSnapshot| {
+        let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+        rt.index_enable_children(sim.refs);
+        // The cell as the plugins place it, before the save goes back.
+        let mut p = PhysState { fake: Some(parented_cell), loader: loader::Loader::manual(), ..Default::default() };
+        p.load(&LoadCtx { d: &d, sim, data: None }, cell);
+        let before = [child, opposite, plain].map(|r| p.has_collision(r));
+        let changed = rt.restore_save(sim, save).unwrap();
+        // What `crate::script` sends as `RefChanged::restored`, and `ref_changed` does.
+        for r in &changed {
+            p.sync_ref(&LoadCtx { d: &d, sim, data: None }, r.0);
+        }
+        (before, changed, p)
+    };
+
+    // The parent enabled in the plugins, disabled in the save.
+    let mut sim = parented_sim();
+    let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+    let save = parented_save(&mut rt, false);
+    let (before, changed, p) = load(&mut sim, save);
+    assert_eq!(before, [true, false, true], "built by the plugins' state");
+    for r in [child, opposite, plain] {
+        assert!(changed.contains(&FormId(r)), "{r:08X} is named for the redraw and the collision");
+    }
+    assert!(!changed.contains(&FormId(alone)), "no parent, no state: not named");
+    assert!(!p.has_collision(child), "hidden through its parent: no collision");
+    assert!(p.has_collision(opposite), "shown through its parent: solid");
+    assert!(!p.has_collision(plain));
+    assert!(!p.has_collision(alone));
+
+    // The other way round: the parent disabled where the cell was built, enabled in the save.
+    let mut sim = parented_sim();
+    sim.world.set_enabled(FormId(ENABLE_PARENT), false).unwrap();
+    let save = parented_save(&mut rt, true);
+    let (before, _, p) = load(&mut sim, save);
+    assert_eq!(before, [false, true, false]);
+    assert!(p.has_collision(child), "shown through its parent: solid");
+    assert!(!p.has_collision(opposite));
+    assert!(p.has_collision(plain));
+    assert!(!p.has_collision(alone));
+}
+
 #[test]
 fn a_destroyed_reference_collides_as_its_destruction_model_and_back() {
     let (d, sim) = (play_data(), sim());
@@ -567,7 +635,7 @@ fn sim_with_placed(id: u32, pos: [f32; 3], rot: [f32; 3]) -> SimState {
             open_by_default: false,
             primitive: None,
             activate_parents: Vec::new(),
-            parent_activate_only: false,
+            parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None,
             radiation: None,
             radius: None,
@@ -772,6 +840,37 @@ fn a_reference_turned_every_frame_is_built_again_a_bounded_number_of_times() {
     assert!(fnv_world::transform::max_diff(&p.world.ref_bodies(id)[0].rotation, &rot) < 1e-3);
     p.flush_reposes(&LoadCtx { d: &d, sim: &sim, data: None }, rest + 1.0);
     assert_eq!(p.reposes, before + 1, "nothing more once built where it rests");
+}
+
+/// A co-op guest follows the host's thrown mine: a made body, its pose set by the host's
+/// stream a little off where this game's physics holds it, every frame. Its collision is
+/// not built again at each of them (a mine's was, 2,200 times in one run), only once the
+/// host's pose has rested.
+#[test]
+fn a_followed_made_body_is_built_again_once_it_rests_not_every_frame() {
+    let d = play_data();
+    let (mut sim, id, placed) = sim_with_crate();
+    let mut p = state(true);
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+    // Hand the body over to the made references' bookkeeping.
+    let local = p.placed_dynamic.remove(&id).expect("a dynamic body").local;
+    p.created.insert(id, super::CreatedBody { local: Some(local), dynamic: true, start: placed, added_at: 0.0, settled: false, marks: 0, rested_at: None, sank: false });
+    p.follow_only.insert(id);
+    let (dt, frames) = (1.0 / 60.0, 20);
+    for f in 1..=frames {
+        sim.world.get(FormId(id)).expect("placed").pos[0] += 1.5;
+        let now = f as f64 * dt;
+        let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+        p.repose_ref(&ctx, id, now);
+        p.flush_reposes(&ctx, now);
+    }
+    assert_eq!(p.reposes, 0, "no build while the host's pose moves");
+    assert!(p.repose_waiting(id));
+    // A little past the wait: the sum of the frame times is not exact.
+    let rest = frames as f64 * dt + super::REPOSE_SETTLE + 1e-6;
+    p.flush_reposes(&LoadCtx { d: &d, sim: &sim, data: None }, rest);
+    assert_eq!(p.reposes, 1, "built once where it rests");
+    assert!(!p.repose_waiting(id));
 }
 
 /// Keyframed collision switched off (a swing trap's held bodies after let-go) stays off
@@ -1450,7 +1549,7 @@ fn swapping_equal_ref_count_cells_advances_ref_cell_rev_and_invalidates_mines_id
     p.load(&ctx, cell_a);
     let len_a = p.ref_cell.len();
     let rev_a = p.ref_cell_or_created_rev();
-    let key_a = crate::mines::mines_idle_key(&sim, &p, None);
+    let key_a = crate::mines::mines_idle_key(&sim, &p, None, 0);
     assert!(len_a > 0 && rev_a > 0);
 
     // Swap cell A for cell B with the exact same ref count: len() matches, but the revision
@@ -1459,7 +1558,7 @@ fn swapping_equal_ref_count_cells_advances_ref_cell_rev_and_invalidates_mines_id
     p.load(&ctx, cell_b);
     assert_eq!(p.ref_cell.len(), len_a);
     assert!(p.ref_cell_or_created_rev() > rev_a);
-    let key_b = crate::mines::mines_idle_key(&sim, &p, None);
+    let key_b = crate::mines::mines_idle_key(&sim, &p, None, 0);
     assert_ne!(key_a, key_b);
 }
 

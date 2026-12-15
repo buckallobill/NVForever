@@ -800,13 +800,13 @@ impl Game<'_> {
 }
 
 /// `actor.ResurrectActor [anim]`: the actor comes back "from the dead or unconscious
-/// state" [documented: GECK wiki ResurrectActor], generated again from its record
-/// (`crate::resurrect`, docs/spec-notes/resurrect.md). `anim` 1 has it stand up, 0 (or
-/// none) just standing [documented: the wiki's parameter notes].
+/// state" [documented: GECK wiki ResurrectActor]. `anim` 0 (or none) generates a dead
+/// actor again from its record, what scripts gave it gone; 1 has it stand up as it was
+/// [observed: #7395's captures] (`crate::resurrect`, docs/spec-notes/resurrect.md).
 pub fn resurrect_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let animate = a.int(0).is_ok_and(|v| v != 0);
-    g.resurrect(r, animate);
+    g.resurrect_actor(r, animate);
     none()
 }
 
@@ -1111,8 +1111,8 @@ pub fn is_child(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 pub fn get_is_creature_type(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let t = a.code(0)? as i64;
-    // The type sits in CREA DATA with the stats [hypothesis: it follows the "Stats" flag].
-    yes(g.stats_def(r).and_then(|d| d.creature_type) == Some(t))
+    // The Traits source's type (`Game::creature_type`, #7380).
+    yes(g.creature_type(r) == Some(t))
 }
 
 /// Whether `r` is spared death: knocked out at zero health instead of killed (combat,
@@ -1152,14 +1152,29 @@ fn teammates_unprotected(g: &Game) -> bool {
 /// (SetActorRefEssential) or its base's (ACBS, changed by SetEssential). The reference
 /// flag cannot clear the base's [documented: catalogue notes of SetActorRefEssential].
 /// A teammate in Hardcore reads 0 (the SetPlayerTeammate note, [`essential`]).
+///
+/// SetEssential writes the named base's own ACBS Essential bit [observed:
+/// docs/spec-notes/save-files.md, NPC_ change flag bit 1], so its write is read where
+/// that bit is: on the Base Data source, the template a `Use Base Data` chain ends at
+/// (#7072). A child whose Base Data comes from a template reads the template's write,
+/// and a write on the child itself (or on a middle link of the chain) is hidden by the
+/// template as its own ACBS bit is [hypothesis: ext-last-core.md §10]. A reference
+/// placed with a leveled list or a temporary clone keeps reading its placed base's
+/// write as before [design]; leveled spawns are left to their own check
+/// (docs/spec-notes/unconscious.md §2 rule 2, the spawned trooper).
 pub fn essential_flagged(g: &Game, r: FormId) -> bool {
     if teammates_unprotected(g) && g.is_teammate(r) {
         return false;
     }
     let base = base_of(g, r);
-    let base_flag = base
+    let source = g.base_data_source(r);
+    let set_on = match (base, source) {
+        (Some(b), Some((id, _))) if g.data.actors.contains_key(&b) => Some(id),
+        _ => base,
+    };
+    let base_flag = set_on
         .and_then(|b| g.forms.essential.get(&b).copied())
-        .unwrap_or_else(|| g.base_data_source(r).is_some_and(|(id, d)| g.acbs_flag(id, d, crate::actor_values::acbs::ESSENTIAL, |d| d.essential)));
+        .unwrap_or_else(|| source.is_some_and(|(id, d)| g.acbs_flag(id, d, crate::actor_values::acbs::ESSENTIAL, |d| d.essential)));
     base_flag || g.extra.get(&r).and_then(|e| e.essential).unwrap_or(false)
 }
 
@@ -1202,6 +1217,7 @@ pub fn set_actor_full_name(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     let m = a.form(0)?;
     let b = base_of(g, r).unwrap_or(r);
     g.forms.saved_names.remove(&b);
+    g.names_changed();
     g.forms.names.insert(b, m);
     none()
 }
@@ -1675,16 +1691,28 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     // (delaycounter 1 until MenuMode 1009), so a second talk after Stay Here never
     // opened one and the floor box never came back, issue #2424]. A call while it
     // still runs changes nothing, so a script adding it every frame does not restart it.
-    if e.current_package == Some(p) && e.package_goal_met {
+    let restart = e.current_package == Some(p) && e.package_goal_met;
+    if restart {
         e.package_goal_met = false;
         e.package_reached = false;
         e.ai_reset = true;
+        // Begun afresh here: `set_package` does not restart a finished errand a second time.
+        e.package_invalidated = false;
     }
     e.script_package = Some(p);
     if g.hold_for_talk(r, Some(p)) {
-        // The speaker of a co-op conversation takes it up once the conversation closes.
+        // The speaker of a co-op conversation takes it up once the conversation closes,
+        // begun afresh then (#7046).
+        if restart {
+            g.restart_package_or_hold(r, p);
+        }
     } else if g.runs_packages() {
         g.set_package(r, Some(p));
+        // `set_package` keeps the package it already runs as it is: begun afresh, it
+        // also gets its duration, start doors and begin script again (#7046).
+        if restart {
+            g.restart_package(r, p);
+        }
     } else {
         g.extra.entry(r).or_default().current_package = Some(p);
     }
@@ -1846,14 +1874,23 @@ pub fn get_is_object_type(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     yes(g.world.forms.sig(form).and_then(|s| fnv_script::vm::form_type_code(&s)) == Some(code))
 }
 
-/// IsFacingUp (bipeds) and IsLeftUp (quadrupeds), the idle manager's checks of a knocked
-/// down actor's side [documented: GECK wiki]: 1 for a standing actor [observed, function
-/// probes `fp1_queries` 2026-10-17: both read 1 on Ringo standing in the gas station];
-/// for a knocked-out one the side the engine saw its body come to rest on, 1 until then
-/// (docs/spec-notes/unconscious.md §2.8) [hypothesis: IsLeftUp reads the same side].
-pub fn knocked_side_up(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+/// IsFacingUp, the bipeds' idle manager check of a knocked down actor's side
+/// [documented: GECK wiki IsFacingUp]: 1 for a standing actor [observed, function probes
+/// `fp1_queries` 2026-10-17: it read 1 on Ringo standing in the gas station]; for a
+/// knocked-out one whether the engine saw its front come to rest facing up, 1 until then
+/// (docs/spec-notes/unconscious.md §2.8).
+pub fn is_facing_up(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     yes(g.knockout(r).and_then(|k| k.facing_up).unwrap_or(true))
+}
+
+/// IsLeftUp, the quadrupeds' check: 1 when the knocked down actor lies with its left side
+/// facing up [documented: GECK wiki IsLeftUp, "Bipeds should use IsFacingUp instead"],
+/// a different side from IsFacingUp's front (#7380). 1 for a standing actor [observed,
+/// `fp1_queries`, as IsFacingUp] and until the engine saw the body come to rest.
+pub fn is_left_up(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    yes(g.knockout(r).and_then(|k| k.left_up).unwrap_or(true))
 }
 
 /// `GetOwnerLastTarget`: "the most recent target of whoever owns the calling reference"

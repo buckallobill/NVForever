@@ -93,7 +93,8 @@ impl Input<'_, '_> {
 
     pub(super) fn read(&mut self, view: &PauseView, page: Page, rows: &[ViewEntry], keep: Option<usize>, listening: bool) -> Action {
         let mut result = Action::default();
-        let settings_scale = self.scale();
+        // The page is drawn at the view's scale (`PauseView::page_scale`, #7674): read it at the same.
+        let settings_scale = view.page_scale(self.scale());
         let Some(state) = self.state.as_deref_mut() else { return result };
         let Some((drawn, frame)) = view.drawn.as_ref().zip(state.frame.take()).filter(|(d, frame)| {
             if !d.touch || !matches!(page, Page::Settings { .. }) || !matches!(d.page, Page::Settings { .. })
@@ -104,7 +105,7 @@ impl Input<'_, '_> {
             {
                 return false;
             }
-            let _units = settings_units(settings_scale);
+            let _units = settings_units(settings_scale, view.switch_shown());
             let expected_w = (960.0 * frame.size.x / frame.size.y * crate::interface::menu_room()).round() as u32;
             d.view_w == expected_w
         }) else {

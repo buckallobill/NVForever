@@ -17,6 +17,15 @@ ARTIFACTS = {
     'p2c_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2c/p2c_fixture.wasm',
     'p2c1_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2c1/p2c1_fixture.wasm',
     'p2d_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2d/p2d_fixture.wasm',
+    'p3a_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p3a/p3a_fixture.wasm',
+    'p3b_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p3b/p3b_fixture.wasm',
+    'p3c_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p3c/p3c_fixture.wasm',
+    'p4_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p4/p4_fixture.wasm',
+    'p5_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p5/p5_fixture.wasm',
+    'p6_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p6/p6_fixture.wasm',
+    'p8_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p8/p8_fixture.wasm',
+    'm1_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v04-m1/m1_fixture.wasm',
+    'motion_bench.wasm': 'crates/fnv-codemod/tests/fixtures/motion-bench/motion_bench.wasm',
     'cape-test-component.wasm': 'examples/codemods/cape/test-component.wasm',
 }
 FOLDHASH_ARCHIVE_SHA = '77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb'

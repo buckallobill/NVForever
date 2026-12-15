@@ -304,8 +304,11 @@ pub fn copy_draw(mesh_skinned: Option<bool>, skin_joints: Option<usize>) -> Copy
     }
 }
 
+/// A mesh extracted to the render world has no attributes left to read: unskinned here,
+/// never a panic (#7847).
 fn mesh_is_skinned(m: &Mesh) -> bool {
-    m.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).is_some() && m.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).is_some()
+    let has = |a| matches!(m.try_attribute_option(a), Ok(Some(_)));
+    has(Mesh::ATTRIBUTE_JOINT_INDEX) && has(Mesh::ATTRIBUTE_JOINT_WEIGHT)
 }
 
 /// A copy of one of the target's shapes for the mask.
@@ -323,7 +326,9 @@ struct Overlay<'a> {
 /// Spawn a copy (the module's notes) drawn as [`copy_draw`] says; `None` when it is not.
 /// A copy that cannot use its shape's skin is told of once per mesh.
 fn put_copy(commands: &mut Commands, meshes: &mut Assets<Mesh>, warned: &mut std::collections::HashSet<AssetId<Mesh>>, o: Overlay) -> Option<Entity> {
-    let seen = meshes.get(&o.mesh).or(o.layout);
+    // A mesh extracted to the render world is still in `Assets<Mesh>` with its
+    // attributes gone (reading them panics, #7847): only one the main world keeps is read.
+    let seen = meshes.get(&o.mesh).filter(|m| m.asset_usage.contains(RenderAssetUsages::MAIN_WORLD)).or(o.layout);
     let how = copy_draw(seen.map(mesh_is_skinned), o.skin.map(|s| s.joints.len()));
     if matches!(how, CopyDraw::Unskinned | CopyDraw::Skip) && warned.insert(o.mesh.id()) {
         warn!(
@@ -794,6 +799,48 @@ mod tests {
         // The copy of a mesh gone from the main world is unknown here; it has no skin.
         assert_eq!(copies, [(true, true), (false, false), (false, false), (false, false), (false, false), (false, false)]);
         assert_eq!(w.entity(spawned[0].unwrap()).get::<Mesh3d>().unwrap().0, skinned, "a usable skin keeps the drawn mesh");
+    }
+
+    /// #7847: a mesh extracted to the render world is still in `Assets<Mesh>` but its
+    /// attributes are gone; the copy reads the shape's first mesh and never panics.
+    #[test]
+    fn a_copy_of_a_mesh_extracted_to_the_render_world_reads_its_layout() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+        use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
+        let tri = |skinned: bool, usage: RenderAssetUsages| {
+            let mut m = Mesh::new(PrimitiveTopology::TriangleList, usage);
+            m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0_f32; 3]; 3]);
+            if skinned {
+                m.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; 3]));
+                m.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0_f32, 0.0, 0.0, 0.0]; 3]);
+            }
+            m
+        };
+        // As extraction leaves a RENDER_WORLD-only mesh: its data taken.
+        let mut drained = tri(true, RenderAssetUsages::RENDER_WORLD);
+        drained.take_gpu_data().unwrap();
+        assert!(drained.try_attribute_option(Mesh::ATTRIBUTE_POSITION).is_err(), "the test mesh is drained");
+        assert!(!mesh_is_skinned(&drained), "a drained mesh reads as unskinned, not a panic");
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>().init_resource::<Assets<SkinnedMeshInverseBindposes>>();
+        let w = app.world_mut();
+        let binds = w.resource_mut::<Assets<SkinnedMeshInverseBindposes>>().add(SkinnedMeshInverseBindposes::from(vec![Mat4::IDENTITY]));
+        let gone = w.resource_mut::<Assets<Mesh>>().add(drained);
+        let joint = w.spawn_empty().id();
+        let parent = w.spawn_empty().id();
+        let skin = SkinnedMesh { inverse_bindposes: binds, joints: vec![joint] };
+        let skinned: &'static Mesh = Box::leak(Box::new(tri(true, RenderAssetUsages::default())));
+        let rigid: &'static Mesh = Box::leak(Box::new(tri(false, RenderAssetUsages::default())));
+        let spawned = w
+            .run_system_once(move |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
+                let mut warned = std::collections::HashSet::new();
+                let layer = RenderLayers::layer(MASK_LAYER);
+                [skinned, rigid].map(|layout| put_copy(&mut commands, &mut meshes, &mut warned, Overlay { parent, mesh: gone.clone(), layout: Some(layout), skin: Some(&skin), material: Handle::default(), layer: &layer }))
+            })
+            .unwrap();
+        let has_skin = spawned.map(|x| w.entity(x.expect("a copy is drawn")).contains::<SkinnedMesh>());
+        assert_eq!(has_skin, [true, false], "the skin follows the layout's joint attributes");
     }
 
     #[test]

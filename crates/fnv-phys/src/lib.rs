@@ -71,7 +71,7 @@ pub use movement_mod::{
     ModLayer, ModLayerKey, RadialFalloff, RadialImpulseReport, ScalarLayers, TetherError,
     TetherMode, TetherSpec, TetherState,
 };
-pub use ragdoll::{ContactTally, RagdollContacts, RagdollReport, RagdollStart};
+pub use ragdoll::{BodyMode, ContactTally, MotorTarget, RagdollContacts, RagdollReport, RagdollStart, RigTouch};
 pub use placed::{ref_collision, ref_collision_with, ModelCollision, RefCollision, RefCollisionOptions};
 pub use quarantine::{QuarantineReport, Remedy};
 pub use swim::Stroke;

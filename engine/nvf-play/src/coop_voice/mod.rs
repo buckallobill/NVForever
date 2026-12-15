@@ -441,7 +441,7 @@ fn hear(
     let eye = player.as_deref().map(Player::eye);
     let range = VoiceRange::of(lobby.as_deref()).units();
     let mut speaking = BTreeSet::new();
-    let preset = room.as_deref().and_then(|r| r.preset);
+    let preset = room.as_deref().and_then(|r| r.preset.as_ref());
     let reverb_on = sfx.as_deref().is_none_or(|s| s.reverb);
     for (&id, r) in remotes.by_player.iter_mut() {
         let mate = mates.mates.iter().find(|m| m.id == id);

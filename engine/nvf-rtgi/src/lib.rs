@@ -94,7 +94,7 @@ pub use bvh::{Corners, Ray};
 pub use export::{bounces, classified, meet, Bounce, Export, Near, Sheared, VolumePoint};
 pub use export::{gathered, window_gathered};
 pub use failed::{Cancel, Failed, Reason};
-pub use fit::{FitConfig, FitOutcome, Fitted, Met, Population, Solution, Stock, PHYSICAL_FITTED};
+pub use fit::{FitConfig, FitOutcome, Fitted, Met, Population, Solution, Stock, MOST_KNEE, PHYSICAL_FITTED};
 pub use floor::{Floor, FloorLimits, Room, EYE};
 pub use gather::{directions, sky, Moments, Probe, Sky};
 pub use grid::{Classify, Coverage, Place};

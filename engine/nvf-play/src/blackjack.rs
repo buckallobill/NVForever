@@ -637,6 +637,12 @@ fn open(
     let table_rules = Rules { min_bet: r.min_bet, max_bet: r.max_bet, payout: def.payout, stay_soft17: def.stay_soft17 };
     let mut table = Table::new(table_rules, def.decks, def.shuffle_share, rng);
     table.hold_dealer = shared;
+    // The player's Luck (casino-luck.md §6); a shared table's dealer deals for every
+    // seat, so it plays straight there.
+    if !shared {
+        table.luck_tilt = with_world(rt, &mut sim, |rt| fnv_game::casino::player_luck_tilt(&mut rt.game));
+    }
+    info!("blackjack: Luck tilt {:+.2} (casino-luck.md)", table.luck_tilt);
     table.stack(&std::mem::take(&mut aid.stack));
     let earnings = rt.game.player.casino_earnings.get(&r.casino).copied().unwrap_or(0);
     info!(

@@ -96,9 +96,11 @@
 //!   creature keeps its own reach and body from its target's centre instead
 //!   ([`creature_spacing`], [`creature_reach`]).
 //! - **Creatures' power attacks** (a radscorpion's sting): a creature's blow is a power
-//!   attack by its combat style's Power Attack % Chance [documented: GECK wiki Combat
-//!   Style], or [`FALLBACK_POWER_CHANCE`] where the style gives none [design: owner
-//!   2026-10-16, random power attacks where the rule is not found]; which one by the
+//!   attack by its combat style's Power Attack % Chance, with the recoil/stagger and
+//!   unconscious bonuses as people's [documented: GECK wiki Combat Style], or
+//!   [`FALLBACK_POWER_CHANCE`] where it has no style [design: owner 2026-10-16, random
+//!   power attacks where the rule is not found]; a style's 0 % is never (#7371: fire
+//!   ants, Protectrons, Mister Gutsies, turrets); which one by the
 //!   style's normal and forward shares, evenly where both are 0 [design], among those it
 //!   has clips for ([`AttackTimes::powers`]). It lands at its own clip's `Hit` key, deals
 //!   the creature's usual damage [design: no power damage rule is sourced] and carries
@@ -194,7 +196,7 @@ use crate::attack_anims::{AttackTimes, Move, PlayAttack, Power, PowerClip, Swing
 use crate::combat_stance::{self as stance, Temperament};
 use crate::combat_tactics::{self as tactics, Battle, Phase, Tactic};
 use crate::nav::NavState;
-use fnv_game::combat_group::{Post, PostKind, Strength};
+use fnv_game::combat_group::{Post, PostKind};
 use fnv_nav::Space;
 use nvf_play::Location;
 use crate::idles::ActorIdle;
@@ -1076,8 +1078,8 @@ pub(crate) fn teammate_attack_rate(g: &mut fnv_game::game::Game, me: FormId, wea
     v
 }
 
-fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, have: &[(Power, f32)], fatigue: f32, u: f32, v: f32) -> (Option<(Power, f32)>, bool) {
-    let own = style.filter(|s| s.power_attack_chance > 0.0).map(|s| creature_power_chance(s, fatigue));
+fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, opp: Opponent, have: &[(Power, f32)], fatigue: f32, u: f32, v: f32) -> (Option<(Power, f32)>, bool) {
+    let own = style.map(|s| creature_power_chance(s, opp, fatigue));
     if have.is_empty() || u * 100.0 >= own.unwrap_or(FALLBACK_POWER_CHANCE) {
         return (None, own.is_none());
     }
@@ -1096,10 +1098,14 @@ fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, have: &[(Power, f3
     (have.last().copied(), own.is_none())
 }
 
-/// A creature's power attack chance: its style's, plus the Power Attack Fatigue Modifier
-/// at `fatigue` (docs/design/combat-ai.md §17.3).
-fn creature_power_chance(s: &fnv_game::data::CombatStyleDef, fatigue: f32) -> f32 {
-    (s.power_attack_chance + fnv_game::combat_style::power_attack_fatigue(s, fatigue)).clamp(0.0, 100.0)
+/// A creature's power attack chance: its style's, as a person's
+/// (`combat_style::power_attack_chance`: the recoil/stagger and unconscious bonuses for
+/// `opp`, the Power Attack Fatigue Modifier at `fatigue`, docs/design/combat-ai.md §17.3;
+/// #7371). A style's 0 % stays 0 %, its bonuses and modifier left out (§17.3
+/// [hypothesis]): only a creature with no style takes
+/// [`FALLBACK_POWER_CHANCE`].
+fn creature_power_chance(s: &fnv_game::data::CombatStyleDef, opp: Opponent, fatigue: f32) -> f32 {
+    fnv_game::combat_style::power_attack_chance(s, opp, fatigue)
 }
 
 /// The speed (units/s) above which a person moves for a power attack chosen by movement;
@@ -1632,6 +1638,18 @@ pub(crate) fn is_gun(c: &Combat, w: &WeaponStats, id: FormId) -> bool {
 /// The navmesh, the player's place, the battle's counts, and who the AI moves.
 type Where<'w> = (Option<Res<'w, NavState>>, Option<Res<'w, Location>>, ResMut<'w, Battle>, Option<Res<'w, crate::residents::Residents>>);
 
+/// Whether a hit reaction that began at `at` and lasts `length` seconds still plays at
+/// `clock`: the actor staggers (`Flinch` stays on it after the clip ends).
+fn staggers(at: f32, length: f32, clock: f32) -> bool {
+    clock < at + length
+}
+
+/// Whether an opponent counts as recoiling for its attacker's combat style (Recoil/Stagger
+/// Bonus): its blow was blocked and it still recoils, or it staggers (#7379).
+fn recoils(recoil_until: f32, staggering: bool, clock: f32) -> bool {
+    recoil_until > clock || staggering
+}
+
 type Fought<'w> = (Entity, &'w ActorRig, &'w GlobalTransform, &'w InheritedVisibility, Option<&'w WeaponHold>, Has<Dying>, Has<Corpse>, Option<&'w Flinch>, Option<&'w ActorIdle>, Option<&'w Locomotion>);
 
 /// The share of its running speed a fighter keeps (`Awarenesses::pace`, read by the AI
@@ -1648,9 +1666,13 @@ fn pace(two_handed_drawn: bool, penalty: f32) -> f32 {
 }
 
 /// The embedded gun (WEAP Embedded Weapon, a projectile) among `me`'s items whose NNAM
-/// node is in its skeleton (`names`): the one it shoots with.
-fn embedded_gun(c: &Combat, world: &fnv_sim::World, me: FormId, names: &[Option<String>]) -> Option<FormId> {
-    let usable = |id: &FormId| c.forms.weapons.get(id).is_some_and(|ws| ws.embedded && is_gun(c, ws, *id) && ws.embedded_node.as_deref().is_some_and(|n| embedded_node_index(names, n).is_some()));
+/// node is in its skeleton (`names`) and which its weapon list lets it fight with
+/// (`Game::may_fight_with`, #6656): the one it shoots with.
+fn embedded_gun(c: &Combat, g: &fnv_game::Game, me: FormId, names: &[Option<String>]) -> Option<FormId> {
+    let usable = |id: &FormId| {
+        c.forms.weapons.get(id).is_some_and(|ws| ws.embedded && is_gun(c, ws, *id) && ws.embedded_node.as_deref().is_some_and(|n| embedded_node_index(names, n).is_some())) && g.may_fight_with(me, *id)
+    };
+    let world = &g.world;
     let equipped = world.equipment(me).unwrap_or_default();
     let carried: Vec<FormId> = world.peek(me).and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().map(|(id, _)| id).collect()).unwrap_or_default();
     equipped.into_iter().chain(carried).find(usable)
@@ -1795,6 +1817,7 @@ pub(crate) fn fight(
     mut sim: ResMut<SimState>,
     player: Option<Res<Player>>,
     (blocks, mut phys): (Option<Res<ActorBlocks>>, Option<ResMut<PhysState>>),
+    motion: Option<Res<nvf_play::codemod_p4a::MotionFrame>>,
     (nav, location, mut battle, residents): Where,
     actors: Query<Fought>,
     (held, body, body_melee): (Query<&HeldWeapon>, Query<&BodyWeapon>, Query<&ActorRig, With<BodyMelee>>),
@@ -1892,6 +1915,12 @@ pub(crate) fn fight(
     f.player_swings = swings;
     let player_close = matches!(player_arm(c), Arm::Melee(_));
     let player_blocking = player_close && control.as_deref().is_some_and(|k| k.aiming);
+    // Who staggers now (a hit reaction still playing; `Flinch` stays after its clip,
+    // `locomotion.rs`): an opponent staggering counts for the combat style's Recoil/Stagger
+    // Bonus as one recoiling does [documented: GECK wiki Combat Style] (#7379).
+    let staggering_now: std::collections::HashSet<u32> =
+        actors.iter().filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference).collect();
+    let player_staggering = c.player_flinching();
     with_world(rt, &mut sim, |rt| {
         // Each actor's factions, read by every comrade and hostility check below, are kept
         // for the frame (`Game::begin_faction_frame`). Begun on the played world: it reads
@@ -1969,6 +1998,10 @@ pub(crate) fn fight(
                         still.push(id);
                     }
                 }
+                // Lost (its detection's memory over) or its foe gone from the drawn
+                // area, a flight's last cornering ends: the foe coming back corners it
+                // anew (`Game::threat_gone`, #7930).
+                g.threat_gone(me);
                 continue;
             };
             if let Some(x) = f.fighters.get_mut(&id) {
@@ -2010,13 +2043,15 @@ pub(crate) fn fight(
             let ranged_only = style.is_some_and(|s| s.weapon_restrictions == 2);
             // A creature with nothing in its hands fights with an embedded gun whose node its
             // skeleton has (WEAP NNAM; module notes).
-            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).and_then(|rig| embedded_gun(c, &g.world, me, &rig.skel.names)));
+            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names)));
             let arm = arm_of(c, g, held, me, scale, melee_only, rigs.get(&id).map(|r| r.skeleton.as_str()));
             // Its strength, and its target's, for the threat ratios.
             let (health, full) = g.health_now_and_full(me);
             // How spent it is, for its dodges and power attacks (§17.1, §17.3).
             let fatigue = g.fatigue_share(me);
-            g.awareness.tactics.strengths.insert(me, Strength { health, dps: dps(c, &arm) as f64 });
+            // Its health counts its armour (`Game::combat_strength`, #5542).
+            let mine = g.combat_strength(me, dps(c, &arm) as f64);
+            g.awareness.tactics.strengths.insert(me, mine);
             // What its target fights with: close combat or a gun (§14).
             let tarm = if target == FormId::PLAYER_REF { player_arm(c) } else { f.fighters.get(&target.0).map(|x| x.arm.clone()).unwrap_or_else(|| arm_of(c, g, weapons.get(&target.0).copied(), target, 1.0, false, rigs.get(&target.0).map(|r| r.skeleton.as_str()))) };
             let target_close = !matches!(tarm, Arm::Gun(_));
@@ -2025,8 +2060,8 @@ pub(crate) fn fight(
             // well as a placed ACHR (#5541).
             let person = g.is_human_npc(me);
             if !f.fighters.contains_key(&target.0) || target == FormId::PLAYER_REF {
-                let (th, _) = g.health_now_and_full(target);
-                g.awareness.tactics.strengths.insert(target, Strength { health: th, dps: dps(c, &tarm) as f64 });
+                let theirs = g.combat_strength(target, dps(c, &tarm) as f64);
+                g.awareness.tactics.strengths.insert(target, theirs);
             }
             battle.side_of(g, id);
             battle.side_of(g, target.0);
@@ -2046,10 +2081,11 @@ pub(crate) fn fight(
             // Its opponent: blows begun, in a blow, blocking, recoiling, and when its blow on
             // the way lands (seconds).
             let (opp_blows, opp_attacking, opp_blocking, opp_recoiling, opp_hit_in) = if target == FormId::PLAYER_REF {
-                (swings, clock - f.player_swing_at < stance::PLAYER_SWING_SECONDS, player_blocking, false, stance::PLAYER_SWING_HIT)
+                (swings, clock - f.player_swing_at < stance::PLAYER_SWING_SECONDS, player_blocking, player_staggering, stance::PLAYER_SWING_HIT)
             } else {
-                f.fighters.get(&target.0).map_or((0, false, false, false, DEFAULT_HIT), |t| {
-                    (t.blows_begun, !t.blows.is_empty(), t.block.is_some(), t.recoil_until > clock, t.blows.iter().map(|b| b.0).fold(f32::MAX, f32::min).min(1.0))
+                let opp_staggers = staggering_now.contains(&target.0);
+                f.fighters.get(&target.0).map_or((0, false, false, opp_staggers, DEFAULT_HIT), |t| {
+                    (t.blows_begun, !t.blows.is_empty(), t.block.is_some(), recoils(t.recoil_until, opp_staggers, clock), t.blows.iter().map(|b| b.0).fold(f32::MAX, f32::min).min(1.0))
                 })
             };
             // Gunmen of its group with it in a fight, where they are (a melee person may
@@ -2196,30 +2232,44 @@ pub(crate) fn fight(
             let me_name = tactics::who(g, me);
             match g.awareness.tactics.flights.get(&me).copied() {
                 Some(fl) => {
+                    // Its foe, seen, within the boost radius corners it once, not on every
+                    // update it stays there: again after the flee wait, a fresh hit or the
+                    // foe leaving the radius (`Game::cornered_anew`, #7053). Out of sight
+                    // but still within the radius it is not cornered anew, and the last
+                    // cornering stands (#7930): the radius is the foe's distance, sight
+                    // only whether it corners now.
+                    let in_radius = away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
                         let hurt = health < at_spot - 0.5;
-                        let cornered = sees_now && away <= gs.flee_boost_radius;
+                        let cornered = g.cornered_anew(me, in_radius, sees_now, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
-                        if hurt || cornered || waited {
-                            if hurt || cornered {
-                                g.boost_confidence(me);
+                        // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
+                        // checks again; only hurt or cornered raise its confidence first
+                        // (`fnv_game::combat_group::spot_check`).
+                        if let Some(why) = fnv_game::combat_group::spot_check(health, at_spot, cornered, waited) {
+                            if why.boosts() {
                                 battle.boosts += 1;
                             }
                             fighter.tactic.fled_health = Some(health);
-                            let check = g.flee_check(me, fighter.confidence_mod);
-                            let why = if hurt { "hurt at its flee spot" } else if cornered { "cornered" } else { "waited at its flee spot" };
+                            let check = g.recheck_at_flee_spot(me, why, fighter.confidence_mod);
+                            let why_text = why.why();
                             if !check.flees {
-                                g.end_flight(me);
                                 battle.back_to_fight += 1;
-                                info!("npc combat: {me_name} turns to fight {target_name} again ({why}; confidence rating now {})", check.rating);
-                            } else if hurt || cornered {
+                                info!("npc combat: {me_name} turns to fight {target_name} again ({why_text}; confidence rating now {})", check.rating);
+                            } else if why.flees_on() {
                                 g.start_flight(me, target, tfeet);
-                                info!("npc combat: {me_name} flees on from {target_name} ({why})");
-                            } else if let Some(fl) = g.awareness.tactics.flights.get_mut(&me) {
-                                fl.arrived = Some(g.time);
+                                info!("npc combat: {me_name} flees on from {target_name} ({why_text})");
+                            } else if why == fnv_game::combat_group::SpotCheck::Waited {
+                                if let Some(fl) = g.awareness.tactics.flights.get_mut(&me) {
+                                    fl.arrived = Some(g.time);
+                                }
                             }
                         }
+                    } else {
+                        // On its way: never cornered, but the foe out of the radius ends
+                        // the last cornering.
+                        g.cornered_anew(me, in_radius, sees_now, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
@@ -2841,7 +2891,7 @@ pub(crate) fn fight(
                 None => fighter.evading = None,
             }
             // A dodge ends with its timer (§17.1).
-            if fighter.dodge.is_some() && (clock >= fighter.maneuver_until || fleeing || flinch.is_some_and(|fl| clock < fl.at + fl.clip.clip.length())) {
+            if fighter.dodge.is_some() && (clock >= fighter.maneuver_until || fleeing || flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))) {
                 fighter.dodge = None;
             }
             let urgent = fighter.evading.and_then(|e| e.1).or(fighter.dodge);
@@ -2860,7 +2910,7 @@ pub(crate) fn fight(
             // A hit reaction (the stagger of a crippled limb, `deaths.rs`) playing: no attack
             // until it has ended, and a blow being swung is cut short (owner's playtest
             // list 4 item 21) [design].
-            let staggering = flinch.filter(|fl| clock < fl.at + fl.clip.clip.length());
+            let staggering = flinch.filter(|fl| staggers(fl.at, fl.clip.clip.length(), clock));
             if let Some(fl) = staggering {
                 if fighter.stagger_seen != Some(fl.at.to_bits()) {
                     fighter.stagger_seen = Some(fl.at.to_bits());
@@ -3073,8 +3123,12 @@ pub(crate) fn fight(
             // flagged No Combat in Water while it swims ("will not perform attacks in
             // water" [documented: GECK wiki Animation Tab]).
             let in_water_hold = g.no_combat_in_water(me) && g.motion(me).swimming;
+            // Off its feet in a code mod's physical rig (`codemod_rig.rs`): no attack
+            // until it stands again (code-mods-0.4-animation.md §6.5) [design].
+            let rig_stunned = motion.as_deref().is_some_and(|m| m.stunned.contains(&id));
             let ready = sees
                 && !in_water_hold
+                && !rig_stunned
                 && facing
                 && !hold_fire
                 && staggering.is_none()
@@ -3360,7 +3414,9 @@ pub(crate) fn fight(
                                 // player's [design: the same settings, actors.md §8.12,
                                 // crippled-limbs.md §3].
                                 use fnv_game::combat::{HEAD, LEFT_ARM, RIGHT_ARM};
-                                let (left_arm_crippled, right_arm_crippled, head_crippled) = (g.is_crippled(me, LEFT_ARM), g.is_crippled(me, RIGHT_ARM), g.is_crippled(me, HEAD));
+                                // Ignore Crippled Limbs (72): no crippled-limb spread [documented: GECK wiki Stats List].
+                                let ignore = g.ignores_crippled_limbs(me);
+                                let (left_arm_crippled, right_arm_crippled, head_crippled) = (!ignore && g.is_crippled(me, LEFT_ARM), !ignore && g.is_crippled(me, RIGHT_ARM), !ignore && g.is_crippled(me, HEAD));
                                 // Walking or running widens it as the player's (#2125): its most
                                 // recent gait, up to a frame old at a start, stop or walk/run change.
                                 let gait = shot_gait(loco.map(|l| (l.velocity, l.pace, l.blend.cur.mv)));
@@ -3491,6 +3547,7 @@ pub(crate) fn fight(
                     // (`lunge_band`). Rolled once a band, by its style's chances.
                     let lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
                     // (the lunges it may make, whether only a lunge goes)
+                    let opponent = Opponent { attacking: under_attack, recoiling: opp_recoiling, blocking: opp_blocking, unconscious: g.is_out_cold(target) };
                     let mut early: Option<(Vec<(Power, f32)>, bool)> = None;
                     // Whether a lunge would still find the target within reach at its
                     // `Hit` key (`lunge_reaches`); within reach as on the run.
@@ -3539,7 +3596,7 @@ pub(crate) fn fight(
                             // attack chance is rolled now.
                             let lunge_only = !ordinary_ok;
                             let power_ok = !lunge_only || {
-                                let chance = style.filter(|s| s.power_attack_chance > 0.0).map_or(FALLBACK_POWER_CHANCE, |s| creature_power_chance(s, fatigue));
+                                let chance = style.map_or(FALLBACK_POWER_CHANCE, |s| creature_power_chance(s, opponent, fatigue));
                                 next_unit(&mut f.lunge_rng) * 100.0 < chance
                             };
                             if wants && power_ok && (ordinary_ok || !lunge.is_empty()) {
@@ -3567,7 +3624,6 @@ pub(crate) fn fight(
                             guarding.insert(me, heading(global));
                         }
                     }
-                    let opponent = Opponent { attacking: under_attack, recoiling: opp_recoiling, blocking: opp_blocking, unconscious: g.is_out_cold(target) };
                     let attack = decide
                         && !blocks
                         && (early.is_some() || rushing || style.is_none_or(|s| {
@@ -3643,15 +3699,15 @@ pub(crate) fn fight(
                                 // alone was rolled already.
                                 let (p, fallback) = match &early {
                                     Some((lunge, true)) => (lunge.first().copied(), false),
-                                    Some((lunge, false)) => pick_power(style, lunge, fatigue, u, v),
-                                    None => pick_power(style, &no_leaps(have, lame || !lunge_lands), fatigue, u, v),
+                                    Some((lunge, false)) => pick_power(style, opponent, lunge, fatigue, u, v),
+                                    None => pick_power(style, opponent, &no_leaps(have, lame || !lunge_lands), fatigue, u, v),
                                 };
                                 if p.is_some_and(|p| p.0 == Power::Forward) && early.is_some() {
                                     f.stats.lunges += 1;
                                 }
                                 if let Some((p, _)) = p {
                                     *f.stats.powers.entry(p.group()).or_default() += 1;
-                                    let chance = style.map(|s| creature_power_chance(s, fatigue)).filter(|_| !fallback).unwrap_or(FALLBACK_POWER_CHANCE);
+                                    let chance = style.map(|s| creature_power_chance(s, opponent, fatigue)).filter(|_| !fallback).unwrap_or(FALLBACK_POWER_CHANCE);
                                     info!("npc combat: {me_name} power attack {} at {target_name} ({chance:.0} %, {})", p.group(), if fallback { "fallback: its combat style gives none" } else { "from its combat style" });
                                 }
                                 p
@@ -3922,9 +3978,21 @@ mod tests {
     /// (a Freeside thug fleeing to cover ran backwards facing his pursuer, 2026-12-10); at a
     /// cover spot it is locked again, facing the attacker as it waits (combat-ai.md §12.2).
     #[test]
+    fn an_opponent_staggering_counts_as_recoiling_until_its_reaction_ends() {
+        // A reaction 0.8 s long from 10 s: it staggers at 10.5, no longer at 10.9 though
+        // its `Flinch` stays on it.
+        assert!(staggers(10.0, 0.8, 10.5));
+        assert!(!staggers(10.0, 0.8, 10.9));
+        // Recoil/Stagger Bonus: a blocked blow's recoil, or a stagger, or neither.
+        assert!(recoils(0.0, true, 10.5));
+        assert!(recoils(11.0, false, 10.5));
+        assert!(!recoils(10.0, false, 10.5));
+    }
+
+    #[test]
     fn a_fleeing_actor_on_its_way_is_not_locked_on_its_attacker() {
         use fnv_game::combat_group::{FleeBy, Flight};
-        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false };
+        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false, cornered: None };
         // Not fleeing: the lock is free to hold.
         assert!(!runs_off(None));
         // On its way, whatever it flees to (and before its way is planned): no lock.
@@ -4330,15 +4398,31 @@ mod tests {
     fn a_creatures_power_attack() {
         let both = [(Power::Normal, 0.4), (Power::Forward, 0.6)];
         // No style: the fallback chance, then evenly.
-        assert_eq!(pick_power(None, &both, 0.0, 0.1, 0.2), (Some((Power::Normal, 0.4)), true));
-        assert_eq!(pick_power(None, &both, 0.0, 0.1, 0.7), (Some((Power::Forward, 0.6)), true));
-        assert_eq!(pick_power(None, &both, 0.0, FALLBACK_POWER_CHANCE / 100.0, 0.7).0, None);
-        assert_eq!(pick_power(None, &[], 0.0, 0.0, 0.0).0, None);
+        assert_eq!(pick_power(None, Opponent::default(), &both, 0.0, 0.1, 0.2), (Some((Power::Normal, 0.4)), true));
+        assert_eq!(pick_power(None, Opponent::default(), &both, 0.0, 0.1, 0.7), (Some((Power::Forward, 0.6)), true));
+        assert_eq!(pick_power(None, Opponent::default(), &both, 0.0, FALLBACK_POWER_CHANCE / 100.0, 0.7).0, None);
+        assert_eq!(pick_power(None, Opponent::default(), &[], 0.0, 0.0, 0.0).0, None);
         // The style's chance and shares.
         let s = fnv_game::data::CombatStyleDef { power_attack_chance: 50.0, power_attack_dirs: [0.0, 100.0, 0.0, 0.0, 0.0], ..Default::default() };
-        assert_eq!(pick_power(Some(&s), &both, 0.0, 0.45, 0.1), (Some((Power::Forward, 0.6)), false));
-        assert_eq!(pick_power(Some(&s), &both, 0.0, 0.55, 0.1).0, None);
-        assert_eq!(pick_power(Some(&s), &both[..1], 0.0, 0.1, 0.9).0, Some((Power::Normal, 0.4)));
+        assert_eq!(pick_power(Some(&s), Opponent::default(), &both, 0.0, 0.45, 0.1), (Some((Power::Forward, 0.6)), false));
+        assert_eq!(pick_power(Some(&s), Opponent::default(), &both, 0.0, 0.55, 0.1).0, None);
+        assert_eq!(pick_power(Some(&s), Opponent::default(), &both[..1], 0.0, 0.1, 0.9).0, Some((Power::Normal, 0.4)));
+        // #7371: a style's 0 % is never, not the fallback (fire ants, Protectrons, turrets),
+        // even with a fatigue modifier and bonuses (made-up values; §17.3 [hypothesis]).
+        let never = fnv_game::data::CombatStyleDef { power_attack_chance: 0.0, ..Default::default() };
+        assert_eq!(pick_power(Some(&never), Opponent::default(), &both, 0.0, 0.0, 0.1), (None, false));
+        let recoiling = Opponent { recoiling: true, ..Opponent::default() };
+        let out = Opponent { unconscious: true, ..Opponent::default() };
+        let modded = fnv_game::data::CombatStyleDef { power_attack_chance: 0.0, power_attack_fatigue_mod: (7.0, -12.0), recoil_stagger_power_bonus: 40.0, unconscious_power_bonus: 60.0, ..Default::default() };
+        for opp in [Opponent::default(), recoiling, out] {
+            assert_eq!(pick_power(Some(&modded), opp, &both, 0.0, 0.0, 0.1), (None, false), "{opp:?}");
+        }
+        // A style above 0 takes the opponent's bonuses as people do.
+        let bonus = fnv_game::data::CombatStyleDef { power_attack_chance: 1.0, recoil_stagger_power_bonus: 40.0, unconscious_power_bonus: 60.0, ..Default::default() };
+        assert_eq!(pick_power(Some(&bonus), Opponent::default(), &both, 0.0, 0.1, 0.1).0, None);
+        assert!(pick_power(Some(&bonus), recoiling, &both, 0.0, 0.35, 0.1).0.is_some());
+        assert_eq!(pick_power(Some(&bonus), recoiling, &both, 0.0, 0.45, 0.1).0, None);
+        assert!(pick_power(Some(&bonus), out, &both, 0.0, 0.55, 0.1).0.is_some());
     }
 
     /// The `_male` 1hm power clips' lengths [observed: combat-rules.md §10.1]; hit times
@@ -4405,7 +4489,7 @@ mod tests {
         assert_eq!(no_leaps(&both, false), both.to_vec());
         assert_eq!(no_leaps(&both, true), vec![(Power::Normal, 0.4)]);
         // A creature whose only power attack is the leap makes a plain blow.
-        assert_eq!(pick_power(None, &no_leaps(&both[1..], true), 0.0, 0.0, 0.0).0, None);
+        assert_eq!(pick_power(None, Opponent::default(), &no_leaps(&both[1..], true), 0.0, 0.0, 0.0).0, None);
     }
 
     #[test]

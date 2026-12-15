@@ -102,7 +102,10 @@
 //!   model named as a lamp, and of a light's own model, are taken out of every casting
 //!   light's maps, as is a small shape a light sits in or against. The game hangs its
 //!   lights under their lamps, so a lamp's housing threw its shadow, larger than the lamp,
-//!   onto the ceiling over it ([design, #3074]). The sun's shadows keep them.
+//!   onto the ceiling over it ([design, #3074]). The sun's shadows keep them. So is a flat
+//!   shape of any size the light hangs edge-on beside, within its thickness
+//!   ([`edge_on_slab`]): the Lucky 38's ceiling ring blacked out the wall its kicker lights
+//!   (#6060).
 //! - **Near plane** [`NEAR_Z`]: what lies nearer the light than that casts nothing from it,
 //!   so the bulb, shade or flames a light sits in do not black out the room
 //!   [engineering choice; `NVF_LIGHT_SHADOW_NEAR` overrides it for a run].
@@ -407,6 +410,54 @@ pub const FIXTURE_MARGIN: f32 = 16.0;
 /// wall, floor, ceiling or room piece next to a light is never one [engineering choice: the
 /// interior kits' pieces are 256 units and more].
 pub const FIXTURE_RADIUS: f32 = 128.0;
+
+/// A shape of any size is a slab for [`edge_on_slab`] when its thinnest side is no more
+/// than this (game units, about 0.9 m) [engineering choice: the Lucky 38's ceiling ring,
+/// `nvlucky38centerpiecering.nif`, is 55 units thick and 1,380 across (#6060)].
+pub const SLAB_THICKNESS: f32 = 64.0;
+
+/// And no more than this share of its longest side [engineering choice: a slab is flat;
+/// a post or a crate is not].
+pub const SLAB_SHARE: f32 = 0.25;
+
+/// A light beside a slab's edge, at its height, lies no further than this outside the
+/// slab's box (game units, about 46 cm) [engineering choice: the Lucky 38's kicker
+/// 0011DA0E hangs 28 units off the ceiling ring's rim (#6060)].
+pub const SLAB_MARGIN: f32 = 32.0;
+
+/// Whether `light` hangs edge-on beside (or inside) a flat shape: the box `aabb` placed by
+/// `to_world` is a slab ([`SLAB_THICKNESS`], [`SLAB_SHARE`]), the light lies within the
+/// slab's thickness and no more than [`SLAB_MARGIN`] outside its box along its broad sides.
+/// From there the slab's rim, a few units off, takes every ray that runs near the slab's
+/// plane, and a slab as broad as a room shades everything at the light's height: the
+/// Lucky 38's red kicker by the ceiling ring left the elevator wall it lights black but for
+/// one patch where its light found a gap in the ring (#6060, the report's "two lights on
+/// the wall are not casting correctly"). The game casts no shadows of placed lights
+/// (module notes), and a light laid out at a slab's own height was not laid out to be
+/// shaded by it, so the slab is taken out of that light's maps as a fixture is
+/// [engineering choice]. A wall, floor or ceiling the light faces (the light outside its
+/// thickness) keeps casting: only the rays near its plane are the slab's, and from beyond
+/// its face those are all of them.
+pub fn edge_on_slab(light: Vec3, to_world: &bevy::math::Affine3A, aabb: &Aabb) -> bool {
+    let m = to_world.matrix3;
+    let scale = Vec3::new(m.x_axis.length(), m.y_axis.length(), m.z_axis.length());
+    let half = Vec3::from(aabb.half_extents) * scale;
+    let thin = if half.x <= half.y && half.x <= half.z { 0 } else if half.y <= half.z { 1 } else { 2 };
+    if 2.0 * half[thin] > SLAB_THICKNESS || half[thin] > SLAB_SHARE * half.max_element() {
+        return false;
+    }
+    // Far from its sphere: no need for the box.
+    if Vec3::from(to_world.transform_point3a(aabb.center)).distance(light) - half.length() > SLAB_MARGIN {
+        return false;
+    }
+    let local = Vec3::from(to_world.inverse().transform_point3a(light.into()) - aabb.center) * scale;
+    let mut outside = (local.abs() - half).max(Vec3::ZERO);
+    if outside[thin] > 0.0 {
+        return false;
+    }
+    outside[thin] = 0.0;
+    outside.length() <= SLAB_MARGIN
+}
 
 /// The faces of a point light's cube (bit `i` for face `i`).
 const ALL_FACES: u8 = 0b11_1111;
@@ -3021,7 +3072,7 @@ fn skip_fixtures(
                     return keeps_caster(into_cache, over_cache, dynamic);
                 };
                 let gap = fixture_gap(at, &st.affine(), aabb);
-                let skip = gap.is_some_and(|g| g <= FIXTURE_MARGIN);
+                let skip = gap.is_some_and(|g| g <= FIXTURE_MARGIN) || edge_on_slab(at, &st.affine(), aabb);
                 if log {
                     if skip && !skipped.contains(e) {
                         skipped.push(*e);
@@ -3070,7 +3121,8 @@ fn skip_fixtures(
                     .map(|(st, aabb, marked, r)| {
                         let size = Vec3::from(aabb.half_extents) * 2.0 * st.compute_transform().scale.abs();
                         let gap = fixture_gap(at, &st.affine(), aabb).map_or("large".to_string(), |g| format!("{g:.0}"));
-                        format!("{:08X}{} {:.0}x{:.0}x{:.0} gap {gap}", r.map_or(0, |r| r.0), if marked { " fixture" } else { "" }, size.x, size.y, size.z)
+                        let slab = if edge_on_slab(at, &st.affine(), aabb) { " slab edge-on" } else { "" };
+                        format!("{:08X}{} {:.0}x{:.0}x{:.0} gap {gap}{slab}", r.map_or(0, |r| r.0), if marked { " fixture" } else { "" }, size.x, size.y, size.z)
                     })
                     .collect();
                 if all.is_empty() { "none".to_string() } else { all.join(", ") }
@@ -4155,6 +4207,37 @@ mod tests {
         let wall = Aabb::from_min_max(Vec3::new(-128.0, -8.0, -128.0), Vec3::new(128.0, 8.0, 128.0));
         assert_eq!(fixture_gap(Vec3::new(0.0, 12.0, 0.0), &Affine3A::IDENTITY, &wall), None);
         assert!(!is_fixture(Vec3::new(0.0, 12.0, 0.0), &Affine3A::IDENTITY, &wall));
+    }
+
+    /// #6060: the Lucky 38's kicker 0011DA0E hangs 28 units off the rim of the casino's
+    /// ceiling ring (1,380 across, 55 thick), at the ring's height; the ring took every ray
+    /// to the elevator wall it lights. A slab the light sits edge-on beside is out of its
+    /// maps; one the light faces is not.
+    #[test]
+    fn a_slab_the_light_hangs_edge_on_beside_casts_none_of_its_shadow() {
+        use bevy::math::{Affine3A, Quat};
+        // Bevy's y is up: the ring's box, 0 to 55 units high, as its OBND.
+        let ring = Aabb::from_min_max(Vec3::new(-690.0, 0.0, -691.0), Vec3::new(690.0, 55.0, 691.0));
+        let id = Affine3A::IDENTITY;
+        assert!(edge_on_slab(Vec3::new(6.0, 33.0, 719.0), &id, &ring), "the kicker, 28 units off the rim at its height");
+        assert!(edge_on_slab(Vec3::new(6.0, 33.0, 600.0), &id, &ring), "inside the ring's box");
+        assert!(!edge_on_slab(Vec3::new(6.0, 33.0, 760.0), &id, &ring), "69 units off: the ring keeps its shadow");
+        assert!(!edge_on_slab(Vec3::new(6.0, 95.0, 600.0), &id, &ring), "40 units over it: the light faces it");
+        assert!(!edge_on_slab(Vec3::new(6.0, -20.0, 719.0), &id, &ring), "under its height");
+        // The same ring turned a quarter about up and scaled 0.5: 27.5 thick, 690 across.
+        let placed = Affine3A::from_scale_rotation_translation(Vec3::splat(0.5), Quat::from_rotation_y(std::f32::consts::FRAC_PI_2), Vec3::new(100.0, 200.0, 0.0));
+        assert!(edge_on_slab(Vec3::new(100.0 + 345.0 + 20.0, 210.0, 0.0), &placed, &ring), "turned and scaled, 20 off its rim");
+        assert!(!edge_on_slab(Vec3::new(100.0 + 345.0 + 20.0, 240.0, 0.0), &placed, &ring), "over its scaled height");
+        // A wall piece 256 x 256 x 16: a light 4 units off its face faces it and keeps its
+        // shadow; one beside its end, within its thickness, is edge-on.
+        let wall = Aabb::from_min_max(Vec3::new(-128.0, -128.0, -8.0), Vec3::new(128.0, 128.0, 8.0));
+        assert!(!edge_on_slab(Vec3::new(0.0, 0.0, 12.0), &id, &wall), "off its face");
+        assert!(edge_on_slab(Vec3::new(140.0, 0.0, 2.0), &id, &wall), "beside its end");
+        // Not slabs: a crate (no side thin against the others) and a room piece 100 thick.
+        let crate_box = Aabb::from_min_max(Vec3::splat(-32.0), Vec3::splat(32.0));
+        assert!(!edge_on_slab(Vec3::new(40.0, 0.0, 0.0), &id, &crate_box));
+        let thick = Aabb::from_min_max(Vec3::new(-256.0, -50.0, -256.0), Vec3::new(256.0, 50.0, 256.0));
+        assert!(!edge_on_slab(Vec3::new(270.0, 0.0, 0.0), &id, &thick));
     }
 
     /// #5771: the lights of the place staged behind a seamless door take none of the lamp

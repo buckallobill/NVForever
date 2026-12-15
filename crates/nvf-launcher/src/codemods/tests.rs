@@ -89,7 +89,9 @@ fn index_binding_and_tagged_asset_urls_reject_substitutions() {
         ("tag", json!("../v1")),
         ("api", json!("nvforever:api@0.1.0")),
         ("version", json!("v1")),
-        ("permissions", json!(["world.write"])),
+        ("permissions", json!(["World Write"])),
+        ("permissions", json!(["game..read"])),
+        ("api", json!("0.3.1.2")),
         ("sha256", json!("0".repeat(63))),
         ("size_bytes", json!(MAX_DOWNLOAD + 1)),
         (
@@ -131,13 +133,74 @@ fn index_binding_and_tagged_asset_urls_reject_substitutions() {
     index["repo"] = json!("other/source");
     assert!(parse(&index).is_err());
     index["repo"] = json!("community/codemods");
-    index["mods"][0]["api"] = json!("0.2");
+    index["mods"][0]["api"] = json!("0.99");
     let catalog = parse(&index).unwrap();
     assert!(!catalog.mods[0].current.compatible());
     let mut old = index["mods"][0].clone();
     old.as_object_mut().unwrap().remove("id");
     index["mods"][0]["previous_versions"] = json!([old]);
     assert!(parse(&index).is_err());
+}
+
+#[test]
+fn newer_apis_and_permissions_stop_only_their_own_mod() {
+    let mut index = valid_index();
+    let base = index["mods"][0].clone();
+    let mut mods = Vec::new();
+    for (i, api) in APIS.iter().enumerate() {
+        let mut entry = base.clone();
+        entry["id"] = json!(format!("known-{i}"));
+        entry["api"] = json!(api);
+        entry["permissions"] = json!(["audio.play", "game.read"]);
+        mods.push(entry);
+    }
+    for (id, field, value) in [
+        ("newer-api", "api", json!("0.99")),
+        ("newer-permission", "permissions", json!(["game.read", "time.travel"])),
+    ] {
+        let mut entry = base.clone();
+        entry["id"] = json!(id);
+        entry[field] = value;
+        mods.push(entry);
+    }
+    for entry in &mut mods {
+        let file = format!("{}.zip", entry["id"].as_str().unwrap());
+        entry["download_url"] = json!(repo().asset("v1.0.0", &file));
+    }
+    index["mods"] = json!(mods);
+    let catalog = Catalog::parse(&serde_json::to_vec(&index).unwrap(), &repo()).unwrap();
+    for entry in &catalog.mods {
+        let reason = entry.current.unsupported();
+        match entry.id.as_str() {
+            "newer-api" => assert!(reason.unwrap().contains("API 0.99")),
+            "newer-permission" => {
+                assert!(reason.unwrap().contains("time.travel"));
+                assert_eq!(
+                    entry.current.unknown_permissions().collect::<Vec<_>>(),
+                    ["time.travel"]
+                );
+            }
+            id => assert_eq!(reason, None, "{id}"),
+        }
+    }
+}
+
+/// fnv-codemod's `the_catalog_schema_lists_what_the_game_takes` holds the schema to the game.
+#[test]
+fn the_launcher_knows_every_api_and_permission_of_the_schema() {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../../schemas/codemod/codemods-index.schema.json"
+    ))
+    .unwrap();
+    let fields = &schema["$defs"]["release"]["properties"];
+    assert_eq!(fields["api"]["enum"], json!(APIS));
+    let listed: BTreeSet<_> = fields["permissions"]["items"]["enum"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(listed, PERMISSIONS.iter().map(|(token, _)| *token).collect());
 }
 
 #[test]

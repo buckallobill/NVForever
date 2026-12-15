@@ -210,9 +210,11 @@ impl Compiler {
                     .replace('\\', "/");
                 let name = format!("{package}/{relative}");
                 let mut source = fs::read_to_string(&path).expect("production WESL source");
-                if self.physical_pbr && name == "bevy_pbr/render/pbr_lighting.wesl" {
-                    source = production_display_shader::lighting_patched(&source, true)
-                        .expect("production physical lighting patch anchors match the selected shader");
+                // LightsPlugin patches pbr_lighting for either look (lights.rs `patch_attenuation`):
+                // the display sum's pbr_functions calls into it (`nvf_flashlight_near`, #5647).
+                if name == "bevy_pbr/render/pbr_lighting.wesl" {
+                    source = production_display_shader::lighting_patched(&source, self.physical_pbr)
+                        .expect("production lighting patch anchors match the selected shader");
                 }
                 if name == "bevy_pbr/render/pbr_functions.wesl" {
                     if self.physical_pbr {

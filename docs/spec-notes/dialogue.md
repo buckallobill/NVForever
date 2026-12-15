@@ -1148,7 +1148,13 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   or its package changed) [stand-in]. While they walk, wait and talk, neither does what
   its package has it do (no sandbox choice, no patrol), and the engine keeps whoever
   waits or talks where it stands; afterwards each goes back to its package's place, a
-  sandboxing actor going on from where it is, as after a push [hypothesis]. Both
+  sandboxing actor going on from where it is, as after a push [hypothesis]. A patroller
+  taken from a point during the point's idle time goes back to that point for the rest
+  of the wait (not arriving afresh: no second run of the point's script or topic) and
+  faces the point's heading again; one that stayed on its point turns back to it (#6519,
+  the NCR veteran ranger at the Legate's camp, 10,000 s at his point, who stood turned to
+  his partner after greeting him) [observed: the report's log; hypothesis: the original's
+  return]. Both
   actors rest a time drawn the same way when a conversation ends before either starts
   another [hypothesis: without it, in the engine in Vault 3 the same two Fiends started a
   second conversation the moment the first ended].

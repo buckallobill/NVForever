@@ -100,7 +100,6 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if crate::revision::keeps_perk(g, ctx, FormId::PLAYER_REF, perk) {
         return none();
     }
-    crate::revision::take_back_trait_mods(g, ctx, perk);
     if a.num_or(1, 0.0) != 0.0 {
         g.player.teammate_perks.remove(&perk);
     } else if let Some(before) = g.player.perks.remove(&perk) {

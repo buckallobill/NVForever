@@ -196,12 +196,11 @@ impl EmittanceState {
 /// their model was let go of (its material's id is never asked for again). Without this
 /// every copy, its textures and its bindless slot stayed for the session, and each was
 /// recoloured every game minute (issue #904). A reference drawn again gets a fresh copy.
-fn release_copies(time: Res<Time<Real>>, mut state: ResMut<EmittanceState>, mut since: Local<f32>) {
-    *since += time.delta_secs();
-    if *since < nvf_assets::release::SWEEP_SECS {
+/// On a travel trim's frames at once, whatever the timer (`TravelTrim::sweep_due`, #5439).
+fn release_copies(time: Res<Time<Real>>, mut state: ResMut<EmittanceState>, trim: Option<Res<nvf_assets::release::TravelTrim>>, mut since: Local<f32>) {
+    if !nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), trim.as_deref()) {
         return;
     }
-    *since = 0.0;
     let s = &mut *state;
     if nvf_assets::release::retain_held(&mut s.copies, 2) > 0 {
         let kept: std::collections::HashSet<AssetId<NifMaterial>> = s.copies.values().map(Handle::id).collect();

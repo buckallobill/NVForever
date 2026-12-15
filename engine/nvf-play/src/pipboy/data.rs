@@ -452,6 +452,10 @@ pub struct DataState {
     /// Markers found since this run started, not saved (the Color Recently Added Map
     /// Markers tweak) [design: docs/design/tweaks.md].
     found_this_run: BTreeSet<u32>,
+    /// Markers found since this game was last kept as a co-op guest's own
+    /// (`crate::save::keep_solo` clears it; `found_this_run` stays whole for the tweak), not
+    /// saved: what a guest's save adds of what it found while visiting (#7744) [design].
+    found_since_kept: BTreeSet<u32>,
     /// Where the player was last outdoors: worldspace, feet, heading.
     outdoors: Option<(u32, [f32; 3], f32)>,
     // The plugins' records, read when first wanted.
@@ -1410,6 +1414,36 @@ impl DataState {
         &self.discovered
     }
 
+    /// The map markers this game found by walking near them since it was last kept as a
+    /// co-op guest's own (never a save's set, never one found before another save was
+    /// loaded in this run): what a guest's own save keeps of what it found while visiting
+    /// (`crate::save::guest_engine`; #7744).
+    pub fn found_since_kept(&self) -> &BTreeSet<u32> {
+        &self.found_since_kept
+    }
+
+    /// Every marker found by walking this run (the Color Recently Added Map Markers tweak's).
+    #[cfg(test)]
+    pub(crate) fn found_this_run(&self) -> &BTreeSet<u32> {
+        &self.found_this_run
+    }
+
+    /// This game was kept as a co-op guest's own (`crate::save::keep_solo`): what it finds
+    /// from now on is what its guest saves add (#7744).
+    pub(crate) fn mark_kept(&mut self) {
+        self.found_since_kept.clear();
+    }
+
+    /// Test aid: `form` found by walking near it, as [`track`] finds it.
+    #[cfg(test)]
+    pub(crate) fn find_for_test(&mut self, form: u32) {
+        if self.discovered.insert(form) {
+            self.newly_found.push(form);
+            self.found_this_run.insert(form);
+            self.found_since_kept.insert(form);
+        }
+    }
+
     /// The active quest's targets marked now (shown objectives, not done, whose target
     /// conditions pass; `refresh_quest_targets`), for the compass (`crate::compass`).
     pub(crate) fn marked_targets(&self) -> Vec<fnv_game::quest_targets::TargetCheck> {
@@ -1650,6 +1684,7 @@ fn track(st: &mut DataState, game: &Game) {
                 info!("pipboy data: map marker {} found", FormId(f));
                 st.newly_found.push(f);
                 st.found_this_run.insert(f);
+                st.found_since_kept.insert(f);
             }
         }
     }
@@ -3193,13 +3228,13 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
         let custom_icon = marker_custom_icon(rt, mk);
         let label_name = marker_name(rt, mk);
         let marker_rep = marker_reputation(rt, mk);
-        let detail = marker_rep.as_ref().map(|(rep, name)| model::reputation_line(name, standing(game, *rep)));
+        let detail = marker_rep.as_ref().map(|(rep, name)| model::reputation_line(name, standing(game, *rep).as_deref()));
         let (name, tile_detail) = if st.tile_rows { (label_name.clone(), detail.clone()) } else { (String::new(), None) };
         marks.push(MapMark { icon: Some((kind, found)), custom_icon, highlighted: false, at: on_map(uv), form: mk.form, uv: Some(uv), name, detail: tile_detail, recent, outside: None });
         names.push(label_name);
         forms.push(mk.form);
         // The player's tweak leaves the reputation line out [design: docs/design/tweaks.md].
-        let rep = marker_rep.as_ref().filter(|_| !rep_off).map(|(rep, name)| model::reputation_line(name, standing(game, *rep)));
+        let rep = marker_rep.as_ref().filter(|_| !rep_off).map(|(rep, name)| model::reputation_line(name, standing(game, *rep).as_deref()));
         // The player's tweak: how far the marker is, on the same line [design: docs/design/tweaks.md].
         let far = player.filter(|_| show_distance && mk.world == world).map(|(p, _)| model::distance_text(((mk.pos[0] - p[0]).powi(2) + (mk.pos[1] - p[1]).powi(2)).sqrt()));
         details.push(match (rep, far) {
@@ -3356,11 +3391,12 @@ pub(crate) fn arrow_turn(heading: f32) -> f32 {
 }
 
 /// The player's standing with reputation `rep` (its title), when the scripts' game runs.
-fn standing(game: &Game, rep: u32) -> Option<&'static str> {
+fn standing(game: &Game, rep: u32) -> Option<String> {
     let rt = game.script.as_ref().and_then(|s| s.rt.as_ref())?;
     let [infamy, fame] = rt.game.player.reputation.get(&FormId(rep)).copied().unwrap_or_default();
     let scale = rt.game.data.reputations.get(&FormId(rep)).copied().unwrap_or(0.0) as f64;
-    Some(crate::reputation::title(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale)))
+    let setting = |n: &str| game.sim.as_ref().and_then(|s| crate::reputation::string_setting(&s.forms.settings, n));
+    Some(crate::reputation::title_shown(fnv_game::functions::reputation_level(fame, scale), fnv_game::functions::reputation_level(infamy, scale), setting))
 }
 
 /// A map that cannot be drawn (no place, or a worldspace without map data): nothing under its
@@ -3519,7 +3555,7 @@ fn advance_outline(st: &mut DataState, game: &mut Game, images: &mut Assets<Imag
 
 pub(crate) fn outline_filter(player_key: Option<fnv_phys::Key>) -> fnv_phys::Filter {
     let mut filter = fnv_phys::Filter {
-        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
         no_dynamic: true,
         ..Default::default()
     };

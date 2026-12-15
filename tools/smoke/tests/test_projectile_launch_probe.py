@@ -17,7 +17,7 @@ from smoke.scenarios import load  # noqa: E402
 
 class ProjectileLaunchProbeTests(unittest.TestCase):
     def scenario(self):
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         return suite, suite.by_name()["projectile-launch-physical-session-traits"]
 
     def test_actual_launch_delivers_loaded_editor_id_and_exact_owned_home(self):

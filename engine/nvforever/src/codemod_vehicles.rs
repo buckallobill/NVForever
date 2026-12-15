@@ -68,6 +68,7 @@ pub fn drive_vehicles(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     mut transforms: Query<&mut Transform>,
 ) {
     let Some(bridge2d) = bridge2d else { return };
@@ -103,16 +104,22 @@ pub fn drive_vehicles(
                 && bridge2a.is_some()
             {
                 let b2a = bridge2a.as_deref().unwrap();
-                match crate::codemod_gltf::load_mod_gltf(b2a, &item.mod_id, &item.asset, None) {
-                    Ok(parsed) => crate::codemod_gltf::spawn_parsed_gltf_named(
-                        &mut commands,
-                        &mut meshes,
-                        &mut materials,
-                        &mut images,
-                        parsed,
-                        tf,
-                        Visibility::Visible,
-                    ),
+                match crate::codemod_gltf::load_and_spawn_gltf(
+                    &mut commands,
+                    b2a,
+                    &item.mod_id,
+                    &item.asset,
+                    None,
+                    tf,
+                    Visibility::Visible,
+                    asset_cache.as_deref_mut(),
+                    &mut meshes,
+                    &mut materials,
+                    pbr_materials.as_deref_mut(),
+                    &mut images,
+                    inverse_bindposes.as_deref_mut(),
+                ) {
+                    Ok(spawned) => spawned,
                     Err(e) => {
                         warn!(
                             "codemod[vehicles]: failed to load glTF {} for mod {}: {e}",

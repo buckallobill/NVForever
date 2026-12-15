@@ -18,8 +18,8 @@ added (`engine/nvforever/src/profile.rs`):
 - `NVF_PLAY_TEST_PROFILE=<seconds>`: every window logs `profile: <s> s, <n> frames, frame
   mean <m> ms, cpu <c> ms a frame; per frame ms: <span> <ms>, …`: the 40 costliest
   tracing spans, summed over all threads and divided by the frames (each Bevy system by
-  name, the schedules, the render graph's nodes, and the spans of the libraries, rapier's
-  character controller among them). The spans exist only in a build with Bevy's `trace`
+  name, the schedules, the render graph's nodes, the engine's own `info_span!`s such as
+  `phys::*`, and the spans of other libraries). The spans exist only in a build with Bevy's `trace`
   feature: `cargo build --release -p nvforever --features nvforever/profile` (keep it in
   its own target folder; it rebuilds Bevy). The `cpu` figure is the process's processor
   time over all threads (`GetProcessTimes`), which other programs on a busy machine do not
@@ -27,6 +27,23 @@ added (`engine/nvforever/src/profile.rs`):
 - The same windows log `profile scene: <n> mesh entities (<v> visible, <c> moved this
   frame), <m> distinct meshes, <u> distinct materials in use (<a> material assets)`: what
   the renderer batches by.
+
+- **rapier's own spans are left out** (#2871). [documented in source:
+  `profiling-1.0.18/src/tracing_impl.rs`] Bevy's `trace` feature turns on `bevy_render`'s
+  `profiling/profile-with-tracing`, which makes every `#[profiling::function]` an INFO
+  span; rapier marks its solver's inner functions so, and in a battle they run tens of
+  thousands of times a frame. [observed, #2871: `battle-50`, 118 actors] the profile
+  build took 36-37 ms a frame against 18-19 ms in release, and 26.4 ms with rapier's and
+  parry's spans filtered out. So the profile build adds `rapier3d=warn,parry3d=warn` to
+  the log filter (`profile::log_filter`; their warnings and errors stay):
+  `phys::world_step` and the other `phys::*` spans still time the step as a whole, and the
+  `solver ms` stage timers (`fnv-phys/solver-timers`, not spans) are unchanged.
+  `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1` keeps rapier's spans, for profiling the solver
+  itself (in Tracy too); a `RUST_LOG` variable replaces the whole filter. Profiles taken
+  before this change read physics and the frame high in battles; compare like with like.
+  The span layer also takes one lock per span exit now instead of two, and allocates a
+  span's key only the first time it is seen. [hypothesis] the remaining gap to release
+  is the other spans' cost; not yet re-measured in game.
 
 A span is entered and left on one thread; spans nested in one another all count (the
 `update` span holds `main app`, which holds `Update`, …), so the list is read from the
@@ -217,7 +234,8 @@ against the lockers.
 `NVF_PLAY_TEST_SCRIPT=10:call:0x0010AC54:DamageObject:5`]: frames of 0.8–1.3 s for as long
 as the nymphs lived, 1 % low 1,162 ms (0.9 fps). Per frame: `player::step` 943 ms, of
 which rapier's `move_shape` 853 ms (`detect_grounded_status_and_apply_friction` 618,
-`cast_shape` 243, `handle_stairs` 112). Each nymph's character started on or in the egg,
+`cast_shape` 243, `handle_stairs` 112; rapier's own spans, which the profile build now leaves
+out unless `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1`, §1). Each nymph's character started on or in the egg,
 hemmed in by the lockers; every move hit something at once, and the controller ran out
 its 20 iterations, each with a ground test against every collider around, for every
 nymph and every one of the up to 15 physics steps a slow frame catches up on. Placing
@@ -495,6 +513,15 @@ Measured on the bench machine (i9-14900K), `battle-50`, profile builds; logs pri
   3. Results stay bit-identical (the same steps in the same order); only when they are
      read changes. Worth building only if the ragdolls' share is still large after the
      owner rules on item 51.
+  4. **Built as an experimental Debug row, not measured yet** (`phys-step-off-chain`,
+     `engine/nvf-play/src/phys/deferred.rs`) [design]. Instead of moving the world into a
+     task and back, `PhysState::world` is a wrapper that waits for a step under way on
+     every way in (read, change, drop), so point 1 holds without ordering any system and
+     a reader in the wrong place costs a wait, never a wrong result. The step thread is one
+     persistent thread. In today's chain `settle_created` follows `player::step` and reads
+     the world at once, so the step is waited for almost straight away; the row logs, every
+     10 s of steps, the step's time, the time the frame went on beside it, the wait and
+     the code that waited first, which is the next reader to move (point 2).
 - **Re-shot corpses move for 1 s (2026-11-08)** [observed, battle-50, profile builds,
   quiet CPU, 2 runs each]. A corpse at rest roused by a hit's shove is held again after
   1 s instead of 3 s (`MAX_AWAKE_SHOVED`, owner-review item 51). Seconds corpses spent

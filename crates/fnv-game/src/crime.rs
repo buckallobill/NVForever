@@ -19,7 +19,9 @@
 //!   band Detected) [hypothesis: "sees" is detection]. A reacting actor becomes a
 //!   **crime enemy** of the player (GetActorCrimePlayerEnemy): it attacks the player
 //!   whatever its aggression ([`Game::crime_enemy`], read by `Game::would_attack`)
-//!   [design, as an assaulted actor's grudge].
+//!   [design, as an assaulted actor's grudge]. A witness of a theft first tries to take
+//!   the item back for [`TAKE_BACK_SECONDS`] (procedure 47) and turns only when that runs
+//!   out ([`TakeBack`], #5551) [observed: npc-behaviour-compare.md §15.5].
 //! - **Crimes expire** (§3.7): a crime enemy lasts `iCoolDownTimerSetting` (3) game days
 //!   from the last crime that made it [documented: GECK wiki Category:Crime; the default,
 //!   Complete List of GameSettings]. The player's enemy flag with a faction that a crime
@@ -67,6 +69,7 @@ use crate::game::Game;
 use crate::provocation::{ALLY, FRIEND};
 use fnv_script::vm::Value;
 use fnv_sim::{FormId, World};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 const KARMA: u16 = crate::actor_values::KARMA;
@@ -277,6 +280,42 @@ pub enum Note {
     /// A seen theft or kill raised the player's infamy with `reputation`
     /// (`functions::crime_infamy`).
     Infamy { reputation: FormId, before: f64, after: f64 },
+    /// `actor` saw the player steal `item` and tries to take it back before it attacks
+    /// ([`TakeBack`]).
+    TakeBack { actor: FormId, item: FormId },
+    /// `actor`'s take-back ended: the player gave the item up (`given_back`), or it ran
+    /// out and `actor` turned on the player (`attacked`), or neither (it died, was knocked
+    /// out or came to ignore crime meanwhile).
+    TakeBackEnded { actor: FormId, given_back: bool, attacked: bool },
+}
+
+/// Seconds a witness of a theft spends trying to take the item back before it attacks:
+/// in the original Chet, who saw the player take a carton of his, ran procedure 47
+/// (TAKE_BACK_ITEM) from 3.0 s to 23.0 s with IsInCombat 0 and no combat target, then
+/// attacked, 20.2 s after the theft counted; the same 20.0 s with an ally beside him
+/// [observed: npc-behaviour-compare.md §15.5 `q3_theft_seen`, §16.9 `theft_ally`]. A
+/// game setting for it is not known; the length is the captures' [hypothesis: the same
+/// for every owner and item].
+pub const TAKE_BACK_SECONDS: f64 = 20.0;
+
+/// GetCurrentAIProcedure's code while a witness tries to take a stolen item back:
+/// 47 TAKE_BACK_ITEM [observed: npc-behaviour-compare.md §15.5].
+pub const TAKE_BACK_PROCEDURE: i32 = 47;
+
+/// A witness of a theft trying to take the item back (#5551; crime-karma.md §3.1): it is
+/// not hostile meanwhile, and attacks when [`TakeBack::until`] comes unless the player no
+/// longer holds what was stolen. Saved with the player (`PlayerState::take_backs`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct TakeBack {
+    /// The stolen item (a base form).
+    pub item: FormId,
+    /// The player has given it back once it holds this many or fewer: what it held at the
+    /// report less the count stolen [design: dropping the item, putting it back or handing
+    /// it over all count; what the original does when the player gives an item back was
+    /// not recorded, §15.5 "Not seen"].
+    pub back_at: i32,
+    /// Game time (`Game::time`, seconds) at which it gives up and attacks.
+    pub until: f64,
 }
 
 /// The settings of karma and crime (§1, §4) with the values FalloutNV.esm gives them
@@ -542,7 +581,8 @@ impl Game<'_> {
 
     /// The owner of `r` when it is someone other than the player: taking it is theft.
     pub fn owned_by_other(&self, r: FormId) -> Option<Ownership> {
-        self.ownership(r).filter(|o| !self.counts_as_owner(FormId::PLAYER_REF, o))
+        // A co-op player's stand-in is a player too: its things are not another's.
+        self.ownership(r).filter(|o| !self.counts_as_owner(FormId::PLAYER_REF, o) && !self.coop_actors.contains_key(&o.owner))
     }
 
     /// Whether `witness` stands for the owner: it is the owning NPC, or a member of the
@@ -781,7 +821,7 @@ impl Game<'_> {
         }
         // The player's tweak: theft raises no alarm [design: docs/design/tweaks.md].
         if !self.tweaks.stealing_no_alarm {
-            self.witnessed(Kind::Theft, &o);
+            self.witnessed_take_back(Kind::Theft, &o, Some((item, count)));
         }
         Some(o.owner)
     }
@@ -844,15 +884,27 @@ impl Game<'_> {
     /// A minor crime against `o`: every witness that speaks for the owner turns on the
     /// player; the crime counts against each of them (or the owner when none saw it).
     fn witnessed(&mut self, kind: Kind, o: &Ownership) {
+        self.witnessed_take_back(kind, o, None);
+    }
+
+    /// [`Game::witnessed`]; for the theft of `stolen` (an item and its count) each witness
+    /// that speaks for the owner first tries to take it back ([`Game::begin_take_back`])
+    /// instead of turning on the player at once.
+    fn witnessed_take_back(&mut self, kind: Kind, o: &Ownership, stolen: Option<(FormId, i32)>) {
         let seen_by = self.crime_witnesses();
         let owners: Vec<FormId> = seen_by.iter().copied().filter(|&w| self.speaks_for(w, o)).collect();
         // A faction that does not track crime does not remember it [documented: GECK wiki
         // Category:Factions, Track Crime].
         let tracks = !self.is_faction(o.owner) || (self.faction_flags(o.owner) & faction_flags::TRACK_CRIME != 0);
         let mut hostile = Vec::new();
+        let mut taking_back = Vec::new();
         if tracks {
             for &w in &owners {
                 self.count_crime(w, kind);
+                if let Some((item, _)) = stolen.filter(|&(item, count)| self.begin_take_back(w, item, count)) {
+                    taking_back.push(Note::TakeBack { actor: w, item });
+                    continue;
+                }
                 if self.turn_on_player(w, kind) {
                     hostile.push(w);
                 }
@@ -874,7 +926,64 @@ impl Game<'_> {
         let seen = !seen_by.is_empty();
         self.itr_witnessed(kind, Some(o.owner), &seen_by);
         self.crimes.notes.push(Note::Crime { kind, victim: Some(o.owner), seen_by, hostile });
+        self.crimes.notes.extend(taking_back);
         self.crime_infamy(kind, o.owner, seen);
+    }
+
+    /// `witness` saw the player steal `count` of `item`: it starts trying to take the item
+    /// back for [`TAKE_BACK_SECONDS`] and is not hostile meanwhile (#5551) [observed:
+    /// npc-behaviour-compare.md §15.5, §16.9]. Returns false, and the witness turns on the
+    /// player at once as before, when it is already a crime enemy or fighting (nothing to
+    /// take back in a fight [design]), or when it is already trying to take something back:
+    /// a second theft it sees ends the take-back in an attack [hypothesis: the GECK wiki's
+    /// Category:Crime has the owner attack "on subsequent thefts", as quoted in #5551;
+    /// iStealWarnings, 2 by default, is not read: what it counts was not recorded].
+    fn begin_take_back(&mut self, witness: FormId, item: FormId, count: i32) -> bool {
+        if self.player.take_backs.remove(&witness).is_some() {
+            self.crimes.notes.push(Note::TakeBackEnded { actor: witness, given_back: false, attacked: true });
+            return false;
+        }
+        if self.crime_enemy(witness) || self.awareness.state(witness) != crate::awareness::State::Normal {
+            return false;
+        }
+        let held = self.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0);
+        let take_back = TakeBack { item, back_at: held - count.max(1), until: self.time + TAKE_BACK_SECONDS };
+        self.player.take_backs.insert(witness, take_back);
+        true
+    }
+
+    /// Whether `actor` is trying to take a stolen item back now ([`TakeBack`]):
+    /// GetCurrentAIProcedure reads [`TAKE_BACK_PROCEDURE`].
+    pub fn taking_back(&self, actor: FormId) -> bool {
+        self.player.take_backs.contains_key(&actor)
+    }
+
+    /// The take-backs going on, judged at the crime tick: one whose player no longer holds
+    /// the item ends with no fight [hypothesis: the GECK wiki's Category:Crime, as quoted in
+    /// #5551, has the owner attack when the take-back is "unsuccessful"]; one whose time is
+    /// up turns its witness on the player, saying Steal (in the original Chet talked as he
+    /// attacked, IsTalking 1 from 23.0 to 24.8 s [observed: §15.5]); one whose witness died,
+    /// was knocked out or came to ignore crime ends with nothing [design]. Returns the
+    /// witnesses that turned.
+    pub fn take_back_tick(&mut self) -> usize {
+        if self.player.take_backs.is_empty() {
+            return 0;
+        }
+        let now = self.time;
+        let mut turned = 0;
+        let going: Vec<(FormId, TakeBack)> = self.player.take_backs.iter().map(|(a, t)| (*a, *t)).collect();
+        for (actor, t) in going {
+            let gone = self.is_dead(actor) || self.extra.get(&actor).is_some_and(|e| e.ignore_crime || e.out_cold());
+            let given_back = !gone && self.world.item_count(FormId::PLAYER_REF, t.item).unwrap_or(0) <= t.back_at;
+            if !gone && !given_back && now < t.until {
+                continue;
+            }
+            self.player.take_backs.remove(&actor);
+            let attacked = !gone && !given_back && self.turn_on_player(actor, Kind::Theft);
+            turned += usize::from(attacked);
+            self.crimes.notes.push(Note::TakeBackEnded { actor, given_back, attacked });
+        }
+        turned
     }
 
     /// Infamy with the victim's reputations for a seen theft or kill, noted.
@@ -1254,6 +1363,7 @@ impl Game<'_> {
     /// notes). Returns how many actors turned on the player.
     pub fn crime_tick(&mut self) -> usize {
         self.expire_crimes();
+        let took_back = self.take_back_tick();
         let s = self.crime_settings();
         let now = self.time;
         // The No Alarm door's excuse ends once the player is out of its cell.
@@ -1273,8 +1383,8 @@ impl Game<'_> {
             self.crimes.warnings.clear();
         }
         self.crimes.warning_now.clear();
-        let Some((_, o)) = here else { return 0 };
-        let mut turned = 0;
+        let Some((_, o)) = here else { return took_back };
+        let mut turned = took_back;
         // The owner's people that ignore crime say TrespassNoCrime, once per warning
         // interval (#974).
         for w in self.crime_ignorers() {
@@ -1319,6 +1429,7 @@ impl Game<'_> {
     pub fn forgive_crimes(&mut self, actor: FormId) {
         self.player.crime_enemies.remove(&actor);
         self.player.crime_enemy_since.remove(&actor);
+        self.player.take_backs.remove(&actor);
         self.crimes.warnings.remove(&actor);
     }
 }

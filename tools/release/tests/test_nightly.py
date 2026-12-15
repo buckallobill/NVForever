@@ -166,8 +166,11 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("ref:", publish)
 
     def test_builds_carry_the_nightly_identity(self):
-        self.assertEqual(self.TEXT.count("NVF_CHANNEL: nightly"), 2)
-        self.assertEqual(self.TEXT.count("NVF_BUILD_ID: ${{ needs.gate.outputs.build_id }}"), 2)
+        # build.yml sets NVF_CHANNEL/NVF_BUILD_ID/NVF_GIT_COMMIT from these (#7914).
+        build = self.TEXT.split("\n  build:\n", 1)[1].split("\n  publish:\n", 1)[0]
+        self.assertIn("      channel: nightly\n", build)
+        self.assertIn("      build_id: ${{ needs.gate.outputs.build_id }}\n", build)
+        self.assertIn("      git_commit: ${{ needs.gate.outputs.head }}\n", build)
 
 
 if __name__ == "__main__":

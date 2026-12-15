@@ -93,6 +93,31 @@ pub struct ScriptDrawnRig {
     pub nodes: HashMap<String, Entity>,
 }
 
+/// On the rig root of a moveable static drawn here whose model is loose parts (two or
+/// more dynamic Havok bodies and no constraints, `PreparedModel::loose`): its node
+/// entities by name, so the engine lets its bodies fall and moves each node with its
+/// body (nvforever `wrecks.rs`), as it does a destroyed car's hulk. Calvert Mansion's
+/// ceiling planks (Point Lookout, `dlc04fxceilingcrashplanks01.nif`: nine planks, nine
+/// bodies) are enabled by the gas cylinder's blast and hung still under the ceiling
+/// (#7224): physics holds a placed reference's several dynamic bodies
+/// (`phys::prepare::hold_jointed`), and the drawing had no node for a body to move.
+#[derive(Component, Clone, Debug)]
+pub struct ScriptDrawnLoose {
+    pub reference: u32,
+    pub path: String,
+    /// The rig's node entities by name.
+    pub nodes: HashMap<String, Entity>,
+}
+
+/// Whether a reference drawn here gets its own nodes for its loose parts to fall
+/// ([`ScriptDrawnLoose`]): a moveable static (MSTT) whose model is loose parts. Other
+/// record types are left as they are [design: a static's bodies are fixed
+/// (`phys::prepare::fix_static_base`), an item's are joined into one
+/// (`phys::prepare::join_jointed_item`); only the moveable static was met, #7224].
+pub(crate) fn falls_loose(sig: &[u8; 4], model: &PreparedModel) -> bool {
+    sig == b"MSTT" && model.loose && model.rig.is_some()
+}
+
 #[derive(Resource, Default)]
 pub struct ScriptDrawn {
     /// Dormant references per render cell, read when the cell first loads.
@@ -249,7 +274,10 @@ pub(crate) fn sync(
                     // controller) is not drawn as one: as render streaming, a reference's own node
                     // hierarchy is for an idle, a door or script groups, and the flat shapes keep a
                     // mine's light parts (`crate::mines::MineLight`).
-                    let shapes = match model.rig.as_ref().filter(|rig| rig.idle.is_some() || rig.door.is_some() || !rig.groups.is_empty()) {
+                    // A moveable static of loose parts too: its bodies move its nodes once
+                    // they fall ([`ScriptDrawnLoose`]).
+                    let loose = falls_loose(&d.sig, &model);
+                    let shapes = match model.rig.as_ref().filter(|rig| rig.idle.is_some() || rig.door.is_some() || !rig.groups.is_empty() || loose) {
                         Some(rig) => {
                             let (r, drawn, nodes) = rig.spawn_nodes(&mut commands, root, Transform::IDENTITY, &d.path, 0.0);
                             commands.entity(r).insert(RefVisual(id));
@@ -264,6 +292,9 @@ pub(crate) fn sync(
                             // shut while it opened and its collision swung away).
                             if rig.door.is_some() {
                                 commands.entity(r).insert(ScriptDrawnDoor { reference: id, path: d.path.clone(), nodes: nodes.clone(), open_by_default: d.placement.open_by_default });
+                            }
+                            if loose {
+                                commands.entity(r).insert(ScriptDrawnLoose { reference: id, path: d.path.clone(), nodes: nodes.clone() });
                             }
                             commands.entity(r).insert(crate::RefNodes { reference: id, nodes });
                             for e in &drawn {
@@ -532,5 +563,25 @@ pub(crate) mod tests {
         // is drawn as the file has it.
         let root = || Some(Arc::new(vec![clutter_pose::BodyNode::Root]));
         assert!(stored_pose(&play, d(POSED), &model, root).is_none());
+    }
+
+    /// Issue #7224: a moveable static whose model is loose parts (Calvert Mansion's
+    /// ceiling planks: several dynamic bodies, no constraints) is drawn with its own nodes
+    /// once a script enables it, for its bodies to move them; a jointed model (a hanging
+    /// lamp), a model of one body, and the other record types are drawn as before.
+    #[test]
+    fn a_loose_moveable_static_gets_nodes_for_its_parts_to_fall() {
+        use nvf_assets::model::{Rig, RigNode};
+        let node = |name: &str, parent: Option<usize>| RigNode { name: Some(name.into()), parent, local: Transform::IDENTITY, hidden: false, billboard: None };
+        let rig = Rig { nodes: vec![node("Planks", None), node("Plank02", Some(0)), node("Plank03", Some(0))], shapes: Vec::new(), idle: None, door: None, groups: Vec::new(), effect: None };
+        let planks = PreparedModel { loose: true, rig: Some(rig.clone()), ..Default::default() };
+        assert!(falls_loose(b"MSTT", &planks));
+        for sig in [b"STAT", b"SCOL", b"ACTI", b"MISC", b"CONT"] {
+            assert!(!falls_loose(sig, &planks), "{}: left as it was", String::from_utf8_lossy(sig));
+        }
+        let lamp = PreparedModel { jointed: true, rig: Some(rig), ..Default::default() };
+        assert!(!falls_loose(b"MSTT", &lamp), "joined by constraints: held");
+        assert!(!falls_loose(b"MSTT", &PreparedModel::default()), "one body (or none): as before");
+        assert!(!falls_loose(b"MSTT", &PreparedModel { loose: true, ..Default::default() }), "no rig: nothing to move");
     }
 }

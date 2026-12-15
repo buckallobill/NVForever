@@ -1,18 +1,21 @@
 //! The render world's side of the entry (docs/design/rtgi-entry.md "The device"): stage one's
 //! answer, once a device, with its handles for the entry's thread; the kernels, made once on a
 //! thread of their own; and the word back, from an issued draw of a pipeline that reads the volume
-//! with the solved request's texture (bevy_pbr's `NvfRtgiDrawn`).
+//! with the solved request's texture (bevy_pbr's `NvfRtgiDrawn`): its first draw, and the steady
+//! stretch of frames drawn with it after that, up to lost.rs `SHOWN_SECS` (#8069).
 
 use super::super::admit::{stage_one, FORMAT, LIVE_USAGE};
 use super::live::{LiveCounts, Owned, RoomShown};
+use super::lost::{Present, Run};
 use super::super::gpu::{reads, RtgiGpu};
 use super::super::plan::Key;
-use super::super::{hook_state, HookState, Place};
+use super::super::{driver_rule, hook_state, DriverRule, HookState, Place, KNOWN_CRASH_WHY};
 use super::visit::SOLVED;
 use bevy::pbr::{MeshPipelineViewLayouts, NvfRtgiDrawWatch};
 use bevy::prelude::*;
 use bevy::render::render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache, RENDER_DEVICE_API_GATE};
 use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderQueue};
+use bevy::render::view::{DeferredSwapchain, ExtractedWindow, SWAPCHAIN_WAITS};
 use bevy::render::RenderSystems;
 use nvf_rtgi_live::{Budget, Kernel, Target};
 use std::sync::{Arc, Mutex, PoisonError, RwLockReadGuard};
@@ -35,6 +38,10 @@ pub(super) struct Shared {
     pub(super) kernels: Option<Result<[Arc<Kernel>; 2], String>>,
     /// The last solved request an issued reader's draw was bound with.
     pub(super) acked: Option<(Place, u64)>,
+    /// The steady stretch the held solved request was drawn in ([`heard`]), for the admitted room's
+    /// lost-room guard (lost.rs `UntilShown`, #8069). Written only when the visit whose stretch is
+    /// long enough changes (`Run::finished`): what the main world reads of it.
+    pub(super) run: Run,
     /// The visit whose light the render world ended, and why (plan.rs `Why`).
     pub(super) ended: Option<(Place, String)>,
     /// The visit whose admitted line the main world has said (entry.rs `conclude`), for the RT
@@ -130,6 +137,7 @@ pub(super) fn add(render_app: &mut bevy::app::SubApp, link: Link) {
     render_app
         .insert_resource(link)
         .init_resource::<NvfRtgiDrawWatch>()
+        .init_resource::<Heard>()
         .add_systems(bevy::render::Render, (watch.in_set(RenderSystems::Prepare), (answer, heard).in_set(RenderSystems::Cleanup)));
 }
 
@@ -154,34 +162,53 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>, mut told: L
     if !s.kernels_asked && !s.refuse {
         if let (Some(device), Some(adapter)) = (gpu.device.as_deref().filter(|d| nvf_rtgi_live::supported(d.wgpu_device()).is_ok()), gpu.adapter.as_deref()) {
             s.kernels_asked = true;
-            if s.live_wanted {
-                let live = live_writes(adapter.get_texture_format_features(FORMAT), &device.limits());
-                match &live {
-                    Ok(()) => info!("rtgi live: the device: admitted (stores to {FORMAT:?}, a storage texture in a stage)"),
-                    Err(why) => info!("rtgi live: the device: refused, {why}; the entry light alone, no live updates"),
+            // [design, #8069] Not on an adapter the known-crash rule refuses (admit.rs
+            // `driver_rule`; stage one below says the refusal): nothing of the bounce light's is
+            // made there. Asked only of a device with ray queries, as the filter above.
+            if driver_rule(&adapter.get_info()) != DriverRule::KnownCrash {
+                if s.live_wanted {
+                    let live = live_writes(adapter.get_texture_format_features(FORMAT), &device.limits());
+                    match &live {
+                        Ok(()) => info!("rtgi live: the device: admitted (stores to {FORMAT:?}, a storage texture in a stage)"),
+                        Err(why) => info!("rtgi live: the device: refused, {why}; the entry light alone, no live updates"),
+                    }
+                    s.live = Some(live);
                 }
-                s.live = Some(live);
-            }
-            let cache = gpu.pipelines.as_deref().and_then(PipelineCache::wgpu_pipeline_cache).cloned();
-            if let Err(e) = make_kernels(link.clone(), device.wgpu_device().clone(), cache) {
-                s.kernels = Some(Err(e));
+                let cache = gpu.pipelines.as_deref().and_then(PipelineCache::wgpu_pipeline_cache).cloned();
+                if let Err(e) = make_kernels(link.clone(), device.wgpu_device().clone(), cache) {
+                    s.kernels = Some(Err(e));
+                }
             }
         }
     }
     if s.capability.is_none() && hook_state() != HookState::Pending {
         if let (Some(device), Some(queue), Some(adapter), Some(layouts)) = (&gpu.device, &gpu.queue, &gpu.adapter, &gpu.layouts) {
+            // The known-crash rule (#8069) after the ray queries, which the device's features answer
+            // with nothing made: a device without them is refused by stage one as before, and the
+            // page says no ray tracing there.
+            let rule = driver_rule(&adapter.get_info());
+            let rays = crate::rt_settings::has_ray_queries(device.wgpu_device());
+            let known_crash = !s.refuse && hook_state() != HookState::Failed && rays && rule == DriverRule::KnownCrash;
             let answer = if s.refuse {
                 Err("test aid NVF_PLAY_DEBUG_RTGI_ENTRY_UNSUPPORTED".to_string())
             } else if hook_state() == HookState::Failed {
                 Err("the lighting hook is not installed".to_string())
+            } else if known_crash {
+                Err(KNOWN_CRASH_WHY.to_string())
             } else {
                 stage_one(device, adapter, layouts)
             };
+            // The rule's adapter admitted anyway: by the developer aid or the player's key, each
+            // its own line (admit.rs `DriverRule::admitted_anyway`).
+            if let Some(line) = rule.admitted_anyway().filter(|_| answer.is_ok()) {
+                info!("rtgi entry: the device: {line}");
+            }
             // For the settings page (rt_settings.rs): the device's answer (a test aid's refusal as
-            // a short one); a hook that failed is none.
+            // a short one, the known-crash rule's as its own); a hook that failed is none.
             if s.refuse || hook_state() != HookState::Failed {
-                let rays = s.refuse || crate::rt_settings::has_ray_queries(device.wgpu_device());
-                crate::rt_settings::heard(crate::rt_settings::Feature::Bounce, crate::rt_settings::Answer::of_result(&answer, rays));
+                let rays = s.refuse || rays;
+                let page = if known_crash { crate::rt_settings::Answer::KnownCrash } else { crate::rt_settings::Answer::of_result(&answer, rays) };
+                crate::rt_settings::heard(crate::rt_settings::Feature::Bounce, page);
             }
             match &answer {
                 Ok(()) => {
@@ -219,33 +246,88 @@ pub(super) fn word(held: Option<Key>, drawn_with_it: bool) -> Option<(Place, u64
     drawn_with_it.then_some((key.place, key.revision))
 }
 
-/// The solved request held and not said yet.
-fn waiting(link: &Link, state: Option<&RtgiGpu>) -> Option<(Place, u64)> {
-    let key = state?.held.as_ref()?.key;
-    word(Some(key), true).filter(|w| link.lock().acked != Some(*w))
+/// The render world's own copy of what [`heard`] last told the main world, and of the reader set
+/// [`watch`] last built [design, #8069]: read every frame without the link's lock, which is taken
+/// only in a frame whose word changes or whose stretch becomes long enough (or another visit's).
+/// [`heard`] is the only writer of [`Shared::acked`] and [`Shared::run`].
+#[derive(Resource, Default)]
+struct Heard {
+    acked: Option<(Place, u64)>,
+    run: Run,
+    /// The presents and the takes that gave no image so far (bevy_render `SWAPCHAIN_WAITS`), at
+    /// the last frame: what a presenter thread did since is told apart from them.
+    presents: u64,
+    misses: u64,
+    /// The pipeline cache's size, and whether some of its pipelines were waiting, when the reader
+    /// set was last built; none while nothing is watched.
+    built: Option<(usize, bool)>,
 }
 
-/// Before the frame is drawn: the pipelines to watch, those ready that read the volume, while a
-/// solved request waits for its first draw; none otherwise, and nothing is watched.
-fn watch(link: Res<Link>, state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>, mut watch: ResMut<NvfRtgiDrawWatch>) {
-    if waiting(&link, state.as_deref()).is_none() {
+/// Whether the held solved request's draws are watched: until its first draw is said, and then
+/// while its steady stretch is followed, up to lost.rs `SHOWN_SECS` (#8069). `held`, its word as
+/// [`word`] gives it with a draw (none: no solved request held).
+pub(super) fn watched(held: Option<(Place, u64)>, acked: Option<(Place, u64)>, run: Run) -> bool {
+    held.is_some_and(|w| acked != Some(w) || !run.shown(w.0))
+}
+
+/// Whether the reader set built at `built` (the cache's size and whether some pipelines were
+/// waiting) is still the cache's at `now`: the same size, and no pipeline waiting then or now (a
+/// pipeline that became ready since was waiting when the set was built).
+pub(super) fn readers_current(built: Option<(usize, bool)>, now: (usize, bool)) -> bool {
+    built.is_some_and(|(size, waited)| size == now.0 && !waited && !now.1)
+}
+
+/// Before the frame is drawn: the pipelines to watch, those ready that read the volume, while the
+/// held solved request is [`watched`]; none otherwise, and nothing is watched. Built again only
+/// when the pipeline cache may have changed ([`readers_current`]). No lock of the link.
+fn watch(state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>, mut watch: ResMut<NvfRtgiDrawWatch>, mut mine: ResMut<Heard>) {
+    let held = state.as_deref().and_then(|s| s.held.as_ref()).and_then(|h| word(Some(h.key), true));
+    if !watched(held, mine.acked, mine.run) {
         if !watch.readers.is_empty() {
             watch.readers.clear();
         }
+        mine.built = None;
         return;
     }
+    let now = (cache.pipelines().count(), cache.waiting_pipelines().next().is_some());
+    if readers_current(mine.built, now) {
+        return;
+    }
+    mine.built = Some(now);
     let ready = cache.pipelines().enumerate().filter(|(_, p)| matches!(p.state, CachedPipelineState::Ok(_)) && reads(&p.descriptor));
     watch.readers = ready.map(|(i, _)| CachedRenderPipelineId::new(i)).collect();
 }
 
 /// After the frame was drawn: the word, where a watched reader's issued draw was bound with the
-/// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing.
-fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWatch>) {
+/// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing. The
+/// steady stretch of frames drawn with it and handed to the surface ([`Shared::run`], lost.rs `Run`,
+/// with the time read here): on a
+/// window whose images a presenter thread takes (`DeferredSwapchain`: deferred present, frame
+/// generation) the frame is drawn into a stand-in whatever the surface does, so what that thread
+/// presented and failed to take since the last frame is read too ([`Present`]). The link is locked
+/// only in a frame whose word changed or whose stretch became long enough.
+fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWatch>, deferred: Query<(), (With<ExtractedWindow>, With<DeferredSwapchain>)>, mut mine: ResMut<Heard>) {
     let drawn = watch.drawn.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let Some(wanted) = waiting(&link, state.as_deref()) else { return };
-    let held = state.as_ref().and_then(|s| s.held.as_ref()).expect("waiting holds one");
-    if word(Some(held.key), drawn == Some(held.texture().id())) == Some(wanted) {
-        link.lock().acked = Some(wanted);
+    let held = state.as_deref().and_then(|s| s.held.as_ref());
+    let said = held.and_then(|h| word(Some(h.key), drawn == Some(h.texture().id())));
+    let (presents, misses) = (SWAPCHAIN_WAITS.totals().1, SWAPCHAIN_WAITS.misses());
+    let present = if deferred.is_empty() {
+        Present::Own
+    } else {
+        Present::Deferred { presented: presents.saturating_sub(mine.presents), missed: misses.saturating_sub(mine.misses) }
+    };
+    (mine.presents, mine.misses) = (presents, misses);
+    let run = mine.run.after(said.map(|(place, _)| place), present, Instant::now());
+    let acked = said.filter(|w| mine.acked != Some(*w));
+    let finished = run.finished() != mine.run.finished();
+    mine.run = run;
+    if !finished && acked.is_none() {
+        return;
+    }
+    let mut s = link.lock();
+    s.run = run;
+    if let Some(w) = acked {
+        (mine.acked, s.acked) = (Some(w), Some(w));
     }
 }
 

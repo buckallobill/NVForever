@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
+from . import player
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
 from .stacks import dump as dump_stacks
@@ -581,7 +582,7 @@ def launch_timeout(launch: Launch) -> float:
 
 def expand(arg: str, ctx: dict[str, str], masters: list[str] = ()) -> list[str] | None:
     """Placeholders in tool arguments: {data}, {repo}, {env:NAME}, and `{masters}` (the
-    scenario file's list of masters, one argument each); a result with `*` is a glob
+    list of masters in tools/smoke/suite.toml, one argument each); a result with `*` is a glob
     (one argument per file). None when an env placeholder is unset."""
     if arg == "{masters}":
         return list(masters)
@@ -635,8 +636,10 @@ def fresh_home(home: str, env: Env) -> str:
     working directory: it is emptied once per run, before the first launch that uses it, so a
     run never starts from the settings or saves the last run left there (#7338); later
     launches of the run with that home still read what earlier ones wrote. The value handed
-    to the game stays as the scenario wrote it. An empty home (no custom home) and any other
-    home (an absolute path, such as one named by `{env:…}`) are used as they are."""
+    to the game stays as the scenario wrote it. Any other home (an absolute path, such as one
+    named by `{env:…}`) is used as it is, and so is an empty one here; `run_launch` gives a
+    launch without a home (or with an empty one) a home of its own instead
+    (`player.launch_home`, #7903)."""
     src = Path(home)
     if home and not src.is_absolute() and ".." not in src.parts:
         with _HOMES_LOCK:
@@ -731,8 +734,14 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
             aids[key] = expanded.replace("{repo}", str(env.repo))
-        if "NVFOREVER_HOME" in aids:
-            aids["NVFOREVER_HOME"] = fresh_home(aids["NVFOREVER_HOME"], env)
+        # A home of its own, as a player's start has one (smoke/player.py, #7903): the
+        # scenario's, else one made for this launch with the fresh install's INI.
+        own = None
+        if player.needs_home(aids):
+            own = player.launch_home(launch.name, env.out, env.data, env.say)
+            aids[player.HOME_ENV] = str(own)
+        else:
+            aids[player.HOME_ENV] = fresh_home(aids[player.HOME_ENV], env)
         with serving(launch_serve(launch)) as served:
             # `{repo}` in an argument: the repository (a fixture's path).
             args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
@@ -780,6 +789,8 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             finally:
                 if locks:
                     locks.release(held)
+                if own:
+                    player.after_launch(own)
             locked = bool(locked) or bool(session_locked())
             if locked:
                 env.say(f"warning: {launch.name}: {LOCKED_NOTE}")

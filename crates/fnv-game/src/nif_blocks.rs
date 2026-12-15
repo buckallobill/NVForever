@@ -22,6 +22,17 @@ pub enum ModelView {
     FirstPerson,
 }
 
+/// Where a reference's model stands for what waits on it ([`SceneMirror::model_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    /// The engine has not told it yet: it is still being read or built.
+    Loading,
+    /// Its tree is told.
+    Told,
+    /// The engine said it will not come.
+    Missing,
+}
+
 /// One node as the scripts see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
@@ -166,6 +177,9 @@ impl SceneEdit {
 pub struct SceneMirror {
     code_mod_transitions: Option<Vec<(FormId, bool)>>,
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
+    /// Models the engine said will not come ([`SceneMirror::set_model_missing`]): a wait
+    /// for one ends on that, not on a frame count (#7900).
+    missing: HashSet<(FormId, ModelView)>,
     player_view: ModelView,
     watched: HashSet<FormId>,
     /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
@@ -415,6 +429,31 @@ impl SceneMirror {
         self.trees.contains_key(&(r, self.resolve_view(r, view)))
     }
 
+    /// The engine could not build `r`'s model for `view` (its files failed, or there is
+    /// none to build): it will tell no tree of it until it does build one, which
+    /// [`SceneMirror::set_tree_for`] then tells. What waits for the model stops waiting
+    /// ([`SceneMirror::model_state`], #7900).
+    pub fn set_model_missing(&mut self, r: FormId, view: ModelView) {
+        let view = self.resolve_view(r, view);
+        if !self.trees.contains_key(&(r, view)) {
+            self.missing.insert((r, view));
+        }
+    }
+
+    /// Where `r`'s model for `view` stands: its tree told, said missing, or neither yet
+    /// (still loading). A wait for a model ends on this, the asset's load state, so a slow
+    /// machine and a fast one see the same thing (#7900).
+    pub fn model_state(&self, r: FormId, view: ModelView) -> ModelState {
+        let key = (r, self.resolve_view(r, view));
+        if self.trees.contains_key(&key) {
+            ModelState::Told
+        } else if self.missing.contains(&key) {
+            ModelState::Missing
+        } else {
+            ModelState::Loading
+        }
+    }
+
     /// The forms the mirror holds a tree of (any model), each once, into `out` (cleared
     /// first): the drawn ones the runtime node lists are replayed into each frame
     /// (`Game::insert_runtime_nodes`), a handful where the lists may hold thousands [design].
@@ -458,6 +497,7 @@ impl SceneMirror {
     /// Publish one model without replacing the other player rig's tree.
     pub fn set_tree_for(&mut self, r: FormId, view: ModelView, mut nodes: Vec<SceneNode>) {
         let view = self.resolve_view(r, view);
+        self.missing.remove(&(r, view));
         // An explicit legacy publication deliberately opts this host back out.
         self.identified.remove(&(r, view));
         for ((ir, iv, name), (_, state)) in self.inserted.iter_mut() {
@@ -1644,15 +1684,65 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let published = if reference { g.scene.tree(f).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want)) } else { None };
             let found = published.unwrap_or_else(|| {
                 (!want.is_empty() && g.jippp.has_inserted_node(f, &want))
-                    || model_of(g, f)
-                        .and_then(|m| crate::mod_files::read_data(&format!("meshes\\{m}")))
-                        .is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, &want))
+                    || model_of(g, f).is_some_and(|m| mesh_file_has_block(&format!("meshes\\{m}"), &want))
             });
             XVal::Num(f64::from(u8::from(found)))
         }
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// The most mesh-file answers [`mesh_file_has_block`] keeps; past it the table starts
+/// again empty, so a session asking about every model never grows it unbounded [design].
+const MESH_BLOCK_CACHE_LIMIT: usize = 4096;
+
+/// [`mesh_file_has_block`]'s answers for non-empty names: the read roots' generation they
+/// were read under ([`crate::mod_files::roots_generation`]) and, by (Data path, name),
+/// whether the file names the block.
+type MeshBlockCache = Option<(u64, HashMap<(String, String), bool>)>;
+
+static MESH_BLOCK_CACHE: std::sync::Mutex<MeshBlockCache> = std::sync::Mutex::new(None);
+
+/// Whether the mesh file at the Data path `path` names a block exactly `want`
+/// ([`crate::mod_files::nif_has_name`] over the file the host reads). ModelHasBlock's
+/// file fallback asked the host for the whole file each call, an archive read and
+/// decompression [observed: 2026-12-12, the script profiler, 244-plugin load order:
+/// `ModelHasBlock` 120 µs a call, up to 1 ms, from the start's Script Runner files]; the
+/// answer for a non-empty name is kept until the read roots change, which is when the
+/// host's files can (`mod_files::set_roots` / `update_roots`); this session's own file
+/// writes never reach the host reader. An empty name is never named, and is still asked
+/// of the host each time as before.
+fn mesh_file_has_block(path: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    }
+    let generation = crate::mod_files::roots_generation();
+    let key = (path.to_string(), want.to_string());
+    if let Ok(cache) = MESH_BLOCK_CACHE.lock() {
+        if let Some((cached, answers)) = cache.as_ref() {
+            if *cached == generation {
+                if let Some(&found) = answers.get(&key) {
+                    return found;
+                }
+            }
+        }
+    }
+    // Read with the lock released; kept under the generation taken before the read, so
+    // roots changed meanwhile make the next call read again.
+    let found = crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    if let Ok(mut cache) = MESH_BLOCK_CACHE.lock() {
+        let (cached, answers) = cache.get_or_insert_with(|| (generation, HashMap::new()));
+        if *cached != generation {
+            *cached = generation;
+            answers.clear();
+        }
+        if answers.len() >= MESH_BLOCK_CACHE_LIMIT {
+            answers.clear();
+        }
+        answers.insert(key, found);
+    }
+    found
 }
 
 #[cfg(test)]

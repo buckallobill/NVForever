@@ -389,8 +389,9 @@ fn safe_value(value: &str) -> bool {
 fn allowed_row(key: &str) -> bool {
     // Android has no player-report controls. Desktop controls and in-game
     // actions do not represent editable Android INI settings. Split screen
-    // (`split-layout`) shares a desktop screen between two windows: desktop only.
-    !matches!(key, "monitor" | "resolution" | "borderless" | "split-layout" | "dlss-model" | "frame-generation-frames"
+    // (`split-layout`) shares a desktop screen between two windows: desktop only. The GPU
+    // row (#6636) chooses among a desktop's graphics cards.
+    !matches!(key, "monitor" | "gpu" | "resolution" | "borderless" | "split-layout" | "dlss-model" | "frame-generation-frames"
         | "send-reports" | "reports-delete" | "touch-layout-editor-v1" | "touch-practice-v1"
         | "touch-tray-editor-v1" | "mobile-thermal-status")
 }

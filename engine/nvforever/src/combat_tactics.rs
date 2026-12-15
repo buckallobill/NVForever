@@ -402,7 +402,7 @@ pub struct Room {
 }
 
 pub fn room(phys: &mut PhysState, at: [f32; 3]) -> Room {
-    let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    let mut filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     filter.exclude.extend(phys.npcs.values().map(|n| n.ch.key()));
     let mut nearest = ROOM_REACH;
     let mut way = [0.0f32; 2];

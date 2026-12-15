@@ -23,6 +23,10 @@ pub const MAX_BURST_COUNT: u32 = 256;
 pub const MAX_EMIT_RADIUS: f32 = 1e4;
 pub const MAX_BONE_NAME_BYTES: usize = 128;
 pub const MAX_ASSET_PATH_BYTES: usize = 256;
+/// Maximum new `audio-3d` sounds a single mod may start in one frame.
+pub const MAX_NEW_SOUNDS_PER_MOD_PER_FRAME: usize = 32;
+/// Maximum stop-sound-fade duration in ms.
+pub const MAX_STOP_FADE_MS: u32 = 5_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rgb {
@@ -219,6 +223,25 @@ pub struct MeshInstanceSpec {
 pub enum SoundSource {
     Asset(String),
     Form(u32),
+    /// Normalized read-only game Data/BSA VFS audio path (never host filesystem).
+    VfsPath(String),
+}
+
+/// Optional initial acoustic overrides passed to `audio-3d` extended play calls.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct InitialAudioDecision {
+    pub send: Option<f32>,
+    pub no_reverb: bool,
+    pub level_db: Option<f32>,
+    pub muffle: Option<f32>,
+    pub lowpass_hz: Option<f32>,
+}
+
+/// Optional metadata passed to `audio-3d` extended play calls.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PlaySoundOptions {
+    pub category: Option<String>,
+    pub initial_decision: Option<InitialAudioDecision>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -315,6 +338,8 @@ pub enum Phase2aCommand {
         source: SoundSource,
         volume: f32,
         pitch: f32,
+        category: Option<String>,
+        initial_decision: Option<InitialAudioDecision>,
     },
     PlaySound3d {
         owner: OwnerScope,
@@ -325,6 +350,8 @@ pub enum Phase2aCommand {
         pitch: f32,
         min_dist: f32,
         max_dist: f32,
+        category: Option<String>,
+        initial_decision: Option<InitialAudioDecision>,
     },
     AttachSoundToRef {
         owner: OwnerScope,
@@ -336,6 +363,8 @@ pub enum Phase2aCommand {
         min_dist: f32,
         max_dist: f32,
         loop_audio: bool,
+        category: Option<String>,
+        initial_decision: Option<InitialAudioDecision>,
     },
     UpdateSound {
         owner: OwnerScope,
@@ -356,6 +385,11 @@ pub enum Phase2aCommand {
     StopSound {
         owner: OwnerScope,
         token: HandleToken,
+    },
+    StopSoundFade {
+        owner: OwnerScope,
+        token: HandleToken,
+        fade_ms: u32,
     },
 }
 
@@ -378,6 +412,11 @@ pub trait Phase2aHost: Send + Sync {
 
     /// Apply a committed Phase 2A command or scope event in chronological order.
     fn apply_action(&self, action: Phase2aAction);
+
+    /// Whether an owned `audio-3d` sound handle is currently live/playing.
+    fn is_sound_playing(&self, _owner: &OwnerScope, _token: HandleToken) -> bool {
+        false
+    }
 
     /// Drain transient handles (e.g. finished one-shot sounds or expired decals)
     /// that the engine has finished playing/despawning so the host can release
@@ -405,6 +444,7 @@ struct RecordingState {
     weather: WeatherStateSnapshot,
     actions: Vec<Phase2aAction>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
+    live_sounds: std::collections::BTreeSet<(OwnerScope, HandleToken)>,
 }
 
 impl RecordingPhase2aHost {
@@ -492,11 +532,39 @@ impl Phase2aHost for RecordingPhase2aHost {
     }
 
     fn apply_action(&self, action: Phase2aAction) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &action {
+            Phase2aAction::Command(cmd) => match cmd {
+                Phase2aCommand::PlaySound2d { owner, token, .. }
+                | Phase2aCommand::PlaySound3d { owner, token, .. }
+                | Phase2aCommand::AttachSoundToRef { owner, token, .. } => {
+                    guard.live_sounds.insert((owner.clone(), *token));
+                }
+                Phase2aCommand::StopSound { owner, token }
+                | Phase2aCommand::StopSoundFade { owner, token, .. } => {
+                    guard.live_sounds.remove(&(owner.clone(), *token));
+                }
+                _ => {}
+            },
+            Phase2aAction::Scope(ScopeEvent::OwnerRetired { owner, .. }) => {
+                guard.live_sounds.retain(|(o, _)| o != owner);
+            }
+            Phase2aAction::Scope(ScopeEvent::HandlesReleased { owner, released }) => {
+                for (token, _) in released {
+                    guard.live_sounds.remove(&(owner.clone(), *token));
+                }
+            }
+            Phase2aAction::Scope(_) => {}
+        }
+        guard.actions.push(action);
+    }
+
+    fn is_sound_playing(&self, owner: &OwnerScope, token: HandleToken) -> bool {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .actions
-            .push(action);
+            .live_sounds
+            .contains(&(owner.clone(), token))
     }
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
@@ -882,6 +950,33 @@ pub fn validate_mesh_instance_spec(spec: &MeshInstanceSpec) -> Result<(), String
     Ok(())
 }
 
+/// Validate a read-only game VFS audio path (`sound/...` or relative `.wav`/`.ogg`,
+/// never host filesystem: rejects drive prefixes, leading slashes, `..`, NUL/control chars).
+pub fn validate_vfs_sound_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_ASSET_PATH_BYTES {
+        return Err(format!(
+            "vfs-path length must be 1..={MAX_ASSET_PATH_BYTES} bytes"
+        ));
+    }
+    if raw.bytes().any(|b| b == 0 || b < 0x20 || b == b':') {
+        return Err("vfs-path must not contain control characters or drive letters".into());
+    }
+    let normalized = raw.replace('/', "\\");
+    if normalized.starts_with('\\') {
+        return Err("vfs-path must be a relative game VFS path".into());
+    }
+    for segment in normalized.split('\\') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err("vfs-path must not contain empty, '.', or '..' segments".into());
+        }
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if !(lower.ends_with(".wav") || lower.ends_with(".ogg")) {
+        return Err("vfs-path must end with .wav or .ogg".into());
+    }
+    Ok(lower)
+}
+
 pub fn validate_sound_source(source: &SoundSource) -> Result<(), String> {
     match source {
         SoundSource::Asset(path) => validate_asset_path(path, &[".ogg", ".wav"], false, "source"),
@@ -891,7 +986,48 @@ pub fn validate_sound_source(source: &SoundSource) -> Result<(), String> {
             }
             Ok(())
         }
+        SoundSource::VfsPath(path) => validate_vfs_sound_path(path).map(|_| ()),
     }
+}
+
+pub fn validate_play_sound_options(opts: &PlaySoundOptions) -> Result<PlaySoundOptions, String> {
+    let category = match &opts.category {
+        Some(cat) => Some(crate::phase3_1_audio::validate_category(cat)?),
+        None => None,
+    };
+    let initial_decision = match &opts.initial_decision {
+        None => None,
+        Some(dec) => {
+            let check = |v: Option<f32>, min: f32, max: f32, name: &str| -> Result<Option<f32>, String> {
+                match v {
+                    None => Ok(None),
+                    Some(x) if !x.is_finite() => Err(format!("{name} must be finite")),
+                    Some(x) => Ok(Some(x.clamp(min, max))),
+                }
+            };
+            Some(InitialAudioDecision {
+                send: check(dec.send, 0.0, 1.0, "send")?,
+                no_reverb: dec.no_reverb,
+                level_db: check(
+                    dec.level_db,
+                    crate::phase3_1_audio::MIN_GAIN_DB,
+                    crate::phase3_1_audio::MAX_GAIN_DB,
+                    "level-db",
+                )?,
+                muffle: check(dec.muffle, 0.0, 1.0, "muffle")?,
+                lowpass_hz: check(
+                    dec.lowpass_hz,
+                    crate::phase3_1_audio::MIN_LOWPASS_HZ,
+                    crate::phase3_1_audio::MAX_LOWPASS_HZ,
+                    "lowpass-hz",
+                )?,
+            })
+        }
+    };
+    Ok(PlaySoundOptions {
+        category,
+        initial_decision,
+    })
 }
 
 pub fn validate_volume_pitch(volume: f32, pitch: f32) -> Result<(), String> {
