@@ -3104,7 +3104,7 @@ fn share_npcs(
                 feet,
                 heading,
                 pitch: 0.0,
-                flags: if dead { npc_flag::DEAD } else if furniture.is_some() { npc_flag::SEATED } else { 0 },
+                flags: linger_flags(dead, furniture.is_some(), knocked(r)),
                 weapon: 0,
                 attacks: coop.npc_attacks.get(&r).copied().unwrap_or(0),
                 furniture: furniture.unwrap_or(0),
@@ -3605,6 +3605,11 @@ fn follow_npcs(
     // Knockdowns: lying here while the host's lies, held down (this
     // game's own clock would get it up after its time), and getting up when the host's
     // does; `knockouts.rs` draws the fall and the get-up from the game's knockout.
+    for id in end_disabled_knockdowns(g, &coop.host_disabled) {
+        knocked.remove(&id.0);
+        stray.remove(&id.0);
+        info!("co-op: the host disabled {} while it lay knocked down: it is not drawn here, and its knockdown ends with no get-up", g.data.name(id));
+    }
     knocked.retain(|r| coop.npcs.contains_key(r));
     stray.retain(|r, _| coop.npcs.contains_key(r));
     for (&r, t) in &coop.npcs {
@@ -3658,6 +3663,39 @@ fn follow_npcs(
     }
 }
 
+
+/// The flags of an NPC the host goes on sending from where its AI has it after it stopped
+/// drawing it (`NPC_LINGER`): dead, else seated, and knocked down while its knockdown lies
+/// (a disabled or departed body that lay was sent as standing, and a guest played its
+/// get-up as the host disabled it, which the original does not: Disable only hides it)
+/// [observed: pair run mt6488stray5, 2026-12-15; documented: GECK wiki Disable].
+fn linger_flags(dead: bool, seated: bool, knocked: bool) -> u8 {
+    let base = if dead { npc_flag::DEAD } else if seated { npc_flag::SEATED } else { 0 };
+    base | if knocked && !dead { npc_flag::KNOCKED } else { 0 }
+}
+
+/// A guest's: the knockdowns here of NPCs the host disabled end at once, with no get-up
+/// clip. A disabled actor is not drawn, so nothing of it is seen getting up, and one the
+/// host enables again after `SetUnconscious 0` stands as the host's does (Enable shows
+/// the actor as it is) [documented: GECK wiki Disable, Enable; observed: pair run
+/// mt6488stray5, where the guest played Sunny Smiles' get-up at the host's Disable].
+/// Returns those it ended.
+fn end_disabled_knockdowns(g: &mut fnv_game::Game, host_disabled: &HashSet<u32>) -> Vec<FormId> {
+    let mut ended = Vec::new();
+    for &r in host_disabled {
+        let id = FormId(r);
+        if g.knockout(id).is_none() {
+            continue;
+        }
+        g.end_knockout(id);
+        if let Some(e) = g.extra.get_mut(&id) {
+            e.unconscious = false;
+        }
+        ended.push(id);
+    }
+    ended.sort();
+    ended
+}
 
 /// How long a remote NPC lies knocked down here without the host's flag before this game
 /// lets it get up (seconds). It was laid down here for the host's flag, and this game
@@ -4712,6 +4750,49 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guest's game with no data, for knockdown bookkeeping.
+    fn bare_game() -> fnv_game::Game<'static> {
+        let empty = crate::outfits::tests::empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let functions = fnv_script::FunctionTable::load(&path).unwrap();
+        let no_refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        let no_forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let data: &'static fnv_game::GameData = Box::leak(Box::new(fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, no_refs)));
+        fnv_game::Game::new(data, fnv_sim::World::new(no_forms, no_refs, Default::default()), Default::default())
+    }
+
+    /// Disabled by the host while it lay (pair run mt6488stray5): the guest's knockdown
+    /// ends at once, with no get-up (`rising` never set), and one the host still draws
+    /// keeps lying.
+    #[test]
+    fn a_knockdown_the_host_disables_ends_here_with_no_get_up() {
+        const SUNNY: u32 = 0x0010_4E85;
+        const OTHER: u32 = 0x0010_4E86;
+        let mut g = bare_game();
+        for r in [SUNNY, OTHER] {
+            let e = g.extra.entry(FormId(r)).or_default();
+            e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 1.0, facing_up: None, held: false, rising: None, pushed: false, shove: None });
+            e.unconscious = true;
+        }
+        let disabled = HashSet::from([SUNNY]);
+        assert_eq!(end_disabled_knockdowns(&mut g, &disabled), vec![FormId(SUNNY)]);
+        assert!(g.knockout(FormId(SUNNY)).is_none(), "no knockdown left to get up from");
+        assert!(!g.extra[&FormId(SUNNY)].unconscious);
+        assert!(g.knockout(FormId(OTHER)).is_some_and(|k| k.lying() && k.rising.is_none()), "the one still drawn lies on");
+        assert!(end_disabled_knockdowns(&mut g, &disabled).is_empty(), "once");
+    }
+
+    /// One the host stops drawing while it lies is sent as knocked down for the linger,
+    /// so a guest does not get it up then (pair run mt6488stray5).
+    #[test]
+    fn a_lingering_body_that_lies_is_sent_knocked_down() {
+        assert_eq!(linger_flags(false, false, true), npc_flag::KNOCKED);
+        assert_eq!(linger_flags(false, true, false), npc_flag::SEATED);
+        assert_eq!(linger_flags(true, false, true), npc_flag::DEAD, "the dead are dead, not knocked down");
+        assert_eq!(linger_flags(false, false, false), 0);
+    }
 
     #[test]
     fn a_knockdown_the_hosts_flag_never_asked_for_is_cleared_after_a_second() {
