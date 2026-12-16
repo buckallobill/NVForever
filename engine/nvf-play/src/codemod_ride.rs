@@ -83,6 +83,7 @@ impl Look {
 
 #[derive(Debug)]
 enum Sweep {
+    Steep,
     Idle,
     Error,
     Clear(f32),
@@ -173,6 +174,7 @@ impl RideToggle {
             return;
         };
         let sweep = match &m.sweep {
+            Sweep::Steep => "steep".to_owned(),
             Sweep::Idle => "idle".to_owned(),
             Sweep::Error => "error".to_owned(),
             Sweep::Clear(d) => format!("clear {d:.3}"),
@@ -326,7 +328,10 @@ fn steer_angle(angle: f32, input: f32, dt: f32) -> f32 {
     angle + (input.clamp(-1.0, 1.0) * MAX_STEER_ANGLE - angle).clamp(-step, step)
 }
 
-// [design] At most one step of vertical travel per fixed tick.
+const MAX_GRADE_ANGLE: f32 = 50_f32.to_radians();
+// [design] One tyre radius inside each end.
+const AXLE_OFFSET: f32 = HALF[0] - 23.2;
+// [design] Step allowance uphill and maximum drop per fixed tick.
 const STEP_HEIGHT: f32 = 25.0;
 // [design] 256 synthetic IDs after Phase 3B sculpt colliders, below lambdas.
 // Phase 2D uses 6000..7000 and its trunks use 7000..8000.
@@ -401,7 +406,7 @@ fn sync_chassis(
 fn ground_height(z: f32, hit: Option<f32>) -> f32 {
     hit.filter(|h| h.is_finite())
         .unwrap_or(z)
-        .clamp(z - STEP_HEIGHT, z + STEP_HEIGHT)
+        .max(z - STEP_HEIGHT)
 }
 
 fn road_filter(phys: &PhysState, bike: Option<u32>) -> fnv_phys::Filter {
@@ -438,12 +443,14 @@ fn constrain(
         translation: (at + Vec3::Z * (STEP_HEIGHT + height)).to_array(),
         rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
     };
-    let filter = road_filter(phys, bike);
+    // Uphill terrain overlap can return a horizontal wall normal.
+    let mut filter = road_filter(phys, bike);
+    filter.no_terrain = true;
     let queries = phys.world.queries_no_hitvol();
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
     // [design] The bike takes 50 degrees. PLAYER_MAX_SLOPE_DEG is 47 on foot.
-    let walkable = 50_f32.to_radians().cos();
+    let walkable = MAX_GRADE_ANGLE.cos();
     let distance = (*pos - start).length();
     let mut center = start;
     let step = turn / steps.max(1) as f32;
@@ -539,6 +546,45 @@ fn constrain(
     }
 }
 
+fn follow_ground(
+    phys: &mut PhysState,
+    start: Vec3,
+    pos: &mut Vec3,
+    yaw: f32,
+    bike: Option<u32>,
+) -> bool {
+    let filter = road_filter(phys, bike);
+    let queries = phys.world.queries_no_hitvol();
+    let ground = |at: Vec3| {
+        let down = |above: f32| {
+            queries.ray(
+                (at + Vec3::Z * above).to_array(),
+                Vec3::NEG_Z.to_array(),
+                above + 140.0,
+                &filter,
+            )
+        };
+        // A steep face can rise above the usual probe in one full-speed tick.
+        down(60.0)
+            .or_else(|| down(140.0).filter(|h| matches!(h.owner, fnv_phys::Owner::Terrain { .. })))
+            .map(|h| h.point[2])
+    };
+    let axle = Quat::from_rotation_z(yaw) * Vec3::X * AXLE_OFFSET;
+    let front = ground(*pos + axle);
+    let rear = ground(*pos - axle);
+    let delta = *pos - start;
+    let distance = delta.truncate().length();
+    let leading = if delta.dot(axle) < 0.0 { rear } else { front };
+    if distance > 0.0
+        && leading.is_some_and(|z| z - start.z > STEP_HEIGHT + distance * MAX_GRADE_ANGLE.tan())
+    {
+        *pos = start;
+        return false;
+    }
+    pos.z = ground_height(start.z, front.zip(rear).map(|(a, b)| a.max(b)));
+    true
+}
+
 // +X travel, +Y up. The bottom of the tyre moves toward -X.
 fn wheel_angle(angle: f32, travel: f32) -> f32 {
     (angle - travel / 23.2) % std::f32::consts::TAU
@@ -588,15 +634,11 @@ fn drive(
     }
     if let Some(p) = phys.as_deref_mut() {
         m.sweep = constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed, bike);
-        let filter = road_filter(p, bike);
-        let origin = m.pos + Vec3::Z * STEP_HEIGHT;
-        let hit = p.world.queries_no_hitvol().ray(
-            origin.to_array(),
-            Vec3::NEG_Z.to_array(),
-            STEP_HEIGHT + 140.0,
-            &filter,
-        );
-        m.pos.z = ground_height(start.z, hit.map(|h| h.point[2]));
+        if !follow_ground(p, start, &mut m.pos, m.yaw, bike) {
+            m.yaw = old;
+            m.speed = 0.0;
+            m.sweep = Sweep::Steep;
+        }
     } else {
         m.pos = start;
         m.yaw = old;
@@ -1121,6 +1163,32 @@ mod tests {
     fn ground_miss_holds_and_drop_is_bounded() {
         assert_eq!(ground_height(90.0, None), 90.0);
         assert_eq!(ground_height(90.0, Some(-100.0)), 90.0 - STEP_HEIGHT);
+    }
+
+    #[test]
+    fn terrain_grade_is_decided_at_the_axles_after_the_box_sweep() {
+        for degrees in [20_f32, 70.0] {
+            let mut phys = PhysState::default();
+            let grade = degrees.to_radians().tan();
+            let heights: Vec<_> = (0..33 * 33)
+                .map(|i| ((i % 33) as f32 * 128.0 - 512.0).max(0.0) * grade)
+                .collect();
+            phys.world.add_terrain((0, 0), &heights);
+            // Front tyre starts at the foot of the ramp.
+            let start = Vec3::new(512.0 - AXLE_OFFSET, 550.0, 0.0);
+            let mut pos = start + Vec3::X * 35.0;
+            let (mut yaw, mut speed) = (0.0, MAX_SPEED);
+            let sweep = constrain(&mut phys, start, yaw, &mut pos, &mut yaw, &mut speed, None);
+            assert!(matches!(sweep, Sweep::Clear(_)), "{sweep:?}");
+            let moved = follow_ground(&mut phys, start, &mut pos, yaw, None);
+            if degrees == 20.0 {
+                assert!(moved);
+                assert!((pos.z - 35.0 * grade).abs() < 0.01);
+            } else {
+                assert!(!moved);
+                assert_eq!(pos, start);
+            }
+        }
     }
 
     #[test]
