@@ -1097,7 +1097,12 @@ pub fn drive_vfx(
                                     &mut images,
                                     inverse_bindposes.as_deref_mut(),
                                 ) {
-                                    Ok((root, _)) => root,
+                                    Ok((root, named)) => {
+                                        if let Some(&(rider, _)) = named.get("rider") {
+                                            commands.entity(root).insert(nvf_play::codemod_ride::RideMesh { rider });
+                                        }
+                                        root
+                                    }
                                     Err(err) => {
                                         warn!(
                                             "codemod[{}]: spawn-mesh-instance {:?} failed: {err}",

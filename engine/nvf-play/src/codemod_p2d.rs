@@ -442,6 +442,10 @@ impl Phase2dBridge {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn holds_player(&self) -> bool {
+        self.lock().holding_player_seat
+    }
+
     pub fn render_snapshot(&self) -> Vec<VehicleRenderItem> {
         let st = self.lock();
         st.vehicles
@@ -746,7 +750,7 @@ fn to_phys_spawn_spec(spec: &VehicleSpec, pos: [f32; 3], rot: [f32; 4]) -> Vehic
     }
 }
 
-fn find_safe_dismount_spot(
+pub(crate) fn find_safe_dismount_spot(
     phys: &mut crate::phys::PhysState,
     veh_pos: [f32; 3],
     veh_rot: [f32; 4],
@@ -766,6 +770,20 @@ fn find_safe_dismount_spot(
         }
     }
     candidates[0]
+}
+
+pub(crate) fn place_dismounted_player(
+    phys: &mut crate::phys::PhysState,
+    player: &mut crate::player::Player,
+    spot: [f32; 3],
+) {
+    player.feet = spot;
+    if let Some(c) = phys.player.as_mut() {
+        phys.world.place_character(c, spot);
+        c.grounded = true;
+        c.ground_gap = Some(0.0);
+    }
+    phys.prev_feet = spot;
 }
 
 /// Pre-physics sync: spawn/despawn vehicle bodies in `PhysWorld`, push controls/forces/torques,
@@ -1011,14 +1029,7 @@ pub(crate) fn pre_physics_vehicles(
             seat.seated = false;
             seat.leave = false;
             st.holding_player_seat = false;
-            player.feet = spot;
-            let p = &mut *phys;
-            if let Some(c) = p.player.as_mut() {
-                p.world.place_character(c, spot);
-                c.grounded = true;
-                c.ground_gap = Some(0.0);
-            }
-            p.prev_feet = spot;
+            place_dismounted_player(&mut phys, &mut player, spot);
         } else {
             let p = &mut *phys;
             if let Some(npc_ch) = p.npcs.get_mut(&d.actor) {

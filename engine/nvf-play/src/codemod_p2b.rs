@@ -455,6 +455,22 @@ impl DynamicInputRegistry {
     }
 }
 
+pub(crate) fn movement_axes(control_input: &ControlInput) -> (f32, f32) {
+    // Read raw player movement axes directly from `ControlInput` so vehicle &
+    // override-camera code mods still receive WASD / left-stick axes even while
+    // `player::read_input` zeroes `MoveIntent` to hold the on-foot avatar still
+    // [design, #6715].
+    if let Some(stick) = control_input.move_stick_for_mods().filter(|v| *v != Vec2::ZERO) {
+        (stick.x, stick.y)
+    } else {
+        let pressed = |c| control_input.digital_movement_for_mods(c) as i32 as f32;
+        (
+            pressed(Control::SlideRight) - pressed(Control::SlideLeft),
+            pressed(Control::Forward) - pressed(Control::Back),
+        )
+    }
+}
+
 /// System running in `PlaySet::Input` after `mouse_look`: snapshots dynamic mod actions and axes once per frame.
 #[allow(clippy::too_many_arguments)]
 fn snapshot_dynamic_input(
@@ -491,24 +507,7 @@ fn snapshot_dynamic_input(
             if bindings.invert_y { -motion.delta.y } else { motion.delta.y } * sens,
         )
     };
-    // Read raw player movement axes directly from `ControlInput` so vehicle &
-    // override-camera code mods still receive WASD / left-stick axes even while
-    // `player::read_input` zeroes `MoveIntent` to hold the on-foot avatar still
-    // [design, #6715].
-    let (raw_x, raw_y) = {
-        let digital_x = control_input.digital_movement_for_mods(crate::bindings::Control::SlideRight)
-            as i32 as f32
-            - control_input.digital_movement_for_mods(crate::bindings::Control::SlideLeft) as i32
-                as f32;
-        let digital_y = control_input.digital_movement_for_mods(crate::bindings::Control::Forward)
-            as i32 as f32
-            - control_input.digital_movement_for_mods(crate::bindings::Control::Back) as i32 as f32;
-        if let Some(stick) = control_input.move_stick_for_mods().filter(|v| *v != Vec2::ZERO) {
-            (stick.x, stick.y)
-        } else {
-            (digital_x, digital_y)
-        }
-    };
+    let (raw_x, raw_y) = movement_axes(&control_input);
     let move_x = if raw_x != 0.0 { raw_x } else { intent.right };
     let move_y = if raw_y != 0.0 { raw_y } else { intent.forward };
     let axes = AxisSnapshot {
