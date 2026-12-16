@@ -40,6 +40,7 @@ struct RideControls {
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default)]
 pub struct RidePose {
+    pub rider: Vec3,
     pub eye: Vec3,
     pub heading: f32,
     pub grips: [Option<Vec3>; 2],
@@ -51,13 +52,16 @@ struct Look {
     idle: f32,
 }
 
+// [design] Rest below the horizon to include the cockpit.
+const REST_PITCH: f32 = -12f32.to_radians();
+
 impl Look {
     fn update(&mut self, heading: f32, delta: Vec2, dt: f32) -> (f32, f32) {
         if delta != Vec2::ZERO {
             self.idle = 0.0;
             self.offset = (self.offset + delta).clamp(
-                Vec2::new(-100f32.to_radians(), -60f32.to_radians()),
-                Vec2::new(100f32.to_radians(), 45f32.to_radians()),
+                Vec2::new(-100f32.to_radians(), -60f32.to_radians() - REST_PITCH),
+                Vec2::new(100f32.to_radians(), 45f32.to_radians() - REST_PITCH),
             );
         } else {
             self.idle += dt;
@@ -65,11 +69,20 @@ impl Look {
                 self.offset *= (-5.0 * dt.min(self.idle - 1.5)).exp();
             }
         }
-        (heading + self.offset.x, self.offset.y)
+        (heading + self.offset.x, REST_PITCH + self.offset.y)
     }
 }
 
+#[derive(Debug)]
+enum Sweep {
+    Idle,
+    Error,
+    Clear(f32),
+    Hit(f32, fnv_phys::SweepHit),
+}
+
 struct Mount {
+    sweep: Sweep,
     pose: RidePose,
     look: Look,
     steering: Option<(Entity, Quat)>,
@@ -90,6 +103,20 @@ pub struct RideToggle {
 }
 
 impl RideToggle {
+    pub fn log_pose(&self, rig: &str, hands: [Option<Vec3>; 2]) {
+        let Some(m) = self.mounted.as_ref().filter(|_| self.enabled) else {
+            return;
+        };
+        let sweep = match &m.sweep {
+            Sweep::Idle => "idle".to_owned(),
+            Sweep::Error => "error".to_owned(),
+            Sweep::Clear(d) => format!("clear {d:.3}"),
+            Sweep::Hit(d, hit) => format!("hit {d:.3} {:?} n={:.2?}", hit.owner, hit.normal),
+        };
+        info!("mod ride: pos={:.2?} yaw={:.3} speed={:.2} throttle={:.2} sweep={} rider={:.2?} eye={:.2?} rig={} grips={:.2?} hands={:.2?}",
+            m.pos, m.yaw, m.speed, m.controls.throttle, sweep, m.pose.rider, m.pose.eye, rig, m.pose.grips, hands);
+    }
+
     pub fn pose(&self) -> Option<RidePose> {
         self.mounted
             .as_ref()
@@ -185,24 +212,12 @@ fn steer_angle(angle: f32, input: f32, dt: f32) -> f32 {
     angle + (input.clamp(-1.0, 1.0) * MAX_STEER_ANGLE - angle).clamp(-step, step)
 }
 
-// [design] The lower 12 units clear road noise. The upper edge is 1.1 m high.
-fn constrain(
-    phys: &mut PhysState,
-    start: Vec3,
-    old: f32,
-    pos: &mut Vec3,
-    yaw: &mut f32,
-    speed: &mut f32,
-) {
-    let [length, width, height] = [80.5, 28.0, 32.5];
-    let shape = fnv_collide::Shape::Box {
-        half_extents: [length, width, height],
-    };
-    let pose = |angle| fnv_collide::Iso {
-        translation: (start + Vec3::Z * 44.5).to_array(),
-        rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
-    };
+const STEP_HEIGHT: f32 = 25.0;
+
+fn road_filter(phys: &PhysState) -> fnv_phys::Filter {
     let mut filter = fnv_phys::Filter {
+        no_dynamic: true,
+        no_actors: true,
         exclude_layers: fnv_phys::layers::character_ignores()
             .union(fnv_phys::layers::actor_volumes()),
         ..default()
@@ -210,6 +225,26 @@ fn constrain(
     if let Some(c) = &phys.player {
         filter.exclude.push(c.key());
     }
+    filter
+}
+
+fn constrain(
+    phys: &mut PhysState,
+    start: Vec3,
+    old: f32,
+    pos: &mut Vec3,
+    yaw: &mut f32,
+    speed: &mut f32,
+) -> Sweep {
+    let [length, width, height] = [80.5, 28.0, (77.0 - STEP_HEIGHT) * 0.5];
+    let shape = fnv_collide::Shape::Box {
+        half_extents: [length, width, height],
+    };
+    let pose = |angle| fnv_collide::Iso {
+        translation: (start + Vec3::Z * (STEP_HEIGHT + height)).to_array(),
+        rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
+    };
+    let filter = road_filter(phys);
     let queries = phys.world.queries_no_hitvol();
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
@@ -233,14 +268,20 @@ fn constrain(
     }
     let distance = (*pos - start).length();
     if distance == 0.0 {
-        return;
+        return Sweep::Idle;
     }
     let forward = Quat::from_rotation_z(*yaw) * Vec3::X;
     let motion = forward * distance;
     *pos = start + motion;
-    if let Ok(Some(hit)) = queries.sweep(&shape, &pose(*yaw), motion.to_array(), &filter) {
-        *pos = start + forward * (distance * hit.fraction - 1.0).max(0.0);
-        *speed = 0.0;
+    match queries.sweep_blocking(&shape, &pose(*yaw), motion.to_array(), &filter) {
+        Ok(Some(hit)) => {
+            let travel = distance * hit.fraction;
+            *pos = start + forward * (travel - 1.0).max(0.0);
+            *speed = 0.0;
+            Sweep::Hit(travel, hit)
+        }
+        Ok(None) => Sweep::Clear(distance),
+        Err(_) => Sweep::Error,
     }
 }
 
@@ -276,14 +317,19 @@ fn drive(
         time.delta_secs(),
     );
     if let Some(p) = phys.as_deref_mut() {
-        constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed);
-    }
-    // [design] Ground-level origin, modest step up and drop. Keep Z over a miss.
-    if let Some(hit) = phys
-        .as_deref_mut()
-        .and_then(|p| p.ground_below(m.pos.to_array(), 36.0, 140.0))
-    {
-        m.pos.z = hit.point[2];
+        m.sweep = constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed);
+        let filter = road_filter(p);
+        let origin = m.pos + Vec3::Z * STEP_HEIGHT;
+        if let Some(hit) = p.world.queries_no_hitvol().ray(
+            origin.to_array(),
+            Vec3::NEG_Z.to_array(),
+            STEP_HEIGHT + 140.0,
+            &filter,
+        ) {
+            m.pos.z = hit.point[2];
+        }
+    } else {
+        m.sweep = Sweep::Error;
     }
     root.translation = space::to_bevy(m.pos.to_array());
     root.rotation = Quat::from_rotation_y(m.yaw);
@@ -394,9 +440,12 @@ impl Bikes<'_, '_> {
             .unwrap_or(tf.translation + Vec3::Y * 45.0);
         player.feet = space::to_game(at);
         let heading = (FRAC_PI_2 - m.yaw).rem_euclid(std::f32::consts::TAU);
+        let rider = Vec3::from_array(player.feet);
+        let forward = Quat::from_rotation_z(m.yaw) * Vec3::X;
         m.pose = RidePose {
+            rider,
             heading,
-            eye: Vec3::from_array(player.feet) + Vec3::Z * 49.0,
+            eye: rider + Vec3::Z * 49.0 + forward * 8.0,
             grips: [mesh.grip_l, mesh.grip_r].map(|node| {
                 let world = self.marker(root, node?, tf)?;
                 Some(Vec3::from_array(space::to_game(world)))
@@ -539,6 +588,7 @@ fn activate(
     };
     let forward = tf.rotation * Vec3::X;
     let m = ride.mounted.insert(Mount {
+        sweep: Sweep::Idle,
         pose: default(),
         look: default(),
         steering: mesh
@@ -568,6 +618,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn flat_ground_under_the_wheels_does_not_block() {
+        for road_z in [0.0, 20.0] {
+            let mut phys = PhysState::default();
+            assert!(phys
+                .world
+                .add_static_box(500, [0.0, 0.0, road_z - 5.0], [500.0, 500.0, 5.0]));
+            let (mut pos, mut yaw, mut speed) = (Vec3::X * 0.25, 0.0, 15.0);
+            let result = constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+            assert!(matches!(result, Sweep::Clear(_)), "{result:?}");
+            assert_eq!(pos, Vec3::X * 0.25);
+            assert_eq!(speed, 15.0);
+        }
+    }
+
+    #[test]
+    fn initial_overlap_blocks_only_deeper_motion() {
+        for (wall_x, expected) in [(-81.0, 10.0), (81.0, 0.0)] {
+            let mut phys = PhysState::default();
+            assert!(phys
+                .world
+                .add_static_box(501, [wall_x, 0.0, 50.0], [2.0, 100.0, 50.0]));
+            let (mut pos, mut yaw, mut speed) = (Vec3::X * 10.0, 0.0, MAX_SPEED);
+            constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+            assert_eq!(pos.x, expected);
+        }
+    }
+
+    #[test]
     fn sweep_stops_one_unit_before_wall_and_excludes_rider() {
         let mut phys = PhysState::default();
         phys.player = Some(phys.world.add_character(
@@ -578,6 +656,10 @@ mod tests {
         assert!(phys
             .world
             .add_static_box(500, [102.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+        // An overlapping rear wall must not mask the forward wall.
+        assert!(phys
+            .world
+            .add_static_box(501, [-81.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
         let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
         constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
         assert!((pos.x - 18.5).abs() < 0.1, "{pos:?}");
@@ -610,15 +692,15 @@ mod tests {
     #[test]
     fn view_tracks_heading_clamps_and_recenters_after_delay() {
         let mut look = Look::default();
-        assert_eq!(look.update(0.7, Vec2::ZERO, 0.1), (0.7, 0.0));
+        assert_eq!(look.update(0.7, Vec2::ZERO, 0.1), (0.7, REST_PITCH));
         let (yaw, pitch) = look.update(0.0, Vec2::splat(5.0), 0.1);
-        assert_eq!((yaw, pitch), (100f32.to_radians(), 45f32.to_radians()));
+        assert_eq!(yaw, 100f32.to_radians());
+        assert!((pitch - 45f32.to_radians()).abs() < 1e-6);
         assert_eq!(look.update(1.0, Vec2::ZERO, 1.5), (yaw + 1.0, pitch));
         assert!(look.update(1.0, Vec2::ZERO, 0.2).0 < yaw + 1.0);
-        assert_eq!(
-            look.update(0.0, Vec2::splat(-5.0), 0.1),
-            (-100f32.to_radians(), -60f32.to_radians())
-        );
+        let (yaw, pitch) = look.update(0.0, Vec2::splat(-5.0), 0.1);
+        assert_eq!(yaw, -100f32.to_radians());
+        assert!((pitch + 60f32.to_radians()).abs() < 1e-6);
     }
 
     #[test]
@@ -751,7 +833,7 @@ mod tests {
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
         assert_eq!(
             app.world().resource::<Player>().body_eye,
-            Some([0.0, 80.0, 89.0])
+            Some([8.0, 80.0, 89.0])
         );
 
         let pose = app.world().resource::<RideToggle>().pose().unwrap();

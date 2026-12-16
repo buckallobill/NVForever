@@ -2300,7 +2300,12 @@ impl Queries<'_> {
 
     /// Sweep a convex `shape` placed at `from` along `motion`; the first contact.
     pub fn sweep(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
-        Ok(self.sweep_with_collider(shape, from, motion, filter)?.map(|(_, hit)| hit))
+        Ok(self.sweep_with_collider(shape, from, motion, filter, true)?.map(|(_, hit)| hit))
+    }
+
+    /// Like sweep, but allow motion out of or along an initial penetration.
+    pub fn sweep_blocking(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
+        Ok(self.sweep_with_collider(shape, from, motion, filter, false)?.map(|(_, hit)| hit))
     }
 
     fn sweep_with_collider(
@@ -2309,11 +2314,12 @@ impl Queries<'_> {
         from: &Iso,
         motion: [f32; 3],
         filter: &Filter,
+        stop_at_penetration: bool,
     ) -> Result<Option<(ColliderHandle, SweepHit)>, ConvertError> {
         let k = self.world.k;
         let (pose, shape) = probe(shape, from, k)?;
         let w = &self.world.w;
-        let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration: true, ..Default::default() };
+        let opts = ShapeCastOptions { max_time_of_impact: 1.0, stop_at_penetration, compute_impact_geometry_on_penetration: true, ..Default::default() };
         let vel = vec3(motion) * k;
         let hit = self.with_filter(filter, |f| {
             let qp = w.query_pipeline_with_filter(f);
@@ -2332,6 +2338,11 @@ impl Queries<'_> {
                     qp.map_untyped_part_at(id, |part_pose, part, _| {
                         let part_pose = part_pose.expect("a collider has a pose");
                         let hit = qp.dispatcher.cast_shapes(&part_pose.inv_mul(&pose), part_pose.rotation.inverse() * vel, part, shape.as_ref(), opts).ok()??.transform1_by(part_pose);
+                        // Reject before nearest-hit selection so a separating contact
+                        // cannot mask a wall farther along the same motion.
+                        if !stop_at_penetration && hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
+                            return None;
+                        }
                         Some((hit.time_of_impact, hit))
                     })?
                 },
@@ -2394,7 +2405,7 @@ impl Queries<'_> {
             translation: [from[0], from[1], from[2] + height * 0.5],
             rotation: Iso::IDENTITY.rotation,
         };
-        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter).ok()??;
+        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter, true).ok()??;
         let material = self.world.collider_surface_material(handle, hit.point).or_else(|| {
             // Narrow surface follow-up along inward hit normal when hit point sits on a multi-material trimesh.
             let n = hit.normal;

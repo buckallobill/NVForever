@@ -22,13 +22,15 @@ mounted. Node names are case-sensitive.
 ## View and motion
 
 Mounting keeps the current perspective. First person places the eye 0.7 m
-above `rider` and follows the bike's heading. Look up to 100 degrees to
+above `rider` and 8 game units forward, looking 12 degrees down along the
+bike’s heading. Look up to 100 degrees to
 either side, 60 down or 45 up. The view eases forward after 1.5 seconds
 without look input. Third person uses the normal follow camera. The held
 weapon stays hidden while riding.
 
 Motion is kinematic at 70 game units per metre. A 2.3 m by 0.8 m box extends
-from 12 to 77 units above the root so small bumps clear it. A blocked turn
+from 25 to 77 units above the root. It checks static world geometry and
+allows motion out of an initial overlap. A blocked turn
 keeps the previous heading. A forward hit stops the bike one unit short,
 without sliding or bouncing. One ground ray follows the road. There is no
 reverse, suspension or parked collider.

@@ -5862,11 +5862,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, ride_toggle, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        Option<Res<nvf_play::codemod_ride::RideToggle>>,
+        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>),
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
@@ -5909,7 +5909,22 @@ fn drive_body(
     // through furniture, death or a missing body to arrive after.
     let third_step = std::mem::take(&mut state.motion.third_step);
     let ride = ride_toggle.as_deref().and_then(|r| r.pose());
+    let mut log_ride = |rig: Option<&Rig>| {
+        if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
+            return;
+        }
+        *last_ride_log = Some(std::time::Instant::now());
+        let name = match rig.map(|r| r.view) {
+            Some(View::First) => "first",
+            Some(View::Third) => "third",
+            None => "none",
+        };
+        if let Some(toggle) = ride_toggle.as_deref() {
+            toggle.log_pose(name, rig.map_or([None; 2], ride::hands));
+        }
+    };
     let Some(body) = state.body.as_mut() else {
+        log_ride(None);
         player.body_eye = ride.filter(|_| !control.third_person_view()).map(|p| p.eye.to_array());
         view.pivot = None;
         // No body to time the weapon: it is ready as soon as it is wanted out.
@@ -6036,7 +6051,7 @@ fn drive_body(
     // From outside in a co-op revive too, the view held in first person meanwhile
     // (`PlayerKnockdown::camera_outside`): no first-person arms at the eye.
     let third_view = knock.third_person_view(&control);
-    if seat.seated && furniture.0.is_none() {
+    if ride.is_some() || (seat.seated && furniture.0.is_none()) {
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
         player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
@@ -6065,6 +6080,7 @@ fn drive_body(
                 }
             }
         }
+        log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None });
         show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: false }, first, hidden);
         return;
     }

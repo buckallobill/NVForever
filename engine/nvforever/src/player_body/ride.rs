@@ -35,6 +35,14 @@ fn chain(a: &Animator, names: [&str; 3]) -> Option<[usize; 3]> {
     Some([start?, middle?, end?])
 }
 
+pub(super) fn hands(rig: &Rig) -> [Option<Vec3>; 2] {
+    let a = &rig.animator;
+    ["Bip01 L Hand", "Bip01 R Hand"].map(|name| {
+        let bone = *a.skel.by_name.get(name)?;
+        Some(rig.posed_root?.transform_point(point(a, bone)))
+    })
+}
+
 pub(super) fn pose(
     rig: &mut Rig,
     pose: RidePose,
@@ -66,7 +74,7 @@ pub(super) fn pose(
         // [design] Lean over the tank and tuck the feet below the knees.
         let hip = point(a, pelvis);
         root.rotation *= Quat::from_rotation_x(-0.65);
-        root.translation = pose.eye - Vec3::Z * 42.0 - root.rotation * (hip * scale);
+        root.translation = pose.rider + Vec3::Z * 7.0 - root.rotation * (hip * scale);
         for (side, names) in [
             (-1.0, ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"]),
             (1.0, ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"]),
@@ -86,21 +94,26 @@ pub(super) fn pose(
             return false;
         };
         let shoulders = (point(a, left[0]) + point(a, right[0])) * 0.5;
-        // The arms are a separate rig. Anchor the shoulders forward of the
-        // camera, then lean just far enough to reach the outside grip at lock.
-        root.translation = pose.eye + facing * (Vec3::new(0.0, 23.0, -15.0) - shoulders * scale);
-        let mut lean = 0.0_f32;
+        // Keep the shirt behind the eye. Align the bind shoulder line with
+        // bike right even when the first-person skeleton has a rotated bind.
+        let across = point(a, right[0]) - point(a, left[0]);
+        root.rotation *= Quat::from_rotation_z(-across.y.atan2(across.x));
+        root.translation =
+            pose.eye + facing * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
+        // Protract only the reaching arm at lock. Moving the entire rig
+        // forward to reach the far grip brings the shirt into the lens.
+        let inverse = affine(root).inverse();
         for (arm, target) in [left, right].into_iter().zip(pose.grips) {
             let Some(target) = target else { continue };
             let [s, e, h] = arm.map(|i| point(a, i));
-            let to = facing.inverse() * (target - root.transform_point(s));
-            let length = (s.distance(e) + e.distance(h)) * scale * 0.98;
-            let forward = (length * length - to.x * to.x - to.z * to.z)
-                .max(0.0)
-                .sqrt();
-            lean = lean.max(to.y - forward);
+            let to = inverse.transform_point3(target) - s;
+            let length = (s.distance(e) + e.distance(h)) * 0.98;
+            let shift = to.normalize_or_zero() * (to.length() - length).clamp(0.0, 16.0);
+            if let Some(parent) = a.skel.parents[arm[0]] {
+                let local = a.model_space(parent).inverse().transform_vector3(shift);
+                a.locals[arm[0]].translation += local;
+            }
         }
-        root.translation += facing * Vec3::Y * lean;
     }
     let inverse = affine(root).inverse();
     for ((arm, target), side) in arms.into_iter().zip(pose.grips).zip([-1.0, 1.0]) {
@@ -112,7 +125,7 @@ pub(super) fn pose(
             a,
             arm,
             inverse.transform_point3(target),
-            root.rotation.inverse() * facing * (outward * 0.65 - Vec3::Z),
+            root.rotation.inverse() * facing * (outward - Vec3::Z * 0.35),
         );
     }
     if let Some(hold) = fist {
