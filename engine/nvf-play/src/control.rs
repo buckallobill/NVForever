@@ -1758,13 +1758,13 @@ pub fn place_camera(
     combat: Option<Res<crate::combat::Combat>>,
     body: Res<BodyView>,
     mut phys: ResMut<PhysState>,
-    mut cams: Query<&mut Transform, With<PlayerCamera>>,
+    mut cams: Query<(&mut Transform, Option<&mut Projection>), With<PlayerCamera>>,
     mut told: Local<Option<bool>>,
     mut eased: Local<(Option<[f32; 3]>, Option<CameraSpot>)>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     vanity: Option<Res<crate::vanity::Vanity>>,
     cam_layers: Option<Res<crate::codemod_p2b::CameraLayerState>>,
-    ride: Option<ResMut<crate::codemod_ride::RideToggle>>,
+    mut ride: Option<ResMut<crate::codemod_ride::RideToggle>>,
 ) {
     // Say which line the crosshair follows when it changes (smoke tests read it).
     let third = control.crosshair.is_some();
@@ -1801,7 +1801,11 @@ pub fn place_camera(
     }
     *at = Some(now);
     let (shoulder, distance) = ([now[0], now[1]], now[2]);
-    let (Some(p), Ok(mut t)) = (player, cams.single_mut()) else { return };
+    let Ok((mut t, mut projection)) = cams.single_mut() else { return };
+    if let Some(r) = ride.as_mut().filter(|r| r.has_ride_fov()) {
+        r.restore_fov(projection.as_deref_mut());
+    }
+    let Some(p) = player else { return };
     let eye = p.eye();
     control.crosshair = None;
     if let Some(portrait) = control.portrait {
@@ -1837,7 +1841,7 @@ pub fn place_camera(
     // there (`crate::dialogue_orbit`).
     let third_view = PlayerControl { talk_orbit: false, ..*control }.third_person_view();
     if let Some(mut ride) = ride.filter(|r| r.pose().is_some()) {
-        ride.camera(&mut phys, &p, third_view, time.delta_secs(), &mut t);
+        ride.camera(&mut phys, &p, third_view, time.delta_secs(), &mut t, projection.as_deref_mut());
         return;
     }
     // On its way to or from a conversation's close-up the camera is between the two places.

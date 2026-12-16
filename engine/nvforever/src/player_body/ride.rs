@@ -112,6 +112,12 @@ pub(super) fn pose(
                 let peg = peg.unwrap_or_else(|| {
                     pose.rider + banked * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0
                 });
+                let peg = if side < 0.0 {
+                    pose.left_ground
+                        .map_or(peg, |(ground, weight)| peg.lerp(ground, weight))
+                } else {
+                    peg
+                };
                 plant_foot(a, leg, toe, inverse.transform_point3(peg), bike, side);
             }
         }
@@ -132,10 +138,22 @@ pub(super) fn pose(
                     pitch = (pitch + 0.5_f32.to_radians()).min(20_f32.to_radians());
                 }
             }
-            let lean = Quat::from_axis_angle(bike * Vec3::X, -pitch);
-            turn(a, spine, lean);
-            if let Some(&head) = a.skel.by_name.get("Bip01 Head") {
-                turn(a, head, lean.inverse());
+            // [design] Hang off through the spine, then cancel the full roll at the neck.
+            const HANG: f32 = 0.15;
+            const LOOK: f32 = 10_f32.to_radians();
+            let torso = Quat::from_axis_angle(bike * Vec3::Y, -HANG * pose.turn_lean)
+                * Quat::from_axis_angle(bike * Vec3::X, -pitch);
+            turn(a, spine, torso);
+            if let Some(&neck) = a
+                .skel
+                .by_name
+                .get("Bip01 Neck")
+                .or_else(|| a.skel.by_name.get("Bip01 Head"))
+            {
+                let gaze = LOOK * (pose.turn_lean / 35_f32.to_radians()).clamp(-1.0, 1.0);
+                let level =
+                    root.rotation.inverse() * facing * Quat::from_rotation_z(gaze) * bike.inverse();
+                turn(a, neck, level * torso.inverse());
             }
         }
     } else {

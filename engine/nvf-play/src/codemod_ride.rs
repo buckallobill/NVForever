@@ -53,7 +53,9 @@ pub struct RidePose {
     pub eye: Vec3,
     pub heading: f32,
     pub lean: f32,
+    pub turn_lean: f32,
     pub pitch: f32,
+    pub left_ground: Option<(Vec3, f32)>,
     pub grips: [Option<Vec3>; 2],
     pub pegs: [Option<Vec3>; 2],
 }
@@ -95,8 +97,11 @@ enum Sweep {
 }
 
 struct Mount {
+    bank: Bank,
     sweep: Sweep,
+    stop: Stop,
     pose: RidePose,
+    motion: CameraMotion,
     look: Look,
     chase: Option<Chase>,
     steering: Option<(Entity, Quat)>,
@@ -117,11 +122,40 @@ struct Mount {
 
 #[derive(Resource, Default)]
 pub struct RideToggle {
+    fov: Option<(f32, f32)>,
     enabled: bool,
     speed_limit: Option<f32>,
     orbit: Option<(f32, f32)>, // radians, game units
     chassis: std::collections::HashMap<Entity, u32>,
     mounted: Option<Mount>,
+}
+
+// [design] Vertical field of view, fraction of bank, peak angular shake.
+const FOV_GAIN: f32 = 4_f32.to_radians();
+const ROLL_SHARE: f32 = 0.20;
+const SHAKE: f32 = 0.055_f32.to_radians();
+const LAND_KICK: f32 = 1.6_f32.to_radians();
+const LAND_SPEED: f32 = 420.0;
+
+#[derive(Default)]
+struct CameraMotion {
+    phase: f32,
+    kick: f32,
+    age: f32,
+}
+
+impl CameraMotion {
+    fn land(&mut self, vz: f32) {
+        self.kick = LAND_KICK * (-vz / LAND_SPEED).clamp(0.0, 1.0);
+        self.age = 0.0;
+    }
+
+    fn pitch(&mut self, speed: f32, dt: f32) -> f32 {
+        self.phase = (self.phase + dt * 8.0 * std::f32::consts::TAU) % std::f32::consts::TAU;
+        self.age += dt;
+        SHAKE * speed * speed * self.phase.sin()
+            - self.kick * (-8.0 * self.age).exp() * (22.0 * self.age).sin()
+    }
 }
 
 #[derive(Default)]
@@ -177,6 +211,20 @@ impl Chase {
 }
 
 impl RideToggle {
+    pub(crate) fn has_ride_fov(&self) -> bool {
+        self.fov.is_some()
+    }
+
+    pub(crate) fn restore_fov(&mut self, projection: Option<&mut Projection>) {
+        if let (Some((base, applied)), Some(Projection::Perspective(p))) =
+            (self.fov.take(), projection)
+        {
+            if p.fov == applied {
+                p.fov = base;
+            }
+        }
+    }
+
     pub(crate) fn camera(
         &mut self,
         phys: &mut PhysState,
@@ -184,6 +232,7 @@ impl RideToggle {
         third: bool,
         dt: f32,
         t: &mut Transform,
+        projection: Option<&mut Projection>,
     ) {
         let Some(m) = self.mounted.as_mut() else {
             return;
@@ -192,6 +241,7 @@ impl RideToggle {
         ON.call_once(|| info!("mod ride: camera on"));
         if !third {
             m.chase = None;
+            m.motion = default();
             t.translation = space::to_bevy(m.pose.eye.to_array());
             // [design] One third of the rider's bank.
             t.rotation = space::look_rotation(player.heading, player.pitch)
@@ -216,6 +266,20 @@ impl RideToggle {
         t.translation = space::to_bevy(eye.to_array());
         // Keep the view direction even when the sphere starts inside a wall.
         t.look_to(space::to_bevy((-arm).to_array()), Vec3::Y);
+        let bump = m.motion.pitch(speed, dt);
+        if self.orbit.is_none() {
+            if speed > 0.0 || bump != 0.0 || m.pose.lean != 0.0 {
+                static ON: std::sync::Once = std::sync::Once::new();
+                ON.call_once(|| info!("mod ride: camera feel on"));
+            }
+            t.rotation *=
+                Quat::from_rotation_z(ROLL_SHARE * m.pose.lean) * Quat::from_rotation_x(bump);
+            if let Some(Projection::Perspective(p)) = projection {
+                let base = p.fov;
+                p.fov += speed * FOV_GAIN;
+                self.fov = Some((base, p.fov));
+            }
+        }
     }
 
     pub fn log_pose(&self, rig: &str, hands: [Option<Vec3>; 2]) {
@@ -358,33 +422,73 @@ fn airborne_motion(speed: f32, controls: RideControls, top: f32, dt: f32) -> (f3
     )
 }
 
-fn integrate(
-    pos: &mut Vec3,
-    yaw: &mut f32,
-    speed: &mut f32,
-    controls: RideControls,
-    top: f32,
-    dt: f32,
-) {
-    let dt = dt.clamp(0.0, MAX_DT);
-    let walking = *speed <= 0.0 && controls.throttle != 0.0;
-    *speed = next_speed(*speed, controls.throttle, top, dt);
-    let rate = if walking || *speed < 0.0 {
-        TURN_CREEP
-    } else {
-        turn_rate(*speed, top)
-    };
-    *yaw += controls.steer * rate * dt;
-    let (s, c) = yaw.sin_cos();
-    *pos += Vec3::new(c, s, 0.0) * (*speed * dt);
+// [design] Critically damped, 95% of a step in 0.25 seconds.
+const BANK_TIME: f32 = 0.25;
+const BANK_LIMIT: f32 = 40_f32.to_radians();
+const BANK_SPEED: f32 = 150.0;
+
+#[derive(Default)]
+struct Bank {
+    angle: f32,
+    velocity: f32,
+}
+
+impl Bank {
+    fn steer(&mut self, direct: f32, v: f32, gravity: f32, dt: f32) -> f32 {
+        let blend = ((v - REVERSE_SPEED) / (BANK_SPEED - REVERSE_SPEED)).clamp(0.0, 1.0);
+        let blend = blend * blend * (3.0 - 2.0 * blend);
+        let g = gravity.max(1.0);
+        // r = v / direct, retaining the sign of the turn.
+        let target = (v * direct / g).atan().clamp(-BANK_LIMIT, BANK_LIMIT) * blend;
+        if target != 0.0 {
+            static ON: std::sync::Once = std::sync::Once::new();
+            ON.call_once(|| info!("mod ride: lean dynamics on"));
+        }
+        let w = 4.75 / BANK_TIME;
+        let decay = (-w * dt).exp();
+        let error = self.angle - target;
+        let change = (self.velocity + w * error) * dt;
+        self.angle = target + (error + change) * decay;
+        self.velocity = (self.velocity - w * change) * decay;
+        direct + blend * (g * self.angle.tan() / v.max(1.0) - direct)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate(
+        &mut self,
+        gravity: f32,
+        pos: &mut Vec3,
+        yaw: &mut f32,
+        speed: &mut f32,
+        controls: RideControls,
+        top: f32,
+        dt: f32,
+    ) {
+        let dt = dt.clamp(0.0, MAX_DT);
+        let walking = *speed <= 0.0 && controls.throttle != 0.0;
+        *speed = next_speed(*speed, controls.throttle, top, dt);
+        let rate = if walking || *speed < 0.0 {
+            TURN_CREEP
+        } else {
+            turn_rate(*speed, top)
+        };
+        *yaw += self.steer(controls.steer * rate, *speed, gravity, dt) * dt;
+        let (s, c) = yaw.sin_cos();
+        *pos += Vec3::new(c, s, 0.0) * (*speed * dt);
+    }
 }
 
 // [design] Bar lock and return speed are independent of chassis yaw.
 const MAX_STEER_ANGLE: f32 = 25.0_f32.to_radians();
 
-fn steer_angle(angle: f32, input: f32, dt: f32) -> f32 {
+// [design] Reduce lock smoothly as the chassis takes over.
+const FAST_LOCK: f32 = 4_f32.to_radians();
+const BAR_SPEED: f32 = 300.0;
+
+fn steer_angle(angle: f32, input: f32, speed: f32, dt: f32) -> f32 {
     let step = 6.0 * dt;
-    angle + (input.clamp(-1.0, 1.0) * MAX_STEER_ANGLE - angle).clamp(-step, step)
+    let lock = MAX_STEER_ANGLE + (FAST_LOCK - MAX_STEER_ANGLE) * (speed.abs() / BAR_SPEED).min(1.0);
+    angle + (input.clamp(-1.0, 1.0) * lock - angle).clamp(-step, step)
 }
 
 const MAX_GRADE_ANGLE: f32 = 50_f32.to_radians();
@@ -470,6 +574,7 @@ type Road = [Option<f32>; 2];
 
 #[derive(Default)]
 struct Suspension {
+    transfer: f32,
     vz: f32,
     pitch: f32,
     grade: f32,
@@ -477,6 +582,18 @@ struct Suspension {
 }
 
 impl Suspension {
+    fn load(&mut self, accel: f32, dt: f32) {
+        // [design] Shift up to 85% of static axle load, retaining tyre contact.
+        const SHIFT: f32 = 0.85;
+        const RESPONSE: f32 = 18.0;
+        let target = SHIFT * (accel / ACCEL).clamp(-1.0, 1.0);
+        self.transfer += (target - self.transfer) * (1.0 - (-RESPONSE * dt).exp());
+        if target != 0.0 {
+            static ON: std::sync::Once = std::sync::Once::new();
+            ON.call_once(|| info!("mod ride: weight transfer on"));
+        }
+    }
+
     fn airborne(&self) -> bool {
         self.comp == [0.0; 2]
     }
@@ -502,7 +619,13 @@ impl Suspension {
                     self.grade = grade;
                 }
             }
-            let flex = ((self.comp[0] - SAG[0]) - (self.comp[1] - SAG[1])).atan2(span);
+            // Pitch changes the two spring lengths in opposite directions.
+            // Compensate for the equal and opposite feedback from measured flex.
+            let front = SAG[0] * (1.0 - self.transfer);
+            let rear = SAG[1] * (1.0 + self.transfer);
+            let flex = ((self.comp[0] - front) - (self.comp[1] - rear)
+                + self.transfer * (SAG[0] + SAG[1]))
+                .atan2(span);
             let target = self.grade + flex.clamp(-PITCH_LIMIT, PITCH_LIMIT);
             self.pitch += (target - self.pitch) * (1.0 - (-14.0 * dt).exp());
             self.pitch = self
@@ -729,15 +852,49 @@ fn wheel_angle(angle: f32, travel: f32) -> f32 {
     (angle - travel / 23.2) % std::f32::consts::TAU
 }
 
-fn lean_angle(angle: f32, yaw_rate: f32, speed: f32, dt: f32) -> f32 {
-    // [design] Scale by lateral acceleration, saturate at 15 degrees.
-    let target = 15f32.to_radians() * (speed * yaw_rate / (MAX_SPEED * TURN_HIGH)).clamp(-1.0, 1.0);
-    angle + (target - angle) * (1.0 - (-9.0 * dt).exp())
+// [design] Game units, radians and seconds. The resting bank never steers.
+const STOP_SPEED: f32 = 30.0;
+const FOOT_OUT: f32 = 0.35 * 70.0;
+const REST_BANK: f32 = 6_f32.to_radians();
+const FOOT_TIME: f32 = 0.30;
+
+#[derive(Default)]
+struct Stop {
+    amount: f32,
+    ground: Option<Vec3>,
+}
+
+impl Stop {
+    fn step(&mut self, hit: Option<Vec3>, dt: f32) {
+        if hit.is_some() {
+            static ON: std::sync::Once = std::sync::Once::new();
+            ON.call_once(|| info!("mod ride: stop pose on"));
+        }
+        self.ground = hit.or(self.ground);
+        let direction = if hit.is_some() { 1.0 } else { -1.0 };
+        self.amount = (self.amount + direction * dt / FOOT_TIME).clamp(0.0, 1.0);
+        if self.amount == 0.0 {
+            self.ground = None;
+        }
+    }
+
+    fn blend(&self) -> f32 {
+        self.amount * self.amount * (3.0 - 2.0 * self.amount)
+    }
 }
 
 fn bike_rotation(yaw: f32, pitch: f32, lean: f32) -> Quat {
     // Local +X joins the tyre contacts. Positive yaw turns toward Bevy -Z.
     Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
+}
+
+// [design] Cosmetic roll about the contact line, fading over walking speed.
+const IDLE_ROLL: f32 = 0.045_f32.to_radians();
+const IDLE_HZ: f32 = 11.0;
+
+fn vibration(seconds: f32, speed: f32) -> f32 {
+    let fade = (1.0 - speed.abs() / STOP_SPEED).max(0.0);
+    IDLE_ROLL * fade * (seconds * IDLE_HZ * std::f32::consts::TAU).sin()
 }
 
 fn drive(
@@ -769,9 +926,12 @@ fn drive(
         .as_deref_mut()
         .map(|p| axle_road(p, start, old, pitch, bike))
         .unwrap_or([None; 2]);
+    let was_airborne = m.suspension.airborne();
+    let impact_vz = m.suspension.vz;
     m.suspension.comp = m
         .suspension
         .compression(initial, start.z, pitch.cos() * m.pose.lean.cos());
+    let previous_speed = m.speed;
     if m.suspension.airborne() {
         // No tyre forces in flight, including drag and braking.
         let (distance, turn) = airborne_motion(m.speed, m.controls, top, dt);
@@ -780,7 +940,16 @@ fn drive(
         m.pos += Vec3::new(heading.cos(), heading.sin(), 0.0) * distance;
     } else {
         m.flight_yaw = None;
-        integrate(&mut m.pos, &mut m.yaw, &mut m.speed, m.controls, top, dt);
+        let gravity = phys.as_deref().map_or(686.0, |p| p.world.params.gravity);
+        m.bank.integrate(
+            gravity,
+            &mut m.pos,
+            &mut m.yaw,
+            &mut m.speed,
+            m.controls,
+            top,
+            dt,
+        );
     }
     let direction = m.speed.signum();
     if m.speed != 0.0 {
@@ -805,14 +974,42 @@ fn drive(
             info!("mod ride: suspension on");
             info!("mod ride: gravity on");
         });
-        m.pose.lean = lean_angle(
-            m.pose.lean,
-            (m.yaw - old) / dt.max(f32::EPSILON),
-            m.speed,
-            dt,
-        );
+        m.pose.lean = m.bank.angle;
+        let stopping =
+            m.speed.abs() < STOP_SPEED && (m.speed == 0.0 || m.speed.abs() < previous_speed.abs());
+        let hit = if stopping && !m.suspension.airborne() {
+            let left = Quat::from_rotation_z(m.yaw) * Vec3::Y;
+            let peg = m.pose.pegs[0].unwrap_or(m.pos + left * 12.6);
+            let origin = peg + left * FOOT_OUT + Vec3::Z * STEP_HEIGHT;
+            let filter = road_filter(p, bike);
+            p.world
+                .queries_no_hitvol()
+                .ray(
+                    origin.to_array(),
+                    Vec3::NEG_Z.to_array(),
+                    STEP_HEIGHT + 60.0,
+                    &filter,
+                )
+                .map(|h| Vec3::from_array(h.point))
+                .filter(|pt| pt.is_finite() && (pt.z - m.pos.z).abs() <= STEP_HEIGHT)
+        } else {
+            None
+        };
+        // Carry the retracting foot with the bike during a hard launch.
+        if hit.is_none() {
+            if let Some(foot) = &mut m.stop.ground {
+                *foot += m.pos - start;
+            }
+        }
+        m.stop.step(hit, dt);
+        m.pose.lean += (REST_BANK - m.pose.lean) * m.stop.blend();
+        m.suspension
+            .load((m.speed - previous_speed) / dt.max(f32::EPSILON), dt);
         m.suspension
             .step(&mut m.pos.z, road, m.pose.lean, p.world.params.gravity, dt);
+        if was_airborne && !m.suspension.airborne() {
+            m.motion.land(impact_vz);
+        }
     } else {
         m.pos = start;
         m.yaw = old;
@@ -835,22 +1032,27 @@ fn drive(
                 + Vec3::Y * (m.suspension.comp[i] - SAG[i]) / root.scale.y.max(f32::EPSILON);
         }
     }
-    m.angle = steer_angle(
-        m.angle,
-        if m.speed != 0.0 {
-            m.controls.steer
-        } else {
-            0.0
-        },
-        dt,
-    );
+    m.angle = steer_angle(m.angle, m.controls.steer, m.speed, dt);
     if let Some((node, rest)) = m.steering {
         if let Ok(mut tf) = bars.get_mut(node) {
+            if m.angle != 0.0 {
+                static ON: std::sync::Once = std::sync::Once::new();
+                ON.call_once(|| info!("mod ride: steering bars on"));
+            }
             tf.rotation = rest * Quat::from_rotation_y(m.angle);
         }
     }
     root.translation = space::to_bevy(m.pos.to_array());
-    root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean);
+    let idle = if m.suspension.airborne() {
+        0.0
+    } else {
+        vibration(time.elapsed_secs(), m.speed)
+    };
+    if idle != 0.0 {
+        static ON: std::sync::Once = std::sync::Once::new();
+        ON.call_once(|| info!("mod ride: idle vibration on"));
+    }
+    root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean + idle);
 }
 
 // Ignore chassis proxies for picking. Use the normal activation ray and the
@@ -972,7 +1174,9 @@ impl Bikes<'_, '_> {
             rider,
             heading,
             lean: m.pose.lean,
+            turn_lean: m.bank.angle,
             pitch: m.suspension.pitch,
+            left_ground: m.stop.ground.map(|pt| (pt, m.stop.blend())),
             eye: rider + Vec3::from_array(space::to_game(tf.rotation * Vec3::Y * 49.0)),
             grips: [mesh.grip_l, mesh.grip_r].map(target),
             pegs: [mesh.peg_l, mesh.peg_r].map(target),
@@ -1174,8 +1378,11 @@ fn mount(
     };
     let forward = tf.rotation * Vec3::X;
     let m = ride.mounted.insert(Mount {
+        bank: default(),
         sweep: Sweep::Idle,
+        stop: default(),
         pose: default(),
+        motion: default(),
         look: default(),
         chase: None,
         steering: mesh
@@ -1362,6 +1569,26 @@ mod tests {
     }
 
     #[test]
+    fn camera_is_quiet_at_rest_and_landing_decays() {
+        let mut motion = CameraMotion::default();
+        assert_eq!(motion.pitch(0.0, 0.02), 0.0);
+        assert!(motion.pitch(1.0, 0.01).abs() > 0.0);
+        motion.land(-LAND_SPEED);
+        assert!(motion.pitch(0.0, 0.05) < -0.01);
+        assert!(motion.pitch(0.0, 1.0).abs() < 0.0001);
+        let mut ride = RideToggle::default();
+        let mut p = Projection::Perspective(default());
+        if let Projection::Perspective(lens) = &mut p {
+            ride.fov = Some((lens.fov, lens.fov + FOV_GAIN));
+            lens.fov += FOV_GAIN;
+        }
+        ride.restore_fov(Some(&mut p));
+        assert!(
+            matches!(p,Projection::Perspective(lens) if lens.fov == PerspectiveProjection::default().fov)
+        );
+    }
+
+    #[test]
     fn chase_clips_to_wall_but_ignores_own_chassis() {
         let mut p = PhysState::default();
         let id = RIDE_IDS.start;
@@ -1412,6 +1639,21 @@ mod tests {
             assert!(p.world.set_script_layer(500, 0, layer));
             let eye = Chase::default().clip_camera(&mut p, None, Vec3::ZERO, arm, 0.016);
             assert!((eye - arm).length() < 0.001);
+        }
+    }
+
+    #[test]
+    fn braking_dives_and_acceleration_squats() {
+        for sign in [-1.0, 1.0] {
+            let mut s = Suspension::default();
+            let mut z = 0.0;
+            for _ in 0..120 {
+                s.load(sign * ACCEL, 1.0 / 60.0);
+                s.step(&mut z, [Some(0.0); 2], 0.0, 686.7, 1.0 / 60.0);
+            }
+            assert!(sign * s.pitch.to_degrees() > 1.5);
+            assert!(sign * (s.comp[0] - SAG[0]) < 0.0);
+            assert!(sign * (s.comp[1] - SAG[1]) > 0.0);
         }
     }
 
@@ -1592,7 +1834,8 @@ mod tests {
             .add_static_box(505, [HALF[0] + 2.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
         for steer in [-1.0, 1.0] {
             let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
-            integrate(
+            Bank::default().integrate(
+                686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -1696,7 +1939,9 @@ mod tests {
             throttle: -1.0,
             steer: 0.0,
         };
-        integrate(&mut pos, &mut yaw, &mut speed, brake, MAX_SPEED, MAX_DT);
+        Bank::default().integrate(
+            686.0, &mut pos, &mut yaw, &mut speed, brake, MAX_SPEED, MAX_DT,
+        );
         let result = constrain(
             &mut phys,
             Vec3::ZERO,
@@ -1723,7 +1968,9 @@ mod tests {
                 throttle,
                 steer: 1.0,
             };
-            integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, MAX_DT);
+            Bank::default().integrate(
+                686.0, &mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, MAX_DT,
+            );
             assert_eq!(yaw, TURN_CREEP * MAX_DT);
         }
     }
@@ -1791,11 +2038,14 @@ mod tests {
     fn full_turn_banks_about_the_contact_line() {
         for sign in [-1.0, 1.0] {
             let rate = sign * turn_rate(650.0, MAX_SPEED);
-            let mut lean = 0.0;
+            let mut bank = Bank::default();
+            let first = bank.steer(rate, 650.0, 686.0, 1.0 / 60.0);
+            assert!(first.abs() < rate.abs() * 0.1);
             for _ in 0..120 {
-                lean = lean_angle(lean, rate, 650.0, 1.0 / 60.0);
+                bank.steer(rate, 650.0, 686.0, 1.0 / 60.0);
             }
-            assert!((lean.to_degrees() - sign * 15.0).abs() < 0.001);
+            let lean = bank.angle;
+            assert!((686.0 * lean.tan() / 650.0 - rate).abs() < 1e-5);
             let rotation = bike_rotation(FRAC_PI_2, 0.0, lean);
             assert!((rotation * Vec3::X).distance(Vec3::NEG_Z) < 1e-5);
             assert!(((rotation * Vec3::Y).x + lean.sin()).abs() < 1e-5);
@@ -1809,18 +2059,41 @@ mod tests {
         assert!((angle + FRAC_PI_2).abs() < 1e-5);
         assert_eq!(wheel_angle(0.0, 23.2), -1.0);
         assert_eq!(wheel_angle(-1.0, 0.0), -1.0);
-        let left = lean_angle(0.0, TURN_HIGH, MAX_SPEED, MAX_DT);
-        assert!(left > 0.0 && left < 15f32.to_radians());
-        assert_eq!(lean_angle(0.0, -TURN_HIGH, MAX_SPEED, MAX_DT), -left);
-        assert!(lean_angle(left, TURN_HIGH, 0.0, MAX_DT) < left);
+        let mut bank = Bank::default();
+        for _ in 0..60 {
+            bank.steer(3.0, MAX_SPEED, 686.0, MAX_DT);
+        }
+        assert!((bank.angle - BANK_LIMIT).abs() < 1e-5);
+        assert_eq!(bank.steer(-TURN_CREEP, -20.0, 686.0, MAX_DT), -TURN_CREEP);
+        assert!(bank.angle < BANK_LIMIT);
     }
     #[test]
+    fn stop_releases_over_three_tenths() {
+        let mut stop = Stop::default();
+        stop.step(Some(Vec3::ZERO), FOOT_TIME);
+        assert_eq!(stop.blend(), 1.0);
+        stop.step(None, FOOT_TIME * 0.5);
+        assert_eq!(stop.blend(), 0.5);
+        stop.step(None, FOOT_TIME * 0.5);
+        assert!(stop.ground.is_none());
+    }
+
+    #[test]
     fn bars_ease_clamp_and_return_to_rest() {
-        let step = steer_angle(0.0, 1.0, 0.01);
+        let step = steer_angle(0.0, 1.0, 0.0, 0.01);
         assert!((step - 0.06).abs() < 1e-6);
-        assert_eq!(steer_angle(0.0, 2.0, 1.0), MAX_STEER_ANGLE);
-        assert_eq!(steer_angle(0.0, -2.0, 1.0), -MAX_STEER_ANGLE);
-        assert_eq!(steer_angle(step, 0.0, 0.05), 0.0);
+        assert_eq!(steer_angle(0.0, 2.0, 0.0, 1.0), MAX_STEER_ANGLE);
+        assert_eq!(steer_angle(0.0, -2.0, 0.0, 1.0), -MAX_STEER_ANGLE);
+        assert_eq!(steer_angle(step, 0.0, 0.0, 0.05), 0.0);
+        assert!((steer_angle(0.0, 1.0, MAX_SPEED, 1.0) - FAST_LOCK).abs() < 1e-6);
+    }
+
+    #[test]
+    fn idle_roll_is_bounded_and_fades_out() {
+        let peak = 0.25 / IDLE_HZ;
+        assert!((vibration(peak, 0.0) - IDLE_ROLL).abs() < 1e-7);
+        assert_eq!(vibration(peak, -STOP_SPEED), 0.0);
+        assert_eq!(vibration(peak, MAX_SPEED), 0.0);
     }
 
     #[test]
@@ -1858,7 +2131,8 @@ mod tests {
     #[test]
     fn idle_stays_put_and_braking_reaches_zero_before_reverse() {
         let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
-        integrate(
+        Bank::default().integrate(
+            686.0,
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -1869,7 +2143,8 @@ mod tests {
         assert_eq!(pos, Vec3::ZERO);
         speed = MAX_SPEED;
         for _ in 0..20 {
-            integrate(
+            Bank::default().integrate(
+                686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -1896,7 +2171,8 @@ mod tests {
             steer: 0.0,
         };
         for _ in 0..60 {
-            integrate(
+            Bank::default().integrate(
+                686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -1910,7 +2186,8 @@ mod tests {
         assert!(pos.x > 0.0 && pos.x < MAX_SPEED);
         let start = pos;
         for _ in 0..60 {
-            integrate(
+            Bank::default().integrate(
+                686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -1929,14 +2206,19 @@ mod tests {
             throttle: 1.0,
             steer: 1.0,
         };
-        integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, 10.0);
-        assert!((yaw - TURN_HIGH * MAX_DT).abs() < 1e-6);
+        let mut bank = Bank::default();
+        bank.integrate(
+            686.0, &mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, 10.0,
+        );
+        assert!(yaw < TURN_HIGH * MAX_DT);
         assert!((pos.length() - MAX_SPEED * MAX_DT).abs() < 1e-4);
         assert!(pos.y > 0.0);
         for _ in 1..20 {
-            integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, MAX_DT);
+            bank.integrate(
+                686.0, &mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, MAX_DT,
+            );
         }
-        assert!((yaw - TURN_HIGH).abs() < 1e-5);
+        assert!((0.8 * TURN_HIGH..TURN_HIGH).contains(&yaw));
     }
 
     #[test]
