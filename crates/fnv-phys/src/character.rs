@@ -2198,7 +2198,7 @@ fn solid_for(ignore: crate::layers::LayerSet, passes: bool, carrier: Option<Key>
     }
 }
 
-fn solid_owner(owner: Option<Owner>, ignore: crate::layers::LayerSet, passes: bool) -> bool {
+pub(crate) fn solid_owner(owner: Option<Owner>, ignore: crate::layers::LayerSet, passes: bool) -> bool {
     match owner {
         Some(Owner::Ref { layer, .. }) => !ignore.contains(layer),
         Some(Owner::Actor { .. }) => false,

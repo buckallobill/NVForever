@@ -98,6 +98,9 @@ enum Sweep {
 
 struct Mount {
     bank: Bank,
+    slip: f32,
+    throttle_cut: f32,
+    contact: Option<fnv_phys::Owner>,
     sweep: Sweep,
     stop: Stop,
     pose: RidePose,
@@ -162,6 +165,28 @@ impl CameraMotion {
 struct Chase {
     yaw: f32,
     pull_in: f32,
+    swing: f32,
+    lift: f32,
+}
+
+// [design] 70 game units/m. Keep the lens clear of the seated rider.
+const MIN_ARM: f32 = 98.0;
+const MAX_LIFT: f32 = 105.0;
+const ORBIT_STEP: f32 = 15_f32.to_radians();
+
+struct CameraOrbit {
+    at: Vec3,
+    center: Vec3,
+    yaw: f32,
+    offset: f32,
+    distance: f32,
+}
+
+impl CameraOrbit {
+    fn aim(&self, eye: Vec3, t: &mut Transform) {
+        t.translation = space::to_bevy(eye.to_array());
+        t.look_at(space::to_bevy(self.at.to_array()), Vec3::Y);
+    }
 }
 
 impl Chase {
@@ -169,8 +194,7 @@ impl Chase {
         &mut self,
         phys: &mut PhysState,
         bike: Option<u32>,
-        at: Vec3,
-        arm: Vec3,
+        orbit: &CameraOrbit,
         dt: f32,
     ) -> Vec3 {
         // Match control's third-person filter and PhysState::ray's player exclusion.
@@ -183,30 +207,85 @@ impl Chase {
         if let Some(c) = &phys.player {
             filter.exclude.push(c.key());
         }
+        let at = orbit.at;
         let from = fnv_collide::Iso {
             translation: at.to_array(),
             ..fnv_collide::Iso::IDENTITY
         };
-        let len = arm.length();
-        let (target, minimum) = match phys.world.queries_no_hitvol().sweep(
-            &fnv_collide::Shape::Sphere { radius: 10.0 },
-            &from,
-            arm.to_array(),
-            &filter,
-        ) {
-            Ok(Some(hit)) => {
-                // Sphere travel stays on-axis even when the contact is on a corner.
-                let blocked = len * (1.0 - hit.fraction);
-                // [design] Ease toward 8 units of clearance, always keeping at least 2.
-                (blocked + 8.0, blocked + 2.0)
-            }
-            Ok(None) => (0.0, 0.0),
-            Err(_) => (len, len),
+        // Enclose the rotated chassis in a sphere plus the lens radius. Beyond
+        // the far intersection every point on this arm is safe for pull-in.
+        let radius = Vec3::from_array(HALF).length() + 10.0;
+        let delta = orbit.center - at;
+        let mut probe = |swing: f32, lift: f32| {
+            let yaw = orbit.yaw + orbit.offset + swing;
+            let arm =
+                Vec3::Z * (77.0 + lift) - Quat::from_rotation_z(yaw) * Vec3::X * orbit.distance;
+            let dir = arm.normalize();
+            let along = delta.dot(dir);
+            let disc = radius * radius - delta.length_squared() + along * along;
+            let floor = if disc >= 0.0 {
+                MIN_ARM.max(along + disc.sqrt())
+            } else {
+                MIN_ARM
+            };
+            let len = arm.length().max(floor);
+            let clear = match phys.world.queries_no_hitvol().sweep(
+                &fnv_collide::Shape::Sphere { radius: 10.0 },
+                &from,
+                (dir * len).to_array(),
+                &filter,
+            ) {
+                Ok(Some(hit)) => len * hit.fraction - 2.0,
+                Ok(None) => len,
+                Err(_) => return None,
+            };
+            (clear >= floor).then_some((dir, len, floor, clear))
         };
+
+        // Prefer the requested azimuth, then search both ways, rearward first
+        // on ties. Try the lower arm too in case there is an overhang.
+        let rear = -orbit.offset.sin().signum();
+        let mut choice = None;
+        'search: for step in 0..=12 {
+            for sign in [rear, -rear] {
+                let swing = sign * step as f32 * ORBIT_STEP;
+                for lift in [0.0, MAX_LIFT * 0.5, MAX_LIFT] {
+                    if let Some(sample) = probe(swing, lift) {
+                        choice = Some((swing, lift, sample));
+                        break 'search;
+                    }
+                }
+                if step == 0 || step == 12 {
+                    break;
+                }
+            }
+        }
+        let Some((swing, lift, safe)) = choice else {
+            // Fully enclosed or overlapping at the pivot. Preserve framing
+            // and self-clearance even when no world-clear arm exists.
+            return at + Vec3::Z * MIN_ARM.max(delta.z + radius);
+        };
+        let ease = 1.0 - (-dt / 0.15).exp();
+        let diff = swing - self.swing;
+        let next = self.swing + diff.sin().atan2(diff.cos()) * ease;
+        let height = self.lift + (lift - self.lift) * ease;
+        // A sudden obstruction can invalidate the interpolated arm immediately.
+        let (dir, len, floor, clear) = if self.swing == swing && self.lift == lift {
+            safe
+        } else if let Some(sample) = probe(next, height) {
+            self.swing = next;
+            self.lift = height;
+            sample
+        } else {
+            self.swing = swing;
+            self.lift = lift;
+            safe
+        };
+        let target = if clear < len { len - clear + 6.0 } else { 0.0 };
         let tau = if target > self.pull_in { 0.035 } else { 0.25 };
         self.pull_in += (target - self.pull_in) * (1.0 - (-dt / tau).exp());
-        self.pull_in = self.pull_in.max(minimum).min(len);
-        at + arm.normalize_or_zero() * (len - self.pull_in)
+        self.pull_in = self.pull_in.clamp(len - clear, len - floor);
+        at + dir * (len - self.pull_in)
     }
 }
 
@@ -250,7 +329,7 @@ impl RideToggle {
         }
         let chase = m.chase.get_or_insert(Chase {
             yaw: m.yaw,
-            pull_in: 0.0,
+            ..default()
         });
         // Drive yaw is continuous. Only the chase angle trails turns.
         chase.yaw += (m.yaw - chase.yaw) * (1.0 - (-dt / 0.15).exp());
@@ -259,13 +338,16 @@ impl RideToggle {
             Some((offset, distance)) => (m.yaw + offset, distance),
             None => (chase.yaw, (4.0 + 0.8 * speed) * 70.0),
         };
-        // [design] Aim 1.1 m above the seat from 1.8 m above it (70 units/m).
-        let at = m.pose.rider + Vec3::Z * 77.0;
-        let arm = Vec3::Z * 49.0 - Quat::from_rotation_z(angle) * Vec3::X * distance;
-        let eye = chase.clip_camera(phys, self.chassis.get(&m.root).copied(), at, arm, dt);
-        t.translation = space::to_bevy(eye.to_array());
-        // Keep the view direction even when the sphere starts inside a wall.
-        t.look_to(space::to_bevy((-arm).to_array()), Vec3::Y);
+        // Sweep from the rider's eye so the reverse sightline stays clear.
+        let orbit = CameraOrbit {
+            at: m.pose.eye,
+            center: m.pos + (m.pose.eye - m.pose.rider).normalize_or_zero() * HALF[2],
+            yaw: m.yaw,
+            offset: angle - m.yaw,
+            distance,
+        };
+        let eye = chase.clip_camera(phys, self.chassis.get(&m.root).copied(), &orbit, dt);
+        orbit.aim(eye, t);
         let bump = m.motion.pitch(speed, dt);
         if self.orbit.is_none() {
             if speed > 0.0 || bump != 0.0 || m.pose.lean != 0.0 {
@@ -684,6 +766,19 @@ fn road_filter(phys: &PhysState, bike: Option<u32>) -> fnv_phys::Filter {
     filter
 }
 
+// [design] Retain 96% of tangent speed and reflect 15% of normal speed.
+const RESTITUTION: f32 = 0.15;
+const SLIDE_RETENTION: f32 = 0.96;
+
+fn rebound(velocity: Vec3, normal: [f32; 3]) -> Vec3 {
+    let n = Vec3::from_array(normal)
+        .with_z(0.0)
+        .try_normalize()
+        .unwrap_or_else(|| -velocity.normalize_or_zero());
+    let incoming = n * velocity.dot(n).min(0.0);
+    (velocity - incoming) * SLIDE_RETENTION - incoming * RESTITUTION
+}
+
 fn constrain(
     phys: &mut PhysState,
     start: Vec3,
@@ -692,6 +787,7 @@ fn constrain(
     yaw: &mut f32,
     speed: &mut f32,
     bike: Option<u32>,
+    slip: &mut f32,
 ) -> Sweep {
     // Leave the step clearance out of the sweep only. The parked box reaches the floor.
     let [length, width, half_height] = HALF;
@@ -704,9 +800,19 @@ fn constrain(
         rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
     };
     // Uphill terrain overlap can return a horizontal wall normal.
-    let mut filter = road_filter(phys, bike);
-    filter.no_terrain = true;
-    let queries = phys.world.queries_no_hitvol();
+    let mut filter = fnv_phys::Filter {
+        no_terrain: true,
+        ..default()
+    };
+    filter.exclude.extend(bike.map(fnv_phys::Key::Ref));
+    let (ignore, passes) = if let Some(c) = &phys.player {
+        filter.exclude.push(c.key());
+        filter.exclude.extend(c.carrier);
+        (c.ignore_layers, c.passes_characters)
+    } else {
+        (fnv_phys::layers::character_ignores(), false)
+    };
+    let queries = phys.world.queries_no_hitvol().for_character(ignore, passes);
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
     // [design] The bike takes 50 degrees. PLAYER_MAX_SLOPE_DEG is 47 on foot.
@@ -757,7 +863,7 @@ fn constrain(
     }
     let start = center;
     let forward = Quat::from_rotation_z(*yaw) * Vec3::X;
-    let dir = forward * speed.signum();
+    let dir = Quat::from_rotation_z(*slip) * forward * speed.signum();
     let motion = dir * distance;
     *pos = start + motion;
     // Ignore separating contacts on both casts, including when backing out.
@@ -769,24 +875,19 @@ fn constrain(
             let travel = distance * hit.fraction;
             let advance = (travel - 1.0).max(0.0);
             *pos = start + dir * advance;
+            let initial = speed.abs();
+            let mut outgoing = rebound(dir * initial, hit.normal);
             let tangent = Vec3::Z
                 .cross(Vec3::from_array(hit.normal))
                 .normalize_or_zero();
-            let along = dir.dot(tangent);
-            // Treat numerical noise in a head-on normal as a full stop.
-            if along.abs() < 1e-4 {
-                *speed = 0.0;
-                return Sweep::Hit(travel, hit);
-            }
-            *speed *= along.abs();
-            let slide = tangent * (along * (distance - advance));
+            let slide = tangent * (dir.dot(tangent) * SLIDE_RETENTION * (distance - advance));
             if slide.length_squared() > 0.0 {
                 match cast(*pos, slide) {
                     Ok(None) => *pos += slide,
                     Ok(Some(block)) => {
                         let free = (slide.length() * block.fraction - 1.0).max(0.0);
                         *pos += slide.normalize() * free;
-                        *speed = 0.0;
+                        outgoing = rebound(outgoing, block.normal);
                     }
                     Err(_) => {
                         *speed = 0.0;
@@ -794,6 +895,11 @@ fn constrain(
                     }
                 }
             }
+            // Bound total loss even if the slide hits a second wall in a corner.
+            let sign = outgoing.dot(forward).signum();
+            *speed = sign * outgoing.length().clamp(initial * RESTITUTION, initial);
+            let axis = outgoing * sign;
+            *slip = forward.cross(axis).z.atan2(forward.dot(axis));
             Sweep::Hit(travel, hit)
         }
         Ok(None) => Sweep::Clear(distance),
@@ -932,6 +1038,11 @@ fn drive(
         .suspension
         .compression(initial, start.z, pitch.cos() * m.pose.lean.cos());
     let previous_speed = m.speed;
+    let mut controls = m.controls;
+    if m.throttle_cut > 0.0 {
+        controls.throttle = 0.0;
+        m.throttle_cut = (m.throttle_cut - dt).max(0.0);
+    }
     if m.suspension.airborne() {
         // No tyre forces in flight, including drag and braking.
         let (distance, turn) = airborne_motion(m.speed, m.controls, top, dt);
@@ -946,7 +1057,7 @@ fn drive(
             &mut m.pos,
             &mut m.yaw,
             &mut m.speed,
-            m.controls,
+            controls,
             top,
             dt,
         );
@@ -957,7 +1068,40 @@ fn drive(
         ON.call_once(|| info!("mod ride: movement on"));
     }
     if let Some(p) = phys.as_deref_mut() {
-        m.sweep = constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed, bike);
+        if m.speed == 0.0 {
+            m.slip = 0.0;
+        }
+        let incoming = m.speed.abs();
+        m.sweep = constrain(
+            p,
+            start,
+            old,
+            &mut m.pos,
+            &mut m.yaw,
+            &mut m.speed,
+            bike,
+            &mut m.slip,
+        );
+        let mut kick = 0.0_f32;
+        if let Sweep::Hit(_, hit) = &m.sweep {
+            let lost = (incoming - m.speed.abs()).max(0.0);
+            if m.contact.replace(hit.owner) != Some(hit.owner) {
+                info!(
+                    "mod ride: impact lost={lost:.1} normal={:.3?} owner={:?}",
+                    hit.normal, hit.owner
+                );
+                kick = lost;
+            }
+            if lost > 400.0 {
+                m.throttle_cut = 0.4;
+            }
+        } else if matches!(m.sweep, Sweep::Clear(_)) {
+            m.contact = None;
+            if !was_airborne {
+                // Tyres gradually recover grip after a slide.
+                m.slip *= (-4.0 * dt).exp();
+            }
+        }
         let mut road = if m.pos == start && m.yaw == old {
             initial
         } else {
@@ -1008,7 +1152,10 @@ fn drive(
         m.suspension
             .step(&mut m.pos.z, road, m.pose.lean, p.world.params.gravity, dt);
         if was_airborne && !m.suspension.airborne() {
-            m.motion.land(impact_vz);
+            kick = kick.max(-impact_vz);
+        }
+        if kick > 0.0 {
+            m.motion.land(-kick);
         }
     } else {
         m.pos = start;
@@ -1379,6 +1526,9 @@ fn mount(
     let forward = tf.rotation * Vec3::X;
     let m = ride.mounted.insert(Mount {
         bank: default(),
+        slip: 0.0,
+        throttle_cut: 0.0,
+        contact: None,
         sweep: Sweep::Idle,
         stop: default(),
         pose: default(),
@@ -1588,40 +1738,88 @@ mod tests {
         );
     }
 
+    fn parked_orbit(offset: f32) -> CameraOrbit {
+        CameraOrbit {
+            at: Vec3::Z * 94.0,
+            center: Vec3::Z * HALF[2],
+            yaw: 0.0,
+            offset,
+            distance: 280.0,
+        }
+    }
+
     #[test]
     fn chase_clips_to_wall_but_ignores_own_chassis() {
         let mut p = PhysState::default();
         let id = RIDE_IDS.start;
-        assert!(p.world.add_kinematic_box(id, [0.0; 3], HALF));
+        let mut orbit = parked_orbit(0.0);
+        // Start inside the excluded proxy to exercise the filter.
+        orbit.at = orbit.center;
+        assert!(p.world.add_kinematic_box(id, orbit.center.to_array(), HALF));
         assert!(p
             .world
-            .add_static_box(500, [-105.0, 0.0, 0.0], [5.0, 50.0, 50.0]));
+            .add_static_box(500, [-145.0, 0.0, 75.0], [5.0, 50.0, 75.0]));
         let mut chase = Chase::default();
-        let arm = Vec3::NEG_X * 280.0;
-        let eye = chase.clip_camera(&mut p, Some(id), Vec3::ZERO, arm, 0.016);
-        assert!((82.0..=88.01).contains(&-eye.x));
-        let clear = chase.clip_camera(&mut p, Some(id), Vec3::ZERO, -arm, 0.016);
+        let eye = chase.clip_camera(&mut p, Some(id), &orbit, 0.016);
+        assert!((121.0..=128.1).contains(&-eye.x));
+        orbit.offset = std::f32::consts::PI;
+        let clear = chase.clip_camera(&mut p, Some(id), &orbit, 0.016);
         assert!(clear.x > -eye.x && clear.x < 280.0);
+    }
 
-        // Less than a sphere radius left: the margin must never push past the pivot.
-        let at = Vec3::NEG_X * 95.0;
-        assert_eq!(chase.clip_camera(&mut p, Some(id), at, arm, 0.016), at);
+    #[test]
+    fn half_metre_side_wall_keeps_rider_in_view() {
+        let mut p = PhysState::default();
+        let orbit = parked_orbit(FRAC_PI_2);
+        let id = RIDE_IDS.start;
+        assert!(p.world.add_kinematic_box(id, orbit.center.to_array(), HALF));
+        assert!(p
+            .world
+            .add_static_box(500, [0.0, -40.0, 150.0], [500.0, 5.0, 300.0]));
+        let mut chase = Chase::default();
+        for _ in 0..30 {
+            let eye = chase.clip_camera(&mut p, Some(id), &orbit, 0.016);
+            assert!(eye.distance(orbit.at) >= MIN_ARM - 0.001);
+            assert!((eye - orbit.center)
+                .abs()
+                .cmpgt(Vec3::from_array(HALF) + Vec3::splat(10.0))
+                .any());
+            assert!(eye.y > -25.0 && eye.x < 0.0);
+            let mut view = Transform::default();
+            orbit.aim(eye, &mut view);
+            let rider = space::to_bevy(orbit.at.to_array()) - view.translation;
+            assert!((view.rotation * Vec3::NEG_Z).dot(rider.normalize()) > 0.999);
+        }
+    }
+
+    #[test]
+    fn low_wall_lifts_before_swinging_and_eases_back() {
+        let mut p = PhysState::default();
+        let orbit = parked_orbit(FRAC_PI_2);
+        assert!(p
+            .world
+            .add_static_box(500, [0.0, -65.0, 56.0], [200.0, 5.0, 56.0]));
+        let mut chase = Chase::default();
+        let eye = chase.clip_camera(&mut p, None, &orbit, 0.016);
+        assert!(eye.x.abs() < 0.001 && eye.y < -270.0);
+        assert!(chase.lift > 0.0 && chase.lift <= MAX_LIFT);
+        let lower = chase.clip_camera(&mut PhysState::default(), None, &orbit, 0.016);
+        assert!(lower.z < eye.z && lower.z > orbit.at.z + 77.0);
     }
 
     #[test]
     fn side_camera_catches_off_axis_corner_without_switching_sides() {
         let mut p = PhysState::default();
-        let at = Vec3::new(30.0, 20.0, 77.0);
-        let arm = Vec3::new(0.0, -280.0, 49.0);
+        let orbit = parked_orbit(FRAC_PI_2);
         // A center ray misses the box by five units.
         assert!(p
             .world
-            .add_static_box(500, [40.0, -85.0, 95.0], [5.0, 5.0, 50.0]));
+            .add_static_box(500, [10.0, -145.0, 130.0], [5.0, 5.0, 50.0]));
         let mut chase = Chase::default();
         for _ in 0..30 {
-            let offset = chase.clip_camera(&mut p, None, at, arm, 0.016) - at;
-            assert!((-100.0..-75.0).contains(&offset.y));
-            assert!(offset.cross(arm.normalize()).length() < 0.001);
+            let offset = chase.clip_camera(&mut p, None, &orbit, 0.016) - orbit.at;
+            assert!((-135.0..-120.0).contains(&offset.y));
+            assert!(offset.x.abs() < 0.001);
         }
     }
 
@@ -1630,15 +1828,15 @@ mod tests {
         let mut p = PhysState::default();
         assert!(p
             .world
-            .add_static_box(500, [50.0, 0.0, 0.0], [1.0, 50.0, 50.0]));
-        let arm = Vec3::X * 280.0;
+            .add_static_box(500, [50.0, 0.0, 100.0], [1.0, 50.0, 50.0]));
+        let orbit = parked_orbit(std::f32::consts::PI);
         for layer in [
             fnv_phys::layers::ACTOR_ZONE,
             fnv_phys::layers::NON_COLLIDABLE,
         ] {
             assert!(p.world.set_script_layer(500, 0, layer));
-            let eye = Chase::default().clip_camera(&mut p, None, Vec3::ZERO, arm, 0.016);
-            assert!((eye - arm).length() < 0.001);
+            let eye = Chase::default().clip_camera(&mut p, None, &orbit, 0.016);
+            assert!((eye.x - 280.0).abs() < 0.001);
         }
     }
 
@@ -1748,7 +1946,9 @@ mod tests {
             let start = Vec3::new(512.0 - AXLE_OFFSET, 550.0, 0.0);
             let mut pos = start + Vec3::X * 35.0;
             let (mut yaw, mut speed) = (0.0, MAX_SPEED);
-            let sweep = constrain(&mut phys, start, yaw, &mut pos, &mut yaw, &mut speed, None);
+            let sweep = constrain(
+                &mut phys, start, yaw, &mut pos, &mut yaw, &mut speed, None, &mut 0.0,
+            );
             assert!(matches!(sweep, Sweep::Clear(_)), "{sweep:?}");
             let road = axle_road(&mut phys, pos, yaw, 0.0, None);
             let moved = passable(start, &mut pos, yaw, 0.0, road);
@@ -1785,7 +1985,8 @@ mod tests {
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                None
+                None,
+                &mut 0.0
             ),
             Sweep::Clear(_)
         ));
@@ -1801,9 +2002,10 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert!((pos.x - 18.5).abs() < 0.1);
-        assert_eq!(speed, 0.0);
+        assert!((speed + 105.0).abs() < 0.1);
     }
 
     #[test]
@@ -1821,6 +2023,7 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert_eq!(pos.x, 35.0);
         assert_eq!(speed, MAX_SPEED);
@@ -1854,6 +2057,7 @@ mod tests {
                 &mut yaw,
                 &mut speed,
                 None,
+                &mut 0.0,
             );
             assert!(yaw * steer > 0.0);
             let nose = pos.x + HALF[0] * yaw.cos() + HALF[1] * yaw.sin().abs();
@@ -1877,6 +2081,7 @@ mod tests {
                 &mut yaw,
                 &mut speed,
                 None,
+                &mut 0.0,
             );
             assert!(matches!(result, Sweep::Clear(_)), "{result:?}");
             assert_eq!(pos, Vec3::X * 0.25);
@@ -1900,9 +2105,66 @@ mod tests {
                 &mut yaw,
                 &mut speed,
                 None,
+                &mut 0.0,
             );
             assert_eq!(pos.x, expected);
         }
+    }
+
+    #[test]
+    fn plant_on_character_ignored_layer_does_not_block() {
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        let mut phys = PhysState::default();
+        let plant = CollisionObject {
+            node: None,
+            node_block: 0,
+            node_transform: Iso::IDENTITY,
+            body_transform: Iso::IDENTITY,
+            motion: Motion::Static,
+            layer: fnv_phys::layers::TRANSPARENT_SMALL,
+            mass: 10.0,
+            friction: 0.5,
+            restitution: 0.0,
+            shape: Shape::Box {
+                half_extents: [2.0, 20.0, 40.0],
+            }
+            .into(),
+            shell: 0.0,
+            material: None,
+            wind: false,
+        };
+        let report = phys.world.add_ref(
+            &fnv_phys::RefPose {
+                form_id: 1077388,
+                position: [102.0, 0.0, 50.0],
+                rotation: Iso::IDENTITY.rotation,
+                scale: 1.0,
+            },
+            &[plant],
+        );
+        assert_eq!(report.colliders, 1);
+        let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
+        let result = constrain(
+            &mut phys,
+            Vec3::ZERO,
+            yaw,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+            &mut 0.0,
+        );
+        assert!(matches!(result, Sweep::Clear(_)));
+        assert_eq!((pos.x, speed), (35.0, MAX_SPEED));
+    }
+
+    #[test]
+    fn glancing_hit_keeps_most_speed() {
+        let v = rebound(
+            Vec3::new(350.0, 350.0 * 3.0_f32.sqrt(), 0.0),
+            [-1.0, 0.0, 0.0],
+        );
+        assert!(v.x < 0.0 && v.y > 560.0 && v.length() < MAX_SPEED);
     }
 
     #[test]
@@ -1922,10 +2184,11 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert!(matches!(result, Sweep::Hit(..)));
-        assert!(pos.x < 7.0 && (pos.y - 20.0).abs() < 0.1);
-        assert!((speed - MAX_SPEED * yaw.sin()).abs() < 1.0);
+        assert!(pos.x < 7.0 && (19.0..20.0).contains(&pos.y));
+        assert!((speed - 481.0).abs() < 1.0);
     }
 
     #[test]
@@ -1950,6 +2213,7 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert!(matches!(result, Sweep::Clear(_)));
         assert!(pos.x < 0.0 && speed < 0.0 && speed > -REVERSE_SPEED);
@@ -1999,9 +2263,11 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert!((pos.x - 18.5).abs() < 0.1, "{pos:?}");
-        assert_eq!(speed, 0.0);
+        assert!(speed.is_finite() && (speed + 105.0).abs() < 0.1);
+        assert!(pos.is_finite() && yaw.is_finite());
     }
 
     #[test]
@@ -2019,6 +2285,7 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert_eq!(yaw, 0.0);
         yaw = 0.01;
@@ -2030,6 +2297,7 @@ mod tests {
             &mut yaw,
             &mut speed,
             None,
+            &mut 0.0,
         );
         assert_eq!(yaw, 0.01);
     }

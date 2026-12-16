@@ -1846,7 +1846,7 @@ impl PhysWorld {
     /// Scene queries on the current state (updates the broad phase first if needed).
     pub fn queries(&mut self) -> Queries<'_> {
         self.update_queries();
-        Queries { world: self, skip_hit_volumes: false }
+        Queries { world: self, skip_hit_volumes: false, character: None }
     }
 
     /// Scene queries for callers that ignore `Owner::Actor` hit volumes (e.g. sight rays,
@@ -1854,7 +1854,7 @@ impl PhysWorld {
     /// so actor pose writes do not trigger redundant full-world broad-phase rebuilds [design].
     pub fn queries_no_hitvol(&mut self) -> Queries<'_> {
         self.update_queries_no_hitvol();
-        Queries { world: self, skip_hit_volumes: true }
+        Queries { world: self, skip_hit_volumes: true, character: None }
     }
 
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
@@ -2240,9 +2240,16 @@ pub struct SweepHit {
 pub struct Queries<'a> {
     world: &'a PhysWorld,
     skip_hit_volumes: bool,
+    character: Option<(crate::layers::LayerSet, bool)>,
 }
 
 impl Queries<'_> {
+    /// Apply the controller's owner rules in addition to the query filter.
+    pub fn for_character(mut self, ignore: crate::layers::LayerSet, passes: bool) -> Self {
+        self.character = Some((ignore, passes));
+        self
+    }
+
     /// The surface of the water a point is in or over ([`PhysWorld::water_surface_for`]).
     pub fn water_surface_for(&self, p: [f32; 3]) -> Option<f32> {
         self.world.water_surface_for(p)
@@ -2257,7 +2264,9 @@ impl Queries<'_> {
             {
                 return false;
             }
-            filter.accepts(c, &w.bodies)
+            filter.accepts(c, &w.bodies) && self.character.is_none_or(|(ignore, passes)| {
+                crate::character::solid_owner(Owner::decode(c.user_data), ignore, passes)
+            })
         };
         f(QueryFilter::default().exclude_sensors().predicate(&pred))
     }
