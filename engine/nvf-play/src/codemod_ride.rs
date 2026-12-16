@@ -49,11 +49,17 @@ struct RideControls {
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default)]
 pub struct RidePose {
+    pub seconds: f32,
+    pub speed_fraction: f32,
+    pub throttle: f32,
+    pub brake: f32,
     pub rider: Vec3,
     pub eye: Vec3,
     pub heading: f32,
     pub lean: f32,
-    pub turn_lean: f32,
+    pub bike_frame: Quat,
+    /// Signed turn effort, positive toward bike right. Excludes rest bank.
+    pub hang_off: f32,
     pub pitch: f32,
     pub left_ground: Option<(Vec3, f32)>,
     pub grips: [Option<Vec3>; 2],
@@ -1208,6 +1214,15 @@ fn drive(
         ON.call_once(|| info!("mod ride: idle vibration on"));
     }
     root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean + idle);
+    m.pose.seconds = time.elapsed_secs();
+    m.pose.speed_fraction = (m.speed.abs() / top.max(1.0)).min(1.0);
+    m.pose.throttle = controls.throttle.max(0.0);
+    // Back doubles as reverse once the bike has stopped.
+    m.pose.brake = if previous_speed > 0.0 {
+        (-controls.throttle).max(0.0)
+    } else {
+        0.0
+    };
 }
 
 // Ignore chassis proxies for picking. Use the normal activation ray and the
@@ -1329,12 +1344,19 @@ impl Bikes<'_, '_> {
             rider,
             heading,
             lean: m.pose.lean,
-            turn_lean: m.bank.angle,
+            // Mesh axes are forward/up/right. Include the actual idle roll.
+            bike_frame: Quat::from_mat3(&Mat3::from_cols(
+                Vec3::from_array(space::to_game(tf.rotation * Vec3::Z)),
+                Vec3::from_array(space::to_game(tf.rotation * Vec3::X)),
+                Vec3::from_array(space::to_game(tf.rotation * Vec3::Y)),
+            )),
+            hang_off: (-m.bank.angle / BANK_LIMIT).clamp(-1.0, 1.0) * (1.0 - m.stop.blend()),
             pitch: m.suspension.pitch,
             left_ground: m.stop.ground.map(|pt| (pt, m.stop.blend())),
             eye: rider + Vec3::from_array(space::to_game(tf.rotation * Vec3::Y * 49.0)),
             grips: [mesh.grip_l, mesh.grip_r].map(target),
             pegs: [mesh.peg_l, mesh.peg_r].map(target),
+            ..m.pose
         };
         if !view.third_person_view() {
             (player.heading, player.pitch) =

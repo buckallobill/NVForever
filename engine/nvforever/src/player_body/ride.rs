@@ -2,6 +2,75 @@
 use super::*;
 use nvf_play::codemod_ride::RidePose;
 
+// [design] Distances use 70 game units per metre. Angles below are degrees.
+const BREATH_HZ: f32 = 0.25;
+const FAST_BREATH_HZ: f32 = 0.45;
+const BREATH_PITCH: f32 = 0.6;
+const SHOULDER_RISE: f32 = 0.004 * 70.0;
+const TUCK_START: f32 = 0.6;
+const TUCK_PITCH: f32 = 8.0;
+const SACCADE: f32 = 3.0;
+const GLANCE: f32 = 35.0;
+const WRIST_ROLL: f32 = 25.0;
+const BRAKE_CURL: f32 = 6.0;
+const WIND: f32 = 0.3;
+
+fn ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn noise(slot: i32, seed: u32) -> f32 {
+    let x = (slot as u32).wrapping_mul(0x9e37_79b9) ^ seed;
+    let x = (x ^ (x >> 16)).wrapping_mul(0x85eb_ca6b);
+    (x ^ (x >> 13)) as f32 / u32::MAX as f32
+}
+
+// Offset each event by up to a third of its period. Adjacent events
+// stay 2–4 s apart for saccades and 3–6 s apart for stopped glances.
+fn glance(t: f32, period: f32, seed: u32) -> f32 {
+    let start = |i: i32| period * (i as f32 + noise(i, seed) / 3.0);
+    let mut i = (t / period).floor() as i32;
+    if t < start(i) {
+        i -= 1;
+    }
+    let yaw = |j| {
+        let sign = if j & 1 == 0 { 1.0 } else { -1.0 };
+        sign * (0.25 + 0.75 * noise(j, !seed))
+    };
+    yaw(i - 1) + (yaw(i) - yaw(i - 1)) * ease((t - start(i)) / (0.18 * period))
+}
+
+#[derive(Clone, Copy, Default)]
+struct Life {
+    breath: f32,
+    tuck: f32,
+    gaze: f32,
+    wind: f32,
+    roll: f32,
+    brake: f32,
+}
+
+fn life(p: RidePose) -> Life {
+    let t = p.seconds;
+    let speed = p.speed_fraction;
+    let phase = std::f32::consts::TAU * t;
+    // Crossfade fixed clocks so acceleration never jumps the breathing phase.
+    let breath =
+        (1.0 - speed) * (phase * BREATH_HZ).sin() + 0.45 * speed * (phase * FAST_BREATH_HZ).sin();
+    let stopped = p.left_ground.map_or(0.0, |(_, weight)| ease(weight));
+    let scan = GLANCE * glance(t, 4.5, 79);
+    let focus = SACCADE * glance(t, 3.0, 31);
+    Life {
+        breath,
+        tuck: ease((speed - TUCK_START) / (1.0 - TUCK_START)),
+        gaze: (focus + (scan - focus) * stopped).to_radians(),
+        wind: WIND.to_radians() * speed * (0.6 * (phase * 11.0).sin() + 0.4 * (phase * 17.0).sin()),
+        roll: WRIST_ROLL.to_radians() * p.throttle,
+        brake: BRAKE_CURL.to_radians() * p.brake,
+    }
+}
+
 fn point(a: &Animator, bone: usize) -> Vec3 {
     a.model_space(bone).translation.into()
 }
@@ -50,6 +119,9 @@ pub(super) fn pose(
     ctx: &mut ActorCtx,
     transforms: &mut Query<&mut Transform>,
 ) -> bool {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| info!("mod ride: rider life on"));
+    let motion = life(pose);
     let hold = rig.clip(ctx, ClipKey::Aim(Stance::Stand, "2hr", Aim::Level, false));
     let a = &mut rig.animator;
     // Start fresh each frame without advancing or replacing the on-foot layers.
@@ -57,18 +129,14 @@ pub(super) fn pose(
     if let Some(&i) = a.skel.by_name.get("Bip01") {
         a.locals[i] = Transform::IDENTITY;
     }
-    // Roll about the rider's forward axis before solving legs and grips.
-    let pivot = ["Bip01 Pelvis", "Bip01 Spine", "Bip01 Spine1", "Bip01"]
-        .into_iter()
-        .find_map(|name| a.skel.by_name.get(name).copied());
     let arms = [
         chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
         chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
     ];
     let facing = Quat::from_rotation_z(-pose.heading) * Quat::from_rotation_x(pose.pitch);
-    let banked = facing * Quat::from_rotation_y(-pose.lean);
+    let banked = pose.bike_frame;
     let mut root = Transform {
-        rotation: facing,
+        rotation: banked,
         scale: Vec3::splat(scale),
         ..default()
     };
@@ -90,7 +158,7 @@ pub(super) fn pose(
         let bind = Quat::from_mat3(&Mat3::from_cols(across, up.cross(across), up));
         // The markers already roll about the tyre contact line.
         root.rotation = banked * bind.inverse();
-        root.translation = pose.rider + banked * Vec3::Z * 5.6 - root.rotation * (hip * scale);
+        root.translation = seat_target(pose) - root.rotation * (hip * scale);
         let inverse = affine(root).inverse();
         let bike = root.rotation.inverse() * banked;
         for ((side, names, toe), peg) in [
@@ -118,7 +186,15 @@ pub(super) fn pose(
                 } else {
                     peg
                 };
-                plant_foot(a, leg, toe, inverse.transform_point3(peg), bike, side);
+                plant_foot(
+                    a,
+                    leg,
+                    toe,
+                    inverse.transform_point3(peg),
+                    bike,
+                    side,
+                    pose.hang_off,
+                );
             }
         }
         if let Some(&spine) = a.skel.by_name.get("Bip01 Spine") {
@@ -139,21 +215,51 @@ pub(super) fn pose(
                 }
             }
             // [design] Hang off through the spine, then cancel the full roll at the neck.
-            const HANG: f32 = 0.15;
+            const HANG: f32 = 6_f32.to_radians();
             const LOOK: f32 = 10_f32.to_radians();
-            let torso = Quat::from_axis_angle(bike * Vec3::Y, -HANG * pose.turn_lean)
+            pitch += (TUCK_PITCH * motion.tuck - BREATH_PITCH * motion.breath).to_radians();
+            let torso = Quat::from_axis_angle(bike * Vec3::Y, HANG * pose.hang_off)
                 * Quat::from_axis_angle(bike * Vec3::X, -pitch);
             turn(a, spine, torso);
+            // Lift only the upper body, in the spine parent's coordinates.
+            let lift = bike * Vec3::Z * (SHOULDER_RISE * motion.breath / scale);
+            let local = a.skel.parents[spine].map_or(lift, |parent| {
+                a.model_space(parent).inverse().transform_vector3(lift)
+            });
+            a.locals[spine].translation += local;
             if let Some(&neck) = a
                 .skel
                 .by_name
                 .get("Bip01 Neck")
                 .or_else(|| a.skel.by_name.get("Bip01 Head"))
             {
-                let gaze = LOOK * (pose.turn_lean / 35_f32.to_radians()).clamp(-1.0, 1.0);
-                let level =
-                    root.rotation.inverse() * facing * Quat::from_rotation_z(gaze) * bike.inverse();
+                // Some rigs skin both eyes directly to the head. Preserve the
+                // same total gaze angle when separate eye nodes are available.
+                let eyes = [
+                    ["Bip01 L Eye", "Bip01 R Eye"],
+                    ["EyeLeft", "EyeRight"],
+                    ["LeftEye", "RightEye"],
+                ]
+                .into_iter()
+                .find_map(|[l, r]| Some([*a.skel.by_name.get(l)?, *a.skel.by_name.get(r)?]));
+                let eye_yaw = if eyes.is_some() {
+                    (motion.gaze * 0.65).clamp(-SACCADE.to_radians(), SACCADE.to_radians())
+                } else {
+                    0.0
+                };
+                let gaze = -LOOK * pose.hang_off + motion.gaze - eye_yaw;
+                let level = root.rotation.inverse()
+                    * facing
+                    * Quat::from_rotation_z(gaze)
+                    * Quat::from_rotation_x(motion.wind)
+                    * bike.inverse();
                 turn(a, neck, level * torso.inverse());
+                if let Some(eyes) = eyes {
+                    let axis = root.rotation.inverse() * facing * Vec3::Z;
+                    for eye in eyes {
+                        turn(a, eye, Quat::from_axis_angle(axis, eye_yaw));
+                    }
+                }
             }
         }
     } else {
@@ -166,30 +272,40 @@ pub(super) fn pose(
         let across = point(a, right[0]) - point(a, left[0]);
         root.rotation *= Quat::from_rotation_z(-across.y.atan2(across.x));
         root.translation =
-            pose.eye + facing * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
-        if let Some(bone) = pivot {
-            let axis = root.rotation.inverse() * facing * Vec3::Y;
-            turn(a, bone, Quat::from_axis_angle(axis.normalize(), -pose.lean));
-        }
+            pose.eye + banked * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
     }
     let inverse = affine(root).inverse();
     let bike = root.rotation.inverse() * banked;
+    let bar = match pose.grips {
+        [Some(l), Some(r)] => inverse
+            .transform_vector3(r - l)
+            .normalize_or(bike * Vec3::X),
+        _ => bike * Vec3::X,
+    };
     for ((arm, target), side) in arms.into_iter().zip(pose.grips).zip([-1.0, 1.0]) {
         let Some(arm) = arm else { continue };
         if let Some(grip) = target {
+            // Rotate both the palm and its offset about the steered bar.
+            let hand_frame = wrist_frame(bike, bar, side, motion.roll);
             grip_arm(
                 a,
                 arm,
                 inverse.transform_point3(grip),
                 bike,
+                hand_frame,
                 side,
                 rig.view == View::First,
+                motion,
             );
-            curl(a, hold.as_deref(), bike, side);
+            curl(a, hold.as_deref(), hand_frame, side, motion.brake);
         } else {
             let target = point(a, arm[0]) - inverse.transform_vector3(Vec3::Z * 50.0);
             reach(a, arm, target, elbow_pole(bike, side));
         }
+    }
+    if rig.view == View::Third {
+        let pelvis = a.skel.by_name["Bip01 Pelvis"];
+        clamp_seat(&mut root, point(a, pelvis), pose);
     }
     a.apply(transforms);
     if let Ok(mut t) = transforms.get_mut(rig.root) {
@@ -211,7 +327,35 @@ pub(super) fn pose(
     true
 }
 
-fn plant_foot(a: &mut Animator, leg: [usize; 3], toe: &str, peg: Vec3, bike: Quat, side: f32) {
+// The rider marker is the seat surface. Distances are in game units.
+const PELVIS_HEIGHT: f32 = 0.12 * 70.0;
+const SEAT_HALF_WIDTH: f32 = 0.10 * 70.0;
+const MAX_SLIDE: f32 = 0.08 * 70.0;
+
+fn seat_target(pose: RidePose) -> Vec3 {
+    pose.rider + pose.bike_frame * Vec3::new(MAX_SLIDE * pose.hang_off, 0.0, PELVIS_HEIGHT)
+}
+
+fn clamp_seat(root: &mut Transform, hip: Vec3, pose: RidePose) {
+    let local = pose.bike_frame.inverse() * (root.transform_point(hip) - pose.rider);
+    let correction = Vec3::new(
+        local.x.clamp(-SEAT_HALF_WIDTH, SEAT_HALF_WIDTH) - local.x,
+        0.0,
+        (PELVIS_HEIGHT - local.z).max(0.0),
+    );
+    root.translation += pose.bike_frame * correction;
+}
+
+fn plant_foot(
+    a: &mut Animator,
+    leg: [usize; 3],
+    toe: &str,
+    peg: Vec3,
+    bike: Quat,
+    side: f32,
+    hang_off: f32,
+) {
+    let opening = (15.0 + 10.0 * (side * hang_off).max(0.0)).to_radians();
     let foot = leg[2];
     // Preserve the standing sole orientation. Toe0 pivots at the ball of the foot.
     let rest = a.model_space(foot).to_scale_rotation_translation().1;
@@ -229,7 +373,7 @@ fn plant_foot(a: &mut Animator, leg: [usize; 3], toe: &str, peg: Vec3, bike: Qua
         a,
         leg,
         peg - straighten * offset,
-        bike * Vec3::new(side * 15_f32.to_radians().tan(), 1.0, 0.0),
+        bike * Vec3::new(side * opening.tan(), 1.0, 0.0),
     );
     let current = a.model_space(foot).to_scale_rotation_translation().1;
     turn(a, foot, straighten * rest * current.inverse());
@@ -280,31 +424,53 @@ fn palm_target(
     (wrist, measured.map(|m| m.1))
 }
 
-fn grip_arm(a: &mut Animator, arm: [usize; 3], grip: Vec3, bike: Quat, side: f32, first: bool) {
+fn wrist_frame(bike: Quat, bar: Vec3, side: f32, roll: f32) -> Quat {
+    if side > 0.0 {
+        Quat::from_axis_angle(bar, roll) * bike
+    } else {
+        bike
+    }
+}
+
+fn grip_arm(
+    a: &mut Animator,
+    arm: [usize; 3],
+    grip: Vec3,
+    bike: Quat,
+    hand_frame: Quat,
+    side: f32,
+    first: bool,
+    motion: Life,
+) {
     let [s, e, h] = arm.map(|i| point(a, i));
     let hand = arm[2];
-    let (mut wrist, desired) = palm_target(a, hand, grip, bike, side);
+    let (wrist, desired) = palm_target(a, hand, grip, hand_frame, side);
     let forward = bike * Vec3::Y;
-    if first {
-        // Camera-relative arms retain the existing shoulder adjustment.
-        let span = arm_span(s, e, h, 35.0);
+    // The torso brings the shoulders closer as it tucks. At steering lock
+    // move only the shoulder by any remaining reach deficit.
+    let span = if first {
+        arm_span(s, e, h, 35.0 + motion.tuck * 12.0)
+    } else {
+        arm_span(s, e, h, 16.0 + motion.tuck * 12.0)
+    };
+    if first || wrist.distance(s) > span {
         let shift = wrist - s - (wrist - s).normalize_or(forward) * span;
         if let Some(parent) = a.skel.parents[arm[0]] {
             let local = a.model_space(parent).inverse().transform_vector3(shift);
             a.locals[arm[0]].translation += local;
         }
-    } else {
-        // At steering lock a grip can still be unreachable at maximum lean.
-        wrist = s + (wrist - s).clamp_length_max(arm_span(s, e, h, 16.0));
     }
-    reach(a, arm, wrist, elbow_pole(bike, side));
+    // Move the elbow around the shoulder-wrist line without shaking the grip.
+    let axis = (wrist - point(a, arm[0])).normalize_or(forward);
+    let pole = Quat::from_axis_angle(axis, side * motion.wind) * elbow_pole(bike, side);
+    reach(a, arm, wrist, pole);
     if let Some(desired) = desired {
         let current = a.model_space(hand).to_scale_rotation_translation().1;
         turn(a, hand, desired * current.inverse());
     }
 }
 
-fn curl(a: &mut Animator, hold: Option<&ClipInfo>, bike: Quat, side: f32) {
+fn curl(a: &mut Animator, hold: Option<&ClipInfo>, bike: Quat, side: f32, brake: f32) {
     // Each side has its own authored local axes. Read the matching track
     // directly, filling missing joints on sparse clips around the bar axis.
     let prefix = if side < 0.0 { "Bip01 L " } else { "Bip01 R " };
@@ -334,6 +500,51 @@ fn curl(a: &mut Animator, hold: Option<&ClipInfo>, bike: Quat, side: f32) {
                 Quat::from_axis_angle(bike * Vec3::X, degrees.to_radians()),
             );
         }
+        if side > 0.0 && matches!(digit, "Finger1" | "Finger2") && brake > 0.0 {
+            turn(a, i, Quat::from_axis_angle(bike * Vec3::X, -brake));
+        }
+    }
+}
+
+#[test]
+fn breathing_and_tuck_follow_speed() {
+    let sample = |seconds, speed_fraction| {
+        life(RidePose {
+            seconds,
+            speed_fraction,
+            ..default()
+        })
+    };
+    let rest = sample(1.0, 0.0);
+    assert!((rest.breath - 1.0).abs() < 1e-5);
+    assert_eq!(rest.wind, 0.0);
+    assert_eq!(sample(0.0, TUCK_START).tuck, 0.0);
+    assert!((sample(0.0, 0.8).tuck - 0.5).abs() < 1e-5);
+    let fast = sample(0.25 / FAST_BREATH_HZ, 1.0);
+    assert!((fast.breath - 0.45).abs() < 1e-5);
+    assert_eq!(fast.tuck, 1.0);
+    assert!(sample(0.02, 1.0).wind.abs() > 0.001);
+}
+
+#[test]
+fn gaze_is_repeatable_bounded_and_eased() {
+    for (foot, limit) in [(None, SACCADE), (Some((Vec3::ZERO, 1.0)), GLANCE)] {
+        let mut previous = 0.0;
+        let mut range = (0.0_f32, 0.0_f32);
+        for i in 0..6000 {
+            let pose = RidePose {
+                seconds: i as f32 * 0.01,
+                left_ground: foot,
+                ..default()
+            };
+            let yaw = life(pose).gaze;
+            assert_eq!(yaw, life(pose).gaze);
+            assert!(yaw.abs() <= limit.to_radians());
+            assert!(i == 0 || (yaw - previous).abs() < 2_f32.to_radians());
+            previous = yaw;
+            range = (range.0.min(yaw), range.1.max(yaw));
+        }
+        assert!(range.0 < -0.2 * limit.to_radians() && range.1 > 0.2 * limit.to_radians());
     }
 }
 
@@ -366,7 +577,16 @@ fn palms_reach_both_grips_with_elbows_out() {
         };
         let mut a = Animator::new(Arc::new(skel), vec![Entity::PLACEHOLDER; 6], None);
         let grip = bike * Vec3::new(side * 24.0, 38.0, -14.0);
-        grip_arm(&mut a, [1, 2, 3], grip, bike, side, false);
+        grip_arm(
+            &mut a,
+            [1, 2, 3],
+            grip,
+            bike,
+            bike,
+            side,
+            false,
+            Life::default(),
+        );
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
         assert!(palm.distance(grip) < 1.0, "{palm:?} missed {grip:?}");
         let outward = bike * Vec3::X * side;
@@ -379,6 +599,25 @@ fn palms_reach_both_grips_with_elbows_out() {
                 > 0.0
         );
         assert!((15.0..=35.0).contains(&(e - s).angle_between(h - e).to_degrees()));
+
+        let motion = life(RidePose {
+            throttle: 1.0,
+            speed_fraction: 1.0,
+            seconds: 0.02,
+            ..default()
+        });
+        let frame = wrist_frame(bike, bike * Vec3::X, side, motion.roll);
+        let expected = if side > 0.0 { 25.0 } else { 0.0 };
+        assert!((frame.angle_between(bike).to_degrees() - expected).abs() < 0.1);
+        grip_arm(&mut a, [1, 2, 3], grip, bike, frame, side, false, motion);
+        let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
+        assert!(palm.distance(grip) < 1.0);
+        curl(&mut a, None, frame, side, 0.0);
+        let relaxed = a.locals[4].rotation;
+        a.locals[4].rotation = Quat::IDENTITY;
+        curl(&mut a, None, frame, side, BRAKE_CURL.to_radians());
+        let delta = relaxed.angle_between(a.locals[4].rotation).to_degrees();
+        assert!((delta - if side > 0.0 { BRAKE_CURL } else { 0.0 }).abs() < 0.1);
     }
 }
 
@@ -388,30 +627,62 @@ fn feet_follow_exported_pegs_with_knees_forward() {
     for (side, lateral) in [(-1.0, -0.213), (1.0, 0.222)] {
         // Centred on the new rider marker, in right/forward/up coordinates.
         let peg = Vec3::new(lateral - 0.005, 0.087, -0.542) * 70.0;
-        let hip = Vec3::new(side * 7.0, 0.0, 5.6);
-        let skel = PreparedSkeleton {
-            names: ["root", "hip", "knee", "ankle", "toe"]
-                .iter()
-                .map(|n| Some(n.to_string()))
-                .collect(),
-            by_name: [("toe".to_string(), 4)].into_iter().collect(),
-            parents: vec![None, Some(0), Some(1), Some(2), Some(3)],
-            locals: vec![
-                Transform::IDENTITY,
-                Transform::from_translation(bike * hip).with_rotation(bike),
-                Transform::from_xyz(0.0, 0.0, -25.0),
-                Transform::from_xyz(0.0, 0.0, -25.0),
-                Transform::from_xyz(side * 2.0, 9.0, -5.0),
-            ],
+        for hang_off in [-1.0, 0.0, 1.0] {
+            let hip = Vec3::new(side * 7.0 + MAX_SLIDE * hang_off, 0.0, PELVIS_HEIGHT);
+            let skel = PreparedSkeleton {
+                names: ["root", "hip", "knee", "ankle", "toe"]
+                    .iter()
+                    .map(|n| Some(n.to_string()))
+                    .collect(),
+                by_name: [("toe".to_string(), 4)].into_iter().collect(),
+                parents: vec![None, Some(0), Some(1), Some(2), Some(3)],
+                locals: vec![
+                    Transform::IDENTITY,
+                    Transform::from_translation(bike * hip).with_rotation(bike),
+                    Transform::from_xyz(0.0, 0.0, -25.0),
+                    Transform::from_xyz(0.0, 0.0, -25.0),
+                    Transform::from_xyz(side * 2.0, 9.0, -5.0),
+                ],
+                ..default()
+            };
+            let mut a = Animator::new(Arc::new(skel), vec![Entity::PLACEHOLDER; 5], None);
+            plant_foot(&mut a, [1, 2, 3], "toe", bike * peg, bike, side, hang_off);
+            let [knee, ankle, ball] = [2, 3, 4].map(|i| bike.inverse() * point(&a, i));
+            assert!((ball.x - ankle.x).abs() < 0.01 && ball.y > ankle.y);
+            assert!(ball.distance(peg) < 1.0 && ball.z < hip.z);
+            assert!(knee.y > hip.y && knee.y > ankle.y && knee.z > peg.z && knee.z < hip.z);
+            let angle = (hip - knee).angle_between(ankle - knee).to_degrees();
+            if hang_off == 0.0 {
+                assert!((95.0..=120.0).contains(&angle), "{angle}");
+            }
+        }
+    }
+}
+
+#[test]
+fn pelvis_stays_on_seat_in_both_turns_and_upright() {
+    for hang_off in [-1.0_f32, 0.0, 1.0] {
+        let frame = Quat::from_rotation_z(0.7)
+            * Quat::from_rotation_x(0.13)
+            * Quat::from_rotation_y(hang_off * 40_f32.to_radians());
+        let pose = RidePose {
+            rider: Vec3::new(15.0, -30.0, 20.0),
+            bike_frame: frame,
+            hang_off,
             ..default()
         };
-        let mut a = Animator::new(Arc::new(skel), vec![Entity::PLACEHOLDER; 5], None);
-        plant_foot(&mut a, [1, 2, 3], "toe", bike * peg, bike, side);
-        let [knee, ankle, ball] = [2, 3, 4].map(|i| bike.inverse() * point(&a, i));
-        assert!((ball.x - ankle.x).abs() < 0.01 && ball.y > ankle.y);
-        assert!(ball.distance(peg) < 1.0 && ball.z < hip.z);
-        assert!(knee.y > hip.y && knee.y > ankle.y && knee.z > peg.z && knee.z < hip.z);
-        let angle = (hip - knee).angle_between(ankle - knee).to_degrees();
-        assert!((95.0..=120.0).contains(&angle), "{angle}");
+        let hip = Vec3::new(2.0, 3.0, 40.0);
+        let mut root =
+            Transform::from_translation(seat_target(pose) - frame * hip).with_rotation(frame);
+        clamp_seat(&mut root, hip, pose);
+        let local = frame.inverse() * (root.transform_point(hip) - pose.rider) / 70.0;
+        assert!(local.z >= 0.12 - 1e-6 && local.x.abs() <= 0.10);
+        assert!((local.x - hang_off * 0.08).abs() < 1e-6);
+
+        // Simulate a later layer moving the hip below and beyond the seat.
+        root.translation += frame * Vec3::new(20.0 * hang_off, 0.0, -10.0);
+        clamp_seat(&mut root, hip, pose);
+        let local = frame.inverse() * (root.transform_point(hip) - pose.rider) / 70.0;
+        assert!(local.z >= 0.12 - 1e-6 && local.x.abs() <= 0.10 + 1e-6);
     }
 }
