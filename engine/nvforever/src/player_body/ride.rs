@@ -75,11 +75,23 @@ pub(super) fn pose(
         let Some(&pelvis) = a.skel.by_name.get("Bip01 Pelvis") else {
             return false;
         };
-        // [design] Lean over the tank and tuck the feet below the knees.
-        turn(a, pelvis, Quat::from_rotation_y(-pose.lean));
         let hip = point(a, pelvis);
-        root.rotation *= Quat::from_rotation_x(-0.65);
-        root.translation = pose.rider + Vec3::Z * 7.0 - root.rotation * (hip * scale);
+        // Resolve the full bind frame, including any yaw baked into Bip01.
+        let [Some(left), Some(right)] = arms else {
+            return false;
+        };
+        let l = point(a, left[0]);
+        let r = point(a, right[0]);
+        let across = (r - l).normalize_or(Vec3::X);
+        let up = ((l + r) * 0.5 - hip)
+            .reject_from_normalized(across)
+            .normalize_or(Vec3::Z);
+        let bind = Quat::from_mat3(&Mat3::from_cols(across, up.cross(across), up));
+        root.rotation *= Quat::from_rotation_y(-pose.lean)
+            * Quat::from_rotation_x(-15_f32.to_radians())
+            * bind.inverse();
+        root.translation = pose.rider - root.rotation * (hip * scale);
+        let inverse = affine(root).inverse();
         for (side, names) in [
             (-1.0, ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"]),
             (1.0, ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"]),
@@ -89,8 +101,10 @@ pub(super) fn pose(
                 reach(
                     a,
                     leg,
-                    hip + upright * Vec3::new(side * 16.0, 8.0, -43.0),
-                    upright * Vec3::new(side * 0.5, 1.0, 0.0),
+                    inverse.transform_point3(
+                        pose.rider + facing * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0,
+                    ),
+                    upright * Vec3::new(side * 0.2, 1.0, 0.0),
                 );
             }
         }
@@ -115,14 +129,7 @@ pub(super) fn pose(
     for ((arm, target), side) in arms.into_iter().zip(pose.grips).zip([-1.0, 1.0]) {
         let Some(arm) = arm else { continue };
         if let Some(grip) = target {
-            grip_arm(
-                a,
-                arm,
-                inverse.transform_point3(grip),
-                bike,
-                side,
-                rig.view == View::First,
-            );
+            grip_arm(a, arm, inverse.transform_point3(grip), bike, side);
             curl(a, hold.as_deref(), bike, side);
         } else {
             let target = point(a, arm[0]) - inverse.transform_vector3(Vec3::Z * 50.0);
@@ -153,7 +160,7 @@ fn elbow_pole(bike: Quat, side: f32) -> Vec3 {
     bike * Vec3::new(side, 0.0, -0.65)
 }
 
-fn grip_arm(a: &mut Animator, arm: [usize; 3], grip: Vec3, bike: Quat, side: f32, first: bool) {
+fn grip_arm(a: &mut Animator, arm: [usize; 3], grip: Vec3, bike: Quat, side: f32) {
     let [s, e, h] = arm.map(|i| point(a, i));
     let hand = arm[2];
     let forward = bike * Vec3::Y;
@@ -181,7 +188,7 @@ fn grip_arm(a: &mut Animator, arm: [usize; 3], grip: Vec3, bike: Quat, side: f32
     // Same palm midpoint and skin depth as armwrestle_free_arm.
     let length = measured.map_or(7.0, |m| m.0);
     let wrist = grip - forward * (0.6 * length) - down * 3.0;
-    if first {
+    {
         // Set shoulder distance for 35 degrees of flexion without stretching
         // either link or moving the shirt into the camera at steering lock.
         let (u, v) = (s.distance(e), e.distance(h));
@@ -261,7 +268,7 @@ fn palms_reach_both_grips_with_elbows_out() {
         };
         let mut a = Animator::new(Arc::new(skel), vec![Entity::PLACEHOLDER; 6], None);
         let grip = bike * Vec3::new(side * 24.0, 46.0, -14.0);
-        grip_arm(&mut a, [1, 2, 3], grip, bike, side, true);
+        grip_arm(&mut a, [1, 2, 3], grip, bike, side);
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
         assert!(palm.distance(grip) < 1.0, "{palm:?} missed {grip:?}");
         let outward = bike * Vec3::X * side;

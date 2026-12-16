@@ -442,35 +442,60 @@ fn constrain(
     let queries = phys.world.queries_no_hitvol();
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
-    // Bound each <=1 degree slice of the angular sweep. In its midpoint
-    // frame each axis grows by at most the other extent times sin(half arc).
-    // This also covers thin obstacles between sampled orientations.
-    let step = turn / steps.max(1) as f32;
-    let margin = (0.5 * step.abs()).sin();
-    let turning = fnv_collide::Shape::Box {
-        half_extents: [length + width * margin, width + length * margin, height],
-    };
-    for i in 0..steps {
-        let at = pose(start, old + step * (i as f32 + 0.5));
-        if !queries
-            .overlap(&turning, &at, &filter)
-            .is_ok_and(|hits| hits.is_empty())
-        {
-            *yaw = old;
-            break;
-        }
-    }
+    // [design] The bike takes 50 degrees. PLAYER_MAX_SLOPE_DEG is 47 on foot.
+    let walkable = 50_f32.to_radians().cos();
     let distance = (*pos - start).length();
+    let mut center = start;
+    let step = turn / steps.max(1) as f32;
+    let before = pose(start, old);
+    // Compare actual poses at most a degree apart against the original depth.
+    for i in 1..=steps {
+        let angle = old + step * i as f32;
+        let deeper = |at| queries.deeper_wall(&shape, &before, &pose(at, angle), &filter, walkable);
+        let check = deeper(center);
+        if let Ok(None) = check {
+            continue;
+        }
+        // Even a tiny turn swings a square front corner into a head-on wall.
+        // Ease back by the extra depth only if the rear and sides stay clear.
+        if let Ok(Some((normal, depth))) = check {
+            let outward = Vec3::from_array(normal).with_z(0.0);
+            let forward = Quat::from_rotation_z(old) * Vec3::X;
+            let shift = outward * ((depth + 0.02) / outward.length_squared().max(0.01));
+            if outward.dot(forward) < -0.7
+                && shift.length() <= width * step.abs() + 0.1
+                && matches!(
+                    queries.sweep_walls(
+                        &shape,
+                        &pose(center, angle - step),
+                        shift.to_array(),
+                        &filter,
+                        walkable
+                    ),
+                    Ok(None)
+                )
+                && matches!(deeper(center + shift), Ok(None))
+            {
+                center += shift;
+                continue;
+            }
+        }
+        *yaw = old;
+        center = start;
+        break;
+    }
+    *pos = center;
     if distance == 0.0 {
         return Sweep::Idle;
     }
+    let start = center;
     let forward = Quat::from_rotation_z(*yaw) * Vec3::X;
     let dir = forward * speed.signum();
     let motion = dir * distance;
     *pos = start + motion;
     // Ignore separating contacts on both casts, including when backing out.
     let cast = |at, delta: Vec3| {
-        queries.sweep_blocking(&shape, &pose(at, *yaw), delta.to_array(), &filter)
+        queries.sweep_walls(&shape, &pose(at, *yaw), delta.to_array(), &filter, walkable)
     };
     match cast(start, motion) {
         Ok(Some(hit)) => {
@@ -1096,6 +1121,104 @@ mod tests {
     fn ground_miss_holds_and_drop_is_bounded() {
         assert_eq!(ground_height(90.0, None), 90.0);
         assert_eq!(ground_height(90.0, Some(-100.0)), 90.0 - STEP_HEIGHT);
+    }
+
+    #[test]
+    fn uphill_contact_does_not_mask_a_vertical_wall() {
+        let mut phys = PhysState::default();
+        let rise = 300.0 * 20_f32.to_radians().tan();
+        assert!(phys.world.add_static_trimesh(
+            502,
+            &[
+                [-300.0, -400.0, -rise],
+                [300.0, -400.0, rise],
+                [0.0, 400.0, 0.0],
+            ],
+            &[[0, 1, 2]]
+        ));
+        // The nose already intersects the slope above the step clearance.
+        let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
+        assert!(matches!(
+            constrain(
+                &mut phys,
+                Vec3::ZERO,
+                0.0,
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                None
+            ),
+            Sweep::Clear(_)
+        ));
+        assert_eq!(speed, MAX_SPEED);
+        assert!(phys
+            .world
+            .add_static_box(503, [102.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+        constrain(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
+        assert!((pos.x - 18.5).abs() < 0.1);
+        assert_eq!(speed, 0.0);
+    }
+
+    #[test]
+    fn small_lip_clears_the_chassis() {
+        let mut phys = PhysState::default();
+        assert!(phys
+            .world
+            .add_static_box(504, [100.0, 0.0, 12.0], [10.0, 100.0, 12.0]));
+        let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
+        constrain(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
+        assert_eq!(pos.x, 35.0);
+        assert_eq!(speed, MAX_SPEED);
+    }
+
+    #[test]
+    fn creep_turn_clears_a_flush_nose_in_both_directions() {
+        let mut phys = PhysState::default();
+        assert!(phys
+            .world
+            .add_static_box(505, [HALF[0] + 2.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+        for steer in [-1.0, 1.0] {
+            let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
+            integrate(
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                RideControls {
+                    throttle: 1.0,
+                    steer,
+                },
+                MAX_SPEED,
+                MAX_DT,
+            );
+            constrain(
+                &mut phys,
+                Vec3::ZERO,
+                0.0,
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                None,
+            );
+            assert!(yaw * steer > 0.0);
+            let nose = pos.x + HALF[0] * yaw.cos() + HALF[1] * yaw.sin().abs();
+            assert!(nose <= HALF[0] + 0.01, "{nose}");
+        }
     }
 
     #[test]

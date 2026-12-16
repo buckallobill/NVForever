@@ -2313,12 +2313,17 @@ impl Queries<'_> {
 
     /// Sweep a convex `shape` placed at `from` along `motion`; the first contact.
     pub fn sweep(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
-        Ok(self.sweep_with_collider(shape, from, motion, filter, true)?.map(|(_, hit)| hit))
+        Ok(self.sweep_with_collider(shape, from, motion, filter, true, f32::INFINITY)?.map(|(_, hit)| hit))
     }
 
     /// Like sweep, but allow motion out of or along an initial penetration.
     pub fn sweep_blocking(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter) -> Result<Option<SweepHit>, ConvertError> {
-        Ok(self.sweep_with_collider(shape, from, motion, filter, false)?.map(|(_, hit)| hit))
+        self.sweep_walls(shape, from, motion, filter, f32::INFINITY)
+    }
+
+    /// Skip walkable contacts before choosing the nearest blocking collider.
+    pub fn sweep_walls(&self, shape: &Shape, from: &Iso, motion: [f32; 3], filter: &Filter, walkable_z: f32) -> Result<Option<SweepHit>, ConvertError> {
+        Ok(self.sweep_with_collider(shape, from, motion, filter, false, walkable_z)?.map(|(_, hit)| hit))
     }
 
     fn sweep_with_collider(
@@ -2328,6 +2333,7 @@ impl Queries<'_> {
         motion: [f32; 3],
         filter: &Filter,
         stop_at_penetration: bool,
+        walkable_z: f32,
     ) -> Result<Option<(ColliderHandle, SweepHit)>, ConvertError> {
         let k = self.world.k;
         let (pose, shape) = probe(shape, from, k)?;
@@ -2353,6 +2359,9 @@ impl Queries<'_> {
                         let hit = qp.dispatcher.cast_shapes(&part_pose.inv_mul(&pose), part_pose.rotation.inverse() * vel, part, shape.as_ref(), opts).ok()??.transform1_by(part_pose);
                         // Reject before nearest-hit selection so a separating contact
                         // cannot mask a wall farther along the same motion.
+                        if hit.normal1.z >= walkable_z {
+                            return None;
+                        }
                         if !stop_at_penetration && hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
                             return None;
                         }
@@ -2418,7 +2427,7 @@ impl Queries<'_> {
             translation: [from[0], from[1], from[2] + height * 0.5],
             rotation: Iso::IDENTITY.rotation,
         };
-        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter, true).ok()??;
+        let (handle, hit) = self.sweep_with_collider(&shape, &center_from, motion, filter, true, f32::INFINITY).ok()??;
         let material = self.world.collider_surface_material(handle, hit.point).or_else(|| {
             // Narrow surface follow-up along inward hit normal when hit point sits on a multi-material trimesh.
             let n = hit.normal;
@@ -2461,6 +2470,24 @@ impl Queries<'_> {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Largest increase in steep contact depth against the same collider, in game units.
+    pub fn deeper_wall(&self, shape: &Shape, before: &Iso, after: &Iso, filter: &Filter, walkable_z: f32) -> Result<Option<([f32; 3], f32)>, ConvertError> {
+        let k = self.world.k;
+        let (old, _) = probe(shape, before, k)?;
+        let (new, shape) = probe(shape, after, k)?;
+        Ok(self.with_filter(filter, |f| {
+            self.world.w.intersect_shape(new, shape.as_ref(), f).filter_map(|(_, co)| {
+                let contact = |pose: &Pose| {
+                    rapier3d::parry::query::contact(co.position(), co.shape(), pose, shape.as_ref(), 0.0)
+                        .ok().flatten().filter(|c| c.normal1.z < walkable_z)
+                };
+                let hit = contact(&new)?;
+                let extra = (contact(&old).map_or(0.0, |c| c.dist.min(0.0)) - hit.dist) / k;
+                (extra > 0.01).then(|| (arr3(hit.normal1), extra))
+            }).max_by(|a, b| a.1.total_cmp(&b.1))
+        }))
     }
 
     /// Every entity whose collision overlaps a convex `shape` placed at `at`, sorted.
