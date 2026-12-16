@@ -98,7 +98,7 @@ struct Mount {
     sweep: Sweep,
     pose: RidePose,
     look: Look,
-    chase: Option<(Vec3, f32)>,
+    chase: Option<Chase>,
     steering: Option<(Entity, Quat)>,
     angle: f32,
     wheels: [Option<(Entity, Transform)>; 2],
@@ -124,21 +124,55 @@ pub struct RideToggle {
     mounted: Option<Mount>,
 }
 
-// [design] Keep 8 units between the camera and a wall. Clip the smoothed
-// endpoint, so a sudden obstruction never waits for the spring to catch up.
-fn clip_camera(phys: &mut PhysState, bike: Option<u32>, at: Vec3, want: Vec3) -> Vec3 {
-    let arm = want - at;
-    let Some(dir) = arm.try_normalize() else {
-        return at;
-    };
-    let filter = road_filter(phys, bike);
-    match phys
-        .world
-        .queries_no_hitvol()
-        .ray(at.to_array(), dir.to_array(), arm.length(), &filter)
-    {
-        Some(hit) => at + dir * (hit.distance - 8.0).max(0.0),
-        None => want,
+#[derive(Default)]
+struct Chase {
+    yaw: f32,
+    pull_in: f32,
+}
+
+impl Chase {
+    fn clip_camera(
+        &mut self,
+        phys: &mut PhysState,
+        bike: Option<u32>,
+        at: Vec3,
+        arm: Vec3,
+        dt: f32,
+    ) -> Vec3 {
+        // Match control's third-person filter and PhysState::ray's player exclusion.
+        let mut filter = fnv_phys::Filter {
+            exclude_layers: fnv_phys::layers::object_ignores()
+                .union(fnv_phys::layers::actor_volumes()),
+            ..default()
+        };
+        filter.exclude.extend(bike.map(fnv_phys::Key::Ref));
+        if let Some(c) = &phys.player {
+            filter.exclude.push(c.key());
+        }
+        let from = fnv_collide::Iso {
+            translation: at.to_array(),
+            ..fnv_collide::Iso::IDENTITY
+        };
+        let len = arm.length();
+        let (target, minimum) = match phys.world.queries_no_hitvol().sweep(
+            &fnv_collide::Shape::Sphere { radius: 10.0 },
+            &from,
+            arm.to_array(),
+            &filter,
+        ) {
+            Ok(Some(hit)) => {
+                // Sphere travel stays on-axis even when the contact is on a corner.
+                let blocked = len * (1.0 - hit.fraction);
+                // [design] Ease toward 8 units of clearance, always keeping at least 2.
+                (blocked + 8.0, blocked + 2.0)
+            }
+            Ok(None) => (0.0, 0.0),
+            Err(_) => (len, len),
+        };
+        let tau = if target > self.pull_in { 0.035 } else { 0.25 };
+        self.pull_in += (target - self.pull_in) * (1.0 - (-dt / tau).exp());
+        self.pull_in = self.pull_in.max(minimum).min(len);
+        at + arm.normalize_or_zero() * (len - self.pull_in)
     }
 }
 
@@ -164,21 +198,24 @@ impl RideToggle {
                 * Quat::from_rotation_z(m.pose.lean / 3.0);
             return;
         }
-        // [design] 3.5 m back, 1.6 m up, 1 m above the seat. Drive yaw is continuous.
-        let (base, yaw) = m.chase.get_or_insert((m.pos, m.yaw));
-        let blend = 1.0 - (-10.0 * dt).exp();
-        *base = base.lerp(m.pos, blend);
-        *yaw += (m.yaw - *yaw) * blend;
-        let at = m.pose.rider + Vec3::Z * 70.0;
-        // Skip spring lag for an exact inspection angle through turns.
-        let (origin, angle, distance) = match self.orbit {
-            Some((offset, distance)) => (m.pos, m.yaw + offset, distance),
-            None => (*base, *yaw, 245.0),
+        let chase = m.chase.get_or_insert(Chase {
+            yaw: m.yaw,
+            pull_in: 0.0,
+        });
+        // Drive yaw is continuous. Only the chase angle trails turns.
+        chase.yaw += (m.yaw - chase.yaw) * (1.0 - (-dt / 0.15).exp());
+        let speed = (m.speed.abs() / self.speed_limit.unwrap_or(MAX_SPEED)).min(1.0);
+        let (angle, distance) = match self.orbit {
+            Some((offset, distance)) => (m.yaw + offset, distance),
+            None => (chase.yaw, (4.0 + 0.8 * speed) * 70.0),
         };
-        let want = origin + Vec3::Z * 112.0 - Quat::from_rotation_z(angle) * Vec3::X * distance;
-        let eye = clip_camera(phys, self.chassis.get(&m.root).copied(), at, want);
+        // [design] Aim 1.1 m above the seat from 1.8 m above it (70 units/m).
+        let at = m.pose.rider + Vec3::Z * 77.0;
+        let arm = Vec3::Z * 49.0 - Quat::from_rotation_z(angle) * Vec3::X * distance;
+        let eye = chase.clip_camera(phys, self.chassis.get(&m.root).copied(), at, arm, dt);
         t.translation = space::to_bevy(eye.to_array());
-        t.look_to(space::to_bevy((at - want).to_array()), Vec3::Y);
+        // Keep the view direction even when the sphere starts inside a wall.
+        t.look_to(space::to_bevy((-arm).to_array()), Vec3::Y);
     }
 
     pub fn log_pose(&self, rig: &str, hands: [Option<Vec3>; 2]) {
@@ -1332,9 +1369,52 @@ mod tests {
         assert!(p
             .world
             .add_static_box(500, [-105.0, 0.0, 0.0], [5.0, 50.0, 50.0]));
-        let eye = clip_camera(&mut p, Some(id), Vec3::ZERO, Vec3::NEG_X * 245.0);
-        assert!((eye.x + 92.0).abs() < 0.01);
+        let mut chase = Chase::default();
+        let arm = Vec3::NEG_X * 280.0;
+        let eye = chase.clip_camera(&mut p, Some(id), Vec3::ZERO, arm, 0.016);
+        assert!((82.0..=88.01).contains(&-eye.x));
+        let clear = chase.clip_camera(&mut p, Some(id), Vec3::ZERO, -arm, 0.016);
+        assert!(clear.x > -eye.x && clear.x < 280.0);
+
+        // Less than a sphere radius left: the margin must never push past the pivot.
+        let at = Vec3::NEG_X * 95.0;
+        assert_eq!(chase.clip_camera(&mut p, Some(id), at, arm, 0.016), at);
     }
+
+    #[test]
+    fn side_camera_catches_off_axis_corner_without_switching_sides() {
+        let mut p = PhysState::default();
+        let at = Vec3::new(30.0, 20.0, 77.0);
+        let arm = Vec3::new(0.0, -280.0, 49.0);
+        // A center ray misses the box by five units.
+        assert!(p
+            .world
+            .add_static_box(500, [40.0, -85.0, 95.0], [5.0, 5.0, 50.0]));
+        let mut chase = Chase::default();
+        for _ in 0..30 {
+            let offset = chase.clip_camera(&mut p, None, at, arm, 0.016) - at;
+            assert!((-100.0..-75.0).contains(&offset.y));
+            assert!(offset.cross(arm.normalize()).length() < 0.001);
+        }
+    }
+
+    #[test]
+    fn camera_passes_layers_ignored_by_third_person() {
+        let mut p = PhysState::default();
+        assert!(p
+            .world
+            .add_static_box(500, [50.0, 0.0, 0.0], [1.0, 50.0, 50.0]));
+        let arm = Vec3::X * 280.0;
+        for layer in [
+            fnv_phys::layers::ACTOR_ZONE,
+            fnv_phys::layers::NON_COLLIDABLE,
+        ] {
+            assert!(p.world.set_script_layer(500, 0, layer));
+            let eye = Chase::default().clip_camera(&mut p, None, Vec3::ZERO, arm, 0.016);
+            assert!((eye - arm).length() < 0.001);
+        }
+    }
+
     #[test]
     fn suspension_settles_on_flat_and_grade() {
         for degrees in [0_f32, 15.0, -15.0] {
