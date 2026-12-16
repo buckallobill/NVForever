@@ -5841,6 +5841,8 @@ fn aim_layers_settled(a: &Animator) -> bool {
     a.layers.iter().any(|l| aim(l.tag)) && a.layers.iter().filter(|l| aim(l.tag)).all(|l| !l.is_leaving() && l.ease >= 1.0)
 }
 
+mod ride;
+
 /// The game clock, and the real one (the player's aim runs on it while VATS mode marks).
 type TimeAndReal<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>);
 
@@ -5860,10 +5862,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, ride_toggle, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
+        Option<Res<nvf_play::codemod_ride::RideToggle>>,
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
@@ -5905,8 +5908,9 @@ fn drive_body(
     // A footfall since the body was last posed is used this frame or dropped, never kept
     // through furniture, death or a missing body to arrive after.
     let third_step = std::mem::take(&mut state.motion.third_step);
+    let ride = ride_toggle.as_deref().and_then(|r| r.pose());
     let Some(body) = state.body.as_mut() else {
-        player.body_eye = None;
+        player.body_eye = ride.filter(|_| !control.third_person_view()).map(|p| p.eye.to_array());
         view.pivot = None;
         // No body to time the weapon: it is ready as soon as it is wanted out.
         anim.ready = control.weapon_out;
@@ -6033,9 +6037,9 @@ fn drive_body(
     // (`PlayerKnockdown::camera_outside`): no first-person arms at the eye.
     let third_view = knock.third_person_view(&control);
     if seat.seated && furniture.0.is_none() {
-        // Vehicle-mounted seat without a furniture animation clip: suppress the headless
-        // first-person own-body rig so it never stands awkwardly on the vehicle chassis.
-        player.body_eye = None;
+        // Other vehicle seats have no pose. Ride rigs use world scale, including
+        // the first-person arms, so changing FOV cannot pull hands off the bars.
+        player.body_eye = ride.filter(|_| !third_view).map(|p| p.eye.to_array());
         view.pivot = None;
         m.head.pivot_reset();
         anim.ready = false;
@@ -6044,7 +6048,24 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: false, head: false, arms: false, weapon: false }, false, hidden);
+        let pose = ride.filter(|p| p.grips.iter().any(Option::is_some));
+        let mut first = false;
+        let mut third = false;
+        if let Some(p) = pose {
+            let scale = body.scale * script_scale;
+            if third_view {
+                third = ride::pose(&mut body.third, p, scale, &mut ctx, &mut transforms);
+            } else if let Some(f) = body.first.as_mut() {
+                first = ride::pose(f, p, scale, &mut ctx, &mut transforms);
+                for part in &mut f.weapon_parts {
+                    if let Ok(mut v) = visibility.get_mut(part.entity) {
+                        *v = Visibility::Hidden;
+                        part.shown = Some(false);
+                    }
+                }
+            }
+        }
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: false }, first, hidden);
         return;
     }
     if let Some(o) = furniture.0.as_ref() {

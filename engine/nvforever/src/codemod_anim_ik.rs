@@ -1462,7 +1462,7 @@ mod tests {
 
         let (new_mid, new_end) = solve_two_bone_ik(root, mid, end, target, pole);
         assert!(new_mid.is_finite() && new_end.is_finite());
-        assert!((new_end - target).length() < 1e-2, "end={new_end:?} target={target:?}");
+        assert!((new_end - target).length() < 1e-5, "end={new_end:?} target={target:?}");
         assert!(((new_mid - root).length() - 10.0).abs() < 1e-3);
         assert!(((new_end - new_mid).length() - 10.0).abs() < 1e-3);
     }
@@ -1476,6 +1476,7 @@ mod tests {
         // Far unreachable target
         let (m1, e1) = solve_two_bone_ik(root, mid, end, Vec3::new(100.0, 0.0, 0.0), None);
         assert!(m1.is_finite() && e1.is_finite());
+        assert!(e1.distance(Vec3::X * 10.0) < 2e-4, "end={e1:?}");
         assert!(((m1 - root).length() - 5.0).abs() < 1e-2);
         assert!(((e1 - m1).length() - 5.0).abs() < 1e-2);
 
