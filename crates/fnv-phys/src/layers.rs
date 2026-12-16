@@ -156,14 +156,6 @@ pub fn actor_only() -> LayerSet {
 /// less the layers that stop actors only ([`actor_only`], #7227). Use it for what an
 /// actor's body meets: the controller, arrival and safe spots, walking probes.
 pub fn character_ignores() -> LayerSet {
-    // Small foliage is passable on foot and mounted. Projectile flags still
-    // decide whether shots pass through small transparent references.
-    let mut layers = common_ignores();
-    layers.insert(TRANSPARENT_SMALL);
-    layers
-}
-
-fn common_ignores() -> LayerSet {
     LayerSet::from_layers(&[
         WATER,
         TRIGGER,
@@ -189,12 +181,12 @@ fn common_ignores() -> LayerSet {
     ])
 }
 
-/// Objects pass the common layers and actor-only barriers. Small transparent
-/// references remain solid here so projectile flags can decide whether to pass.
+/// Layers every ray and object that is not an actor's body passes: what the character
+/// passes ([`character_ignores`]) and the layers that stop actors only ([`actor_only`]).
 /// Use it for the camera, sight, item drops and the ground under things that are not
 /// actors. Before #7227 this was `character_ignores` itself.
 pub fn object_ignores() -> LayerSet {
-    common_ignores().union(actor_only())
+    character_ignores().union(actor_only())
 }
 
 /// Layers a melee swing passes: what objects pass ([`object_ignores`]) and the
@@ -227,7 +219,7 @@ mod tests {
     fn shots_pass_invisible_walls_that_stop_characters() {
         assert!(!character_ignores().contains(INVISIBLE_WALL));
         assert!(shot_ignores().contains(INVISIBLE_WALL));
-        assert!(common_ignores().layers().iter().all(|&l| shot_ignores().contains(l)));
+        assert!(character_ignores().layers().iter().all(|&l| shot_ignores().contains(l)));
         assert!(!shot_ignores().contains(STATIC) && !shot_ignores().contains(UNIDENTIFIED));
     }
 
@@ -245,7 +237,7 @@ mod tests {
         // walls) and nothing more: the Transparent layer stops it.
         assert!(!melee_ignores().contains(TRANSPARENT) && shot_ignores().contains(TRANSPARENT));
         assert!(melee_ignores().contains(INVISIBLE_WALL));
-        assert!(common_ignores().layers().iter().all(|&l| melee_ignores().contains(l)));
+        assert!(character_ignores().layers().iter().all(|&l| melee_ignores().contains(l)));
         assert_eq!(shot_ignores().layers().len(), melee_ignores().layers().len() + 1);
     }
 
@@ -256,10 +248,9 @@ mod tests {
         assert!(object_ignores().contains(ACTOR_ZONE));
         assert!(melee_ignores().contains(ACTOR_ZONE) && shot_ignores().contains(ACTOR_ZONE));
         assert_eq!(actor_only().layers(), vec![ACTOR_ZONE]);
-        assert!(character_ignores().contains(TRANSPARENT_SMALL));
-        assert!(!object_ignores().contains(TRANSPARENT_SMALL));
-        assert!(common_ignores().layers().iter().all(|&l| object_ignores().contains(l)));
-        assert_eq!(object_ignores().layers().len(), common_ignores().layers().len() + 1);
+        // Otherwise objects pass what the character passes, no more and no less.
+        assert!(character_ignores().layers().iter().all(|&l| object_ignores().contains(l)));
+        assert_eq!(object_ignores().layers().len(), character_ignores().layers().len() + 1);
         // The walls of the original's markers stay walls for both.
         assert!(!object_ignores().contains(INVISIBLE_WALL) && !object_ignores().contains(STATIC));
     }

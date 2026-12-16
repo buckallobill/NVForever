@@ -751,11 +751,19 @@ impl Suspension {
     }
 }
 
+/// What the bike rides through: what the rider's character passes, plus small
+/// transparent references (plants) [design]. On-foot collision is left as it is.
+fn bike_ignores(character: fnv_phys::layers::LayerSet) -> fnv_phys::layers::LayerSet {
+    let mut layers = character;
+    layers.insert(fnv_phys::layers::TRANSPARENT_SMALL);
+    layers
+}
+
 fn road_filter(phys: &PhysState, bike: Option<u32>) -> fnv_phys::Filter {
     let mut filter = fnv_phys::Filter {
         no_dynamic: true,
         no_actors: true,
-        exclude_layers: fnv_phys::layers::character_ignores()
+        exclude_layers: bike_ignores(fnv_phys::layers::character_ignores())
             .union(fnv_phys::layers::actor_volumes()),
         ..default()
     };
@@ -808,9 +816,9 @@ fn constrain(
     let (ignore, passes) = if let Some(c) = &phys.player {
         filter.exclude.push(c.key());
         filter.exclude.extend(c.carrier);
-        (c.ignore_layers, c.passes_characters)
+        (bike_ignores(c.ignore_layers), c.passes_characters)
     } else {
-        (fnv_phys::layers::character_ignores(), false)
+        (bike_ignores(fnv_phys::layers::character_ignores()), false)
     };
     let queries = phys.world.queries_no_hitvol().for_character(ignore, passes);
     let turn = *yaw - old;
