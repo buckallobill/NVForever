@@ -57,6 +57,9 @@ pub(super) fn pose(
     if let Some(&i) = a.skel.by_name.get("Bip01") {
         a.locals[i] = Transform::IDENTITY;
     }
+    // Roll about the rider's forward axis before solving legs and grips.
+    let pivot = ["Bip01 Pelvis", "Bip01 Spine", "Bip01 Spine1", "Bip01"]
+        .into_iter().find_map(|name| a.skel.by_name.get(name).copied());
     let arms = [
         chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
         chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
@@ -72,6 +75,7 @@ pub(super) fn pose(
             return false;
         };
         // [design] Lean over the tank and tuck the feet below the knees.
+        turn(a, pelvis, Quat::from_rotation_y(-pose.lean));
         let hip = point(a, pelvis);
         root.rotation *= Quat::from_rotation_x(-0.65);
         root.translation = pose.rider + Vec3::Z * 7.0 - root.rotation * (hip * scale);
@@ -102,6 +106,10 @@ pub(super) fn pose(
             pose.eye + facing * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
         // Protract only the reaching arm at lock. Moving the entire rig
         // forward to reach the far grip brings the shirt into the lens.
+        if let Some(bone) = pivot {
+            let axis = root.rotation.inverse() * facing * Vec3::Y;
+            turn(a, bone, Quat::from_axis_angle(axis.normalize(), -pose.lean));
+        }
         let inverse = affine(root).inverse();
         for (arm, target) in [left, right].into_iter().zip(pose.grips) {
             let Some(target) = target else { continue };

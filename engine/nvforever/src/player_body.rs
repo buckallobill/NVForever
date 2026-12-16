@@ -6063,7 +6063,7 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        let pose = ride.filter(|p| p.grips.iter().any(Option::is_some));
+        let pose = ride.filter(|p| third_view || p.grips.iter().any(Option::is_some));
         let mut first = false;
         let mut third = false;
         if let Some(p) = pose {

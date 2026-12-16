@@ -893,6 +893,7 @@ pub fn read_controls(
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
     ),
     aim: AimContext<'_, '_>,
+    ride: Option<Res<crate::codemod_ride::RideToggle>>,
 ) {
     control.holstered_by_input = false;
     if let Some(held) = held_sneak.as_deref_mut() {
@@ -915,6 +916,19 @@ pub fn read_controls(
         control.reload_wait = None;
         control.orbit = control.orbit.released();
         control.sprint_held = false;
+        return;
+    }
+    if ride.as_deref().and_then(|r| r.pose()).is_some() {
+        control.drop_aim();
+        control.trigger = false;
+        control.reload = false;
+        control.ammo_swap = false;
+        control.sprint_held = false;
+        control.ready_held = None;
+        control.orbit = Orbit::default();
+        if input.just_pressed(Control::TogglePov) {
+            control.pov = match control.pov { Pov::First => Pov::Third, Pov::Third => Pov::First };
+        }
         return;
     }
     read_stance(&input, stance.as_deref(), &mut control);
@@ -1750,6 +1764,7 @@ pub fn place_camera(
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     vanity: Option<Res<crate::vanity::Vanity>>,
     cam_layers: Option<Res<crate::codemod_p2b::CameraLayerState>>,
+    ride: Option<ResMut<crate::codemod_ride::RideToggle>>,
 ) {
     // Say which line the crosshair follows when it changes (smoke tests read it).
     let third = control.crosshair.is_some();
@@ -1821,6 +1836,10 @@ pub fn place_camera(
     // The conversation's free camera starts from the close-up placed here, as if it were not
     // there (`crate::dialogue_orbit`).
     let third_view = PlayerControl { talk_orbit: false, ..*control }.third_person_view();
+    if let Some(mut ride) = ride.filter(|r| r.pose().is_some()) {
+        ride.camera(&mut phys, &p, third_view, time.delta_secs(), &mut t);
+        return;
+    }
     // On its way to or from a conversation's close-up the camera is between the two places.
     let close = control.talk_camera;
     if !third_view && (close <= 0.0 || close >= 1.0) {

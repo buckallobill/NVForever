@@ -685,6 +685,15 @@ impl PhysWorld {
 
     /// Add or replace a static box collider in game-space coordinates (`remove_ref(form_id)` removes it).
     pub fn add_static_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3]) -> bool {
+        self.insert_box(form_id, center, half_extents, false)
+    }
+
+    /// Create a position-driven box for pose_ref_object. Never replace a placed reference.
+    pub fn add_kinematic_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3]) -> bool {
+        !self.refs.contains_key(&form_id) && self.insert_box(form_id, center, half_extents, true)
+    }
+
+    fn insert_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3], driven: bool) -> bool {
         if !center.iter().all(|v| v.is_finite())
             || !half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
         {
@@ -694,7 +703,11 @@ impl PhysWorld {
         let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
         let k = self.k;
         let pose = Pose::from_translation(Vec3::new(center[0] * k, center[1] * k, center[2] * k));
-        let body = self.insert_body(RigidBodyBuilder::fixed().pose(pose).user_data(owner.encode()));
+        let builder = if driven { RigidBodyBuilder::kinematic_position_based() } else { RigidBodyBuilder::fixed() };
+        let body = self.insert_body(builder.pose(pose).user_data(owner.encode()));
+        if driven {
+            self.keyframed.entry(form_id).or_default().push(body);
+        }
         self.refs.entry(form_id).or_default().push(body);
         self.ref_nodes.entry(form_id).or_default().push(None);
         let shape = SharedShape::cuboid(half_extents[0] * k, half_extents[1] * k, half_extents[2] * k);

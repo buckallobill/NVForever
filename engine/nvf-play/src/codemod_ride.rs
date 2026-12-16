@@ -15,11 +15,13 @@ use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
 use std::f32::consts::FRAC_PI_2;
 
-// [design] Game units and seconds. About 10 m/s and a quarter turn per second.
+// [design] Game units and seconds. Top speed about 10 m/s, with gentler steering at speed.
 const MAX_SPEED: f32 = 700.0;
-const TURN_RATE: f32 = FRAC_PI_2;
+const TURN_LOW: f32 = 120f32.to_radians();
+const TURN_HIGH: f32 = 45f32.to_radians();
 const ACCEL: f32 = 1400.0;
-const DECEL: f32 = 2100.0;
+const COAST_DECEL: f32 = 240.0;
+const BRAKE_DECEL: f32 = 1500.0;
 const MAX_DT: f32 = 0.05;
 
 /// Attached only to mesh-instance roots whose glTF declared a rider marker.
@@ -29,6 +31,8 @@ pub struct RideMesh {
     pub steer: Option<Entity>,
     pub grip_l: Option<Entity>,
     pub grip_r: Option<Entity>,
+    pub wheel_f: Option<Entity>,
+    pub wheel_r: Option<Entity>,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -43,6 +47,7 @@ pub struct RidePose {
     pub rider: Vec3,
     pub eye: Vec3,
     pub heading: f32,
+    pub lean: f32,
     pub grips: [Option<Vec3>; 2],
 }
 
@@ -85,9 +90,13 @@ struct Mount {
     sweep: Sweep,
     pose: RidePose,
     look: Look,
+    chase: Option<(Vec3, f32)>,
     steering: Option<(Entity, Quat)>,
     angle: f32,
+    wheels: [Option<(Entity, Quat)>; 2],
+    spin: f32,
     previous_pitch: f32,
+    previous_weapon: bool,
     root: Entity,
     previous_view: Pov,
     controls: RideControls,
@@ -99,10 +108,63 @@ struct Mount {
 #[derive(Resource, Default)]
 pub struct RideToggle {
     enabled: bool,
+    speed_limit: Option<f32>,
+    chassis: std::collections::HashMap<Entity, u32>,
     mounted: Option<Mount>,
 }
 
+// [design] Keep 8 units between the camera and a wall. Clip the smoothed
+// endpoint, so a sudden obstruction never waits for the spring to catch up.
+fn clip_camera(phys: &mut PhysState, bike: Option<u32>, at: Vec3, want: Vec3) -> Vec3 {
+    let arm = want - at;
+    let Some(dir) = arm.try_normalize() else {
+        return at;
+    };
+    let filter = road_filter(phys, bike);
+    match phys
+        .world
+        .queries_no_hitvol()
+        .ray(at.to_array(), dir.to_array(), arm.length(), &filter)
+    {
+        Some(hit) => at + dir * (hit.distance - 8.0).max(0.0),
+        None => want,
+    }
+}
+
 impl RideToggle {
+    pub(crate) fn camera(
+        &mut self,
+        phys: &mut PhysState,
+        player: &Player,
+        third: bool,
+        dt: f32,
+        t: &mut Transform,
+    ) {
+        let Some(m) = self.mounted.as_mut() else {
+            return;
+        };
+        static ON: std::sync::Once = std::sync::Once::new();
+        ON.call_once(|| info!("mod ride: camera on"));
+        if !third {
+            m.chase = None;
+            t.translation = space::to_bevy(m.pose.eye.to_array());
+            // [design] One third of the rider's bank.
+            t.rotation = space::look_rotation(player.heading, player.pitch)
+                * Quat::from_rotation_z(m.pose.lean / 3.0);
+            return;
+        }
+        // [design] 3.5 m back, 1.6 m up, 1 m above the seat. Drive yaw is continuous.
+        let (base, yaw) = m.chase.get_or_insert((m.pos, m.yaw));
+        let blend = 1.0 - (-10.0 * dt).exp();
+        *base = base.lerp(m.pos, blend);
+        *yaw += (m.yaw - *yaw) * blend;
+        let at = m.pose.rider + Vec3::Z * 70.0;
+        let want = *base + Vec3::Z * 112.0 - Quat::from_rotation_z(*yaw) * Vec3::X * 245.0;
+        let eye = clip_camera(phys, self.chassis.get(&m.root).copied(), at, want);
+        t.translation = space::to_bevy(eye.to_array());
+        t.look_to(space::to_bevy((at - want).to_array()), Vec3::Y);
+    }
+
     pub fn log_pose(&self, rig: &str, hands: [Option<Vec3>; 2]) {
         let Some(m) = self.mounted.as_ref().filter(|_| self.enabled) else {
             return;
@@ -126,7 +188,11 @@ impl RideToggle {
 
     pub(crate) fn toggle(&mut self, commands: &mut Commands) -> bool {
         self.enabled = !self.enabled;
-        if !self.enabled && self.mounted.is_some() {
+        if self.enabled {
+            commands.queue(|world: &mut World| {
+                let _ = world.run_system_cached(sync_chassis);
+            });
+        } else {
             // Release even while the console pauses play and ride systems are gated off.
             commands.queue(|world: &mut World| {
                 if let Err(err) = world.run_system_cached(release) {
@@ -149,7 +215,10 @@ impl Plugin for CodemodRidePlugin {
         app.init_resource::<RideToggle>()
             .add_systems(
                 FixedUpdate,
-                drive.run_if(enabled).run_if(in_state(PlayState::Playing)),
+                (drive, sync_chassis)
+                    .chain()
+                    .run_if(enabled)
+                    .run_if(in_state(PlayState::Playing)),
             )
             .add_systems(
                 Update,
@@ -189,22 +258,47 @@ impl RideControls {
     fn read(input: &ControlInput) -> Self {
         let (right, forward) = movement_axes(input);
         Self {
-            throttle: forward.clamp(0.0, 1.0),
+            throttle: forward.clamp(-1.0, 1.0),
             // Positive game Z rotation turns +X left.
             steer: (-right).clamp(-1.0, 1.0),
         }
     }
 }
 
-fn integrate(pos: &mut Vec3, yaw: &mut f32, speed: &mut f32, controls: RideControls, dt: f32) {
+fn next_speed(v: f32, throttle: f32, top: f32, dt: f32) -> f32 {
+    let v = v.min(top);
+    let a = if throttle > 0.0 {
+        throttle * ACCEL * (1.0 - (v / top).powi(2))
+    } else {
+        -COAST_DECEL + throttle * (BRAKE_DECEL - COAST_DECEL)
+    };
+    (v + a * dt).clamp(0.0, top)
+}
+
+fn turn_rate(v: f32, top: f32) -> f32 {
+    if v <= 0.0 {
+        0.0
+    } else {
+        TURN_LOW + (TURN_HIGH - TURN_LOW) * (v / top).min(1.0)
+    }
+}
+
+fn integrate(
+    pos: &mut Vec3,
+    yaw: &mut f32,
+    speed: &mut f32,
+    controls: RideControls,
+    top: f32,
+    dt: f32,
+) {
     let dt = dt.clamp(0.0, MAX_DT);
-    *yaw += controls.steer * TURN_RATE * dt;
-    let target = controls.throttle * MAX_SPEED;
-    *speed += (target - *speed).clamp(-DECEL * dt, ACCEL * dt);
+    *speed = next_speed(*speed, controls.throttle, top, dt);
+    *yaw += controls.steer * turn_rate(*speed, top) * dt;
     let (s, c) = yaw.sin_cos();
     *pos += Vec3::new(c, s, 0.0) * (*speed * dt);
 }
 
+// [design] Bar lock and return speed are independent of chassis yaw.
 const MAX_STEER_ANGLE: f32 = 25.0_f32.to_radians();
 
 fn steer_angle(angle: f32, input: f32, dt: f32) -> f32 {
@@ -212,9 +306,85 @@ fn steer_angle(angle: f32, input: f32, dt: f32) -> f32 {
     angle + (input.clamp(-1.0, 1.0) * MAX_STEER_ANGLE - angle).clamp(-step, step)
 }
 
+// [design] At most one step of vertical travel per fixed tick.
 const STEP_HEIGHT: f32 = 25.0;
+// [design] 256 synthetic IDs after Phase 3B sculpt colliders, below lambdas.
+// Phase 2D uses 6000..7000 and its trunks use 7000..8000.
+const RIDE_IDS: std::ops::Range<u32> = 0xFE7F_F000..0xFE7F_F100;
+const HALF: [f32; 3] = [80.5, 28.0, 38.5]; // [design] 2.3 x 0.8 x 1.1 m
 
-fn road_filter(phys: &PhysState) -> fnv_phys::Filter {
+fn sync_chassis(
+    mut ride: ResMut<RideToggle>,
+    phys: Option<ResMut<PhysState>>,
+    roots: Query<(Entity, &Transform, &Visibility), With<RideMesh>>,
+) {
+    let Some(mut phys) = phys else {
+        ride.chassis.clear();
+        return;
+    };
+    let world = &mut phys.world;
+    ride.chassis.retain(|root, id| {
+        if !world.ref_object_keyframed(*id, 0) {
+            return false;
+        }
+        if roots
+            .get(*root)
+            .is_ok_and(|(_, _, v)| *v != Visibility::Hidden)
+        {
+            return true;
+        }
+        world.remove_ref(*id);
+        false
+    });
+    for (root, tf, vis) in &roots {
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        let position = space::to_game(tf.translation + Vec3::Y * HALF[2]);
+        let id = if let Some(&id) = ride.chassis.get(&root) {
+            id
+        } else {
+            let Some(id) = RIDE_IDS.into_iter().find(|&id| {
+                !ride.chassis.values().any(|v| *v == id)
+                    && world.add_kinematic_box(id, position, HALF)
+            }) else {
+                continue;
+            };
+            ride.chassis.insert(root, id);
+            static ON: std::sync::Once = std::sync::Once::new();
+            ON.call_once(|| info!("mod ride: collision on"));
+            id
+        };
+        let f = tf.rotation * Vec3::X;
+        let pose = fnv_phys::RefPose {
+            form_id: id,
+            position,
+            rotation: Mat3::from_rotation_z((-f.z).atan2(f.x))
+                .transpose()
+                .to_cols_array(),
+            scale: 1.0,
+        };
+        world.pose_ref_object(
+            &pose,
+            0,
+            &fnv_collide::Iso::IDENTITY,
+            &fnv_collide::Iso::IDENTITY,
+        );
+    }
+    if let Some(m) = ride.mounted.as_ref() {
+        if let Some(c) = phys.player.as_mut() {
+            c.carrier = ride.chassis.get(&m.root).copied().map(fnv_phys::Key::Ref);
+        }
+    }
+}
+
+fn ground_height(z: f32, hit: Option<f32>) -> f32 {
+    hit.filter(|h| h.is_finite())
+        .unwrap_or(z)
+        .clamp(z - STEP_HEIGHT, z + STEP_HEIGHT)
+}
+
+fn road_filter(phys: &PhysState, bike: Option<u32>) -> fnv_phys::Filter {
     let mut filter = fnv_phys::Filter {
         no_dynamic: true,
         no_actors: true,
@@ -222,6 +392,7 @@ fn road_filter(phys: &PhysState) -> fnv_phys::Filter {
             .union(fnv_phys::layers::actor_volumes()),
         ..default()
     };
+    filter.exclude.extend(bike.map(fnv_phys::Key::Ref));
     if let Some(c) = &phys.player {
         filter.exclude.push(c.key());
     }
@@ -235,8 +406,11 @@ fn constrain(
     pos: &mut Vec3,
     yaw: &mut f32,
     speed: &mut f32,
+    bike: Option<u32>,
 ) -> Sweep {
-    let [length, width, height] = [80.5, 28.0, (77.0 - STEP_HEIGHT) * 0.5];
+    // Leave the step clearance out of the sweep only. The parked box reaches the floor.
+    let [length, width, half_height] = HALF;
+    let height = half_height - STEP_HEIGHT * 0.5;
     let shape = fnv_collide::Shape::Box {
         half_extents: [length, width, height],
     };
@@ -244,7 +418,7 @@ fn constrain(
         translation: (start + Vec3::Z * (STEP_HEIGHT + height)).to_array(),
         rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
     };
-    let filter = road_filter(phys);
+    let filter = road_filter(phys, bike);
     let queries = phys.world.queries_no_hitvol();
     let turn = *yaw - old;
     let steps = turn.abs().to_degrees().ceil() as usize;
@@ -281,8 +455,24 @@ fn constrain(
             Sweep::Hit(travel, hit)
         }
         Ok(None) => Sweep::Clear(distance),
-        Err(_) => Sweep::Error,
+        Err(_) => {
+            *pos = start;
+            *yaw = old;
+            *speed = 0.0;
+            Sweep::Error
+        }
     }
+}
+
+// +X travel, +Y up. The bottom of the tyre moves toward -X.
+fn wheel_angle(angle: f32, travel: f32) -> f32 {
+    (angle - travel / 23.2) % std::f32::consts::TAU
+}
+
+fn lean_angle(angle: f32, yaw_rate: f32, speed: f32, dt: f32) -> f32 {
+    // [design] Scale by lateral acceleration, saturate at 15 degrees.
+    let target = 15f32.to_radians() * (speed * yaw_rate / (MAX_SPEED * TURN_HIGH)).clamp(-1.0, 1.0);
+    angle + (target - angle) * (1.0 - (-9.0 * dt).exp())
 }
 
 fn drive(
@@ -293,6 +483,11 @@ fn drive(
     mut bars: Query<&mut Transform, Without<RideMesh>>,
     mut phys: Option<ResMut<PhysState>>,
 ) {
+    let top = ride.speed_limit.unwrap_or(MAX_SPEED);
+    let bike = ride
+        .mounted
+        .as_ref()
+        .and_then(|m| ride.chassis.get(&m.root).copied());
     let Some(m) = ride.mounted.as_mut() else {
         return;
     };
@@ -303,39 +498,68 @@ fn drive(
         return;
     };
     let (start, old) = (m.pos, m.yaw);
-    if let Some((node, rest)) = m.steering {
-        if let Ok(mut tf) = bars.get_mut(node) {
-            m.angle = steer_angle(m.angle, m.controls.steer, time.delta_secs());
-            tf.rotation = rest * Quat::from_rotation_y(m.angle);
-        }
-    }
     integrate(
         &mut m.pos,
         &mut m.yaw,
         &mut m.speed,
         m.controls,
+        top,
         time.delta_secs(),
     );
+    if m.speed > 0.0 {
+        static ON: std::sync::Once = std::sync::Once::new();
+        ON.call_once(|| info!("mod ride: movement on"));
+    }
     if let Some(p) = phys.as_deref_mut() {
-        m.sweep = constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed);
-        let filter = road_filter(p);
+        m.sweep = constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed, bike);
+        let filter = road_filter(p, bike);
         let origin = m.pos + Vec3::Z * STEP_HEIGHT;
-        if let Some(hit) = p.world.queries_no_hitvol().ray(
+        let hit = p.world.queries_no_hitvol().ray(
             origin.to_array(),
             Vec3::NEG_Z.to_array(),
             STEP_HEIGHT + 140.0,
             &filter,
-        ) {
-            m.pos.z = hit.point[2];
-        }
+        );
+        m.pos.z = ground_height(start.z, hit.map(|h| h.point[2]));
     } else {
+        m.pos = start;
+        m.yaw = old;
+        m.speed = 0.0;
         m.sweep = Sweep::Error;
     }
+    let dt = time.delta_secs().min(MAX_DT);
+    let travel = (m.pos - start).truncate().length();
+    if travel > 0.0 {
+        static ON: std::sync::Once = std::sync::Once::new();
+        ON.call_once(|| info!("mod ride: animation on"));
+    }
+    m.spin = wheel_angle(m.spin, travel);
+    for (node, rest) in m.wheels.into_iter().flatten() {
+        if let Ok(mut tf) = bars.get_mut(node) {
+            tf.rotation = rest * Quat::from_rotation_z(m.spin);
+        }
+    }
+    m.angle = steer_angle(
+        m.angle,
+        if m.speed > 0.0 { m.controls.steer } else { 0.0 },
+        dt,
+    );
+    if let Some((node, rest)) = m.steering {
+        if let Ok(mut tf) = bars.get_mut(node) {
+            tf.rotation = rest * Quat::from_rotation_y(m.angle);
+        }
+    }
+    m.pose.lean = lean_angle(
+        m.pose.lean,
+        (m.yaw - old) / dt.max(f32::EPSILON),
+        m.speed,
+        dt,
+    );
     root.translation = space::to_bevy(m.pos.to_array());
     root.rotation = Quat::from_rotation_y(m.yaw);
 }
 
-// Mesh instances have no physics body. Use the normal activation ray and the
+// Ignore chassis proxies for picking. Use the normal activation ray and the
 // visible primitive bounds, stopping at nearer world geometry or a picked ref.
 #[derive(bevy::ecs::system::SystemParam)]
 struct Bikes<'w, 's> {
@@ -368,15 +592,20 @@ impl Bikes<'_, '_> {
         player: &Player,
         view: &PlayerControl,
         target: &Target,
+        ride: &RideToggle,
         phys: &mut PhysState,
     ) -> Option<Entity> {
         let (eye, dir) = Crosshair::ray(view.crosshair.as_ref(), player.eye(), player.look_dir());
         let mut filter = fnv_phys::Filter::default();
         filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
         filter.exclude.extend(phys.world.held_key());
+        filter
+            .exclude
+            .extend(ride.chassis.values().copied().map(fnv_phys::Key::Ref));
         let mut nearest = target
             .0
             .as_ref()
+            .filter(|t| !ride.chassis.values().any(|id| *id == t.form_id))
             .map_or(pick::REACH, |t| t.distance.min(pick::REACH));
         if let Some(hit) = phys.ray(eye, dir, nearest, filter) {
             nearest = hit.distance;
@@ -445,6 +674,7 @@ impl Bikes<'_, '_> {
         m.pose = RidePose {
             rider,
             heading,
+            lean: m.pose.lean,
             eye: rider + Vec3::Z * 49.0 + forward * 8.0,
             grips: [mesh.grip_l, mesh.grip_r].map(|node| {
                 let world = self.marker(root, node?, tf)?;
@@ -494,7 +724,13 @@ impl Rider<'_, '_> {
                 }
             });
         }
+        static ON: std::sync::Once = std::sync::Once::new();
+        ON.call_once(|| info!("mod ride: dismount on"));
+        if let Some(c) = self.phys.as_deref_mut().and_then(|p| p.player.as_mut()) {
+            c.carrier = None;
+        }
         self.view.pov = m.previous_view;
+        self.view.weapon_out = m.previous_weapon;
         if let Some(player) = self.player.as_deref_mut() {
             player.body_eye = None;
             if !self.seat.moved_away && self.seat.hold.is_some() && self.seat.on.is_none() {
@@ -518,9 +754,13 @@ impl Rider<'_, '_> {
         self.seat.look = [0.0; 2];
         if let (Some(phys), Some(player)) = (self.phys.as_deref_mut(), self.player.as_deref_mut()) {
             // Phase 2D mirrors the local X exit. Rotate its frame to try both bike sides.
-            let rot = Quat::from_rotation_z(m.yaw + FRAC_PI_2);
-            let spot =
-                find_safe_dismount_spot(phys, m.pos.to_array(), rot.to_array(), [100.0, 0.0, 24.0]); // [design] side clearance
+            let rot = Quat::from_rotation_z(m.yaw - FRAC_PI_2);
+            let spot = find_safe_dismount_spot(
+                phys,
+                m.pos.to_array(),
+                rot.to_array(),
+                [-100.0, 0.0, 24.0],
+            ); // [design] side clearance
             place_dismounted_player(phys, player, spot);
         }
     }
@@ -528,6 +768,15 @@ impl Rider<'_, '_> {
 
 fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
     rider.dismount(&mut ride);
+    if let Some(p) = rider.phys.as_deref_mut() {
+        for (_, id) in ride.chassis.drain() {
+            if p.world.ref_object_keyframed(id, 0) {
+                p.world.remove_ref(id);
+            }
+        }
+    } else {
+        ride.chassis.clear()
+    }
 }
 
 fn sync_seat(
@@ -580,7 +829,35 @@ fn activate(
     else {
         return false;
     };
-    let Some(root) = bikes.pick(player, &rider.view, &target, phys) else {
+    let Some(root) = bikes.pick(player, &rider.view, &target, &ride, phys) else {
+        return false;
+    };
+    mount(
+        &mut ride,
+        &bikes,
+        &mut rider,
+        root,
+        RideControls::read(&input),
+    )
+}
+
+fn mount(
+    ride: &mut RideToggle,
+    bikes: &Bikes,
+    rider: &mut Rider,
+    root: Entity,
+    controls: RideControls,
+) -> bool {
+    if ride.mounted.is_some()
+        || rider.vehicle_took_seat()
+        || rider.seat.hold.is_some()
+        || rider.seat.on.is_some()
+        || rider.seat.moved_away
+        || rider.phys.is_none()
+    {
+        return false;
+    }
+    let Some(player) = rider.player.as_deref_mut() else {
         return false;
     };
     let Ok((_, mesh, tf, _)) = bikes.roots.get(root) else {
@@ -591,20 +868,133 @@ fn activate(
         sweep: Sweep::Idle,
         pose: default(),
         look: default(),
+        chase: None,
         steering: mesh
             .steer
             .and_then(|node| Some((node, bikes.nodes.get(node).ok()?.0.rotation))),
         previous_pitch: player.pitch,
+        previous_weapon: rider.view.weapon_out,
         angle: 0.0,
+        wheels: [mesh.wheel_f, mesh.wheel_r].map(|node| {
+            let node = node?;
+            Some((node, bikes.nodes.get(node).ok()?.0.rotation))
+        }),
+        spin: 0.0,
         root,
         previous_view: rider.view.pov,
-        controls: RideControls::read(&input),
+        controls,
         speed: 0.0,
         pos: Vec3::from_array(space::to_game(tf.translation)),
         yaw: (-forward.z).atan2(forward.x),
     });
+    if let Some(c) = rider.phys.as_deref_mut().and_then(|p| p.player.as_mut()) {
+        c.carrier = ride.chassis.get(&root).copied().map(fnv_phys::Key::Ref);
+    }
+    rider.view.weapon_out = false;
+    rider.view.drop_aim();
+    rider.view.trigger = false;
+    rider.view.reload = false;
+    rider.view.orbit = default();
     bikes.snap(m, 0.0, &mut rider.seat, player, &mut rider.view);
     true
+}
+
+// [design] The console can reach a bike within five metres without aiming.
+const MOUNT_RANGE: f32 = 350.0;
+
+pub(crate) fn console_reply(world: &mut World, args: String) -> String {
+    world
+        .run_system_cached_with(bike_command, args)
+        .unwrap_or_else(|err| format!("bike unavailable: {err:?}"))
+}
+
+fn bike_command(
+    In(line): In<String>,
+    mut ride: ResMut<RideToggle>,
+    bikes: Bikes,
+    mut rider: Rider,
+) -> String {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| info!("mod ride: console on"));
+    let nearest = |player: &Player| {
+        let feet = space::to_bevy(player.feet);
+        bikes
+            .roots
+            .iter()
+            .filter(|(_, _, _, v)| **v != Visibility::Hidden)
+            .map(|(e, _, tf, _)| (e, tf.translation.distance(feet)))
+            .filter(|(_, d)| *d <= MOUNT_RANGE)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(e, _)| e)
+    };
+    let line = line.to_ascii_lowercase();
+    let args: Vec<_> = line.split_whitespace().collect();
+    match args.as_slice() {
+        ["mount"] => {
+            if ride.mounted.is_some() {
+                return "bike: already mounted".into();
+            }
+            let Some(root) = rider.player.as_deref().and_then(nearest) else {
+                return "bike: no ride within 5 m".into();
+            };
+            if !mount(&mut ride, &bikes, &mut rider, root, default()) {
+                return "bike: seat or player unavailable".into();
+            }
+            ride.enabled = true;
+            rider.commands.queue(|world: &mut World| {
+                let _ = world.run_system_cached(sync_chassis);
+            });
+            "bike: mounted".into()
+        }
+        ["dismount"] => {
+            if ride.mounted.is_none() {
+                return "bike: not mounted".into();
+            }
+            rider.dismount(&mut ride);
+            "bike: dismounted".into()
+        }
+        ["speed"] => {
+            let top = ride.speed_limit.unwrap_or(MAX_SPEED);
+            let (low, high) = (TURN_LOW.to_degrees(), TURN_HIGH.to_degrees());
+            format!("bike: top {top} u/s, accel {ACCEL}, brake {BRAKE_DECEL} u/s², turn low/high {low:.0}/{high:.0} deg/s")
+        }
+        ["speed", value] => {
+            let Ok(top) = value.parse::<f32>() else {
+                return "bike: expected a positive speed in u/s".into();
+            };
+            if !top.is_finite() || top <= 0.0 {
+                return "bike: expected a finite positive speed".into();
+            }
+            ride.speed_limit = Some(top);
+            if let Some(m) = ride.mounted.as_mut() {
+                m.speed = m.speed.min(top);
+            }
+            format!("bike: top {top} u/s")
+        }
+        ["status"] => {
+            let m = ride.mounted.as_ref();
+            let root = m
+                .map(|m| m.root)
+                .or_else(|| rider.player.as_deref().and_then(nearest));
+            let id = root
+                .and_then(|r| ride.chassis.get(&r))
+                .map_or_else(|| "none".into(), |id| format!("{id:#010X}"));
+            let yaw = m
+                .map(|m| m.yaw)
+                .or_else(|| {
+                    let f = bikes.roots.get(root?).ok()?.2.rotation * Vec3::X;
+                    Some((-f.z).atan2(f.x))
+                })
+                .unwrap_or_default();
+            let mounted = m.is_some();
+            let speed = m.map_or(0.0, |m| m.speed);
+            let degrees = yaw.to_degrees().rem_euclid(360.0);
+            format!(
+                "bike: mounted={mounted} speed={speed:.1} u/s yaw={degrees:.1} deg collider={id}"
+            )
+        }
+        _ => "bike mount | dismount | speed [u/s] | status".into(),
+    }
 }
 
 fn consume_activate(In(handled): In<bool>, mut consumed: ResMut<ControlConsumeState>) {
@@ -618,6 +1008,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn parked_chassis_contacts_only_unmounted_controller() {
+        let mut p = PhysState::default();
+        let id = RIDE_IDS.start;
+        let params = fnv_phys::CharacterParams::default();
+        let feet = [0.0, HALF[1] + params.radius - 0.5, 0.0];
+        let mut c = p.world.add_character(0, params, feet);
+        assert!(p.world.add_kinematic_box(id, [0.0, 0.0, HALF[2]], HALF));
+        assert!(!p.world.add_kinematic_box(id, [1000.0; 3], HALF));
+        let _ = p.world.queries_no_hitvol();
+        let key = fnv_phys::Key::Ref(id);
+        for carrier in [None, Some(key), None] {
+            c.carrier = carrier;
+            let mut touched = false;
+            p.world
+                .visit_character_contacts(&c, |owner| owner.key() == key, |_, _| touched = true);
+            assert_eq!(touched, carrier.is_none());
+        }
+    }
+
+    #[test]
+    fn chase_clips_to_wall_but_ignores_own_chassis() {
+        let mut p = PhysState::default();
+        let id = RIDE_IDS.start;
+        assert!(p.world.add_kinematic_box(id, [0.0; 3], HALF));
+        assert!(p
+            .world
+            .add_static_box(500, [-105.0, 0.0, 0.0], [5.0, 50.0, 50.0]));
+        let eye = clip_camera(&mut p, Some(id), Vec3::ZERO, Vec3::NEG_X * 245.0);
+        assert!((eye.x + 92.0).abs() < 0.01);
+    }
+    #[test]
+    fn ground_miss_holds_and_drop_is_bounded() {
+        assert_eq!(ground_height(90.0, None), 90.0);
+        assert_eq!(ground_height(90.0, Some(-100.0)), 90.0 - STEP_HEIGHT);
+    }
+
+    #[test]
     fn flat_ground_under_the_wheels_does_not_block() {
         for road_z in [0.0, 20.0] {
             let mut phys = PhysState::default();
@@ -625,7 +1052,15 @@ mod tests {
                 .world
                 .add_static_box(500, [0.0, 0.0, road_z - 5.0], [500.0, 500.0, 5.0]));
             let (mut pos, mut yaw, mut speed) = (Vec3::X * 0.25, 0.0, 15.0);
-            let result = constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+            let result = constrain(
+                &mut phys,
+                Vec3::ZERO,
+                0.0,
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                None,
+            );
             assert!(matches!(result, Sweep::Clear(_)), "{result:?}");
             assert_eq!(pos, Vec3::X * 0.25);
             assert_eq!(speed, 15.0);
@@ -640,7 +1075,15 @@ mod tests {
                 .world
                 .add_static_box(501, [wall_x, 0.0, 50.0], [2.0, 100.0, 50.0]));
             let (mut pos, mut yaw, mut speed) = (Vec3::X * 10.0, 0.0, MAX_SPEED);
-            constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+            constrain(
+                &mut phys,
+                Vec3::ZERO,
+                0.0,
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                None,
+            );
             assert_eq!(pos.x, expected);
         }
     }
@@ -661,7 +1104,15 @@ mod tests {
             .world
             .add_static_box(501, [-81.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
         let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
-        constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+        constrain(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
         assert!((pos.x - 18.5).abs() < 0.1, "{pos:?}");
         assert_eq!(speed, 0.0);
     }
@@ -672,14 +1123,39 @@ mod tests {
         assert!(phys
             .world
             .add_static_box(501, [0.0, 33.0, 50.0], [100.0, 2.0, 50.0]));
-        let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, TURN_RATE * MAX_DT, 0.0);
-        constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+        let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, TURN_HIGH * MAX_DT, 0.0);
+        constrain(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
         assert_eq!(yaw, 0.0);
         yaw = 0.01;
-        constrain(&mut phys, Vec3::ZERO, 0.0, &mut pos, &mut yaw, &mut speed);
+        constrain(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
         assert_eq!(yaw, 0.01);
     }
 
+    #[test]
+    fn roll_tracks_distance_and_lean_relaxes() {
+        assert_eq!(wheel_angle(0.0, 23.2), -1.0);
+        assert_eq!(wheel_angle(-1.0, 0.0), -1.0);
+        let left = lean_angle(0.0, TURN_HIGH, MAX_SPEED, MAX_DT);
+        assert!(left > 0.0 && left < 15f32.to_radians());
+        assert_eq!(lean_angle(0.0, -TURN_HIGH, MAX_SPEED, MAX_DT), -left);
+        assert!(lean_angle(left, TURN_HIGH, 0.0, MAX_DT) < left);
+    }
     #[test]
     fn bars_ease_clamp_and_return_to_rest() {
         let step = steer_angle(0.0, 1.0, 0.01);
@@ -704,6 +1180,24 @@ mod tests {
     }
 
     #[test]
+    fn acceleration_tapers_and_caps() {
+        let step = |v| next_speed(v, 1.0, MAX_SPEED, 0.01) - v;
+        assert!(step(0.0) > step(500.0) && step(500.0) > 0.0);
+        assert_eq!(step(MAX_SPEED), 0.0);
+        assert_eq!(next_speed(100.0, 1.0, 50.0, MAX_DT), 50.0);
+    }
+    #[test]
+    fn brake_beats_drag() {
+        let coast = next_speed(500.0, 0.0, MAX_SPEED, MAX_DT);
+        assert!(coast < 500.0 && next_speed(500.0, -1.0, MAX_SPEED, MAX_DT) < coast);
+    }
+    #[test]
+    fn steering_tapers_and_stops() {
+        assert_eq!(turn_rate(0.0, MAX_SPEED), 0.0);
+        assert!(turn_rate(1.0, MAX_SPEED) > turn_rate(350.0, MAX_SPEED));
+        assert!((turn_rate(MAX_SPEED, MAX_SPEED) - TURN_HIGH).abs() < 1e-6);
+    }
+    #[test]
     fn idle_stays_put_and_braking_stops_without_reversing() {
         let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
         integrate(
@@ -711,6 +1205,7 @@ mod tests {
             &mut yaw,
             &mut speed,
             RideControls::default(),
+            MAX_SPEED,
             MAX_DT,
         );
         assert_eq!(pos, Vec3::ZERO);
@@ -720,7 +1215,11 @@ mod tests {
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                RideControls::default(),
+                RideControls {
+                    throttle: -1.0,
+                    ..default()
+                },
+                MAX_SPEED,
                 MAX_DT,
             );
             assert!(speed >= 0.0);
@@ -736,13 +1235,28 @@ mod tests {
             steer: 0.0,
         };
         for _ in 0..60 {
-            integrate(&mut pos, &mut yaw, &mut speed, controls, 1.0 / 60.0);
+            integrate(
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                controls,
+                MAX_SPEED,
+                1.0 / 60.0,
+            );
         }
-        assert_eq!(speed, MAX_SPEED);
+        assert!(speed > 0.95 * MAX_SPEED && speed <= MAX_SPEED);
+        speed = MAX_SPEED;
         assert!(pos.x > 0.0 && pos.x < MAX_SPEED);
         let start = pos;
         for _ in 0..60 {
-            integrate(&mut pos, &mut yaw, &mut speed, controls, 1.0 / 60.0);
+            integrate(
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                controls,
+                MAX_SPEED,
+                1.0 / 60.0,
+            );
         }
         assert!((pos - start - Vec3::X * MAX_SPEED).length() < 0.01);
     }
@@ -754,18 +1268,76 @@ mod tests {
             throttle: 1.0,
             steer: 1.0,
         };
-        integrate(&mut pos, &mut yaw, &mut speed, controls, 10.0);
-        assert!((yaw - TURN_RATE * MAX_DT).abs() < 1e-6);
+        integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, 10.0);
+        assert!((yaw - TURN_HIGH * MAX_DT).abs() < 1e-6);
         assert!((pos.length() - MAX_SPEED * MAX_DT).abs() < 1e-4);
         assert!(pos.y > 0.0);
         for _ in 1..20 {
-            integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_DT);
+            integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, MAX_DT);
         }
-        assert!((yaw - FRAC_PI_2).abs() < 1e-5);
+        assert!((yaw - TURN_HIGH).abs() < 1e-5);
     }
 
     #[test]
-    fn activate_ignores_a_visible_ride_until_enabled() {
+    fn console_checks_speed_and_mounts_nearest() {
+        let mut world = World::new();
+        world.init_resource::<RideToggle>();
+        world.init_resource::<PlayerControl>();
+        world.init_resource::<PlayerSeat>();
+        world.init_resource::<PhysState>();
+        world.insert_resource(Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 50.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+        let mut spawn = |x| {
+            let root = world
+                .spawn((Transform::from_xyz(x, 0.0, 0.0), Visibility::Inherited))
+                .id();
+            let rider = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
+            world.entity_mut(root).insert(RideMesh {
+                rider,
+                steer: None,
+                grip_l: None,
+                grip_r: None,
+                wheel_f: None,
+                wheel_r: None,
+            });
+            root
+        };
+        spawn(300.0);
+        let near = spawn(100.0);
+        assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
+        assert_eq!(
+            world
+                .resource::<RideToggle>()
+                .mounted
+                .as_ref()
+                .unwrap()
+                .root,
+            near
+        );
+        assert!(console_reply(&mut world, "status".into()).contains("collider=0x"));
+        assert!(console_reply(&mut world, "speed 450".into()).contains("450"));
+        for bad in ["speed NaN", "speed 0", "speed -1"] {
+            assert!(console_reply(&mut world, bad.into()).contains("expected"));
+        }
+        assert!(console_reply(&mut world, "speed".into()).contains("450"));
+        assert_eq!(
+            console_reply(&mut world, "dismount".into()),
+            "bike: dismounted"
+        );
+        world.despawn(near);
+        world.run_system_cached(sync_chassis).unwrap();
+        assert_eq!(world.resource::<RideToggle>().chassis.len(), 1);
+    }
+
+    #[test]
+    fn activate_requires_toggle_then_mounts_dismounts_and_remounts() {
         let mut app = App::new();
         app.add_plugins(bevy::state::app::StatesPlugin)
             .insert_state(PlayState::Playing)
@@ -788,6 +1360,7 @@ mod tests {
                 placed: None,
             });
         let world = app.world_mut();
+        world.resource_mut::<PlayerControl>().weapon_out = true;
         let at = space::to_bevy([0.0, 80.0, 0.0]);
         let root = world
             .spawn((Transform::from_translation(at), Visibility::Inherited))
@@ -807,6 +1380,8 @@ mod tests {
             steer: Some(steer),
             grip_l: Some(grip),
             grip_r: None,
+            wheel_f: None,
+            wheel_r: None,
         });
         world.spawn((
             ChildOf(root),
@@ -830,12 +1405,40 @@ mod tests {
         let seat = app.world().resource::<PlayerSeat>();
         assert_eq!(seat.hold, Some([0.0, 80.0, 40.0]));
         assert!(seat.game && seat.seated);
+        assert!(!app.world().resource::<PlayerControl>().weapon_out);
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
         assert_eq!(
             app.world().resource::<Player>().body_eye,
             Some([8.0, 80.0, 89.0])
         );
 
+        app.world_mut().run_system_cached(sync_chassis).unwrap();
+        let id = app.world().resource::<RideToggle>().chassis[&root];
+        app.world_mut()
+            .resource_mut::<ControlConsumeState>()
+            .clear_frame();
+        app.update(); // The same synthetic Activate edge dismounts.
+        assert!(app.world().resource::<PlayerSeat>().hold.is_none());
+        assert!(app.world().resource::<PlayerControl>().weapon_out);
+        assert!(
+            Vec3::from_array(app.world().resource::<Player>().feet)
+                .distance(Vec3::new(0.0, 180.0, 24.0))
+                < 0.01
+        );
+        assert!(app
+            .world()
+            .resource::<PhysState>()
+            .world
+            .ref_object_keyframed(id, 0));
+        // Face the bike again from the left exit.
+        let mut player = app.world_mut().resource_mut::<Player>();
+        player.heading = std::f32::consts::PI;
+        player.pitch = (-24f32).atan2(100.0);
+        app.world_mut()
+            .resource_mut::<ControlConsumeState>()
+            .clear_frame();
+        app.update();
+        assert!(app.world().resource::<PlayerSeat>().hold.is_some());
         let pose = app.world().resource::<RideToggle>().pose().unwrap();
         assert!(pose.grips[0].unwrap().distance(Vec3::new(0.0, 105.0, 0.0)) < 1e-4);
         assert!(pose.grips[1].is_none());
@@ -856,5 +1459,11 @@ mod tests {
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
         assert_eq!(app.world().get::<Transform>(steer).unwrap().rotation, rest);
         assert!(app.world().resource::<Player>().body_eye.is_none());
+        assert!(app.world().resource::<PlayerControl>().weapon_out);
+        assert!(!app
+            .world()
+            .resource::<PhysState>()
+            .world
+            .ref_object_keyframed(id, 0));
     }
 }

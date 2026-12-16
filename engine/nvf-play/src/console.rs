@@ -980,7 +980,7 @@ impl Console {
             "AdvancePCLevel", "AdvLevel", "back", "bat", "CenterOnWorld",
             "clear", "cls", "clr", "coc", "cow", "delhome", "editor",
             "help", "home", "load", "poker", "prid", "rbat", "repl", "save",
-            "saves", "scof", "SetConsoleOuputFile", "sethome", "tmr", "ToggleModRide", "tcg",
+            "saves", "scof", "SetConsoleOuputFile", "sethome", "bike", "tmr", "ToggleModRide", "tcg",
             "tgm", "ToggleCollisionGeometry",
         ];
         let cycle = if let Some(cycle) = &mut self.completion {
@@ -2103,6 +2103,13 @@ fn typing(
                 crate::combat::set_god_mode(on);
                 c.print(format!("God mode {}", if on { "on" } else { "off" }));
             }
+            "bike" => {
+                let args = rest.to_string();
+                commands.queue(move |world: &mut World| {
+                    let reply = crate::codemod_ride::console_reply(world, args);
+                    world.resource_mut::<Console>().print(reply);
+                });
+            }
             "tmr" | "togglemodride" => match ride.as_deref_mut() {
                 Some(ride) => c.print(if ride.toggle(&mut commands) { "mod ride: on" } else { "mod ride: off" }),
                 None => c.print("mod ride unavailable"),
@@ -2191,7 +2198,7 @@ fn overlay_command(word: &str, homes_on: bool) -> bool {
         "sethome" | "delhome" | "home" | "back" => homes_on,
         "cls" | "clear" | "clr" | "repl" | "coop.presence" | "coop.ledger" | "rbat" | "setconsoleouputfile"
         | "scof" | "help" | "close" | "editor" | "bat" | "save" | "load" | "saves" | "tcg"
-        | "tmr" | "togglemodride" | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
+        | "bike" | "tmr" | "togglemodride" | "togglecollisiongeometry" | "click" | "wheel" | "poker" | "coc" | "cow" | "centeronworld"
         | "coe" | "centeronexterior" => true,
         _ => false,
     }
