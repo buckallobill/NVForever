@@ -725,12 +725,11 @@ impl Bikes<'_, '_> {
         player.feet = space::to_game(at);
         let heading = (FRAC_PI_2 - m.yaw).rem_euclid(std::f32::consts::TAU);
         let rider = Vec3::from_array(player.feet);
-        let forward = Quat::from_rotation_z(m.yaw) * Vec3::X;
         m.pose = RidePose {
             rider,
             heading,
             lean: m.pose.lean,
-            eye: rider + Vec3::Z * 49.0 + forward * 8.0,
+            eye: rider + Vec3::Z * 49.0,
             grips: [mesh.grip_l, mesh.grip_r].map(|node| {
                 let world = self.marker(root, node?, tf)?;
                 Some(Vec3::from_array(space::to_game(world)))
@@ -1533,7 +1532,7 @@ mod tests {
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
         assert_eq!(
             app.world().resource::<Player>().body_eye,
-            Some([8.0, 80.0, 89.0])
+            Some([0.0, 80.0, 89.0])
         );
 
         app.world_mut().run_system_cached(sync_chassis).unwrap();
