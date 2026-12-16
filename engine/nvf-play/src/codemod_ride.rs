@@ -113,6 +113,7 @@ struct Mount {
 pub struct RideToggle {
     enabled: bool,
     speed_limit: Option<f32>,
+    orbit: Option<(f32, f32)>, // radians, game units
     chassis: std::collections::HashMap<Entity, u32>,
     mounted: Option<Mount>,
 }
@@ -163,7 +164,12 @@ impl RideToggle {
         *base = base.lerp(m.pos, blend);
         *yaw += (m.yaw - *yaw) * blend;
         let at = m.pose.rider + Vec3::Z * 70.0;
-        let want = *base + Vec3::Z * 112.0 - Quat::from_rotation_z(*yaw) * Vec3::X * 245.0;
+        // Skip spring lag for an exact inspection angle through turns.
+        let (origin, angle, distance) = match self.orbit {
+            Some((offset, distance)) => (m.pos, m.yaw + offset, distance),
+            None => (*base, *yaw, 245.0),
+        };
+        let want = origin + Vec3::Z * 112.0 - Quat::from_rotation_z(angle) * Vec3::X * distance;
         let eye = clip_camera(phys, self.chassis.get(&m.root).copied(), at, want);
         t.translation = space::to_bevy(eye.to_array());
         t.look_to(space::to_bevy((at - want).to_array()), Vec3::Y);
@@ -180,8 +186,10 @@ impl RideToggle {
             Sweep::Clear(d) => format!("clear {d:.3}"),
             Sweep::Hit(d, hit) => format!("hit {d:.3} {:?} n={:.2?}", hit.owner, hit.normal),
         };
-        info!("mod ride: pos={:.2?} yaw={:.3} speed={:.2} throttle={:.2} sweep={} rider={:.2?} eye={:.2?} rig={} grips={:.2?} hands={:.2?}",
-            m.pos, m.yaw, m.speed, m.controls.throttle, sweep, m.pose.rider, m.pose.eye, rig, m.pose.grips, hands);
+        let spin = m.spin.to_degrees().rem_euclid(360.0);
+        info!("mod ride: pos={:.2?} yaw={:.3} speed={:.2} throttle={:.2} sweep={} rider={:.2?} eye={:.2?} rig={} grips={:.2?} hands={:.2?} lean_deg={:.2} wheel_f_angle={spin:.2} wheel_r_angle={spin:.2} wheel_f_found={} wheel_r_found={}",
+            m.pos, m.yaw, m.speed, m.controls.throttle, sweep, m.pose.rider, m.pose.eye, rig, m.pose.grips, hands,
+            m.pose.lean.to_degrees(), m.wheels[0].is_some(), m.wheels[1].is_some());
     }
 
     pub fn pose(&self) -> Option<RidePose> {
@@ -596,6 +604,11 @@ fn lean_angle(angle: f32, yaw_rate: f32, speed: f32, dt: f32) -> f32 {
     angle + (target - angle) * (1.0 - (-9.0 * dt).exp())
 }
 
+fn bike_rotation(yaw: f32, lean: f32) -> Quat {
+    // Local +X joins the tyre contacts. Positive yaw turns toward Bevy -Z.
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-lean)
+}
+
 fn drive(
     time: Res<Time<Fixed>>,
     mut ride: ResMut<RideToggle>,
@@ -678,7 +691,7 @@ fn drive(
         dt,
     );
     root.translation = space::to_bevy(m.pos.to_array());
-    root.rotation = Quat::from_rotation_y(m.yaw);
+    root.rotation = bike_rotation(m.yaw, m.pose.lean);
 }
 
 // Ignore chassis proxies for picking. Use the normal activation ray and the
@@ -796,7 +809,7 @@ impl Bikes<'_, '_> {
             rider,
             heading,
             lean: m.pose.lean,
-            eye: rider + Vec3::Z * 49.0,
+            eye: rider + Vec3::from_array(space::to_game(tf.rotation * Vec3::Y * 49.0)),
             grips: [mesh.grip_l, mesh.grip_r].map(|node| {
                 let world = self.marker(root, node?, tf)?;
                 Some(Vec3::from_array(space::to_game(world)))
@@ -838,6 +851,12 @@ impl Rider<'_, '_> {
 
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
+        let (root, yaw) = (m.root, m.yaw);
+        self.commands.queue(move |world: &mut World| {
+            if let Some(mut tf) = world.get_mut::<Transform>(root) {
+                tf.rotation = bike_rotation(yaw, 0.0);
+            }
+        });
         if let Some((node, rest)) = m.steering {
             self.commands.queue(move |world: &mut World| {
                 if let Some(mut tf) = world.get_mut::<Transform>(node) {
@@ -1051,6 +1070,25 @@ fn bike_command(
     let line = line.to_ascii_lowercase();
     let args: Vec<_> = line.split_whitespace().collect();
     match args.as_slice() {
+        ["cam", yaw] | ["cam", yaw, _] => {
+            let usage = "bike cam <yaw_deg> [dist_m]";
+            let (Ok(yaw), Ok(distance)) = (
+                yaw.parse::<f32>(),
+                args.get(2).copied().unwrap_or("3.5").parse::<f32>(),
+            ) else {
+                return usage.into();
+            };
+            let units = distance * 70.0;
+            if !yaw.is_finite() || !units.is_finite() || units <= 0.0 {
+                return usage.into();
+            }
+            if yaw == 0.0 {
+                ride.orbit = None;
+                return "bike: chase camera reset".into();
+            }
+            ride.orbit = Some(((yaw % 360.0).to_radians(), units));
+            format!("bike: chase offset {yaw} deg, distance {distance} m")
+        }
         ["mount"] => {
             if ride.mounted.is_some() {
                 return "bike: already mounted".into();
@@ -1114,7 +1152,7 @@ fn bike_command(
                 "bike: mounted={mounted} speed={speed:.1} u/s yaw={degrees:.1} deg collider={id}"
             )
         }
-        _ => "bike mount | dismount | speed [u/s] | status".into(),
+        _ => "bike mount | dismount | speed [u/s] | cam <yaw_deg> [dist_m] | status".into(),
     }
 }
 
@@ -1459,7 +1497,25 @@ mod tests {
     }
 
     #[test]
+    fn full_turn_banks_about_the_contact_line() {
+        for sign in [-1.0, 1.0] {
+            let rate = sign * turn_rate(650.0, MAX_SPEED);
+            let mut lean = 0.0;
+            for _ in 0..120 {
+                lean = lean_angle(lean, rate, 650.0, 1.0 / 60.0);
+            }
+            assert!((lean.to_degrees() - sign * 15.0).abs() < 0.001);
+            let rotation = bike_rotation(FRAC_PI_2, lean);
+            assert!((rotation * Vec3::X).distance(Vec3::NEG_Z) < 1e-5);
+            assert!(((rotation * Vec3::Y).x + lean.sin()).abs() < 1e-5);
+        }
+    }
+
+    #[test]
     fn roll_tracks_distance_and_lean_relaxes() {
+        let revolution = 23.2 * std::f32::consts::TAU;
+        let angle = wheel_angle(wheel_angle(0.0, revolution * 0.75), revolution * 0.5);
+        assert!((angle + FRAC_PI_2).abs() < 1e-5);
         assert_eq!(wheel_angle(0.0, 23.2), -1.0);
         assert_eq!(wheel_angle(-1.0, 0.0), -1.0);
         let left = lean_angle(0.0, TURN_HIGH, MAX_SPEED, MAX_DT);
@@ -1636,6 +1692,12 @@ mod tests {
             near
         );
         assert!(console_reply(&mut world, "status".into()).contains("collider=0x"));
+        console_reply(&mut world, "cam 90 4".into());
+        let (yaw, distance) = world.resource::<RideToggle>().orbit.unwrap();
+        assert!((yaw - FRAC_PI_2).abs() < 1e-6);
+        assert_eq!(distance, 280.0);
+        console_reply(&mut world, "cam 0".into());
+        assert!(world.resource::<RideToggle>().orbit.is_none());
         assert!(console_reply(&mut world, "speed 450".into()).contains("450"));
         for bad in ["speed NaN", "speed 0", "speed -1"] {
             assert!(console_reply(&mut world, bad.into()).contains("expected"));

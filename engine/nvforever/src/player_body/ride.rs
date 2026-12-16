@@ -66,6 +66,7 @@ pub(super) fn pose(
         chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
     ];
     let facing = Quat::from_rotation_z(-pose.heading);
+    let banked = facing * Quat::from_rotation_y(-pose.lean);
     let mut root = Transform {
         rotation: facing,
         scale: Vec3::splat(scale),
@@ -87,9 +88,15 @@ pub(super) fn pose(
             .reject_from_normalized(across)
             .normalize_or(Vec3::Z);
         let bind = Quat::from_mat3(&Mat3::from_cols(across, up.cross(across), up));
-        root.rotation *= Quat::from_rotation_y(-pose.lean)
-            * Quat::from_rotation_x(-15_f32.to_radians())
-            * bind.inverse();
+        root.rotation *= Quat::from_rotation_x(-15_f32.to_radians()) * bind.inverse();
+        // The marker supplies the banked seat position, not its orientation.
+        // Roll the pelvis and spine once around the bike's forward axis.
+        let axis = root.rotation.inverse() * facing * Vec3::Y;
+        turn(
+            a,
+            pelvis,
+            Quat::from_axis_angle(axis.normalize(), -pose.lean),
+        );
         root.translation = pose.rider - root.rotation * (hip * scale);
         let inverse = affine(root).inverse();
         for (side, names) in [
@@ -97,14 +104,14 @@ pub(super) fn pose(
             (1.0, ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"]),
         ] {
             if let Some(leg) = chain(a, names) {
-                let upright = root.rotation.inverse() * facing;
+                let bike = root.rotation.inverse() * banked;
                 reach(
                     a,
                     leg,
                     inverse.transform_point3(
-                        pose.rider + facing * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0,
+                        pose.rider + banked * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0,
                     ),
-                    upright * Vec3::new(side * 0.2, 1.0, 0.0),
+                    bike * Vec3::new(side * 0.2, 1.0, 0.0),
                 );
             }
         }
@@ -125,7 +132,7 @@ pub(super) fn pose(
         }
     }
     let inverse = affine(root).inverse();
-    let bike = root.rotation.inverse() * facing;
+    let bike = root.rotation.inverse() * banked;
     for ((arm, target), side) in arms.into_iter().zip(pose.grips).zip([-1.0, 1.0]) {
         let Some(arm) = arm else { continue };
         if let Some(grip) = target {
