@@ -349,6 +349,36 @@ fn detects_missing_inactive_or_wrong_version_requirements_and_plugins() {
 }
 
 #[test]
+fn a_mod_put_there_by_hand_counts_even_when_the_launcher_cannot_install_it() {
+    let home = Home::new();
+    let toml = fixture_toml("1.0.0");
+    let repo = Repo("Community/CodeMods".into());
+    let (release, _) = fixture_release(&repo, &toml, &fixture_zip(&toml));
+    let folder = home.0.root.join("codemods/missing-mod");
+    fs::create_dir_all(&folder).unwrap();
+    // A script mod (no component, a runtime and scripts), with a field this build doesn't know.
+    fs::write(
+        folder.join("codemod.toml"),
+        "id = \"missing-mod\"\nname = \"Scripts\"\nversion = \"1.5.0\"\napi = \"0.3.1\"\n\
+         runtime = \"luau\"\nscripts = [\"main.luau\"]\npermissions = [\"visual.bones\"]\n\
+         script-permissions = [\"visual.bones\"]\nfuture-field = 1\n",
+    )
+    .unwrap();
+    assert!(read_manifest(&folder).is_err());
+    let read = || Local::read(&home.0, active_plugins(&home.0, None).unwrap(), None).unwrap();
+    assert!(read().warnings(&release)[0].contains("disabled"));
+    fs::write(
+        home.switches(),
+        "[CodeMods]\nmissing-mod=1\n[CodeModPermissions]\nmissing-mod=visual.bones\n",
+    )
+    .unwrap();
+    assert!(read().warnings(&release).iter().all(|w| !w.contains("missing-mod")));
+    // An API this build doesn't know isn't one the game of this build runs, so it doesn't count.
+    fs::write(folder.join("codemod.toml"), fs::read_to_string(folder.join("codemod.toml")).unwrap().replace("0.3.1", "9.9")).unwrap();
+    assert!(read().warnings(&release)[0].contains("missing"));
+}
+
+#[test]
 fn a_mod_is_on_only_with_its_present_permissions_accepted() {
     let set = |list: &[&str]| list.iter().map(|p| p.to_string()).collect::<BTreeSet<_>>();
     // As the game writes them (nvf-play's codemods/preferences.rs), nothing to accept included.

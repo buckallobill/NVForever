@@ -823,17 +823,17 @@ impl Bindings {
         }
     }
 
-    /// What a prompt names for the control on the device in use: `[E]`, `[A]`, the shape
-    /// of the built-in `sPCMenuHint*` labels [design, #4495: in place of the key and ")"
-    /// read from the original's screen; with a controller NVForever writes the button's
-    /// letter where the original shows its picture].
+    /// What a prompt names for the control on the device in use: `E)`, `A)`, the key and
+    /// ")" as the original writes its hints [observed: screen-strings-observed.md, "Take
+    /// All A)" and "Exit E)" in the container menu, `o40d_menus.007.container`]; with a
+    /// controller the original shows the button's picture, NVForever its letter [design].
     pub fn prompt(&self, c: Control) -> String {
         let b = self.get(c);
         let name = match self.device {
             InputDevice::Controller => self.pad_binding(c).map(|_| self.pad_shown_of(c)),
             InputDevice::KeyboardMouse => b.key.and_then(key_name).map(String::from).or_else(|| b.mouse.map(mouse_name)),
         };
-        format!("[{}]", name.unwrap_or_else(|| "?".into()))
+        format!("{})", name.unwrap_or_else(|| "?".into()))
     }
 
     /// What the Controls tab shows for the control on the device in use.

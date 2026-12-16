@@ -4,8 +4,7 @@ source = "#1953 points 2 and 6: a click on \"Next heading\" over the rows jumps 
 note = "point:<target> puts the pointer on the middle of what is drawn for it (as laid out the frame before), press and release the left button; both go through the pointer's real handling"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/ui_pointer.rs", "engine/nvf-play/src/settings.rs"]
-# In the Advanced view (F2, #7674): Gameplay's V.A.T.S. rows listed; the home clean, so Changed is empty.
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "11.5:view,12:point:heading-down,12.2:press,12.4:release,13:inspect,14:point:changed,14.2:press,14.4:release,15:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:heading-down,12.2:press,12.4:release,13:inspect,14:point:changed,14.2:press,14.4:release,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 21
 order = [[

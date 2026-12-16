@@ -54,6 +54,7 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
         "vehicles.control",
     },
     "0.3": {
+        "net.sync",
         "world.build",
         "render.rtt",
         "render.material",
@@ -68,7 +69,7 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
 
 API_VERSIONS = tuple(CAPABILITIES_BY_API)
 WIT_V03_APIS = ("0.3", "0.3.1")
-RESERVED_CAPABILITIES = {"net.sync"}
+RESERVED_CAPABILITIES = set()
 KNOWN_CAPABILITIES = set().union(*CAPABILITIES_BY_API.values(), RESERVED_CAPABILITIES)
 POST_SHADER_MEMBERS = (
     "register-post-shader", "update-post-shader-uniforms", "remove-post-shader",
@@ -141,8 +142,6 @@ def _wit_summary(path: pathlib.Path, repo_root: pathlib.Path) -> dict[str, Any]:
             m_iface = re.match(r"^interface\s+([a-z0-9-]+)\s*\{", stripped)
             if m_iface:
                 current_iface = {"name": m_iface.group(1), "functions": []}
-                if current_iface["name"] == "coop-net":
-                    current_iface["availability"] = "reserved"
                 brace_depth = stripped.count("{") - stripped.count("}")
                 if brace_depth <= 0:
                     interfaces.append(current_iface)

@@ -1275,6 +1275,7 @@ pub struct TweaksPlugin;
 
 impl Plugin for TweaksPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::Costs.configure(app);
         crate::save::add_save_hook(app, ITEM_PLACES_SAVE_HOOK);
         crate::save::add_save_hook(app, HIDE_HUD_SAVE_HOOK);
         app.init_resource::<TweakSettings>()
@@ -1292,7 +1293,7 @@ impl Plugin for TweaksPlugin {
             // On Android, Switch Device by Pressing is admitted by pad::device::automatic,
             // through the same consumed edge/cancellation/save path as the selector.
             .add_systems(PreUpdate, trigger_dead_zones.before(bevy::input::InputSystems))
-            .add_systems(Update, ap_costs.after(crate::PlaySet::Input).after(crate::player::encumbered_walks).before(crate::PlaySet::Physics));
+            .add_systems(Update, ap_costs.in_set(crate::player::MoveStep::Costs).after(crate::player::encumbered_walks));
         sound_list!(app, "discovered-sound", "Location Discovered Sound", "The sound a newly discovered place plays: the game's own, or another of its interface sounds. (Stewie's Tweaks bCustomLocationDiscoveredSound)", discovered_sound);
         // Named off-by-default NVForever option (#3876, Gameplay > Game, docs/spec-notes/npc-weapon-mods.md;
         // follows JIP LN NVSE Plugin 57.30 jip_nvse.ini [GamePatches] bNPCWeaponMods, never reads jip_nvse.ini).

@@ -1,7 +1,10 @@
 //! The program icon in the Windows executable (Explorer, shortcuts, the taskbar before the
 //! window opens). The running window sets the same picture itself (window_icon.rs).
-//! Nothing here depends on the checkout's commit, so a commit does not rerun it
-//! (frame telemetry reads the commit at run time: frame_telemetry/git_paths.rs, #1312).
+//! And the commit the game is built from, for its first log line and the smoke runner
+//! (#7894): see [`commit_file`]. A commit on the checked-out branch does not rerun this
+//! script, which would rebuild the whole game library; it rebuilds only the small
+//! `nvforever` bin, which includes the branch's ref file (frame telemetry reads the commit at
+//! run time: frame_telemetry/git_paths.rs, #1312).
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <dependency>
@@ -21,6 +24,8 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/nvforever.ico");
+    let commit = commit_file();
+    println!("cargo:rustc-env=NVF_COMMIT_FILE={}", commit.display());
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         println!("cargo:rerun-if-changed=src/ios_input.m");
         build_ios_input();
@@ -44,6 +49,60 @@ fn main() {
         // (docs/design/streaming-hitches.md section 3.6). Nothing else changes.
         res.set_manifest(MANIFEST);
         res.compile().expect("embedding the program icon (needs the Windows SDK's rc.exe)");
+    }
+}
+
+/// The file whose first characters are the commit this build is made from; the `nvforever`
+/// bin includes it (`nvf_build::stamp_of`), so Cargo rebuilds the bin, and only the bin, when
+/// the file changes.
+///
+/// - `NVF_GIT_COMMIT` set (the nightly and release workflows): a file in OUT_DIR holding it.
+/// - On a branch with a loose ref (every branch git has just committed to): that ref file, in
+///   the repository's common folder, so a `git worktree` checkout works the same. A commit
+///   rewrites it; `.git/HEAD` (which this script watches) changes only when the checkout
+///   moves to another branch or commit, which reruns this script.
+/// - Detached: `HEAD` itself (the worktree's own), which holds the commit.
+/// - A packed ref (after `git gc`), or no git: the commit as `git rev-parse HEAD` says it now
+///   (or `unknown`), in OUT_DIR, with `refs/heads` and `packed-refs` watched, so the next
+///   commit (which writes a loose ref) reruns this script.
+///
+/// Uncommitted changes are not recorded: the script does not run on every build. The smoke
+/// runner judges them against the executable's time instead (tools/smoke/smoke/runner.py).
+fn commit_file() -> std::path::PathBuf {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("nvf-commit.txt");
+    let write = |text: &str| {
+        // Rewritten only when it changes: its time is what Cargo compares.
+        if std::fs::read_to_string(&out).ok().as_deref() != Some(text) {
+            std::fs::write(&out, text).expect("writing the build's commit file");
+        }
+        out.clone()
+    };
+    println!("cargo:rerun-if-env-changed=NVF_GIT_COMMIT");
+    if let Some(c) = std::env::var("NVF_GIT_COMMIT").ok().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()) {
+        return write(&format!("{c}\n"));
+    }
+    let git = |args: &[&str]| -> Option<String> {
+        let o = std::process::Command::new("git").args(args).output().ok()?;
+        o.status.success().then(|| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    };
+    let path = |name: &str| git(&["rev-parse", "--path-format=absolute", "--git-path", name]).map(std::path::PathBuf::from);
+    let Some(head) = path("HEAD").filter(|h| h.is_file()) else {
+        return write("unknown\n");
+    };
+    println!("cargo:rerun-if-changed={}", head.display());
+    match git(&["symbolic-ref", "-q", "HEAD"]) {
+        None => head,
+        Some(branch) => match path(&branch).filter(|r| r.is_file()) {
+            Some(loose) => loose,
+            None => {
+                for watched in ["refs/heads", "packed-refs"] {
+                    if let Some(p) = path(watched).filter(|p| p.exists()) {
+                        println!("cargo:rerun-if-changed={}", p.display());
+                    }
+                }
+                write(&format!("{}\n", git(&["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into())))
+            }
+        },
     }
 }
 

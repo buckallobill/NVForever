@@ -8,12 +8,13 @@ use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserDa
 use nvforever_codemod::types::{Error as HostError, ErrorCode, Vec3};
 use nvforever_codemod::v02::{Quat, Rgba, TextAlign};
 use nvforever_codemod::v03::{
-    anim_ik, events_v03, mod_interop, render_fx, ui_menus, world_builder, world_sim,
+    anim_ik, coop_net, events_v03, mod_interop, render_fx, ui_menus, world_builder, world_sim,
     ActiveRagdollSpec, ActiveReverbInfo, AnimIkOwnedHandle, DoorPortalSpec, EventKindV03,
     EventV03, ExportedFnInfo, HudRttSpec, IkLimb, IkSolver, IkSubject, IkTargetSpec,
-    InteriorCellSpec, LoadedModInfo, MaterialOverrideSpec, MaterialTarget,
-    NavmeshQuad, NavmeshRegionSpec, PeerInfo, PostShaderSpec,
-    RagdollBoneGroup, RenderCameraSpec, RenderFxOwnedHandle, ReplicatedEntityState, ReverbPreset, ReverbZoneShape, ReverbZoneSpec,
+    InteriorCellSpec, LoadedModInfo, LobbyStatus, MaterialOverrideSpec, MaterialTarget,
+    ModSyncEntry, NavmeshQuad, NavmeshRegionSpec, NetOwnedHandle, PeerInfo, PostShaderSpec,
+    RagdollBoneGroup, RenderCameraSpec, RenderFxOwnedHandle, ReplicatedEntityKind,
+    ReplicatedEntitySpec, ReplicatedEntityState, ReverbPreset, ReverbZoneShape, ReverbZoneSpec,
     SimAgentEvent, SimAgentKind, SimAgentSnapshot, SimAgentSpec, SimAgentState, SkinnedRigSpec,
     SpawnPoint, TerrainBrushKind, TerrainSculptSpec, UiButtonSpec, UiGridSlot,
     UiInventoryGridSpec, UiLabelSpec, UiLayoutMode, UiListItem, UiMenuEventKind,
@@ -21,6 +22,11 @@ use nvforever_codemod::v03::{
     UiSliderSpec, UiTabsSpec, UiTextInputSpec, UiToggleSpec, UiWidgetKind, UiWidgetSpec,
     UiWidgetValue, WorldOwnedHandle, WorldSimOwnedHandle,
 };
+
+#[derive(Clone, Copy)]
+struct NetHandle(NetOwnedHandle);
+
+impl UserData for NetHandle {}
 
 #[derive(Clone, Copy)]
 struct WorldHandle(WorldOwnedHandle);
@@ -446,6 +452,21 @@ pub(crate) fn multi_ok_unit() -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Boolean(true)]))
 }
 
+fn wrap_handle(lua: &Lua, h: NetOwnedHandle) -> Result<MultiValue> {
+    let ud: AnyUserData = lua.create_userdata(NetHandle(h))?;
+    Ok(MultiValue::from_iter([Value::UserData(ud)]))
+}
+
+fn extract_handle(value: &Value) -> Result<NetOwnedHandle> {
+    match value {
+        Value::UserData(ud) => ud
+            .borrow::<NetHandle>()
+            .map(|h| h.0)
+            .map_err(|_| Error::runtime("expected a coop_net replicated-entity handle")),
+        _ => Err(Error::runtime("expected a coop_net replicated-entity handle")),
+    }
+}
+
 pub(crate) fn checked_u32(v: &Value, field: &str) -> Result<u32> {
     match v {
         Value::Integer(n) => u32::try_from(*n)
@@ -541,6 +562,34 @@ fn peer_table(lua: &Lua, p: &PeerInfo) -> Result<Table> {
     Ok(t)
 }
 
+fn mod_sync_table(lua: &Lua, e: &ModSyncEntry) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("peer_id", e.peer_id)?;
+    t.set("mod_id", e.mod_id.as_str())?;
+    t.set("version", e.version.as_str())?;
+    t.set("sha256", e.sha256.as_str())?;
+    t.set("status", e.status.name())?;
+    Ok(t)
+}
+
+fn lobby_status_table(lua: &Lua, s: &LobbyStatus) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("connected", s.connected)?;
+    t.set("is_host", s.is_host)?;
+    t.set("local_peer_id", s.local_peer_id)?;
+    let peers = lua.create_table()?;
+    for (i, p) in s.peers.iter().enumerate() {
+        peers.set(i + 1, peer_table(lua, p)?)?;
+    }
+    t.set("peers", peers)?;
+    let sync = lua.create_table()?;
+    for (i, e) in s.mod_sync.iter().enumerate() {
+        sync.set(i + 1, mod_sync_table(lua, e)?)?;
+    }
+    t.set("mod_sync", sync)?;
+    Ok(t)
+}
+
 fn entity_state_table(lua: &Lua, s: &ReplicatedEntityState) -> Result<Table> {
     let t = lua.create_table()?;
     t.set("entity_key", s.entity_key.as_str())?;
@@ -593,6 +642,11 @@ fn opt_string(t: &Table, key: &str) -> Result<Option<String>> {
 
 fn parse_event_kind_v03(name: &str) -> Result<EventKindV03> {
     match name {
+        "net-message" => Ok(EventKindV03::NetMessage),
+        "replicated-state-changed" => Ok(EventKindV03::ReplicatedStateChanged),
+        "replicated-entity-updated" => Ok(EventKindV03::ReplicatedEntityUpdated),
+        "peer-joined" => Ok(EventKindV03::PeerJoined),
+        "peer-left" => Ok(EventKindV03::PeerLeft),
         "portal-traversed" => Ok(EventKindV03::PortalTraversed),
         "interop-topic" => Ok(EventKindV03::InteropTopic),
         "ui-menu" => Ok(EventKindV03::UiMenu),
@@ -752,6 +806,189 @@ fn loaded_mod_table(lua: &Lua, info: &LoadedModInfo) -> Result<Table> {
 }
 
 pub fn install(lua: &Lua) -> Result<()> {
+    let coop = lua.create_table()?;
+
+    coop.set(
+        "get_lobby_status",
+        lua.create_function(|lua, ()| lobby_status_table(lua, &coop_net::get_lobby_status()))?,
+    )?;
+
+    coop.set(
+        "send_to_peer",
+        lua.create_function(
+            |lua, (peer_id, channel, payload, reliable): (Value, LuaString, Value, bool)| {
+                let peer_id = checked_u32(&peer_id, "peer_id")?;
+                let channel = channel.to_str()?.to_owned();
+                let payload = parse_bytes(&payload, "payload")?;
+                match coop_net::send_to_peer(peer_id, &channel, &payload, reliable) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    coop.set(
+        "send_to_host",
+        lua.create_function(|lua, (channel, payload, reliable): (LuaString, Value, bool)| {
+            let channel = channel.to_str()?.to_owned();
+            let payload = parse_bytes(&payload, "payload")?;
+            match coop_net::send_to_host(&channel, &payload, reliable) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "broadcast",
+        lua.create_function(|lua, (channel, payload, reliable): (LuaString, Value, bool)| {
+            let channel = channel.to_str()?.to_owned();
+            let payload = parse_bytes(&payload, "payload")?;
+            match coop_net::broadcast(&channel, &payload, reliable) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "set_replicated_state",
+        lua.create_function(|lua, (table_key, entry_key, value): (LuaString, LuaString, Value)| {
+            let table_key = table_key.to_str()?.to_owned();
+            let entry_key = entry_key.to_str()?.to_owned();
+            let value = parse_bytes(&value, "value")?;
+            match coop_net::set_replicated_state(&table_key, &entry_key, &value) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "delete_replicated_state",
+        lua.create_function(|lua, (table_key, entry_key): (LuaString, LuaString)| {
+            let table_key = table_key.to_str()?.to_owned();
+            let entry_key = entry_key.to_str()?.to_owned();
+            match coop_net::delete_replicated_state(&table_key, &entry_key) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "get_replicated_state",
+        lua.create_function(|lua, (table_key, entry_key): (LuaString, LuaString)| {
+            let table_key = table_key.to_str()?.to_owned();
+            let entry_key = entry_key.to_str()?.to_owned();
+            match coop_net::get_replicated_state(&table_key, &entry_key) {
+                Some(bytes) => Ok(Value::String(lua.create_string(&bytes)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "list_replicated_keys",
+        lua.create_function(|lua, table_key: LuaString| {
+            let keys = coop_net::list_replicated_keys(&table_key.to_str()?);
+            let out = lua.create_table()?;
+            for (i, k) in keys.into_iter().enumerate() {
+                out.set(i + 1, k)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    coop.set(
+        "register_replicated_entity",
+        lua.create_function(|lua, spec: Table| {
+            let entity_key: String = spec.get("entity_key")?;
+            let kind_str: String = spec.get("kind")?;
+            let kind = ReplicatedEntityKind::from_name(&kind_str).ok_or_else(|| {
+                Error::runtime(format!("unknown replicated entity kind {kind_str:?}"))
+            })?;
+            let pos = parse_vec3(&spec.get::<Value>("pos")?, "pos")?;
+            let rot = parse_quat(&spec.get::<Value>("rot")?, "rot")?;
+            let vel = match spec.get::<Value>("vel")? {
+                Value::Nil => Vec3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0,
+                },
+                v => parse_vec3(&v, "vel")?,
+            };
+            let meta = match spec.get::<Value>("meta")? {
+                Value::Nil => Vec::new(),
+                v => parse_bytes(&v, "meta")?,
+            };
+            match coop_net::register_replicated_entity(&ReplicatedEntitySpec {
+                entity_key,
+                kind,
+                pos,
+                rot,
+                vel,
+                meta,
+            }) {
+                Ok(h) => wrap_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "update_replicated_entity",
+        lua.create_function(
+            |lua, (handle_val, pos_v, rot_v, vel_v, meta_v): (Value, Value, Value, Value, Value)| {
+                let h = extract_handle(&handle_val)?;
+                let pos = parse_vec3(&pos_v, "pos")?;
+                let rot = parse_quat(&rot_v, "rot")?;
+                let vel = parse_vec3(&vel_v, "vel")?;
+                let meta = match meta_v {
+                    Value::Nil => None,
+                    v => Some(parse_bytes(&v, "meta")?),
+                };
+                match coop_net::update_replicated_entity(h, pos, rot, vel, meta.as_deref()) {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+
+    coop.set(
+        "remove_replicated_entity",
+        lua.create_function(|lua, handle_val: Value| {
+            let h = extract_handle(&handle_val)?;
+            match coop_net::remove_replicated_entity(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "get_replicated_entity",
+        lua.create_function(|lua, entity_key: LuaString| {
+            match coop_net::get_replicated_entity(&entity_key.to_str()?) {
+                Some(state) => Ok(Value::Table(entity_state_table(lua, &state)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+
+    coop.set(
+        "list_replicated_entities",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            for (i, state) in coop_net::list_replicated_entities().iter().enumerate() {
+                out.set(i + 1, entity_state_table(lua, state)?)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+
     let ev = lua.create_table()?;
     ev.set(
         "subscribe",
@@ -2040,6 +2277,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     )?;
 
     let globals = lua.globals();
+    globals.set("coop_net", coop)?;
     globals.set("world_builder", wb)?;
     globals.set("render_fx", rfx)?;
     globals.set("mod_interop", interop)?;

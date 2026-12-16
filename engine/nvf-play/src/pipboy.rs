@@ -642,6 +642,7 @@ pub(crate) fn clear_keys_taken(mut taken: ResMut<KeysTaken>) {
 
 impl Plugin for PipBoyPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::PipBoy.configure(app);
         gesture::install(app);
         app.add_plugins(touch_scroll::TouchPointerPlugin);
         touch_presentation::install(app);
@@ -678,9 +679,9 @@ impl Plugin for PipBoyPlugin {
             // Before the menus open this frame's requests (`crate::menu::open_menus`).
             // The scripts' requests in the frame they were made, before the menus act on
             // them: unordered, it could run before the scripts and act a frame late (#6113).
-            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).before(crate::menu::MenuSystems))
-            .add_systems(Update, sync_pipboy_lowering_before_scripts.before(crate::script::run_scripts).in_set(PlaySet::Scripts))
-            .add_systems(Update, hotkey_panel::controller.before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
+            .add_systems(Update, sync_pipboy_lowering_before_scripts.in_set(crate::ScriptStep::PipBoy).before(crate::script::run_scripts))
+            .add_systems(Update, hotkey_panel::controller.after(PlaySet::Physics).before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
             .add_systems(
                 Update,
                 (

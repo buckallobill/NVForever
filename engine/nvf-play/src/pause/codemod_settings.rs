@@ -615,7 +615,7 @@ mod tests {
         use crate::settings_view::{project, Folding, Found, Visibility};
 
         let mut layout = SettingsLayout::default();
-        let stock = settings_rail(layout.refresh(&[]), &[], &Visibility::default(), false, SettingsScope::default());
+        let stock = settings_rail(layout.refresh(&[]), true, SettingsScope::default());
         assert!(!stock.contains(&RailItem::Tab(TAB)));
         assert!(stock.contains(&RailItem::Defaults));
 
@@ -637,7 +637,7 @@ mod tests {
         let world = app.world();
         let list = world.resource::<Settings>().list();
         let layout = layout.refresh(list);
-        let rail = settings_rail(layout, list, &Visibility::default(), false, SCOPE);
+        let rail = settings_rail(layout, true, SCOPE);
         assert_eq!(rail.iter().filter(|r| **r == RailItem::Tab(TAB)).count(), 1);
         assert!(!rail.contains(&RailItem::Defaults));
         assert_eq!(layout.placement_of(0).unwrap().heading, Some("Asset budget"));

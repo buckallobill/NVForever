@@ -358,6 +358,17 @@ impl<'a> Game<'a> {
                         self.restart_package_or_hold(actor, p);
                     }
                 }
+            } else if let Some(p) = package.filter(|&p| self.use_weapon_fires_again(actor, p)) {
+                // A list Use Weapon package whose volleys are spent, chosen again: it fires
+                // again, begun afresh (`Game::use_weapon_fires_again`, #5449).
+                if let Some(e) = self.extra.get_mut(&actor) {
+                    e.package_goal_met = false;
+                    e.package_relocated = false;
+                    e.package_reached = false;
+                    e.ai_reset = true;
+                }
+                tracing::info!("use weapon: {} {actor} takes up {} again, its volleys spent", self.data.name(actor), self.data.name(p));
+                self.restart_package_or_hold(actor, p);
             }
             return;
         }

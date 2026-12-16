@@ -3,6 +3,9 @@
 use super::Reader;
 
 pub(super) const VOICE: u32 = 32;
+/// The host's restart for a load (#5908): an empty [`super::Msg::Restarting`] on the lane.
+/// A guest without it is never told, and finds the host lost as before.
+pub(super) const RESTART: u32 = 5908;
 pub(super) const ITEM_USE: u32 = 7758;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
@@ -89,7 +92,11 @@ impl Offer {
 #[cfg(test)]
 impl Offer {
     pub(crate) fn without_voice(&mut self) {
-        self.features.retain(|f| f.id != VOICE);
+        self.without(VOICE);
+    }
+
+    pub(crate) fn without(&mut self, id: u32) {
+        self.features.retain(|f| f.id != id);
     }
 
     pub(crate) fn without_item_use(&mut self) {
@@ -115,6 +122,15 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codemod_sync_requires_both_peers() {
+        let current = Offer::default();
+        let mut older = current.clone();
+        older.features.retain(|f| f.id != 6661);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(6661)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(6661)));
+    }
 
     #[test]
     fn independent_rules_compose_in_either_order() {

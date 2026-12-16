@@ -232,7 +232,7 @@ const AMMO_LABEL_DROP: f32 = 17.0;
 const ENEMY_PIPS: usize = 31;
 /// The enemy's name: the line it stands on in its piece, centred.
 const ENEMY_NAME_BASE: f32 = 53.0;
-/// Living Anatomy's "Health … DT …" line stands on this y of the enemy's piece, a line under
+/// Living Anatomy's "HP:… DT:…" line stands on this y of the enemy's piece, a line under
 /// the name [observed: the owner's screenshot 2026-10-24 of the original, the two lines
 /// about 20 of 528 rows apart: 36 interface units].
 const ENEMY_STATS_BASE: f32 = ENEMY_NAME_BASE + 36.0;
@@ -1936,7 +1936,7 @@ fn texts(
             shown.1 = enemy;
         }
     }
-    // Living Anatomy: "Health … DT …" centred under the name, in its colour.
+    // Living Anatomy: "HP:… DT:…" centred under the name, in its colour.
     let anatomy = target.0.as_ref().and_then(|t| t.anatomy_line());
     if shown.3 != anatomy {
         if let Ok(e) = stats.single() {
@@ -2378,7 +2378,7 @@ mod tests {
         let (lefts, width) = tick_lefts(ENEMY_MARKS.1 - ENEMY_MARKS.0, TICK_BLOCK, ENEMY_PIPS);
         let ticks = from + (lefts[0] + lefts[ENEMY_PIPS - 1] + width) / 2.0;
         assert!((ticks - ENEMY_MIDDLE).abs() < 0.5, "ticks {ticks} middle {ENEMY_MIDDLE}");
-        for name in ["Fiend", "Gecko", "Cazador", "NCR Trooper", "Legion Veteran Decanus", "Health 120  DT 4.0"] {
+        for name in ["Fiend", "Gecko", "Cazador", "NCR Trooper", "Legion Veteran Decanus", "HP:120 DT:4.00"] {
             let line = font.lines(name, None).remove(0);
             let x = centred_x(&font, &line, ENEMY_MIDDLE);
             let first = &line.glyphs[0];

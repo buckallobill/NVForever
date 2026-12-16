@@ -793,26 +793,24 @@ mod hard {
         assert_eq!(paired_sizes((None, 0), (Some(a), 1), 1280), None);
     }
 
-    /// The hook on the vendored `pbr_functions` with every edit lights.rs makes before it, then the
-    /// reflection gate after it: each applies; the stock lines stay under the def's absence.
+    /// The hook in the vendored `pbr_functions` (`NVF_LIGHTS_RT_SHADOWS`, #6219): in the
+    /// display-value run with the hard arm, the slotted lamps' lines are in the point and the
+    /// spot loops, and the ambient occlusion's lamp lines they replace stay under the def's
+    /// absence; without the arm those lines are as the occlusion's hook has them.
     #[test]
-    fn the_hook_applies_to_the_game_chain_and_keeps_the_stock_lines() {
-        use super::super::hook::{hook_patched, AO_POINT, AO_SPOT};
-        let path = format!("{}/../vendor/bevy_pbr/src/render/pbr_functions.wesl", env!("CARGO_MANIFEST_DIR"));
-        let source = crate::lights::display_shader::unix_lines(&std::fs::read_to_string(&path).unwrap());
-        let display = crate::lights::display_shader::display_patched(&source).expect("display patch");
-        let sun = crate::sun_visibility::hook_patched(&display).expect("sun hook");
-        let ao = crate::ssao_lighting::hook::hook_patched(&sun).expect("ambient occlusion hook");
-        let rtgi = crate::rtgi_volume::hook_patched(&ao).expect("RTGI hook");
-        let rt = hook_patched(&rtgi).expect("the RT shadows' hook applies after the bounce light's");
-        assert!(crate::lights::reflection_gate::gate_patched(&rt).is_some(), "and the gate after it");
-        // The AO lines it replaces are the AO hook's own, and still there under !NVF_RT_SHADOWS.
-        assert!(crate::ssao_lighting::hook::POINT_LINE_HOOKED.contains(AO_POINT));
-        assert!(crate::ssao_lighting::hook::SPOT_LINE_HOOKED.contains(AO_SPOT));
+    fn the_hook_keeps_the_stock_lines() {
+        use crate::lights::{hook_text, PbrFunctionsRun};
+        let rt = hook_text::hooked(PbrFunctionsRun { physical: false, sss: false, rt_hard: true, pairing: false });
+        let plain = hook_text::display();
+        assert!(crate::sun_visibility::tests::balanced(&rt));
         assert_eq!(rt.matches("@if(NVF_RT_SHADOWS)\n        let nvf_rt_slot = nvf_rt_slot_of(light_id);").count(), 2, "the point and the spot loops");
+        assert!(!plain.contains("nvf_rt_slot"), "nothing of the hook without the arm");
+        let stock = plain.matches("@if(NVF_AMBIENT_OCCLUSION)\n        if nvf_display").count();
+        assert!(stock >= 2, "the occlusion's lamp lines, point and spot");
         assert!(!rt.contains("@if(NVF_AMBIENT_OCCLUSION)\n        if nvf_display"), "the AO lines now carry the def's absence");
-        // Without the AO hook (its names used): refused, the caller keeps its text.
-        assert!(hook_patched(&display).is_none());
+        assert_eq!(rt.matches("@if(NVF_AMBIENT_OCCLUSION && !NVF_RT_SHADOWS)\n        if nvf_display").count(), stock, "each kept under !NVF_RT_SHADOWS");
+        // The gate is in either text (the display-value sum's).
+        assert!(rt.contains("    if specular_occlusion > 0.0 {\n"));
     }
 }
 

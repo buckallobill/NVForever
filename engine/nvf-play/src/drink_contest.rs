@@ -322,7 +322,8 @@ impl Plugin for DrinkContestPlugin {
             .add_message::<DrinkStart>()
             .add_message::<DrinkEvent>()
             .add_message::<DrinkEnded>()
-            .add_systems(Update, (test_aid, open).chain().after(PlaySet::Activation).before(PlaySet::Ui))
+            // Before the scripts, as the minigames' `open` (#7899).
+            .add_systems(Update, (test_aid, open).chain().after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, (steer, step, show_events, draw, close).chain().in_set(PlaySet::Ui))
             .add_systems(Update, test_shots.after(PlaySet::Ui));
     }

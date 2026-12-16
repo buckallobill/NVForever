@@ -1788,7 +1788,7 @@ pub(super) fn drawn_fits(origin: UVec2, main: UVec2, depth: UVec2) -> bool {
     main.x > 0 && main.y > 0 && (origin + main).cmple(depth).all()
 }
 
-/// The lamp loop's hook in `pbr_functions` (rt_shadows/hook.rs), as lights.rs made it.
+/// The lamp loop's hook in `pbr_functions` (`NVF_LIGHTS_RT_SHADOWS`), as lights.rs turned it on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum HookState {
     Pending,

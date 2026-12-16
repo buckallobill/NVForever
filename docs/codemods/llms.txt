@@ -3,12 +3,12 @@
 
 ## Core Documentation
 - docs/codemods/README.md: Overview, installation layout, and manifest basics.
-- docs/codemods/api-0.3.md: Code Mods API 0.3 authoring guide (local APIs, live toggle, vehicle axes).
+- docs/codemods/api-0.3.md: Code Mods API 0.3 authoring guide (all 8 pillars, live toggle, vehicle axes).
 - docs/codemods/script-host.md: Luau (mlua) script-host authoring.
 - docs/codemods/rust-sdk.md: Rust SDK authoring (CodeMod, CodeModV02, CodeModV03, fnvtool).
 - docs/codemods/blender-glb-workflow.md: Clean-room glTF 2.0 (.glb) asset creation workflow.
 - docs/design/code-mods.md: API 0.1/0.2 platform architecture, sandbox budgets, and config schema.
-- docs/design/code-mods-0.3.md: API 0.3 architecture for local features (world-builder, render-fx, mod-interop, anim-ik, ui-menus, dev-tools, world-sim, pad-input).
+- docs/design/code-mods-0.3.md: API 0.3 architecture for all 8 pillars and controller input (coop-net, world-builder, render-fx, mod-interop, anim-ik, ui-menus, dev-tools, world-sim, pad-input).
 - docs/design/code-mods-0.4-animation.md: Code Mods 0.4 character motion tier (pose and movement claims, physical rigs on living actors, motion kernels, motion events).
 
 ## Canonical WIT Contracts

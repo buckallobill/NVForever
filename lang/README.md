@@ -29,7 +29,7 @@ name = "Deutsch"
 - Write your own words. Don't copy the original game's strings into a file
   (LEGAL.md).
 - The settings page's own words are its tabs and categories (`Gameplay`, `Saving`, …),
-  the Tweaks tab's groups and categories, `Search`, `Changed`, `Keyboard search`,
+  the Tweaks tab's groups and categories, `Search` (the search box's name), `Changed`,
   `Previous Category`, `Next Category` and what an empty list says (`No settings here.`, `No results.`, `No changed settings.`). The
   search finds a row by its words in the language shown and in English, and by its INI
   key, so a translation never hides a row from it. A word with no line reads in English, in

@@ -30,7 +30,7 @@ PERMISSIONS = {
     "config", "ui", "visual.bones", "visual.nif-data", "visual.world",
     "weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play",
     "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write",
-    "vehicles.control", "world.build", "render.rtt", "render.material", "interop.export",
+    "vehicles.control", "net.sync", "world.build", "render.rtt", "render.material", "interop.export",
     "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "assets.preload",
     "audio.control", "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
 }

@@ -136,6 +136,11 @@ pub struct WaterParams {
     pub seen_plane: Vec4,
     /// Direction toward the outdoor sun (Bevy axes) and daylight strength.
     pub water_sun: Vec4,
+    /// Where the reflection texture holds a point: the clip-from-world matrix the mirror
+    /// camera was placed by (the main camera's, without temporal jitter), used for the
+    /// lookup in place of the drawing camera's own while `reflection_plane.w` is 1
+    /// (`crate::reflection::reflection_lookup`, #5071). Identity while unused.
+    pub reflection_clip_from_world: Mat4,
     shot_rings: [ShotRingUniform; MAX_SHOT_RINGS],
 }
 
@@ -171,7 +176,9 @@ pub struct WaterMaterial {
     /// Shared visibility packet: an atomic fragment count followed by the probe
     /// generation, source frame and source time written by `crate::reflection`.
     /// It requires storage buffers in the fragment stage (not available in WebGL2).
-    #[storage(6, visibility(fragment))]
+    /// Omitted from the GPU bind group on Android so water keeps hardware TBDR Early-Z
+    /// with zero fragment writable storage buffers (#7983).
+    #[cfg_attr(not(target_os = "android"), storage(6, visibility(fragment)))]
     pub seen: Handle<ShaderBuffer>,
 }
 
@@ -210,6 +217,11 @@ impl Material for WaterMaterial {
         // bed's (and within the lighting's distance tolerance of shallow water), so it does
         // not read them (ssao_lighting.rs).
         nvf_assets::ambient_occlusion_opt_out(descriptor);
+        if water_seen_buffer_enabled() {
+            if let Some(fragment) = descriptor.fragment.as_mut() {
+                fragment.shader_defs.push(WATER_SEEN_BUFFER_DEF.into());
+            }
+        }
         // The Physical lighting row's sum is not the display-value one the lamps' share of
         // the bed seen through the water is estimated in (water.wesl `lamps_through_water`).
         if nvf_assets::authored::physical_pbr() {
@@ -220,6 +232,18 @@ impl Material for WaterMaterial {
         Ok(())
     }
 }
+
+/// Whether `WaterMaterial` binds and increments the fragment `water_seen` GPU visibility
+/// counter SSBO (`NVF_WATER_SEEN_BUFFER`). Disabled on Android so water preserves hardware
+/// TBDR Early-Z and executes without `OpKill` (#7983).
+pub(crate) const fn water_seen_buffer_enabled() -> bool {
+    !cfg!(target_os = "android")
+}
+
+/// Enables the fragment read-write `water_seen` visibility counter SSBO and software
+/// depth-prepass early-discard path on Desktop. Disabled on Android so water preserves
+/// hardware TBDR Early-Z and executes without `OpKill` (#7983).
+pub const WATER_SEEN_BUFFER_DEF: &str = "NVF_WATER_SEEN_BUFFER";
 
 /// The water fragment's def under the Physical lighting row: the lamps above the surface
 /// keep their light on the bed seen through it (water.wesl `lamps_through_water`).
@@ -424,12 +448,14 @@ impl WaterCache {
         self.materials.len()
     }
 
-    /// Tell every water material which plane the reflection texture shows.
-    pub fn set_reflection_plane(&self, materials: &mut Assets<WaterMaterial>, plane: Vec4) {
+    /// Tell every water material which plane the reflection texture shows, and the
+    /// matrix its lookup takes ([`WaterParams::reflection_clip_from_world`]).
+    pub fn set_reflection_plane(&self, materials: &mut Assets<WaterMaterial>, plane: Vec4, clip_from_world: Mat4) {
         for h in self.materials.values() {
-            if materials.get(h).is_some_and(|m| m.params.reflection_plane != plane) {
+            if materials.get(h).is_some_and(|m| m.params.reflection_plane != plane || m.params.reflection_clip_from_world != clip_from_world) {
                 if let Some(mut m) = materials.get_mut(h) {
                     m.params.reflection_plane = plane;
+                    m.params.reflection_clip_from_world = clip_from_world;
                 }
             }
         }
@@ -1080,6 +1106,7 @@ pub fn water_params(w: &Water) -> WaterParams {
         edge: w.edge_falloff().map_or(Vec4::ZERO, |(a, b)| Vec4::new(a, b, 1.0, 0.0)),
         seen_plane: Vec4::ZERO,
         water_sun: Vec4::ZERO,
+        reflection_clip_from_world: Mat4::IDENTITY,
         shot_rings: [ShotRingUniform::default(); MAX_SHOT_RINGS],
     }
 }
@@ -1285,10 +1312,42 @@ mod lamp_tests {
         }
         let mut defs: Vec<ShaderDefVal> = ["VERTEX_POSITIONS", "VERTEX_NORMALS", "VERTEX_UVS", "VERTEX_OUTPUT_INSTANCE_INDEX", "AVAILABLE_STORAGE_BUFFER_BINDINGS__GE_3", "VIEW_TRANSMISSION_TEXTURE", "DEPTH_PREPASS"].map(ShaderDefVal::from).to_vec();
         defs.extend([("MATERIAL_BIND_GROUP", 3), ("MAX_DIRECTIONAL_LIGHTS", 10), ("MAX_CASCADES_PER_LIGHT", 4), ("MAX_RECT_LIGHTS", 1)].map(|(d, n)| ShaderDefVal::UInt(d.into(), n)));
-        let on = compose(&modules, "embedded://nvforever/water.wesl", &defs);
+        // Android Early-Z variant (no NVF_WATER_SEEN_BUFFER): zero fragment read_write SSBO and zero discard.
+        let android_wgsl = compose(&modules, "embedded://nvforever/water.wesl", &defs);
+        assert!(android_wgsl.contains("lamps_through_water"), "the lamps' loss is drawn");
+        assert!(!android_wgsl.contains("water_seen"), "Android Early-Z water must omit fragment read_write SSBO");
+        assert!(!android_wgsl.contains("discard;"), "Android Early-Z water must emit zero OpKill discards");
+
+        // Desktop variant (with NVF_WATER_SEEN_BUFFER): binds water_seen and keeps early
+        // discard before apply_pbr_lighting so occluded desktop fragments skip lighting.
+        let mut desktop_defs = defs.clone();
+        desktop_defs.push(WATER_SEEN_BUFFER_DEF.into());
+        let on = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(on.contains("lamps_through_water"), "the lamps' loss is drawn");
-        defs.push(WATER_PHYSICAL_DEF.into());
-        let off = compose(&modules, "embedded://nvforever/water.wesl", &defs);
+        assert!(on.contains("water_seen"), "Desktop water keeps visibility counter SSBO");
+        let frag_idx = on.find("fn fragment(").expect("Desktop WGSL defines fn fragment");
+        let open_brace = on[frag_idx..].find('{').expect("fn fragment opening brace") + frag_idx;
+        let mut depth = 0usize;
+        let mut frag_end = on.len();
+        for (offset, ch) in on[open_brace..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        frag_end = open_brace + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let frag_body = &on[frag_idx..frag_end];
+        let discard_idx = frag_body.find("discard;").expect("Desktop variant emits discard");
+        let lighting_idx = frag_body.find("apply_pbr_lighting(").expect("Desktop variant calls apply_pbr_lighting");
+        assert!(discard_idx < lighting_idx, "Desktop water must keep early discard before apply_pbr_lighting");
+        desktop_defs.push(WATER_PHYSICAL_DEF.into());
+        let off = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");
     }
 }

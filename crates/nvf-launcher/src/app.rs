@@ -192,6 +192,17 @@ fn auto_update(aid: Option<&str>, test_aids: bool, mut args: impl Iterator<Item 
 
 /// The message line while the game starts, cleared when it ends without an error.
 const STARTING: &str = "The game is starting…";
+
+/// Play listed hand-copied mod folders off instead of loading them, so say so where Play is
+/// pressed (#8237 review): before this they loaded, now they wait ticked on the Mods page.
+fn new_folders_listed_message(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 new mod folder was added to the list, off: tick it on the Mods page to load it.".into()),
+        n => Some(format!("{n} new mod folders were added to the list, off: tick them on the Mods page to load them.")),
+    }
+}
+
 /// On a start with no game folder set (#2938): at the launcher's start, and on Play.
 const NEEDS_FOLDER: &str = "Set your Fallout: New Vegas folder here, then Save: the game needs it to start.";
 const NEEDS_FOLDER_FIRST: &str = "Set your Fallout: New Vegas folder first (here, then Save): the game cannot start without it.";
@@ -256,6 +267,10 @@ pub struct App {
     mod_drag: Option<usize>,
     /// Plugin names found when the mod list was opened or refreshed.
     mods_present: HashSet<String>,
+    /// Listed mods (lower case) whose folder is not there. They stay listed until removed.
+    mod_missing: HashSet<String>,
+    /// Plugins (lower case) of the missing mods, kept in the load order.
+    kept_plugins: HashSet<String>,
     /// Plugin name, then the ticked mods that contain it, top of the mod list first.
     plugin_folders: HashMap<String, Vec<String>>,
     /// What the header of each plugin the game would open says about its masters, by
@@ -405,8 +420,8 @@ pub struct App {
     plugin_ticks: HashMap<String, HashSet<String>>,
     /// The mod list before the last drag.
     drag_undo: Option<Vec<ModRow>>,
-    /// Mods in the multi-select. Ctrl-click adds one.
-    mod_selected: HashSet<String>,
+    /// Mods in the multi-select and the anchor a Shift+click range grows from (click, Ctrl+click, Shift+click).
+    mod_selected: crate::mod_select::ModSelection,
     /// Plugins in the multi-select. Ctrl-click adds one.
     plugin_selected: HashSet<String>,
     /// 0 all, 1 ticked, 2 unticked, 3 has an overwrite, 4 has a plugin.
@@ -700,6 +715,8 @@ enum ModAct {
     Colour(usize),
     /// Put the mod list back to how it was before the last drag.
     Undo,
+    /// Show only this mod's plugins on the Plugins tab, or every plugin again.
+    FilterPlugins(usize),
     /// Enable or disable every mod in the multi-select.
     SetSelected(bool),
     /// A dated copy of the mod list and the load order. Not a copy of the mod files.
@@ -995,6 +1012,8 @@ impl App {
             mod_rows: Vec::new(),
             mod_drag: None,
             mods_present: HashSet::new(),
+            mod_missing: HashSet::new(),
+            kept_plugins: HashSet::new(),
             plugin_folders: HashMap::new(),
             plugin_masters: HashMap::new(),
             plugin_files: HashSet::new(),
@@ -1065,7 +1084,7 @@ impl App {
             saved_lists: String::new(),
             plugin_ticks: HashMap::new(),
             drag_undo: None,
-            mod_selected: HashSet::new(),
+            mod_selected: crate::mod_select::ModSelection::default(),
             plugin_selected: HashSet::new(),
             mod_filter: 0,
             play_dirty_ask: false,
@@ -1550,6 +1569,35 @@ impl App {
         exe
     }
 
+    /// The game loads a mod folder the list does not name. Lists such folders, off, before a
+    /// start, so that what the page shows is what loads, and says so on the message line (the
+    /// caller keeps that message over its starting one). Whether the message line was set.
+    fn list_new_folders(&mut self) -> bool {
+        let Some(home) = self.home.clone() else { return false };
+        let Some((_, added)) = crate::modlist::list_with_new_folders(&home.root, &home.mods()) else { return false };
+        // Read as the page reads it, so an older list's locks and the side file both carry over.
+        let rows = load_mod_rows(&home);
+        let mut said = false;
+        for (file, body) in [("mod-order.txt", Self::modlist_text(&rows)), (HOME_LOCKS, Self::locks_text(&rows))] {
+            let path = home.root.join(file);
+            if let Err(e) = guard_write(&path, self.game().as_ref()).and_then(|()| write_whole(&path, body.as_bytes())) {
+                self.message = Some((e.to_string(), true));
+                said = true;
+            }
+        }
+        if !said {
+            if let Some(message) = new_folders_listed_message(added.len()) {
+                self.message = Some((message, false));
+                said = true;
+            }
+        }
+        // The page's own rows are saved over the file, so they learn of the folders too.
+        if !self.mod_rows.is_empty() {
+            self.merge_found_mods(&home);
+        }
+        said
+    }
+
     fn start(&mut self, ctx: &egui::Context, start: Start) {
         if self.bench.is_some() {
             return;
@@ -1559,6 +1607,7 @@ impl App {
             self.message = Some(("An install is running. Play when it ends.".into(), true));
             return;
         }
+        let listed_message = self.list_new_folders();
         let Some(exe) = self.ready_to_start(false) else { return };
         // Last, once the game folder and program are known and the lists are stored: ask
         // before a start the game would make without some plugins (their masters).
@@ -1585,7 +1634,9 @@ impl App {
                 if let Some(h) = &self.home {
                     crate::picture_loader::clear_marker(&h.root);
                 }
-                self.message = Some((STARTING.into(), false));
+                if !listed_message {
+                    self.message = Some((STARTING.into(), false));
+                }
                 if self.launcher_flag("CloseOnPlay", false) {
                     self.close_self(ctx, "The game started, and \"Close the launcher when the game starts\" is on.", false);
                 }
@@ -1671,6 +1722,7 @@ impl App {
         // Only when ticked, and the box is shown only with reports on: the INI as it is now
         // still has them on. The engine decides the rest and says so.
         let upload = self.bench_upload && reports_on(&ini);
+        let listed_message = self.list_new_folders();
         let setup = BenchSetup {
             exe,
             layers: plugins::mod_content_layers(&home.mods()),
@@ -1685,7 +1737,9 @@ impl App {
             Ok(run) => {
                 self.bench = Some(BenchPress { setup, chain, run, skips: Vec::new() });
                 self.bench_said = None;
-                self.message = Some((BENCH_STARTED.into(), false));
+                if !listed_message {
+                    self.message = Some((BENCH_STARTED.into(), false));
+                }
             }
             Err(e) => self.message = Some((format!("{}: {e}", setup.exe.display()), true)),
         }
@@ -2463,24 +2517,11 @@ const BENCH_NO_CLOSE: &str = "A benchmark is running: close its window to stop i
 
 /// A page button of the left bar; the open page's has a gold edge and mark.
 fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
-    let mods = home.mods();
-    let mut found = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&mods) {
-        for entry in rd.flatten() {
-            let path = entry.path();
-            // A directory link is a mod folder. A file is not.
-            if !path.is_dir() {
-                continue;
-            }
-            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
-            if name.starts_with('.') || crate::modlist::is_tool_dir(&name) {
-                continue;
-            }
-            found.push(name);
-        }
-    }
-    found.sort_by_key(|a| a.to_ascii_lowercase());
-    let text = std::fs::read_to_string(home.root.join("mod-order.txt")).unwrap_or_default();
+    let found = crate::modlist::mod_folders(&home.mods()).unwrap_or_default();
+    let listed = home.root.join("mod-order.txt");
+    // With no list yet every folder is on. After that a folder put there by hand starts off.
+    let first = !listed.is_file();
+    let text = std::fs::read_to_string(listed).unwrap_or_default();
     let mut rows = fnv_install::mod_order::read_mod_order(&text);
     let locks = std::fs::read_to_string(home.root.join(HOME_LOCKS)).unwrap_or_default();
     fnv_install::mod_order::apply_side_file(&mut rows, &locks);
@@ -2490,15 +2531,16 @@ fn load_mod_rows(home: &EngineHome) -> Vec<ModRow> {
             order.push(row);
             continue;
         }
-        if let Some(real) = found.iter().find(|n| n.eq_ignore_ascii_case(&row.name)) {
-            if !order.iter().any(|m| !m.separator && m.name.eq_ignore_ascii_case(real)) {
-                order.push(ModRow { name: real.clone(), ..row });
-            }
+        if crate::modlist::is_tool_dir(&row.name) || order.iter().any(|m| !m.separator && m.name.eq_ignore_ascii_case(&row.name)) {
+            continue;
         }
+        // A listed mod whose folder is gone keeps its row; the page marks it missing.
+        let name = found.iter().find(|n| n.eq_ignore_ascii_case(&row.name)).cloned().unwrap_or_else(|| row.name.clone());
+        order.push(ModRow { name, ..row });
     }
     for name in found {
-        if !order.iter().any(|m| m.name.eq_ignore_ascii_case(&name)) {
-            order.push(ModRow::module(name, true));
+        if !order.iter().any(|m| !m.separator && m.name.eq_ignore_ascii_case(&name)) {
+            order.push(ModRow::module(name, first));
         }
     }
     order
@@ -4028,8 +4070,9 @@ impl App {
             self.mods_present.clear();
         }
         self.mods = std::fs::read_to_string(home.plugins_file()).ok().map(|t| plugins::PluginList::parse(&t));
-        self.drop_gone_plugins();
         self.mod_rows = load_mod_rows(&home);
+        let known: HashSet<String> = self.mod_rows.iter().map(|r| r.name.clone()).collect();
+        self.mod_selected.retain_known(&known);
         let listed = std::fs::read_to_string(home.root.join("mod-order.txt")).unwrap_or_default();
         for row in fnv_install::mod_order::read_mod_order(&listed) {
             if !row.separator && fnv_install::plugins::not_a_mod_folder(&row.name) && self.not_mods_logged.insert(row.name.to_ascii_lowercase()) {
@@ -4040,6 +4083,7 @@ impl App {
         self.tools = std::fs::read_to_string(home.root.join(TOOLS)).ok().map(|text| tools::read_tools(&text)).unwrap_or_default();
         self.tool_acks = std::fs::read_to_string(home.root.join(TOOL_ACKS)).ok().map(|text| tools::read_acks(&text)).unwrap_or_default();
         self.refresh_plugin_notes();
+        self.drop_gone_plugins();
         self.keep_data_plugins();
         self.drop_inactive_mod_plugins();
         self.saved_lists = self.lists_text();
@@ -4047,7 +4091,11 @@ impl App {
 
     fn enter_mods(&mut self) {
         self.load_mods();
+        let gone = self.refresh_profile_list();
         self.refresh_owned_profiles();
+        if let Some(name) = gone {
+            self.message = Some((format!("Profile {name} is gone, so no profile is open."), false));
+        }
         if !self.profile_restored {
             self.profile_restored = true;
             self.restore_remembered_profile();
@@ -4147,14 +4195,15 @@ impl App {
     /// A plugin whose file is not in Data and not under the mods folder is taken off
     /// the list. FalloutNV.esm stays. An empty scan removes nothing.
     fn drop_gone_plugins(&mut self) {
-        if self.mods_present.is_empty() {
+        let unread = self.home.as_ref().is_some_and(|home| home.mods().exists() && crate::modlist::mod_folders(&home.mods()).is_none());
+        if self.mods_present.is_empty() || unread {
             return;
         }
         let Some(list) = self.mods.as_mut() else { return };
         let before = list.entries.len();
         list.entries.retain(|e| {
             let key = e.name.to_ascii_lowercase();
-            key == "falloutnv.esm" || self.mods_present.contains(&key)
+            key == "falloutnv.esm" || self.mods_present.contains(&key) || self.kept_plugins.contains(&key) || self.plugin_home.contains_key(&key)
         });
         let gone = before - list.entries.len();
         if gone > 0 {
@@ -4174,20 +4223,43 @@ impl App {
         self.mod_sources.clear();
         self.row_plugins.clear();
         self.loose_plugins.clear();
+        self.mod_missing.clear();
+        self.kept_plugins.clear();
         let Some(home) = self.home.clone() else { return };
         let mods = home.mods();
         self.loose_plugins = loose_plugins(&mods);
+        let record_path = home.root.join(crate::modlist::MOD_PLUGINS);
+        let recorded = std::fs::read_to_string(&record_path).unwrap_or_default();
+        let before = crate::modlist::read_mod_plugins(&recorded);
+        // Only removing a mod forgets it: the rows of another profile may still list it.
+        let mut record = before.clone();
         for row in &self.mod_rows {
             if row.separator {
                 continue;
             }
             // Read once per scan: the table's Type column, a tooltip and the search use them.
             let folder = mods.join(&row.name);
+            let key = row.name.to_ascii_lowercase();
+            if std::fs::read_dir(&folder).is_err() {
+                for plugin in before.get(&key).into_iter().flatten() {
+                    let plugin = plugin.to_ascii_lowercase();
+                    // A mod that is there wins the name; this only fills a gap, for the tick box.
+                    self.plugin_home.entry(plugin.clone()).or_insert_with(|| row.name.clone());
+                    self.kept_plugins.insert(plugin);
+                }
+                self.mod_missing.insert(key);
+                continue;
+            }
             let files = mod_file_keys(&folder);
             let kind = if folder.is_symlink() { "linked" } else { crate::modlist::folder_type(&files, &top_level_names(&folder)) };
             let note = std::fs::read_to_string(home.root.join("mod-meta").join(&row.name).join("note.txt")).unwrap_or_default();
             let source = self.mod_source_line(&row.name);
             let listed = plugins::plugins_in_tree(&folder);
+            if listed.is_empty() {
+                record.remove(&key);
+            } else {
+                record.insert(key, listed.iter().map(|(name, _)| name.clone()).collect());
+            }
             self.folder_counts.insert(row.name.clone(), listed.len());
             self.folder_types.insert(row.name.clone(), kind);
             self.mod_notes.insert(row.name.clone(), note);
@@ -4202,6 +4274,12 @@ impl App {
                 if row.on {
                     self.plugin_folders.entry(key).or_default().push(row.name.clone());
                 }
+            }
+        }
+        let text = crate::modlist::mod_plugins_text(&record);
+        if text != recorded && guard_write(&record_path, self.game().as_ref()).is_ok() {
+            if let Err(e) = write_whole(&record_path, text.as_bytes()) {
+                self.message = Some((e.to_string(), true));
             }
         }
         self.data_plugins = self.game().map(|g| data_plugin_files(&g.data)).unwrap_or_default();
@@ -4424,7 +4502,7 @@ impl App {
                 })
                 .response
                 .on_hover_text("More");
-                if ui.button("Refresh").on_hover_text("Picks up new mod folders. The load order is left as it is.").clicked() {
+                if ui.button("Refresh").on_hover_text("Picks up new mod folders (they start off), their plugins and the profiles. The order is left as it is.").clicked() {
                     self.rescan_mods();
                 }
                 if let Some(job) = self.keep_jobs.first() {
@@ -4536,16 +4614,14 @@ impl App {
             ui.label(RichText::new("Winner").small().color(theme::p().winner));
             ui.label(RichText::new("beats").small().color(theme::p().weak)).on_hover_text("A lower mod in the list wins a loose file it shares with a higher one. Expand a line for the files.");
             ui.label(RichText::new("losers").small().color(theme::p().loser));
-            ui.checkbox(&mut self.conflicts_selected_only, "Selected mods only").on_hover_text("Only the mods selected in the list (Ctrl-click picks more than one).");
+            ui.checkbox(&mut self.conflicts_selected_only, "Selected mods only").on_hover_text("Only the mods selected in the list (Ctrl-click adds one, Shift-click picks a range).");
         });
         let order: Vec<&str> = self.mod_rows.iter().map(|r| r.name.as_str()).collect();
         let place = |m: &str| order.iter().position(|n| *n == m).unwrap_or(usize::MAX);
         let mut winners: Vec<&String> = self.clashes.iter().filter(|(_, notes)| notes.iter().any(|n| n.wins)).map(|(name, _)| name).collect();
         winners.sort_by_key(|m| place(m));
         let only: Option<HashSet<String>> = self.conflicts_selected_only.then(|| {
-            let mut picked = self.mod_selected.clone();
-            picked.extend(self.plugin_only_folder.clone());
-            picked
+            self.mod_selected.selected.clone()
         });
         let mut copied: Option<String> = None;
         egui::ScrollArea::both().id_salt("conflict-rows").auto_shrink([false, false]).show(ui, |ui| {
@@ -5642,7 +5718,9 @@ impl App {
                                     if locked {
                                         lock_mark(ui, theme::p().weak).on_hover_text("Locked: a drag leaves this row where it is.");
                                     }
-                                    if !warning.is_empty() {
+                                    if self.mod_missing.contains(&name.to_ascii_lowercase()) {
+                                        ui.label(RichText::new("missing").small().color(theme::p().bad)).on_hover_text("This mod's folder is not in the mods folder. It keeps its place and its plugins' places until you remove it.");
+                                    } else if !warning.is_empty() {
                                         let why = if warning == "empty" { "This folder is empty." } else { "This folder has no game files." };
                                         warn_mark(ui, theme::p().bad).on_hover_text(why);
                                     }
@@ -5704,26 +5782,18 @@ impl App {
                 let folded = self.mod_rows[i].collapsed;
                 let fold_all = (self.mod_rows.iter().any(|r| r.separator && !r.collapsed), self.mod_rows.iter().any(|r| r.separator && r.collapsed));
                 resp.container_context_menu(|ui| {
-                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, &shared, self.drag_undo.is_some(), &mut menu);
+                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, self.plugin_only_folder.as_deref() == Some(name.as_str()), &shared, self.drag_undo.is_some(), &mut menu);
                 });
-                if resp.secondary_clicked() && !separator && !self.mod_selected.contains(&name) {
-                    self.mod_selected.clear();
-                    self.mod_selected.insert(name.clone());
+                if resp.secondary_clicked() && !separator {
+                    self.mod_selected.right_click(&name);
                 }
                 if separator && resp.double_clicked() {
                     menu = Some(ModAct::RenameSeparator(i));
                 }
                 if resp.clicked() && !separator {
-                    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    if ctrl {
-                        if !self.mod_selected.insert(name.clone()) {
-                            self.mod_selected.remove(&name);
-                        }
-                    } else if self.plugin_only_folder.as_deref() == Some(name.as_str()) {
-                        self.plugin_only_folder = None;
-                    } else {
-                        self.plugin_only_folder = Some(name.clone());
-                    }
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                    let visible: Vec<&str> = (0..n).filter(|&j| !self.mod_rows[j].separator && self.mod_row_visible(j, &mod_find)).map(|j| self.mod_rows[j].name.as_str()).collect();
+                    self.mod_selected.click(crate::mod_select::ClickKind::from_modifiers(ctrl, shift), &name, &visible);
                 }
                 if resp.drag_started_by(egui::PointerButton::Primary) && mod_find.is_empty() && self.mod_filter == 0 && !locked {
                     self.mod_drag = Some(i);
@@ -6343,6 +6413,10 @@ impl App {
         match result {
             Ok(name) => {
                 self.page = Page::Mods;
+                // Added by the launcher, so on. A mod already listed keeps its tick.
+                if !self.mod_rows.iter().any(|r| !r.separator && r.name.eq_ignore_ascii_case(&name)) {
+                    self.mod_rows.push(ModRow::module(name.clone(), true));
+                }
                 self.adopt_new_plugins();
                 self.message = Some((format!("Added {name}. Its plugins are in the list. Save to keep that."), false));
             }
@@ -6379,6 +6453,11 @@ impl App {
         if let Some(why) = self.install_refused() {
             self.message = Some((why.into(), true));
             return;
+        }
+        // An install rewrites the lists from the page's rows, so they are read first.
+        if self.page != Page::Mods {
+            self.page = Page::Mods;
+            self.enter_mods();
         }
         let mut sources = Vec::new();
         for i in 0..n {
@@ -6947,9 +7026,16 @@ impl App {
         if on {
             let remembered = self.plugin_ticks.get(&folder).cloned();
             if let Some(home) = self.home.clone() {
-                let names: Vec<String> = plugins::plugins_in_tree(&home.mods().join(&folder)).into_iter().map(|(n, _)| n).collect();
+                let mut names: Vec<String> = plugins::plugins_in_tree(&home.mods().join(&folder)).into_iter().map(|(n, _)| n).collect();
+                let gone = self.mod_missing.contains(&folder.to_ascii_lowercase());
+                if gone {
+                    names = keys.iter().cloned().collect();
+                }
                 if let Some(list) = &mut self.mods {
-                    list.add_new(&names);
+                    // A missing mod's plugins have no file: only lines already there are ticked.
+                    if !gone {
+                        list.add_new(&names);
+                    }
                     for entry in &mut list.entries {
                         let key = entry.name.to_ascii_lowercase();
                         if !names.iter().any(|n| n.eq_ignore_ascii_case(&key)) {
@@ -6998,7 +7084,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
+    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), filtering: bool, paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
         if can_undo && ui.button("Undo last drag").clicked() {
             *act = Some(ModAct::Undo);
             ui.close();
@@ -7041,6 +7127,10 @@ impl App {
         }
         if ui.button("Disable selected").clicked() {
             *act = Some(ModAct::SetSelected(false));
+            ui.close();
+        }
+        if ui.button(if filtering { "Show all plugins" } else { "Show only its plugins" }).on_hover_text("Limits the Plugins tab to the plugins in this mod's folder.").clicked() {
+            *act = Some(ModAct::FilterPlugins(index));
             ui.close();
         }
         if ui.button("Rename mod…").clicked() {
@@ -7122,6 +7212,11 @@ impl App {
     fn apply_mod_act(&mut self, act: ModAct) {
         match act {
             ModAct::Open(index) => self.open_mod_folder(index),
+            ModAct::FilterPlugins(index) => {
+                if let Some(name) = self.mod_rows.get(index).map(|r| r.name.clone()) {
+                    self.plugin_only_folder = if self.plugin_only_folder.as_deref() == Some(name.as_str()) { None } else { Some(name) };
+                }
+            }
             ModAct::Top(index) => self.move_mod_row(index, 0),
             ModAct::Bottom(index) => {
                 let last = self.mod_rows.len().saturating_sub(1);
@@ -7300,8 +7395,10 @@ impl App {
                     self.remove_selected_mods();
                 }
             } else {
-                ui.label(RichText::new(format!("Move {name} to {BIN}?")).small().color(theme::p().bad));
-                if ui.button("Move").clicked() {
+                let gone = self.mod_missing.contains(&name.to_ascii_lowercase());
+                let question = if gone { format!("Remove {name} from the list?") } else { format!("Move {name} to {BIN}?") };
+                ui.label(RichText::new(question).small().color(theme::p().bad));
+                if ui.button(if gone { "Remove" } else { "Move" }).clicked() {
                     self.recycle_mod_at(index);
                 }
             }
@@ -7323,6 +7420,10 @@ impl App {
         // A folder by such a name is not listed as a mod, so the renamed mod would vanish.
         if fnv_install::plugins::not_a_mod_folder(&to) {
             self.message = Some((format!("{to} is a name the game uses for its own folders in the mods folder. Pick another name."), true));
+            return;
+        }
+        if self.mod_rows.iter().enumerate().any(|(i, r)| i != index && !r.separator && r.name.eq_ignore_ascii_case(&to)) {
+            self.message = Some((format!("The list already has a mod named {to}. Pick another name."), true));
             return;
         }
         let Some(home) = self.home.clone() else { return };
@@ -7349,7 +7450,9 @@ impl App {
                     return;
                 }
                 let not_rewritten = self.rename_in_saved_lists(&home, &from, &to);
+                self.forget_mod_plugins(&from);
                 self.mod_rows[index].name = to.clone();
+                self.mod_selected.rename(&from, &to);
                 if self.plugin_only_folder.as_deref() == Some(from.as_str()) {
                     self.plugin_only_folder = Some(to.clone());
                 }
@@ -7379,7 +7482,7 @@ impl App {
     /// Writes the new name into every list kept on disk that names the old one: the home's
     /// `mod-order.txt` and `mod-locks.txt`, and each launcher profile's `modlist.txt` and
     /// `locks.txt` (an MO2 instance's profiles and the dated backups are left as they are).
-    /// Otherwise a list opened later would find no folder by the old name and drop the mod.
+    /// Otherwise a list opened later would show the old name as a missing mod.
     /// Returns the lists that could not be written. A list and its side file are two writes:
     /// when one of them fails the pair is reported, whichever it was, and nothing is undone
     /// (the folder and its `mod-meta` already carry the new name) [design].
@@ -7410,6 +7513,19 @@ impl App {
         failed
     }
 
+    /// Drops a removed mod's plugins from [`crate::modlist::MOD_PLUGINS`].
+    fn forget_mod_plugins(&mut self, name: &str) {
+        let Some(home) = &self.home else { return };
+        let path = home.root.join(crate::modlist::MOD_PLUGINS);
+        let mut record = crate::modlist::read_mod_plugins(&std::fs::read_to_string(&path).unwrap_or_default());
+        if record.remove(&name.to_ascii_lowercase()).is_none() || guard_write(&path, self.game().as_ref()).is_err() {
+            return;
+        }
+        if let Err(e) = write_whole(&path, crate::modlist::mod_plugins_text(&record).as_bytes()) {
+            self.message = Some((e.to_string(), true));
+        }
+    }
+
     fn recycle_mod_at(&mut self, index: usize) {
         let Some(row) = self.mod_rows.get(index) else { return };
         if row.separator {
@@ -7422,6 +7538,25 @@ impl App {
         }
         let name = row.name.clone();
         let Some(home) = self.home.clone() else { return };
+        if self.mod_missing.contains(&name.to_ascii_lowercase()) {
+            if std::fs::read_dir(home.mods().join(&name)).is_ok() {
+                self.merge_found_mods(&home);
+                self.mod_recycle = None;
+                self.message = Some((format!("{name} is back in the mods folder, so nothing was removed."), false));
+                return;
+            }
+            self.forget_mod_plugins(&name);
+            self.mod_rows.remove(index);
+            self.mod_selected.remove(&name);
+            self.mod_recycle = None;
+            self.mod_rename = None;
+            self.mods_dirty = true;
+            self.refresh_plugin_notes();
+            self.drop_gone_plugins();
+            self.log_mod(&format!("removed the missing mod {name} from the list"));
+            self.message = Some((format!("Removed {name} from the list."), false));
+            return;
+        }
         let recycle = home.root.join("recycle");
         if self.game().as_ref().is_some_and(|g| self.dir_is_under(&home.root, &g.root))
             || Self::under_original_documents(&home.root)
@@ -7447,6 +7582,7 @@ impl App {
                 }
                 self.mod_recycle = None;
                 self.mod_rename = None;
+                self.forget_mod_plugins(&name);
                 self.refresh_plugin_notes();
                 self.mod_selected.remove(&name);
                 self.log_mod(&format!("removed {name}"));
@@ -7906,7 +8042,6 @@ impl App {
             }
             if Self::find_mod_dir(&dir, &row.name, home_mods.as_deref()).is_none() && home_mods.as_ref().is_none_or(|mods| !mods.join(&row.name).is_dir()) {
                 missing += 1;
-                continue;
             }
             placed.push(row.clone());
         }
@@ -7960,7 +8095,7 @@ impl App {
         self.mods_dirty = false;
         self.remember_profile(&name);
         self.log_mod(&format!("loaded profile {name}"));
-        self.message = Some((format!("Loaded {name}: {folders} mods in the list, {missing} not in the mods folder. Nothing was linked or copied."), false));
+        self.message = Some((format!("Loaded {name}: {folders} mods in the list, {missing} missing from the mods folder. Nothing was linked or copied."), false));
     }
 
     /// The mod folder named `name`: beside the profile, in the mods folder, or inside a folder there.
@@ -8095,41 +8230,71 @@ impl App {
         let _ = crate::modlist::append_log(&home.logs().join("mods.log"), &format!("{stamp} {line}"));
     }
 
-    /// Picks up new mod folders without rewriting the load order or dropping unsaved drags.
+    /// Picks up new mod folders, their plugins and the profile list, keeping the order of what
+    /// is already listed and unsaved drags.
     fn rescan_mods(&mut self) {
         let Some(home) = self.home.clone() else { return };
+        let before = self.mod_rows.len();
+        let profile_gone = self.refresh_profile_list();
         self.merge_found_mods(&home);
-        self.message = Some(("Mod list refreshed. The load order was not rewritten.".into(), false));
+        let new = self.mod_rows.len() - before;
+        self.adopt_listed_plugins(&home);
+        let mut said = format!("Mod list refreshed: {new} new, {} missing.", self.mod_missing.len());
+        if let Some(name) = profile_gone {
+            said = format!("Profile {name} is gone, so no profile is open. The lists are still on the page. {said}");
+        }
+        self.message = Some((said, false));
+    }
+
+    /// Gives every plugin the mods now hold a line, and drops the lines of plugins whose files
+    /// are gone (not those of a missing mod).
+    fn adopt_listed_plugins(&mut self, home: &EngineHome) {
+        let present: Vec<String> = match self.game() {
+            Some(game) => match plugins::sync(home, &game) {
+                Ok(synced) => synced.present,
+                Err(e) => {
+                    self.message = Some((e.to_string(), true));
+                    return;
+                }
+            },
+            None => return,
+        };
+        if let Some(list) = &mut self.mods {
+            list.add_new(&present);
+        }
+        self.mods_present = present.into_iter().map(|s| s.to_ascii_lowercase()).collect();
+        self.drop_gone_plugins();
+    }
+
+    /// Reads the profile folders again. Returns the open profile's name when its folder went
+    /// away, after closing it so that nothing recreates it.
+    fn refresh_profile_list(&mut self) -> Option<String> {
+        let root = self.home.as_ref()?.root.join("profiles");
+        // By the path as written: a folder that is gone cannot be resolved on disk.
+        let mine = |path: &Path| path.starts_with(&root);
+        // Lists read from a dropped folder are not the launcher's own: left as they are.
+        if !self.profile_choices.is_empty() && !self.profile_choices.iter().any(|(_, path)| mine(path)) {
+            return None;
+        }
+        let dir = self.picked_profile_dir().filter(|dir| mine(dir));
+        self.refresh_owned_profiles();
+        if dir?.join("modlist.txt").is_file() {
+            return None;
+        }
+        self.profile_delete_ask = false;
+        self.profile_replace = None;
+        self.profile_pick.take()
     }
 
     fn merge_found_mods(&mut self, home: &EngineHome) {
-        let mods = home.mods();
-        let mut found = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&mods) {
-            for entry in rd.flatten() {
-                if !entry.path().is_dir() {
-                    continue;
-                }
-                let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else { continue };
-                if name.starts_with('.') || crate::modlist::is_tool_dir(&name) {
-                    continue;
-                }
-                found.push(name);
+        let first = !home.root.join("mod-order.txt").is_file();
+        for name in crate::modlist::mod_folders(&home.mods()).unwrap_or_default() {
+            match self.mod_rows.iter_mut().find(|r| !r.separator && r.name.eq_ignore_ascii_case(&name)) {
+                // It may have come back in another letter case.
+                Some(row) => row.name = name,
+                None => self.mod_rows.push(ModRow::module(name, first)),
             }
         }
-        found.sort_by_key(|a| a.to_ascii_lowercase());
-        let mut next = Vec::new();
-        for row in &self.mod_rows {
-            if row.separator || found.iter().any(|n| n.eq_ignore_ascii_case(&row.name)) {
-                next.push(row.clone());
-            }
-        }
-        for name in found {
-            if !next.iter().any(|r| !r.separator && r.name.eq_ignore_ascii_case(&name)) {
-                next.push(ModRow::module(name, true));
-            }
-        }
-        self.mod_rows = next;
         self.refresh_plugin_notes();
     }
 
@@ -8203,7 +8368,7 @@ impl App {
     }
 
     fn remove_selected_mods(&mut self) {
-        let names = self.mod_selected.clone();
+        let names = self.mod_selected.selected.clone();
         let indexes: Vec<usize> = self.mod_rows.iter().enumerate().filter(|(_, r)| names.contains(&r.name)).map(|(i, _)| i).collect();
         for index in indexes.into_iter().rev() {
             self.recycle_mod_at(index);
@@ -10291,6 +10456,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_listed_mod_without_a_folder_keeps_its_row_and_a_new_folder_starts_off() {
+        let root = std::env::temp_dir().join(format!("nvf-missing-rows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = fnv_install::EngineHome::new(&root);
+        std::fs::create_dir_all(home.mods().join("Here")).unwrap();
+        let seen = |home: &fnv_install::EngineHome| super::load_mod_rows(home).into_iter().map(|r| (r.name, r.on)).collect::<Vec<_>>();
+        assert_eq!(seen(&home), [("Here".to_string(), true)], "no list yet: on");
+        std::fs::write(root.join("mod-order.txt"), "+Here\r\n+Gone\r\n").unwrap();
+        std::fs::create_dir_all(home.mods().join("Added")).unwrap();
+        assert_eq!(seen(&home), [("Gone".to_string(), true), ("Here".to_string(), true), ("Added".to_string(), false)]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_rename_that_changes_only_the_case_is_refused() {
         let t = std::env::temp_dir().join(format!("nvf-app-rename-case-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
@@ -10346,6 +10525,15 @@ mod tests {
         assert_eq!(COOP_START.args(), Start::MainMenu.args());
         assert!(COOP_START.args().iter().all(|a| !a.contains("coop") && a != "--host" && a != "--join"));
         assert!(launch::GAME_EXE == "nvforever.exe" || launch::GAME_EXE == "nvforever");
+    }
+
+    /// #8237 review: Play lists hand-copied folders off, so it says so instead of starting
+    /// quietly with them unloaded.
+    #[test]
+    fn new_folders_listed_message_names_the_count() {
+        assert_eq!(new_folders_listed_message(0), None);
+        assert_eq!(new_folders_listed_message(1).as_deref(), Some("1 new mod folder was added to the list, off: tick it on the Mods page to load it."));
+        assert_eq!(new_folders_listed_message(2).as_deref(), Some("2 new mod folders were added to the list, off: tick them on the Mods page to load them."));
     }
 
     /// The page names the game's own menu entries, so a renamed entry shows up here.

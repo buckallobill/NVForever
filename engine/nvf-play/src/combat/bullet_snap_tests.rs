@@ -126,6 +126,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         blocked_blows: Vec::new(),
         fresh_reload: false,
         guard_down_until: 0.0,
+        coop_guards: super::CoopGuards::default(),
         marks: Vec::new(),
         rng: SplitMix(1),
         swing_rng: SplitMix(2),

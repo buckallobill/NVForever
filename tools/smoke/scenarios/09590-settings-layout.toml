@@ -4,8 +4,7 @@ source = "#1953 and the menu overhaul (owner 2026-11-15): the settings page's ei
 note = "the placements checked are of rows registered in every --play run; `0 not in the table` says every row this run registers has its place"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/tweaks.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window this checks line by line.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,12:layout,13:tab:Tweaks", NVF_PLAY_TEST_PAUSE_MENU = "14:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,12:layout,13:tab:Tweaks", NVF_PLAY_TEST_PAUSE_MENU = "14:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 18
 expect = [
@@ -43,7 +42,7 @@ expect = [
   "settings layout: terrain-wireframe -> Debug",
   { text = "pause menu: tab Tweaks; selected category", label = "the Tweaks tab opens on its Category row" },
   { re = 'pause menu: inspect: Tweaks, keys on the rows, selected category, lines 1-\d+ of \d+', label = "its group's categories under it" },
-  { re = 'pause menu: inspect: words Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "the rail's words" },
+  { re = 'pause menu: inspect: words Advanced View \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| Search: ', label = "the rail's words (the Simple view's: its View line first, #7674; no Search line), then the search's box over the rows on a tab (#6625)" },
   { text = "pause menu: settings window of 11 lines", count = 1, label = "the window's lines worked out from the layout, once (#2377)" },
   { re = 'pause menu: settings list (\d+) wide from \d+ in a view \d+ wide, band \d+-\d+', label = "the list's width from the view, logged (#2377)" },
   "pause menu: inspect: window 11 lines, 11 drawn",

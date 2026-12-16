@@ -4,8 +4,7 @@ source = "#1953: with a controller the settings page's LB/RB go from heading to 
 note = "pad:<button> presses the key the button presses on the pause menu (no controller is needed); the Changed list lists the Input Device row (Controller is not the game's default), so A on it gives the keys to its rows and Y brings them back to the rail; a home of its own keeps the Controller choice away from the other scenarios (as controller-menu-hints)"
 areas = ["settings", "controller"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/pad.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/bindings.rs", "engine/nvf-play/src/settings.rs"]
-# In the Advanced view (F2, #7674): every tab on the rail, the View line over Search.
-env = { NVFOREVER_HOME = "settings-controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:25", NVF_PLAY_TEST_SETTINGS = "11:device:Controller,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12.5:view,13:pad:RB,14:pad:LB,15:pad:RT,16:pad:Y,17:inspect,18:pad:D-Pad Up,19:pad:D-Pad Up,20:pad:A,21:pad:Y,22:pad:LT,23:pad:D-Pad Down,23.5:pad:A" }
+env = { NVFOREVER_HOME = "settings-controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:25", NVF_PLAY_TEST_SETTINGS = "11:device:Controller,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "13:pad:RB,14:pad:LB,15:pad:RT,16:pad:Y,17:inspect,18:pad:D-Pad Up,19:pad:D-Pad Up,20:pad:A,21:pad:Y,22:pad:LT,23:pad:D-Pad Down,23.5:pad:A" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 27
 order = [[

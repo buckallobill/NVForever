@@ -568,7 +568,7 @@ shadows, nvforever light_shadows.rs, docs/design/graphics-enhanced.md §3.17), m
   past 1 a place the map shades in full gets less than none of the light, which nvforever's
   display sum takes off the other light there (its edits make Bevy's own sum take
   `max(shadow, 0)`). The weight is applied here, not in `pbr_functions.wesl`, whose
-  `apply_pbr_lighting` nvforever's lights/display_shader.rs patches by text anchors.
+  `apply_pbr_lighting` holds nvforever's light loop hooks (below, #6219).
   `pbr_functions.wesl` does fade the contact shadows of point and spot lights
   (2026-11-24), since 2026-11-25 with the map's shadow in one:
   `mix(1 - fade, shadow, contact)`, and only where the map leaves light
@@ -824,8 +824,8 @@ marked `NVForever sun visibility`, for nvforever's `sun_visibility.rs`:
   so they cannot disagree; the component is inserted, changed and removed only during
   extraction.
 
-The shaders that use the bindings are nvforever's (`sun_visibility.wesl`, patched into
-`apply_pbr_lighting` at run time like lights.rs's edits). Bevy inserts neither component;
+The shaders that use the bindings are nvforever's (`sun_visibility.wesl`, imported by its
+hook in `apply_pbr_lighting`, "Light loop hooks" below). Bevy inserts neither component;
 without them the flags, layouts and shader defs are upstream's, and so is every view while
 the game's switches are off; the pipeline keys are the same keys numbered differently (the
 packed fields above the new bits moved up by three). The meshlet path (feature off here) builds its
@@ -857,8 +857,8 @@ nvforever's `ssao_lighting.rs`, built the same way as the sun visibility's:
   `MeshPipelineKey::NVF_AMBIENT_OCCLUSION`, since forward decals project onto the prepass
   depth surface without writing depth (#5169).
 
-The shader that reads the bindings is nvforever's (`ssao_lighting.wesl`, patched into
-`apply_pbr_lighting` at run time after the sun visibility's hook). Bevy inserts no such
+The shader that reads the bindings is nvforever's (`ssao_lighting.wesl`, imported by its
+hook in `apply_pbr_lighting`, "Light loop hooks" below). Bevy inserts no such
 component; without it the layouts and shader defs are upstream's, and the pipeline keys are
 the same keys numbered differently (the packed fields above the new bit moved up by one).
 As for the sun visibility, a meshlet view must not get the component.
@@ -1207,6 +1207,44 @@ storage capacities (`storage_buffer_capacity`), and `src/cluster/gpu.rs` uses
 `StoreOp::Store` on desktop GPUs for the tiny dummy cluster color attachment (keeping
 `StoreOp::Discard` on Android) so `wgpu_core`'s encoder `discards` list stays empty.
 
+### Light loop hooks in `src/render/pbr_functions.wesl` (#6219)
+
+nvforever's light loop is written in this file, each part under `@if` with a run-wide
+shader def that nvforever lights.rs (`patch_display_sum`, `pbr_functions_defs`) sets on
+this one shader once its run's choices are known. Bevy's shader cache adds an imported
+shader's own defs to every composition that imports it (bevy_shader `ShaderCache`), so
+every lit shader gets them with no change to any pipeline key. Until #6219 six text
+patchers made the same text at run time, in turn, by string anchors; they are retired:
+
+| Stage (until #6219, in this order) | Now |
+| --- | --- |
+| The display-value sum, lights/display_shader.rs `display_patched` (`DISPLAY_HELPERS`, `DISPLAY_EDITS`) | `NVF_LIGHTS_DISPLAY`: the helpers (`nvf_linear_to_display` ...) and the sum's lines |
+| Physical lighting's light loop, `physical_patched` (`PHYSICAL_HELPERS`, `PHYSICAL_EDITS`) | `NVF_LIGHTS_PHYSICAL`, in its place |
+| The sun visibility, sun_visibility.rs `hook_patched` (`HOOK_EDITS`) | unconditional: its own `NVF_SUN_VISIBILITY` |
+| The ambient occlusion, ssao_lighting/hook.rs `hook_patched` / `physical_hook_patched` | `NVF_LIGHTS_DISPLAY` / `NVF_LIGHTS_PHYSICAL`, then its own `NVF_AMBIENT_OCCLUSION` |
+| Subsurface scattering, sss/hook.rs `hook_patched` | `NVF_LIGHTS_SSS` (where the run has it), then `NVF_SKIN_SSS`, `NVF_FOLIAGE_SSS`, `NVF_HAIR`, `NVF_OUTFIT` |
+| The bounce light, rtgi_volume/hook.rs `hook_patched` / `physical_hook_patched` | `NVF_LIGHTS_DISPLAY` / `NVF_LIGHTS_PHYSICAL`, then its own `NVF_RTGI_VOLUME` |
+| The RT lamp shadows, rt_shadows/hook.rs `hook_patched` (their aid's hard arm) | `NVF_LIGHTS_RT_SHADOWS` (display-value only), then `NVF_RT_SHADOWS` |
+| The reflection gate, lights/reflection_gate.rs `gate_patched` | `NVF_LIGHTS_DISPLAY`: both environment blocks under `NVF_PBR_REFLECT` |
+| The reflection pairing, lights/reflection_gate.rs `physical_pair_patched` | `NVF_LIGHTS_PAIRING` (Physical lighting with the reflection cube) |
+
+Without any `NVF_LIGHTS_*` def the lighting is Bevy's: `apply_pbr_lighting` calls
+`nvf_apply_pbr_lighting` with weights of 1, which only the hooks read (a test aid's or
+another application's use; the game always sets one of the two light loops). The display
+sum's sRGB decode is also copied into pbr_lighting.wesl by `lighting_patched`
+(lights/display_shader.rs `DISPLAY_TO_LINEAR_FN`, held to this file's by a test), which is
+a text patch still, as are haze.rs's, aerial.rs's and physical_aerial_hook.rs's fog edits.
+nvf-shader-tests `pbr_hooks.rs` holds the hooks to what the patchers made: for every run it
+compares this file's conditional translation with the frozen patchers' output
+(`tests/legacy_pbr_hooks/`), as WESL syntax trees, once with every other condition kept and
+for 64 seeded assignments of all the flags; nvforever's tests read the hooks through
+lights/hook_resolve.rs, which that test holds to WESL's own translation. When rebasing on a
+later Bevy, port the hooks with the rest of the file and delete that one comparison test
+(it is pinned to this file as vendored). A change main makes to a retired patcher while this
+lands goes into its hook here and into the frozen copy alike: the copy's `display_shader.rs`
+carries the flashlight's near ramp on the display sum (#5647, `nvf_flashlight_near_diffuse`
+in `NVF_LIGHTS_DISPLAY`).
+
 ## Slots NVForever takes
 
 The numbers NVForever adds to Bevy's mesh pipeline and to its own sky material, in one place
@@ -1423,17 +1461,29 @@ fixture), and the only maps set now are the authored `_p` and the game's own slo
 maps (#2979; nvf-assets `authored.rs`, `nif_spawn.rs`). Keep it while NVForever's height maps
 are heights; drop it if they are ever converted to depth on the CPU instead.
 
-A third change in the same file (#2979, #6375), in `parallaxed_uv`, marked `NVForever grazing
-attenuation & clamp`: the step is multiplied by `smoothstep(0.10, 0.45, view_steepness)`
-(`PARALLAX_GRAZING_FADE_LO = 0.10`, `PARALLAX_GRAZING_FADE_HI = 0.45`) and its divisor is
-`max(view_steepness, 0.35)` (`PARALLAX_MIN_STEEPNESS = 0.35`) instead of `view_steepness`. Views
-steeper than ~63 deg (`|Vt.z| >= 0.45`) keep exact ray-cast parallax, while shallower views cap
-the divisor and smoothly taper to zero at rock and prop silhouettes so curved edges never stretch
-and a view along the surface stays finite. The layer count still mixes by the unclamped
-steepness. nvf-assets `authored::Parallax::full_depth_shift` mirrors the step on the CPU and its
-test checks these lines. Drop it when upstream bounds and attenuates grazing parallax. It applies
-to every height map, the authored `_p` too: an intentional change to authored materials, kept for
-both so no view gives runaway shifts, silhouette swimming, or non-finite coordinates.
+A third change in the same file and `src/render/pbr_fragment.wesl` (#2979, #6375, #8229), marked
+`NVForever monotonic grazing offset limiting & world-space depth cap` and `NVForever parallax UV
+Jacobian derivatives`:
+
+- `parallax_mapping.wesl` replaces upstream's unbounded `/ view_steepness` (and `#6403`'s
+  non-monotonic `smoothstep(0.10, 0.45, c) / max(c, 0.35)`, which peaked at `~2.18x` near 68 deg
+  and snapped backward to `0` by 84 deg across curved rocks) with a strictly monotonic denominator
+  `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` (`PARALLAX_GRAZING_K = 0.40`, plateau
+  `1 / sqrt(k) ~ 1.58x`, `df/dtheta -> 0` at 90 deg) and adds `parallax_full_shift` +
+  `parallaxed_uv_from_shift`.
+- `pbr_fragment.wesl` captures `dpdx`/`dpdy` of `in.world_position.xyz` and transformed `uv` in
+  uniform control flow before the `DEPTH_MAP_BIT` branch, and `parallax_full_shift` projects the
+  tangent-plane ray displacement through the smooth-normal (`normalize(pbr_input.world_normal)`)
+  screen-space UV Jacobian (`grad_u`, `grad_v`) with a world-space depth cap
+  (`PARALLAX_MAX_WORLD_DEPTH = 8.0` game units, ~11.4 cm) and a Gram-Schmidt orthonormalized
+  vertex-TBN fallback (`select(1.0, -1.0, world_tangent.w < 0.0)`) on degenerate triangles. This
+  prevents warping from mixed vertex handedness (`w = +/-1`), unnormalized/non-orthogonal
+  MikkTSpace TBN, flipped stored tangents, anisotropic UV stretch/skew, `uv_transform`, and
+  coarsely-mapped exterior rocks/vehicles.
+- nvf-assets `authored::Parallax::full_depth_shift` and `full_shift_jacobian` mirror these on the
+  CPU and their tests check these lines. It applies to every height map, the authored `_p` and
+  game slot-3 maps alike. Drop when upstream bounds grazing parallax monotonically and handles
+  UV-space anisotropy/TBN orthonormalization.
 
 Two guards in the same file (#2979): `sample_depth_map` holds the sampled height to 0..1
 before the inversion (`1.0 - clamp(r, 0.0, 1.0)`, comment `NVForever height range`), so a
@@ -1443,7 +1493,7 @@ brackets a hit (last layer at or below the surface, the one before above it, a n
 denominator), keeping the last layer's coordinates otherwise instead of extrapolating or
 dividing by zero. The relief refinement is unchanged.
 
-A further guard in `parallaxed_uv` (#5134, comment `NVForever top guard`): when the first tap
+A further guard in `parallaxed_uv_from_shift` (#5134, comment `NVForever top guard`): when the first tap
 reads depth 0 (a texel at full height), the function returns the original coordinates at
 once. Upstream's march exits its loop there too, but the relief refinement then still steps
 back half a layer and binary-searches forward, ending a sub-texel shift behind the surface
@@ -1548,6 +1598,12 @@ draw to the window, in wgpu's order, that returns the index of the one to use;
 `initialize_renderer` (`src/renderer/mod.rs`, `find_adapter_by_choice`) asks it when no
 adapter name is asked for (`WGPU_ADAPTER_NAME`, `adapter_name`), before wgpu's own pick. No
 function, or `None` from it, is upstream's path.
+
+[design, #7983] `src/batching/gpu_preprocessing.rs`: `is_preprocessing_only_android_device`
+includes Adreno GPUs (for models not already routed to `GpuPreprocessingMode::None` by
+`is_non_supported_android_device`) alongside Pixel 10, selecting
+`GpuPreprocessingMode::PreprocessingOnly` so `SortedRenderPhase<Transmissive3d>` water draws
+use direct `draw_indexed` instead of compute-culled indirect draws.
 
 [design] `src/view/window/screenshot.rs` clears the destination before the
 screenshot blit. Its fullscreen triangle replaces every pixel with all color
@@ -2385,6 +2441,15 @@ No other platform backend changes. The upstream crate archive checksum was match
 Cargo.lock and its source files matched the installed registry before copying; upstream
 licences remain beside the source. Drop this patch when winit exposes equivalent native
 controller admission or provides a complete controller-event backend.
+
+Second change (#8257), marked `NVForever key map control characters` in
+`src/platform_impl/android/keycodes.rs` `to_logical`: when Android's key character map
+gives a control character (Enter gives `'\n'` [observed: issue #8257, Retroid Pocket 6,
+Android 13, `adb shell input keyevent 66`]; Tab likely `'\t'` [hypothesis]), the logical key comes from the
+keycode table instead (`NamedKey::Enter`, `NamedKey::Tab`), as it already did for keys
+with no character (`DpadCenter`). Upstream gave `Key::Character("\n")`, which the
+console and other text fields drop as a control character, so Enter did not submit.
+Printable characters are unchanged.
 
 ## rapier3d 0.36.1 (Apache-2.0, Dimforge)
 

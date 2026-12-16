@@ -10,8 +10,8 @@ run_seconds = 24
 expect = [
   { re = 'pipboy hints: data local map: Place Marker$', label = "Local Map: Place Marker alone with the keyboard, no key, bright (#1954)" },
   { re = 'pipboy hints: data world map: Place Marker$', label = "World Map: Place Marker alone with the keyboard (Travel is the controller's)" },
-  { re = 'pipboy hints: data quests: Show Location \[X\]$', label = "Quests: Show Location alone, with its key (the make-active hint is the controller's)" },
-  { re = 'pipboy hints: data misc: Active Notes \[X\], Challenges \[R\]$', label = "Misc: the notes' filter and Challenges with their keys" },
+  { re = 'pipboy hints: data quests: Show Location X\)$', label = "Quests: Show Location alone, with its key (the make-active hint is the controller's)" },
+  { re = 'pipboy hints: data misc: Active Notes X\), Challenges R\)$', label = "Misc: the notes' filter and Challenges with their keys" },
   { re = 'pipboy hints: data radio: none$', label = "Radio: no hint with the keyboard (Tune is the controller's)" },
 ]
 order = [["pipboy hints: data local map", "pipboy hints: data world map", "pipboy hints: data quests", "pipboy hints: data misc", "pipboy hints: data radio"]]

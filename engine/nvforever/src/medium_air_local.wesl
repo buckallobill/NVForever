@@ -79,6 +79,7 @@ const AIR_LOCAL_HDR_MAX: f32 = 60000.0;
 const AIR_LOCAL_MIE_G: f32 = 0.68;
 const HAZE_MIN_TRANS: f32 = 0.45;
 const INVALID_HEIGHT_CUTOFF: f32 = -1.0e18;
+const TERRAIN_NO_SHADOW_CUTOFF: f32 = -60000.0;
 
 fn air_local_depth_at(c: f32) -> f32 {
     let nz = max(air.grid.z, 1.0);
@@ -169,23 +170,25 @@ fn sample_terrain_haze(p: vec3<f32>) -> vec3<f32> {
     let t01 = textureLoad(terrain_map, clamp(b + vec2<i32>(0, 1), vec2<i32>(0), max_i), 0);
     let t11 = textureLoad(terrain_map, clamp(b + vec2<i32>(1, 1), vec2<i32>(0), max_i), 0);
 
-    let w00 = (1.0 - frac.x) * (1.0 - frac.y) * select(0.0, 1.0, t00.w > INVALID_HEIGHT_CUTOFF);
-    let w10 = frac.x * (1.0 - frac.y) * select(0.0, 1.0, t10.w > INVALID_HEIGHT_CUTOFF);
-    let w01 = (1.0 - frac.x) * frac.y * select(0.0, 1.0, t01.w > INVALID_HEIGHT_CUTOFF);
-    let w11 = frac.x * frac.y * select(0.0, 1.0, t11.w > INVALID_HEIGHT_CUTOFF);
+    let base_y = air.terrain_light.w;
+    let w00 = (1.0 - frac.x) * (1.0 - frac.y) * select(0.0, 1.0, t00.w > TERRAIN_NO_SHADOW_CUTOFF);
+    let w10 = frac.x * (1.0 - frac.y) * select(0.0, 1.0, t10.w > TERRAIN_NO_SHADOW_CUTOFF);
+    let w01 = (1.0 - frac.x) * frac.y * select(0.0, 1.0, t01.w > TERRAIN_NO_SHADOW_CUTOFF);
+    let w11 = frac.x * frac.y * select(0.0, 1.0, t11.w > TERRAIN_NO_SHADOW_CUTOFF);
     let w_sum = w00 + w10 + w01 + w11;
     if w_sum <= 1e-4 {
         return vec3<f32>(-1.0e30, 1.0, 0.0);
     }
-    let ground_y = (t00.w * w00 + t10.w * w10 + t01.w * w01 + t11.w * w11) / w_sum;
+    let ground_y = (t00.w * w00 + t10.w * w10 + t01.w * w01 + t11.w * w11) / w_sum + base_y;
     let relief = (t00.z * w00 + t10.z * w10 + t01.z * w01 + t11.z * w11) / w_sum;
 
     var t_vis = 1.0;
     if air.terrain.x > 0.5 {
-        let s00 = select(1.0, smoothstep(t00.x - 45.0, t00.x + 75.0, p.y), t00.x > INVALID_HEIGHT_CUTOFF);
-        let s10 = select(1.0, smoothstep(t10.x - 45.0, t10.x + 75.0, p.y), t10.x > INVALID_HEIGHT_CUTOFF);
-        let s01 = select(1.0, smoothstep(t01.x - 45.0, t01.x + 75.0, p.y), t01.x > INVALID_HEIGHT_CUTOFF);
-        let s11 = select(1.0, smoothstep(t11.x - 45.0, t11.x + 75.0, p.y), t11.x > INVALID_HEIGHT_CUTOFF);
+        let p_rel = p.y - base_y;
+        let s00 = select(1.0, smoothstep(t00.x - 45.0, t00.x + 75.0, p_rel), t00.x > TERRAIN_NO_SHADOW_CUTOFF);
+        let s10 = select(1.0, smoothstep(t10.x - 45.0, t10.x + 75.0, p_rel), t10.x > TERRAIN_NO_SHADOW_CUTOFF);
+        let s01 = select(1.0, smoothstep(t01.x - 45.0, t01.x + 75.0, p_rel), t01.x > TERRAIN_NO_SHADOW_CUTOFF);
+        let s11 = select(1.0, smoothstep(t11.x - 45.0, t11.x + 75.0, p_rel), t11.x > TERRAIN_NO_SHADOW_CUTOFF);
         t_vis = (s00 * w00 + s10 * w10 + s01 * w01 + s11 * w11) / w_sum;
     }
     return vec3<f32>(ground_y, t_vis, relief);

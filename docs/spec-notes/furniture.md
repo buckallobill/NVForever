@@ -135,7 +135,14 @@ actor-behaviour.md §1 (packages that send actors to furniture), ai-observer.md 
   Any member matching counts, as `GetIsVoiceType` takes a list [hypothesis: the GECK
   wiki types the parameter as a furniture only; the shipped data relies on a list].
 - ID 22 has no enter, loop or exit clip in the tree [observed]: work spots play their
-  special idles while standing. ID 10 has none by its ID either, but the one model that
+  special idles while standing. Under `GetFurnitureMarkerID == 22` the group
+  `NonSitFurniture` picks by `IsCurrentFurnitureObj` (§8.1). A leaf there with no
+  `GetSitting` condition is chosen whatever the phase, so its clip gets the actor on and
+  is its loop: the BarKeep's `SpecialIdle_barkeeper03` both ways [observed in NVForever,
+  #7148, see §7]. The Pitt's `DLCPittSlaveDynamicIdle` asks `GetSitting == 1` and is a
+  loop only, with no getting-on clip [observed: §3 above, #5844]. A work spot that no
+  leaf names has no clip at all [observed: the tree's shape; which of the 30 bases these
+  are has not been counted, #5550]. ID 10 has none by its ID either, but the one model that
   carries it, the crucifix, has its own group under `Sitting`: `NVCrucifixIdles`
   (IsCurrentFurnitureObj of FLST NVCrucifixMarkerObjects, which lists
   NVCrucifixFurniture) with NVCrucifixEnter (GetSitting 2), NVCrucifixDynamicIdle
@@ -407,9 +414,43 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   untouched. A co-op guest receives the host's position through its existing pose updates.
 - **Clips change without a cross-fade**: the clips of one use play in different frames
   (§4), so blending two of them would swing the body [design].
-- **Not done**: work spots (marker 22: no getting-on clip; the original keeps Gomorrah's
-  bartenders on their `BarKeep` spots for hours [observed: npc-behaviour-compare.md
-  §15.8]), the fast exits (nothing
+- **Work spots (marker ID 22)** [#5550]. The original keeps Gomorrah's bartenders on
+  their `BarKeep` spots for hours, reading `GetFurnitureMarkerID` 22, `GetSitting` 4 and
+  `GetCurrentAIProcedure` 21 (GET_UP) in about 2,700 of 2,745 samples each [observed:
+  npc-behaviour-compare.md §15.8]. NVForever (`fnv_actor::furniture::get_on_by`):
+  - A work spot the tree gives a getting-on clip for (a `NonSitFurniture` leaf with no
+    `GetSitting` condition, the BarKeep) is used as any furniture is (unchanged).
+  - With no getting-on clip but a loop (The Pitt's `DLCPittSlaveDynamicIdle`), the loop
+    gets the actor on, as the BarKeep's own clip does both ways [design].
+  - With neither, the actor *steps on*: it takes the last steps to the entry point as
+    for a seat (§7, Actors), turns to the entry heading, and is on at once: no clip, its
+    ordinary standing pose, held at the entry point facing the marker's way [design;
+    how the original's actor gets onto a spot with no clip: observer check
+    5550-work-spot-step-on]. Getting off has no clip either (the tree has none under
+    ID 22): it is off at once, at the entry point.
+  - Any other marker with no getting-on clip is refused as before (`no clip for getting
+    onto marker N`).
+  - The player is not offered a clip-less work spot (`no clip for getting onto marker
+    22`): its body plays furniture only through clips (`BodyClip`) [design].
+  - Scripts: while on a work spot `GetSitting` answers 4, not 3, and so
+    `GetCurrentAIProcedure` answers 21 for an actor under a package [observed: the
+    §15.8 samples above] (`fnv_game::functions::furniture::shown_state`). Getting on
+    still reads 2 [hypothesis: the few samples that were not 4 are not broken down].
+    Inside the game the use stays "on" (3): a save keeps the actor for its spot, its
+    package and the AI see it on its furniture, and the idle picker walks the tree for
+    state 3 [design: the 4 is what scripts read; the original's inner state is not
+    known]. Fidgets on furniture are asked only of actors reading `GetSitting` 3
+    (§8.3), so none play on a work spot; the `NonSitFurniture` idles play as the getting
+    -on clip and loop above.
+  - Sandbox: only furniture with MNAM bit 30 ("sit") is chosen, which includes 7 of the
+    30 work-spot bases (§1); those are now used, by the rules above. Whether the
+    original's sandboxers choose the other 23 (no bit 30) by themselves is not known:
+    observer check 5550-work-spot-step-on [hypothesis: bit 30 is what the sandbox reads;
+    the four bartenders observed all had a package naming their spot]. A package that
+    names a work spot (Travel to it, a linked reference) or a Use Item At that finds one
+    already gives it (`fnv_ai::goal::package_furniture`, `errand.rs`); only a Use Item At
+    with "Sit Down" keeps to bit 30.
+- **Not done**: the fast exits (nothing
   sets alerted or attacked), children, checking the entry point against the navmesh, a bed's owner for lying
   down (only sleeping in it is refused, wait-menu.md §9) or a sleeper already on
   it (the bed is then "in use"), and actors choosing furniture by themselves (AI
@@ -463,7 +504,7 @@ minimum–maximum, replay delays 0 unless given:
 | wall lean, ID 19 (`WallLeanIdles`) | `GetSitting == 3`, random < 30, package type != 6 | `WallLeanSmoking` (weapon away, a faction, < 50, replay delay 80), `WallLeanLegDownA` (< 50), `WallLeanLegUpA` (< 80); dialogue idles under procedure 4 with the gate |
 | beds, IDs 1–2 (`BedSpecialIdles`) | `GetSleeping == 3`, a man, not a child | `NVBedSleepOnBack` (one bed base, < 45), `BedStirInSleepA` (< 30, 3–5), `B` (< 60, 3–5), `C` (3–6); women only on one bed base (`NVBedSleepOnBackSexy`) |
 | floor beds, IDs 3–4 (`FloorBedSpecialIdles`) | `GetSleeping == 3`, random < 20 | `FloorBedStirInSleepA` (< 50), `B` (men), replay delay 30, 4–6 loops |
-| work spots, ID 22 (`NonSitFurniture`) | none | barkeeping, consoles, workbenches, stoves… by `IsCurrentFurnitureObj`: work spots are not usable here (§3), so these are not reached |
+| work spots, ID 22 (`NonSitFurniture`) | none | barkeeping, consoles, workbenches, stoves… by `IsCurrentFurnitureObj`: an ungated leaf is the spot's getting-on clip and loop, a `GetSitting == 1` leaf its loop (§7, Work spots); not fidgets |
 
 - The sleeping branch has no player nodes: the player in bed gets the men's stirring
   [observed: the tree; whether the original plays it is moot, its player does not lie
@@ -545,7 +586,10 @@ minimum–maximum, replay delays 0 unless given:
 - Whether the original walks the tree for seated actors continuously (here: every 2 s
   when nothing else plays), and whether a fidget plays out before getting off or before
   a conversation's first gesture (here: it fades out at once).
-- Work spots (ID 22) need a way onto them before their idles can play.
+- Work spots (ID 22): actors get on since #5550 (§7); their `NonSitFurniture` idles
+  play as the getting-on clip and loop, not as fidgets, since a work-spot user reads
+  `GetSitting` 4 (§7) and fidgets are asked in state 3 only. Whether the original plays
+  any of them as a fidget between loops: observer check 5550-work-spot-step-on.
 
 ## 9. Who may use which furniture (issue #1522) [design]
 

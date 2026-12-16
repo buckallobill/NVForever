@@ -118,6 +118,13 @@ python tools/smoke run --exe <engine target>/release/nvforever.exe --data <Data>
   fnvtool): release with incremental compilation in `target/release-quick`, a rebuild after
   a one-line edit in 10-25 s instead of 2-4 min. The runner takes it when it is newer than
   `target/release`'s. Profile, measure and ship from `--release` (#1956).
+- **The exe must be a build of this checkout as it is now** (#7894): nvforever records the
+  commit it was built from (every build, `cargo quick` too: engine/nvforever/build.rs) and
+  prints it as its first log line; before any game launch the runner compares it with this
+  worktree's HEAD, and an uncommitted engine/crates source newer than the exe counts as
+  unbuilt. A mismatch stops the run, whatever the selection; `--allow-stale` runs it anyway
+  (a warning). An `--exe` from another worktree passes only when it was built from the same
+  commit. The summary line names the commit (`... with uncommitted changes` when there are).
 - It picks the scenarios whose paths your branch changed (`--only NAME…`, `--area A…`,
   `--all` otherwise), shares a game launch between scenarios where that was checked to be
   safe, and runs up to 3 nvforever games on the machine at once (smoke slots,

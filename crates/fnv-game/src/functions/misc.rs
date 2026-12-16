@@ -42,6 +42,17 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
         None => None,
     };
     let hidden = g.hidden_buttons(m, ctx.self_ref);
+    // Run on another player's behalf (a perk trigger it walked into): a corner message
+    // without buttons or format arguments is that player's alone, shown on its screen
+    // (`crate::coop`, the trigger notes). Message boxes, messages with buttons, and
+    // messages with format arguments are out of scope and dropped instead of leaking onto
+    // the host's screen.
+    if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
+        if buttons.is_empty() && !is_box && vars.is_empty() {
+            g.coop_notices.push(crate::coop::CoopNotice::Shown { to: p, message: m });
+        }
+        return none();
+    }
     // A box without buttons shows a default OK button [documented: GECK wiki ShowMessage
     // notes], which answers button 0 (#2925) [hypothesis: the default button counts as
     // index 0, as GetButtonPressed numbers the buttons from zero; inferred from SCPT

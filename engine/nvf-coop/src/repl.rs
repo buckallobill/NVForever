@@ -33,6 +33,10 @@ pub mod kind {
     pub const BLAST: u8 = 0x13;
     /// Both ways: mines and traps ([`super::Trap`]).
     pub const TRAP: u8 = 0x14;
+    /// Guest to host: the perks and traits the guest's character holds ([`super::pack_perks`]),
+    /// for the scripts the host runs on its behalf (a trigger it walked into that asks
+    /// `player.HasPerk`).
+    pub const PERKS: u8 = 0x15;
     /// Host to guest: a shot whose flight the guest draws, for show only ([`super::Shot`]).
     pub const SHOT: u8 = 0x16;
 }
@@ -619,6 +623,42 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
     r.0.is_empty().then_some(b)
 }
 
+/// The most perks and traits a [`pack_perks`] item carries [design: a character holds a
+/// few dozen at most; far above that is a broken or hostile sender].
+pub const MAX_PERKS: usize = 256;
+
+/// The perks and traits (PERK FormIDs) a guest's character holds, for the host to answer
+/// `player.HasPerk` of the scripts it runs on that guest's behalf ([`kind::PERKS`]). Sent
+/// when they change and when the stream starts; the newest list replaces the last.
+pub fn pack_perks(perks: &[u32]) -> Vec<u8> {
+    let n = perks.len().min(MAX_PERKS);
+    let mut out = vec![kind::PERKS];
+    out.extend_from_slice(&(n as u16).to_le_bytes());
+    for p in &perks[..n] {
+        out.extend_from_slice(&p.to_le_bytes());
+    }
+    out
+}
+
+/// A [`kind::PERKS`] item (None: it does not parse, names more than [`MAX_PERKS`], names
+/// the form 0, or has bytes left over).
+pub fn unpack_perks(item: &[u8]) -> Option<Vec<u32>> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::PERKS {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let n = usize::from(r.u16()?);
+    if n > MAX_PERKS {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(r.u32().filter(|p| *p != 0)?);
+    }
+    r.0.is_empty().then_some(out)
+}
+
 /// Mines and traps. The host's world holds the one set of them and runs them (who sets
 /// one off, its fuse, its blast). The host alone creates disarm rewards.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -855,6 +895,13 @@ pub enum Effect {
     /// kept text (a switch's 1 or 0, a choice's name): sent when one changes and when a
     /// guest's stream starts, shown to a guest read-only. A new row needs no new message.
     Lobby { rows: Vec<(String, String)> },
+    /// A message (MESG) a host script showed for one player alone (`ShowMessage` run on
+    /// that player's behalf, a trigger it walked into): sent to that guest only, shown as
+    /// the script's own message is, in the corner.
+    Shown { message: u32 },
+    /// A sound (SOUN) a host script played for one player alone (`PlaySound`, not placed,
+    /// run on that player's behalf): sent to that guest only; `system`: PlaySound's flag.
+    Heard { sound: u32, system: bool },
 }
 
 pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
@@ -904,6 +951,15 @@ pub fn pack_effects(effects: &[Effect], max: usize) -> Vec<Vec<u8>> {
                 rec.extend_from_slice(&code.to_le_bytes());
                 rec.extend_from_slice(&except.to_le_bytes());
                 rec.push(u8::from(*back));
+            }
+            Effect::Shown { message } => {
+                rec.push(16);
+                rec.extend_from_slice(&message.to_le_bytes());
+            }
+            Effect::Heard { sound, system } => {
+                rec.push(17);
+                rec.extend_from_slice(&sound.to_le_bytes());
+                rec.push(u8::from(*system));
             }
             Effect::Dismember { actor, data, part, location, exploded, point, dir } => {
                 rec.push(7);
@@ -981,6 +1037,8 @@ pub fn unpack_effects(item: &[u8]) -> Option<Vec<Effect>> {
                 }
                 Effect::Lobby { rows }
             }
+            16 => Effect::Shown { message: r.u32()? },
+            17 => Effect::Heard { sound: r.u32()?, system: r.u8()? != 0 },
             _ => return None,
         });
     }
@@ -1033,7 +1091,7 @@ impl Shadow {
 
 // ---- the compact actor stream ---------------------------------------------------------
 
-/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 45 for
+/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 46 for
 /// `crate::net::NpcState`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActorPose {
@@ -1048,9 +1106,11 @@ pub struct ActorPose {
     pub flags: u8,
     /// Attacks begun (wrapping).
     pub attacks: u8,
+    /// `crate::net::NpcState::blocks`: blocking, and the blows its block took.
+    pub blocks: u8,
 }
 
-pub const ACTOR_BYTES: usize = 18;
+pub const ACTOR_BYTES: usize = 19;
 /// Actor poses per packet (fits the 1200-byte budget with the header).
 pub const ACTORS_PER_PACKET: usize = 60;
 const QUARTER: f32 = 4.0;
@@ -1080,6 +1140,7 @@ impl ActorPose {
         b.push(((self.pitch / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
         b.push(self.flags);
         b.push(self.attacks);
+        b.push(self.blocks);
     }
 
     /// A pose as [`ActorPose::write`] wrote it; every value read is finite.
@@ -1089,7 +1150,7 @@ impl ActorPose {
         let heading = f32::from(r.u16()?) / 65536.0 * std::f32::consts::TAU;
         // -128 is past straight down; `write` never sends it (#4948).
         let pitch = f32::from((r.u8()? as i8).max(-127)) / 127.0 * std::f32::consts::FRAC_PI_2;
-        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()? })
+        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()?, blocks: r.u8()? })
     }
 
     /// The same pose as the guest will draw it (quantised), to compare with the last sent.
@@ -1193,7 +1254,7 @@ mod tests {
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::SHOT, kind::TRAP];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
@@ -1205,7 +1266,7 @@ mod tests {
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::SHOT];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
@@ -1512,6 +1573,27 @@ mod tests {
     }
 
     #[test]
+    fn a_guests_perks_round_trip_and_refuse_what_is_not_a_list() {
+        let perks = vec![0x000E_D568, 0x0001_5A2C, 0x0100_0801];
+        assert_eq!(unpack_perks(&pack_perks(&perks)), Some(perks.clone()));
+        assert_eq!(unpack_perks(&pack_perks(&[])), Some(Vec::new()), "a character with none");
+        let mut long = pack_perks(&perks);
+        long.push(0);
+        assert_eq!(unpack_perks(&long), None, "trailing bytes");
+        assert_eq!(unpack_perks(&pack_perks(&perks)[..6]), None, "short");
+        assert_eq!(unpack_perks(&pack_perks(&[0x10, 0])), None, "the form 0");
+        assert_eq!(unpack_perks(&[kind::BLAST, 0, 0]), None, "another kind");
+        // A count past the bound does not parse, whatever follows it.
+        let mut many = vec![kind::PERKS];
+        many.extend_from_slice(&((MAX_PERKS + 1) as u16).to_le_bytes());
+        many.extend(std::iter::repeat_n(1u8, 4 * (MAX_PERKS + 1)));
+        assert_eq!(unpack_perks(&many), None);
+        // Packing keeps to the bound.
+        let all: Vec<u32> = (1..=(MAX_PERKS as u32 + 10)).collect();
+        assert_eq!(unpack_perks(&pack_perks(&all)).map(|p| p.len()), Some(MAX_PERKS));
+    }
+
+    #[test]
     fn effects_round_trip() {
         let e = vec![
             Effect::Sound { sound: 0x1, at_ref: 0x2, pos: [3.0, 4.0, 5.0] },
@@ -1532,6 +1614,9 @@ mod tests {
             Effect::Sync { serial: 7, done: true },
             Effect::Games { extra: true },
             Effect::Games { extra: false },
+            Effect::Shown { message: 0x0017_4AC6 },
+            Effect::Heard { sound: 0x0016_1FC6, system: false },
+            Effect::Heard { sound: 0x0016_1FC6, system: true },
         ];
         let items = pack_effects(&e, 1100);
         assert_eq!(unpack_effects(&items[0]).unwrap(), e);
@@ -1545,8 +1630,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pose_is_18_bytes_and_close_enough() {
-        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200 };
+    fn a_pose_is_19_bytes_and_close_enough() {
+        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200, blocks: 0x83 };
         let mut b = Vec::new();
         p.write(&mut b);
         assert_eq!(b.len(), ACTOR_BYTES);
@@ -1557,7 +1642,7 @@ mod tests {
         }
         assert!((q.heading - p.heading).abs() < 1e-3);
         assert!((q.pitch - p.pitch).abs() < 0.013);
-        assert_eq!((q.flags, q.attacks), (p.flags, p.attacks));
+        assert_eq!((q.flags, q.attacks, q.blocks), (p.flags, p.attacks, p.blocks));
         // Quantising twice changes nothing (what is compared with the last sent).
         assert_eq!(q.quantised(), q);
         // Not finite on the way in: finite on the way out.

@@ -517,6 +517,33 @@ pub(crate) fn sync_swim_jump(
     }
 }
 
+/// The steps that change the player's [`MoveIntent`] between the controls' read
+/// ([`PlaySet::Input`]) and the body's step ([`PlaySet::Physics`]), in this order (#7899):
+/// the scripts' moves go on the controls as keys would; the controls scripts locked are
+/// struck and the walking rules applied; then what holds the player still (grabbing,
+/// a co-op conversation, the kill camera), V.A.T.S.'s keys, sprinting and its Action
+/// Point costs [design].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoveStep {
+    Scripts,
+    Walks,
+    GrabHold,
+    SocialHold,
+    KillCamHold,
+    Vats,
+    Sprint,
+    Costs,
+}
+
+impl MoveStep {
+    /// Puts this step between [`PlaySet::Input`] and [`PlaySet::Physics`]: done by each
+    /// plugin that adds a system to it, so the system keeps that place in apps built
+    /// without [`PlayerPlugin`] (tests), which chains the steps.
+    pub(crate) fn configure(self, app: &mut App) {
+        app.configure_sets(Update, self.after(PlaySet::Input).before(PlaySet::Physics));
+    }
+}
+
 pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
@@ -545,7 +572,8 @@ impl Plugin for PlayerPlugin {
             .add_systems(Startup, (init_player, crate::control::init_settings))
             .add_systems(Update, (grab_cursor, read_input, crate::control::read_controls, mouse_look).chain().in_set(PlaySet::Input))
             .init_resource::<LookTurn>()
-            .add_systems(Update, tell_look_turn.after(mouse_look).after(PlaySet::Input))
+            // A hand-over to the scripts: after the scripts' moves, before they run (#7899).
+            .add_systems(Update, tell_look_turn.after(mouse_look).after(MoveStep::Scripts).before(PlaySet::Scripts))
             .add_plugins(crate::vanity::VanityPlugin)
             .init_resource::<RunPace>()
             .init_resource::<PerkSpeed>()
@@ -556,9 +584,16 @@ impl Plugin for PlayerPlugin {
             .add_systems(Update, take_knockbacks.after(PlaySet::Input).before(PlaySet::Physics))
             .add_systems(
                 Update,
-                (crate::control::enforce_locks, aiming_walks, encumbered_walks, toddler_walks, flinch_holds_walk, crate::control::detach_camera).chain().after(PlaySet::Input).before(PlaySet::Physics),
+                (crate::control::enforce_locks, aiming_walks, encumbered_walks, toddler_walks, flinch_holds_walk, crate::control::detach_camera).chain().in_set(MoveStep::Walks),
             )
-            .add_systems(Update, crate::control::tell_scripts.after(PlaySet::Input).before(PlaySet::Scripts))
+            .configure_sets(
+                Update,
+                (MoveStep::Scripts, MoveStep::Walks, MoveStep::GrabHold, MoveStep::SocialHold, MoveStep::KillCamHold, MoveStep::Vats, MoveStep::Sprint, MoveStep::Costs)
+                    .chain()
+                    .after(PlaySet::Input)
+                    .before(PlaySet::Physics),
+            )
+            .add_systems(Update, crate::control::tell_scripts.after(MoveStep::Scripts).before(PlaySet::Scripts))
             .add_systems(Last, crate::control::report_locks)
             .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
             // `interior_net` reads a seamless crossing (#5771), also in apps without its plugin.
@@ -571,7 +606,7 @@ impl Plugin for PlayerPlugin {
                     .after(crate::phys::PhysSystems),
             )
             .add_systems(Update, crate::control::place_camera.in_set(PlaySet::Physics).after(log_status));
-        app.init_resource::<crate::inertia::MovementInertia>().add_systems(Update, (crate::inertia::follow_weapon, crate::inertia::log_switches));
+        app.init_resource::<crate::inertia::MovementInertia>().add_systems(Update, (crate::inertia::follow_weapon.after(PlaySet::Sync).after(crate::combat::draw_marks), crate::inertia::log_switches));
         // Sprint's shared state and the bindings kept on its switch.
         app.add_plugins(crate::stance::StancePlugin);
         // Sprint (`crate::sprint`): between the frame's walk rules and the physics steps.

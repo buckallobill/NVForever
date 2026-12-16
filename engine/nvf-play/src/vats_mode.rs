@@ -1878,7 +1878,7 @@ fn update(
     locks: Res<ControlLocks>,
     mut hud: ResMut<HudMessage>,
     mut sounds: Sounds,
-    mut touch: touch::Consumer,
+    (mut touch, place): (touch::Consumer, crate::script::ScriptPlace),
 ) {
     let ClassicIn { style, slowdown, kill_cam, cameras } = settings;
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
@@ -1924,7 +1924,10 @@ fn update(
     // has left.
     let shots_left = v.phase == Phase::Firing && matches!(&v.run, Some(Run::Volley(vo)) if !vo.all_fired());
     let gun = v.weapon.as_ref().is_some_and(|w| matches!(w.style, AttackStyle::Single | AttackStyle::Burst { .. }));
-    let magazine = if shots_left && gun { combat.player_magazine(&sim) } else { None };
+    // Mark and Fire never reloads mid-queue: its marks stop at the rounds loaded, and a
+    // magazine run dry anyway ends the queue (`entry_queue`).
+    let magazine = (if shots_left && gun { combat.player_magazine(&sim) } else { None })
+        .map(|(loaded, spare, per_shot)| (loaded, if v.style == VatsStyle::Classic { spare } else { 0 }, per_shot));
     let (reload_wait, reload_stop) = match v.magazine_holds(magazine, combat.player_reloading()) {
         Ok(wait) => (wait, None),
         Err(why) => (false, Some(why)),
@@ -2219,7 +2222,7 @@ fn update(
         kill_reward(v, before, script.as_deref_mut(), &mut sim);
     }
     tell_scripts(v, script.as_deref_mut(), &player, combat.rules.vats_classic.player_damage_mult);
-    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim);
+    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim, place.reach(&mut phys));
 }
 
 /// Spent AP comes back outside the mode (§7.2), faster with the Action Point Regen perks
@@ -2330,13 +2333,7 @@ fn validate_enter(
     let special = combat.vats_special(w.id).filter(|_| w.style == AttackStyle::Melee && style == VatsStyle::Classic);
     let allowed_special = special.filter(|s| s.allowed(skill)).map(|s| (s, s.cost(base_cost, w.cost)));
     let min_cost = allowed_special.map_or(w.cost, |(_, c)| w.cost.min(c));
-    let queue = match w.style {
-        AttackStyle::Burst { shots, .. } => MarkQueue::bursts(w.cost, w.rounds_per_shot, shots, w.rounds),
-        _ => MarkQueue::new(w.cost, w.rounds_per_shot, w.rounds),
-    }
-    // A gun's spare rounds: the marks may go past the magazine, a reload between them
-    // (§7.2, #6480).
-    .with_spare(w.spare, w.clip_size);
+    let queue = entry_queue(style, &w);
     // Classic VATS permits entering at 0 AP to inspect targets and limb conditions while
     // still enforcing loaded rounds; queueing checks AP per attack. Dead Eye keeps its
     // AP-on-entry refusal.
@@ -2348,6 +2345,22 @@ fn validate_enter(
         return Err("Not enough Action Points to enter V.A.T.S.");
     }
     Ok(EnterReady { weapon: w, replaced_reach, perk_change, queue, ap_raw, ap_now, god, skill, special, allowed_special, min_cost, entry_ap })
+}
+
+/// The mark queue a weapon enters with. Classic counts a gun's spare rounds: its marks
+/// may go past the magazine, a reload between them (§7.2, #6480). Mark and Fire stops
+/// at the rounds loaded, as before #6480 [design: the owner, 2026-12-15, "i dont want
+/// this to affect mark and fire"].
+fn entry_queue(style: VatsStyle, w: &crate::combat::VatsWeapon) -> MarkQueue {
+    let queue = match w.style {
+        AttackStyle::Burst { shots, .. } => MarkQueue::bursts(w.cost, w.rounds_per_shot, shots, w.rounds),
+        _ => MarkQueue::new(w.cost, w.rounds_per_shot, w.rounds),
+    };
+    if style == VatsStyle::Classic {
+        queue.with_spare(w.spare, w.clip_size)
+    } else {
+        queue
+    }
 }
 
 /// V: start marking if the weapon and the AP allow (§3). Returns the deferred entry AP
@@ -2394,7 +2407,7 @@ fn try_enter(v: &mut VatsMode, combat: &Combat, mut script: Option<&mut ScriptSt
     let most = v.queue.most_costing(ready.ap_now, ready.min_cost);
     // A single shot's line is as it was; the other kinds name themselves (§16).
     match (w.style, w.style.label()) {
-        (_, None) if w.spare > 0 => info!("vats mode: on ({}, {:.0} AP a shot, {} rounds loaded, {} spare, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds, w.spare),
+        (_, None) if v.queue.spare > 0 => info!("vats mode: on ({}, {:.0} AP a shot, {} rounds loaded, {} spare, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds, w.spare),
         (_, None) => info!("vats mode: on ({}, {:.0} AP a shot, {} rounds loaded, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds),
         (AttackStyle::Melee, Some(kind)) => info!("vats mode: on ({}, {kind}, {:.0} AP a mark, reach {:.0}, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.melee_reach),
         (AttackStyle::Thrown, Some(kind)) => info!("vats mode: on ({}, {kind}, {:.0} AP a mark, {} carried, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds),
@@ -3286,7 +3299,7 @@ fn barred_for(melee: bool, mut script: Option<&mut ScriptState>, sim: &mut SimSt
     // The player's tweak: with Shift held, no one who would not fight the player [design: docs/design/tweaks.md].
     if SHIFT_HELD.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.tweaks.vats_shift_ignores_friends) {
-            if !crate::script::with_world(rt, sim, |rt| rt.game.would_attack(FormId(actor), FormId::PLAYER_REF)) {
+            if !crate::script::with_world(rt, sim, |rt| rt.game.would_attack_player_in_view(FormId(actor))) {
                 return Err(Bar::Companion);
             }
         }
@@ -4602,7 +4615,14 @@ fn kill_reward(v: &mut VatsMode, before: f64, script: Option<&mut ScriptState>, 
     }
 }
 
-fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, script: Option<&mut ScriptState>, sim: &mut SimState) {
+fn tell_itr_playback(
+    v: &VatsMode,
+    was_firing: bool,
+    exit: Option<FiringExit>,
+    script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+) {
     let firing = v.phase == Phase::Firing;
     let edge = match exit {
         Some(_) => fnv_game::vats::itr_playback_event(true, false),
@@ -4616,7 +4636,7 @@ fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, s
     } else {
         fnv_script::vm::XVal::Ref(v.queue.marks().first().map_or(0, |mark| mark.target.0))
     };
-    with_world(rt, sim, |rt| rt.game.dispatch_event(event, vec![arg], None));
+    crate::script::with_script_world(rt, sim, reach, |rt| rt.game.dispatch_event(event, vec![arg], None));
 }
 
 #[cfg(test)]
@@ -5011,12 +5031,13 @@ pub struct VatsModePlugin;
 
 impl Plugin for VatsModePlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::Vats.configure(app);
         classic::register(app);
         touch::install(app);
         app.init_resource::<VatsMode>()
             .add_systems(Startup, spawn_marks)
-            .add_systems(Update, read_keys.in_set(VatsReadKeys).after(PlaySet::Input).after(crate::control::enforce_locks).after(crate::player::encumbered_walks).before(PlaySet::Physics))
-            .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).before(crate::combat::fire))
+            .add_systems(Update, read_keys.in_set(VatsReadKeys).in_set(crate::player::MoveStep::Vats).after(crate::control::enforce_locks).after(crate::player::encumbered_walks))
+            .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).after(crate::activate::activate).before(crate::combat::CombatSteps).before(crate::combat::fire))
             .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation))
             .add_systems(Last, report);
     }
@@ -5637,11 +5658,43 @@ mod tests {
 
     /// A firing .357 queue of 4 marks with 2 rounds loaded (#6480).
     fn firing_past_the_magazine(spare: u32) -> VatsMode {
-        let mut v = VatsMode { phase: Phase::Firing, queue: MarkQueue::new(26.0, 1, 2).with_spare(spare, 6), style: VatsStyle::DeadEye, ..Default::default() };
+        let mut v = VatsMode { phase: Phase::Firing, queue: MarkQueue::new(26.0, 1, 2).with_spare(spare, 6), style: VatsStyle::Classic, ..Default::default() };
         for _ in 0..4.min(2 + spare) {
             v.queue.push(FormId(7), None, 1000.0).unwrap();
         }
         v
+    }
+
+    #[test]
+    fn only_classic_marks_past_the_magazine_mark_and_fire_stops_at_the_rounds_loaded() {
+        // A .357 with 2 of 6 loaded and 10 spare (#6480 applies to Classic only).
+        let w = crate::combat::VatsWeapon {
+            id: FormId(0x10),
+            edid: "WeapNV357Revolver".into(),
+            cost: 26.0,
+            style: AttackStyle::Single,
+            rounds_per_shot: 1,
+            rounds: 2,
+            spare: 10,
+            clip_size: 6,
+            reach: REACH,
+            melee_reach: 0.0,
+            classic_reach: None,
+        };
+        let classic = entry_queue(VatsStyle::Classic, &w);
+        assert_eq!(classic.most(1000.0), 12, "Classic: the loaded and the spare, a reload between");
+        let mut dead_eye = entry_queue(VatsStyle::DeadEye, &w);
+        assert_eq!(dead_eye.spare, 0);
+        assert_eq!(dead_eye.most(1000.0), 2, "Mark and Fire: the rounds loaded only");
+        for k in 1..=2 {
+            assert_eq!(dead_eye.push(FormId(7), None, 1000.0), Ok(k));
+        }
+        assert_eq!(dead_eye.push(FormId(7), None, 1000.0), Err(Refusal::Rounds));
+        // An empty magazine with spare rounds: Classic enters (the first shot reloads),
+        // Mark and Fire is refused as out of ammo.
+        let empty = crate::combat::VatsWeapon { rounds: 0, ..w };
+        assert_eq!(entry_queue(VatsStyle::Classic, &empty).check(1000.0), Ok(()));
+        assert_eq!(entry_queue(VatsStyle::DeadEye, &empty).check(1000.0), Err(Refusal::Rounds));
     }
 
     #[test]

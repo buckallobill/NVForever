@@ -93,8 +93,8 @@ drawn); the refusal sound tells the player]:
    thrown weapon (§16); not a mine. Message: "VATS mode needs a weapon to aim."
    (Until 2026-10-20 guns only: "VATS mode needs a gun.")
 3. It is not reloading or jammed. Message: "Not while reloading."
-4. It has a round loaded, or spare rounds of its ammunition to load (the first shot then
-   reloads first, §9.1; #6480). Message: "Out of ammo."
+4. It has a round loaded, or, in the Classic style only, spare rounds of its ammunition
+   to load (the first shot then reloads first, §9.1; #6480). Message: "Out of ammo."
 5. The player has the AP for one shot (§7). Message: "Not enough action points."
 
 With the weapon away, V draws it and enters as soon as it is out [design: a press that
@@ -243,9 +243,13 @@ change the AP cost [hypothesis].
 - **A mark reserves** the cost; nothing is spent while marking. A mark is refused
   (`UIVATSInsufficientAP`, logged "Not enough action points") when `reserved + cost`
   would exceed the AP left now.
-- **Ammunition**: a mark is refused (the same sound, logged "No more rounds loaded") when
-  the marks would need more rounds than the magazine holds now and the spare rounds of
-  its ammunition carried could load (`fnv_combat::vats::MarkQueue::with_spare`). A mark
+- **Ammunition**: in Mark and Fire a mark is refused (the same sound, logged "No more
+  rounds loaded") when the marks would need more rounds than the magazine holds now:
+  `marks × ammo_use ≤ magazine`, the spare rounds carried not counted and nothing
+  reloaded mid-queue [design: the owner, 2026-12-15, "i dont want this to affect mark and
+  fire"; `vats_mode::entry_queue`]. In the Classic style it is refused when the marks
+  would need more rounds than the magazine holds now and the spare rounds of its
+  ammunition carried could load (`fnv_combat::vats::MarkQueue::with_spare`). A mark
   whose first shot would find fewer rounds loaded than the weapon's Ammo Use counts on a
   reload before it, up to the magazine's size from the spare rounds; a burst takes what
   is loaded (a short one when fewer than a full burst remain, §16.1) and the mark after
@@ -335,7 +339,9 @@ On E with at least one mark (`UIVATSReady`):
      recoil** (owner: 100 % accuracy) and never jams [design];
    - the shot's AP is spent (§7.2).
    Before each shot of a gun (single or burst) the magazine is looked at
-   (`fnv_combat::vats::magazine_step`, `VatsMode::magazine_holds`) [design: #6480]:
+   (`fnv_combat::vats::magazine_step`, `VatsMode::magazine_holds`) [design: #6480]; in
+   Mark and Fire the spare rounds are passed as none, so it never reloads and a magazine
+   run dry ends the sequence:
    - fewer rounds loaded than the shot takes and spare rounds carried: the queue waits
      and asks combat for the reload (`VatsMode::take_reload`, as the player's Reload
      would, which the mode holds, §11.5) every frame until it begins; it plays at the
@@ -472,8 +478,8 @@ not overlap.
     `vats mode: sights up while marking in R s real time (G s game time, first person)`.
 - Movement, looking and the camera (Toggle POV too) keep working, slowed with
   the world (but for the aim while marking, above); sneaking ends the mode since 2026-10-25 (§11.8). Ready Item's reload and Ammo Swap are held while the mode is on [design: no
-  ammunition change mid-mode; the only reload is the queue's own when the magazine runs
-  short, §9.1, #6480].
+  ammunition change mid-mode; the only reload is a Classic queue's own when the magazine
+  runs short, §9.1, #6480].
 - Controller: the same controls on their pad bindings (`Bindings::pad`), nothing extra.
 - `DisablePlayerControls` with the fighting group off refuses entering and ends the mode
   (§3, §9.3).
@@ -627,7 +633,7 @@ nothing here is matched to it. The weapon's kind is decided on entering
 
 | Kind | Which weapons | A mark is | Rounds limit | Mark reach |
 |---|---|---|---|---|
-| Single | guns without the WEAP "Is Automatic" flag (shotguns: one shot of all their pellets) | one shot | rounds loaded and the spare rounds a reload loads (§7.2) | projectile range, else 8,192 |
+| Single | guns without the WEAP "Is Automatic" flag (shotguns: one shot of all their pellets) | one shot | rounds loaded; in Classic also the spare rounds a reload loads (§7.2) | projectile range, else 8,192 |
 | Burst | guns with "Is Automatic" | one burst (§16.1) | as Single | as Single |
 | Melee | melee and unarmed weapons, the Fists | a teleport beside the mark and one swing (§16.2) | none | `MELEE_MARK_REACH` 350 (5 m) |
 | Thrown | weapons that spend themselves (Grenade Throw, Thrown; not mines) | one throw (§16.3) | the count carried | projectile range, no farther than the throw reaches (§16.3) |

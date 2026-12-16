@@ -537,16 +537,15 @@ pub const TWO_COMP_NORMAL_BITS_SHIFT: u32 = 16;
 /// the height maps of each layer with a share there, so its frame cost is still to measure].
 pub const PARALLAX_LAYERS: f32 = 16.0;
 
-/// The terrain march's grazing clamp and smooth fade window: keeps exact ray-cast parallax at
-/// 20 degrees elevation and above while capping the divisor at 0.25 and fading smoothly to zero
-/// at shallow cliff/horizon angles so silhouettes never stretch
-/// [design, #3322 round 2, #6375; terrain.wesl's `PARALLAX_GRAZING*`, the tests read them].
+/// The terrain march's grazing parameter and self-shadow clamp: monotonic offset limiting
+/// `denom = sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` keeps walking look-down views near
+/// exact ray-cast parallax and flattens smoothly (`df/dtheta -> 0`) to a bounded 2x plateau at
+/// cliff and horizon angles without reversing direction
+/// [design, #3322 round 2, #6375, #8229; terrain.wesl's `PARALLAX_GRAZING*`, the tests read them].
 #[cfg(test)]
 pub const PARALLAX_GRAZING: f32 = 0.25;
 #[cfg(test)]
-pub const PARALLAX_GRAZING_FADE_LO: f32 = 0.08;
-#[cfg(test)]
-pub const PARALLAX_GRAZING_FADE_HI: f32 = 0.34;
+pub const PARALLAX_GRAZING_K: f32 = 0.25;
 
 /// The relief search's halvings after the linear search (Policarpo, Oliveira and Comba,
 /// "Real-Time Relief Mapping on Arbitrary Polygonal Surfaces", I3D 2005; Bevy's relief
@@ -3257,17 +3256,16 @@ mod tests {
     /// the round-1 shader's occlusion refinement and unclamped divisor (kept here only to
     /// show what the round-1 pictures showed).
     fn parallax_march_with(depth_at: &dyn Fn(Vec2) -> f32, vt: Vec3, scale: f32, layers: f32, relief: bool) -> Vec2 {
-        let steepness = if relief { vt.z.abs() } else { vt.z.abs().max(1e-3) };
+        let steepness = if relief { vt.z.abs().clamp(0.0, 1.0) } else { vt.z.abs().max(1e-3) };
         let layer_count = layers + (1.0 - layers) * steepness;
         let layer_depth = 1.0 / layer_count;
-        let divisor = if relief { steepness.max(PARALLAX_GRAZING) } else { steepness };
-        let grazing_fade = if relief {
-            let t = ((steepness - PARALLAX_GRAZING_FADE_LO) / (PARALLAX_GRAZING_FADE_HI - PARALLAX_GRAZING_FADE_LO)).clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
+        let divisor = if relief {
+            let sin2 = (1.0 - steepness * steepness).max(0.0);
+            (steepness * steepness + PARALLAX_GRAZING_K * sin2 * sin2).sqrt()
         } else {
-            1.0
+            steepness
         };
-        let mut delta = scale * grazing_fade * layer_depth * Vec2::new(vt.x, -vt.y) / divisor;
+        let mut delta = scale * layer_depth * Vec2::new(vt.x, -vt.y) / divisor;
         let (mut shift, mut current, mut depth) = (Vec2::ZERO, 0.0, depth_at(Vec2::ZERO));
         if relief && depth <= 0.0 {
             return Vec2::ZERO;
@@ -3321,20 +3319,29 @@ mod tests {
         if on(p.x) || on(p.y) { 0.0 } else { 1.0 }
     }
 
+    /// The march's horizontal-shift-per-unit-depth at `elevation` degrees above flat ground
+    /// under the monotonic grazing denominator (`sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)`).
+    fn grazing_slope(elevation: f32) -> f32 {
+        let e = elevation.to_radians();
+        let (c, s) = (e.sin(), e.cos());
+        let denom = (c * c + PARALLAX_GRAZING_K * (1.0 - c * c).powi(2)).sqrt();
+        s / denom
+    }
+
     #[test]
     fn the_march_moves_a_sunk_layer_by_its_depth_over_the_views_slope() {
-        // #3322 round 2: the shift is in texture-coordinate units (one texture repeat, 256
-        // world units on the landscape), so a layer sunk by the full 0.08 seen 20 degrees above
-        // the ground moves 0.08 / tan(20 degrees) = 0.2198 of a repeat away from the camera
-        // (+u here), about 56 texels of the ground pack's 256 and 225 of a 1024 texture; the
-        // relief search ends within a thirty-second of a layer's step of it.
+        // #3322 round 2 / #8229: the shift is in texture-coordinate units (one texture repeat,
+        // 256 world units on the landscape), using the monotonic grazing denominator
+        // `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)`; the relief search ends within a
+        // thirty-second of a layer's step of it.
         let floor = |_: Vec2| 1.0;
+        let e = 20f32.to_radians();
+        let (c, s) = (e.sin(), e.cos());
+        let want = PARALLAX_SCALE * grazing_slope(20.0);
         let shift = parallax_march(&floor, view_at(20.0), PARALLAX_SCALE);
-        let want = PARALLAX_SCALE / 20f32.to_radians().tan();
         assert!((shift.x - want).abs() < 2e-3 && shift.y == 0.0, "{shift} against {want}");
-        assert!((shift.x * 256.0 - 56.3).abs() < 0.6, "{} texels of 256", shift.x * 256.0);
         // The frame's signs: towards +B (Bevy's bitangent, -v on the landscape) moves -v.
-        let sideways = parallax_march(&floor, Vec3::new(0.0, 20f32.to_radians().cos(), -20f32.to_radians().sin()), PARALLAX_SCALE);
+        let sideways = parallax_march(&floor, Vec3::new(0.0, s, -c), PARALLAX_SCALE);
         assert!(sideways.x == 0.0 && (sideways.y + want).abs() < 2e-3, "{sideways}");
         // At the surface already (a ridge's top): nothing, not a step backwards.
         assert_eq!(parallax_march(&|_| 0.0, view_at(20.0), PARALLAX_SCALE), Vec2::ZERO);
@@ -3342,23 +3349,24 @@ mod tests {
 
     #[test]
     fn the_march_is_bounded_at_grazing_views() {
-        // #3322 round 2: the step's divisor stops at PARALLAX_GRAZING, as on NIF shapes, so a
-        // view along the ground neither throws the samples away (unclamped, a view 3 degrees
-        // above it moved a sunk layer 1.5 repeats) nor gives non-finite coordinates.
+        // #3322 round 2 / #8229: the monotonic grazing denominator bounds the full-depth shift
+        // at `PARALLAX_SCALE / sqrt(PARALLAX_GRAZING_K)` (2x) and never reverses direction as
+        // elevation drops from straight down (90 deg) to the horizon (0 deg).
         let floor = |_: Vec2| 1.0;
-        let limit = PARALLAX_SCALE / PARALLAX_GRAZING;
-        for elevation in [8.0, 3.0, 0.5, 0.0] {
-            let shift = parallax_march(&floor, view_at(elevation), PARALLAX_SCALE);
+        let limit = PARALLAX_SCALE / PARALLAX_GRAZING_K.sqrt();
+        let mut prev = -1.0f32;
+        for elevation in (0..=90).rev() {
+            let shift = parallax_march(&floor, view_at(elevation as f32), PARALLAX_SCALE);
             assert!(shift.is_finite() && shift.length() <= limit * 1.001, "{elevation} degrees: {shift}");
+            assert!(shift.x >= prev - 2e-3, "non-monotonic reversal at {elevation} deg: {} < {prev}", shift.x);
+            prev = shift.x;
         }
         let unclamped = parallax_march_with(&floor, view_at(3.0), PARALLAX_SCALE, 8.0, false);
         assert!(unclamped.length() > 1.0, "round 1 at 3 degrees: {unclamped}");
         let shader = include_str!("terrain.wesl").replace("\r\n", "\n");
         assert!(shader.contains(&format!("const PARALLAX_GRAZING: f32 = {PARALLAX_GRAZING};")));
-        assert!(shader.contains(&format!("const PARALLAX_GRAZING_FADE_LO: f32 = {PARALLAX_GRAZING_FADE_LO};")));
-        assert!(shader.contains(&format!("const PARALLAX_GRAZING_FADE_HI: f32 = {PARALLAX_GRAZING_FADE_HI};")));
+        assert!(shader.contains(&format!("const PARALLAX_GRAZING_K: f32 = {PARALLAX_GRAZING_K};")));
         assert!(shader.contains(&format!("const PARALLAX_RELIEF_STEPS: u32 = {PARALLAX_RELIEF_STEPS}u;")));
-        assert_eq!(parallax_march(&floor, view_at(0.0), PARALLAX_SCALE), Vec2::ZERO, "silhouette fades cleanly to zero");
     }
 
     /// Where along +u from `u0` the ray (seen `elevation` degrees above the ground) first goes
@@ -3373,9 +3381,9 @@ mod tests {
     fn first_crossing_at(u0: f32, elevation: f32, scale: f32, sunk: f32) -> Option<f32> {
         let e = elevation.to_radians();
         let steepness = e.sin();
-        let t = ((steepness - PARALLAX_GRAZING_FADE_LO) / (PARALLAX_GRAZING_FADE_HI - PARALLAX_GRAZING_FADE_LO)).clamp(0.0, 1.0);
-        let grazing_fade = t * t * (3.0 - 2.0 * t);
-        let full = scale * grazing_fade * e.cos() / steepness.max(PARALLAX_GRAZING);
+        let sin2 = (1.0 - steepness * steepness).max(0.0);
+        let denom = (steepness * steepness + PARALLAX_GRAZING_K * sin2 * sin2).sqrt();
+        let full = scale * e.cos() / denom;
         (0..=4000).map(|k| k as f32 / 4000.0 * full).find(|&s| ground_pack_depth(Vec2::new(u0 + s, 0.5 / 256.0 + 16.0 / 256.0)) * sunk <= s / full + 1e-6)
     }
 
@@ -3688,8 +3696,8 @@ mod tests {
         let flat = |u: &TerrainLayersUniform, h: f32| march_of(u, &|_| parallax_depth_from(u, shares, [h; 7]), view_at(20.0));
         let plain = at(0.0);
         let floor = flat(&plain, 0.0);
-        let tan = 20f32.to_radians().tan();
-        assert!((floor.x - PARALLAX_SCALE / tan).abs() < 2e-3);
+        let slope = grazing_slope(20.0);
+        assert!((floor.x - PARALLAX_SCALE * slope).abs() < 2e-3);
         let ridges = |p: Vec2| 0.5 + 0.5 * (p.x * 900.0).sin();
         let v = 0.5 / 256.0 + 16.0 / 256.0;
         for n in 1..=10 {
@@ -3709,18 +3717,19 @@ mod tests {
         }
         for (s, part) in [(0.5, 0.25), (1.0, 0.125)] {
             let mid = flat(&at(s), 0.5);
-            let want = PARALLAX_SCALE * part / tan;
+            let want = PARALLAX_SCALE * part * slope;
             assert!((mid.x - want).abs() < 2e-3 && mid.y == 0.0, "{s}: {mid} against {want}");
         }
     }
 
-    /// #7342 (the issue's "Done when"): a sunk layer (the floor of its height map) seen 20
-    /// degrees above the ground moves k times as far at the row's k = 0.5 and 2 as at 100 %,
+    /// #7342 (the issue's "Done when") / #8229: a sunk layer (the floor of its height map) seen
+    /// 20 degrees above the ground moves k times as far at the row's k = 0.5 and 2 as at 100 %,
     /// for an alpha height (0.03), the deepest authored set (0.08) and a base alike: its depth
-    /// x k / tan(20 degrees), within the relief search's reach.
+    /// x k x the monotonic grazing slope at 20 degrees, within the relief search's reach.
     #[test]
     fn a_sunk_layer_moves_k_times_as_far_at_the_depth_row() {
         let image = Handle::<Image>::default();
+        let slope = grazing_slope(20.0);
         for (depth, base) in [(nvf_assets::ALPHA_HEIGHT_DEPTH, false), (PARALLAX_SCALE, false), (0.05, true)] {
             let (l, shares) = if base {
                 (TerrainLayers { parallax: true, height_base: Some(image.clone()), base_depth: depth, ..default() }, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
@@ -3734,7 +3743,7 @@ mod tests {
             let full = shift_at(1.0);
             for k in [0.5, 2.0] {
                 let shift = shift_at(k);
-                let want = depth * k / 20f32.to_radians().tan();
+                let want = depth * k * slope;
                 assert!((shift.x - want).abs() < 2e-3 && shift.y == 0.0, "{depth} at {k}: {shift} against {want}");
                 assert!((shift.x - k * full.x).abs() < 2e-3, "{depth} at {k}: {shift} against {k} x {full}");
             }
@@ -4083,8 +4092,9 @@ mod tests {
         assert!(terrain.contains("    @if(!TERRAIN_ANTI_TILING && !TERRAIN_PARALLAX) var pbr_input = pbr_input_from_standard_material(in, is_front);"), "Bevy's set-up without it");
         assert!(!terrain.contains("fp.uv +="), "the anti-tiled place is not moved: the two never meet");
         assert!(terrain.contains("    @if(TERRAIN_ANTI_TILING) let fp = terrain_footprint("));
-        assert!(terrain.contains("    let grazing_fade = smoothstep(PARALLAX_GRAZING_FADE_LO, PARALLAX_GRAZING_FADE_HI, steepness);"));
-        assert!(terrain.contains("    var delta = values.x * fade * grazing_fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(steepness, PARALLAX_GRAZING);"));
+        assert!(terrain.contains("    let Vt = parallax_tangent_view(V, tbn);"));
+        assert!(terrain.contains("    let denom = sqrt(steepness * steepness + PARALLAX_GRAZING_K * sin2 * sin2);"));
+        assert!(terrain.contains("    var delta = values.x * fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / denom;"));
         assert!(terrain.contains("    for (var i = 0u; i < PARALLAX_RELIEF_STEPS; i += 1u) {"), "the relief search after the layers");
         assert!(terrain.contains("    let V = calculate_view(world, view.clip_from_view[3].w == 1.0);"), "the view's own ray (orthographic views too)");
         assert!(terrain.contains("            depth += w[k + 1u] * scale[k] * (1.0 - parallax_contrast_height(layer_height(k, instance_index, uv, footprint), contrast));"));
@@ -4121,7 +4131,7 @@ mod tests {
     /// #7343: terrain.wesl's march under anti-tiling (`parallax_shift_taps`) is
     /// `parallax_shift` line for line but for its three depth reads, which go over the frozen
     /// taps (`parallax_depth_at_taps` at the shift, which is 0 at the first read): a change to
-    /// one march fails here until it is made to both (#6403's grazing attenuation is in both). The
+    /// one march fails here until it is made to both (#8229's monotonic grazing offset limiting is in both). The
     /// anti-tiled path marches over the plain taps with the drawn blend's weights once they are
     /// final, moves every tap by its rotation x the shift, and under Physical lighting (the one
     /// lighting the self-shadow is compiled for, as on the plain path) gives the self-shadow the
@@ -4143,7 +4153,7 @@ mod tests {
         let taps = body("parallax_shift_taps");
         assert_eq!(taps, want, "parallax_shift_taps must be parallax_shift with its depth reads over the taps");
         assert_eq!(taps.matches("parallax_depth_at_taps(instance_index, taps, shift, w, n, scale, footprint)").count(), 3, "the first read, the layers', the relief search's");
-        assert_eq!(terrain.matches("    let grazing_fade = smoothstep(PARALLAX_GRAZING_FADE_LO, PARALLAX_GRAZING_FADE_HI, steepness);\n    var delta = values.x * fade * grazing_fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(steepness, PARALLAX_GRAZING);").count(), 2, "#6403's grazing attenuation on the step: once in the plain march, once in the march over the taps");
+        assert_eq!(terrain.matches("    let sin2 = max(1.0 - steepness * steepness, 0.0);\n    let denom = sqrt(steepness * steepness + PARALLAX_GRAZING_K * sin2 * sin2);\n    var delta = values.x * fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / denom;").count(), 2, "#8229's monotonic grazing offset limiting on the step: once in the plain march, once in the march over the taps");
         assert!(terrain.contains("@if(TERRAIN_PARALLAX && TERRAIN_ANTI_TILING) fn parallax_shift_taps(instance_index: u32, taps: TerrainTaps, world: vec4<f32>, tbn: mat3x3<f32>, w: array<f32, 7>, n: u32, footprint: f32) -> vec2<f32> {"), "only with both defs");
         assert!(terrain.contains("            depth += tap.weight * parallax_depth_at(instance_index, tap.uv + tap.rotation * shift, w, n, scale, footprint);"), "each tap moved by its own rotation x the shift");
         for line in [

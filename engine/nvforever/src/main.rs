@@ -50,6 +50,9 @@ mod reports;
 mod native_crash;
 mod exit_watch;
 mod log_queue;
+// Android ends a lost device through its own GPU stop (crash.rs `stop_android_gpu`).
+#[cfg_attr(target_os = "android", allow(dead_code))]
+mod lost_exit;
 mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
@@ -1128,6 +1131,12 @@ struct Args {
     /// this file is written for the old run to end.
     #[arg(long, requires = "play", hide = true)]
     handoff: Option<PathBuf>,
+    /// With --handoff: the old run's window, `<windowed|borderless|exclusive>,X,Y,WxH`,
+    /// the area it covers on the desktop in physical pixels (its display's in full
+    /// screen), for the cover over the change of program and this run's window's place
+    /// before the cover goes (handoff.rs, #8040).
+    #[arg(long, requires = "handoff", hide = true, value_parser = |s: &str| handoff::OldWindow::parse(s).ok_or("expected <windowed|borderless|exclusive>,X,Y,WxH"))]
+    handoff_window: Option<handoff::OldWindow>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.
@@ -1533,6 +1542,26 @@ fn with_schemas_beside(mut args: Vec<String>, dir: &std::path::Path) -> Vec<Stri
     args
 }
 
+/// The commit the `nvforever` executable was built from, as its stamp says (#7894); unset
+/// when another entry point (Android) starts the engine.
+static BUILT_FROM: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+
+/// Tell the engine which commit its executable was built from (the `nvforever` bin's stamp,
+/// build.rs `commit_file`), before [`run`]: the first log line says it.
+pub fn built_from(commit: Option<&'static str>) {
+    let _ = BUILT_FROM.set(commit);
+}
+
+/// The first log line: `nvforever: built from commit <sha>`, which the smoke runner and a
+/// reader of the log match with the checkout (#7894).
+fn built_from_line(commit: Option<Option<&str>>) -> String {
+    match commit {
+        Some(Some(c)) => format!("nvforever: built from commit {c}"),
+        Some(None) => "nvforever: built from an unknown commit".into(),
+        None => "nvforever: build commit not recorded by this entry point".into(),
+    }
+}
+
 /// The command line this run acts on (`with_default_mode`, `with_schemas_beside`); a run
 /// taking over a load starts from it (handoff.rs).
 static COMMAND_LINE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -1651,6 +1680,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(windows)]
     launch_console::init(parsed.as_ref().is_ok_and(|args| args.console));
     let mut args = parsed.unwrap_or_else(|error| error.exit());
+    // The first line of the log (help, version and parse errors have exited above).
+    eprintln!("{}", built_from_line(BUILT_FROM.get().copied()));
     let pilot_batch = match args.pilot_batch.as_deref().map(|path| pilot::batch::Manifest::read(path, args.pilot_known.as_deref())).transpose() {
         Ok(manifest) => manifest,
         Err(why) => {
@@ -2463,7 +2494,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // A handoff's new run: the old run ends before this one's GPU device opens
     // (handoff.rs).
     if let Some(file) = args.handoff.as_deref() {
-        handoff::before_gpu(file);
+        handoff::before_gpu(file, args.handoff_window);
     }
     let pilot_speed = args.pilot_speed.filter(|speed| *speed > 1.0);
     let pace_pilot = pilot_speed.is_some() || args.pilot_low_render;
@@ -2972,7 +3003,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::photo_mode::view_live),
     )
     // [design, #2685] Manager morphs follow the active rig, including restored groups.
-    .add_systems(Update, nvf_assets::morph::play_sequence_morphs.after(advance_animations))
+    // [design, #5231] Like the free morphs: only shapes visible this frame, and only when
+    // their weights moved, after visibility propagation and before the asset events.
+    .add_systems(
+        PostUpdate,
+        nvf_assets::morph::play_sequence_morphs
+            .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+            .before(bevy::asset::AssetEventSystems),
+    )
     .init_resource::<activators::ActivatorStats>()
     .add_systems(
         Update,
@@ -3588,7 +3626,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 Some(Err(e)) => warn!("handoff: started as the new run, but cannot tell the old run so ({}: {e}); it ends after {} s", handoff::started_marker(&file).display(), handoff::JOIN_WAIT_SECS),
                 _ => info!("handoff: started as the new run (ready file {})", file.display()),
             }
-            app.insert_resource(handoff::Hidden::new(file, args.window_maximized)).add_systems(First, handoff::watch_old_run);
+            app.insert_resource(handoff::Hidden::new(file, args.window_maximized).with_old(args.handoff_window)).add_systems(First, handoff::watch_old_run);
             // The save waits from the first frame, not only once `hold_restore` has run:
             // the first frame's Update takes seconds (7.2 s observed), long enough for the
             // script data to come in during it, and `run_scripts` took it, putting the
@@ -3849,6 +3887,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3a_bridge(bridge3a.clone());
+        app.insert_resource(bridge3a);
         let bridge3b = app
             .world()
             .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()
@@ -3955,7 +4000,7 @@ fn restart_args(args: &[String]) -> Vec<String> {
         "--load", "--load-refused", "--cell", "--pos", "--heading", "--pitch", "--hour", "--weather",
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         "--preview-weather",
-        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--host", "--join",
+        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--handoff-window", "--host", "--join",
     ];
     let follower = args.iter().any(|arg| arg == "--pilot-follow");
     let mut out = Vec::new();
@@ -4437,6 +4482,13 @@ mod tests {
 
     /// #5092: the text overlay starts with the build's tag while the version row is on.
     #[test]
+    fn the_first_log_line_names_the_commit() {
+        assert_eq!(super::built_from_line(Some(Some("3aa1dff5"))), "nvforever: built from commit 3aa1dff5");
+        assert_eq!(super::built_from_line(Some(None)), "nvforever: built from an unknown commit");
+        assert!(super::built_from_line(None).starts_with("nvforever: "));
+    }
+
+    #[test]
     fn the_text_overlay_names_the_build_while_the_version_row_is_on() {
         assert_eq!(super::overlay_build_line(true), format!("{}\n", nvf_build::tag()));
         assert!(super::overlay_build_line(true).starts_with(&format!("NVForever {} (", nvf_build::describe())));
@@ -4643,7 +4695,7 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
     }
 

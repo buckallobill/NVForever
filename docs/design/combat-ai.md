@@ -1477,6 +1477,27 @@ still get through, and a reaction slower than the blow comes too late.
   now gets the same reduction against NPC blows from the front. The rule was written
   (`damage::blocked`) but never called.
 
+
+**Blocking in co-op** [design: reported as "blocking animation does not
+sync in co-op"; no page documents it]. A player blocks with Block held and fists or a
+melee weapon ready, as above. The host's world decides what a block stops, so the same
+rules hold for every player:
+
+- a player's state says it blocks (its own bit, no longer the aiming one) and counts the
+  blows its block took; an NPC's state says the same. The others' copies play the block
+  idle while it holds and the block hit when the count goes up, and the blocker's
+  attacker recoils as it does for any stopped blow;
+- on the host, a guest's stand-in actor that blocks meets the host's NPCs' melee and
+  unarmed blows as the host's own player does: from within 90 degrees of where it
+  faces, 60 % is stopped; a power attack breaks through, is dealt whole, and keeps that
+  guest's block down for `guard_break` seconds;
+- the host's player blocks a guest's frontal melee or unarmed blow with the same
+  ready stance and recovery time as against an NPC. Only the host decides the block.
+  Damage sent back to a guest is not reduced again on receipt;
+- a guest's melee or unarmed blow on one of the host's NPCs that blocks is reduced the
+  same way on the host (the guest's own game knows no NPC's guard), a power attack
+  breaking through; the guest's hit message carries whether it was a power attack.
+
 ### 14.4 Closing in, cover to cover, and guarding gunmen
 
 A person fighting in close combat (melee weapon or fists) closes in as §5 says, with

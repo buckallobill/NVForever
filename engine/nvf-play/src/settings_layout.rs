@@ -394,6 +394,8 @@ mod shared_table_tests {
         ("caravan-tips", "Gameplay"),
         ("npc-weapon-mods", "Gameplay"),
         ("quantity-select-short-keys", "Gameplay"),
+        // #5091's restart question.
+        ("restart-prompt", "Gameplay"),
         ("sneak-bounding-box", "Gameplay"),
         ("light-campfires", "Gameplay"),
         ("seamless-doors", "Gameplay"),
@@ -1022,6 +1024,7 @@ mod shared_table_tests {
         assert_eq!(at("location-load-screens"), "Display > Interface", "#3844");
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Game", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Gameplay > Menus", "#3799");
+        assert_eq!(at("restart-prompt"), "Gameplay > Menus", "#5091");
         assert_eq!(at("sneak-bounding-box"), "Gameplay > Game", "#3845");
         assert_eq!(at("volumetric-light"), "Graphics > Lighting and Effects", "with the other experimental effects (#3032)");
         assert_eq!(at("volumetric-light-strength"), "Graphics > Lighting and Effects", "right after its switch");

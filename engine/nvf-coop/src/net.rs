@@ -206,6 +206,10 @@ pub struct NpcState {
     pub weapon: u32,
     /// Attacks begun (wrapping), counted as [`PlayerState::attacks`] are.
     pub attacks: u8,
+    /// Whether it blocks ([`npc_block::BLOCKING`]) and, in the low bits, a count of the blows
+    /// its block took (wrapping at [`npc_block::COUNT`] + 1): a guest's copy plays one block hit
+    /// whenever the count goes up, however far.
+    pub blocks: u8,
     /// The furniture reference it is using or walking up to (a chair, a bed), 0 for
     /// none; [`npc_flag::SEATED`] once it is on it.
     pub furniture: u32,
@@ -252,8 +256,16 @@ pub mod npc_flag {
     pub const KNOCKED: u8 = 128;
 }
 
-/// NPC states in one packet (45 bytes each: under 1200 bytes in all).
-pub const NPCS_PER_PACKET: usize = 26;
+/// [`NpcState::blocks`] bits.
+pub mod npc_block {
+    /// It holds a block (a melee fighter's guard).
+    pub const BLOCKING: u8 = 0x80;
+    /// The blows its block took, wrapping.
+    pub const COUNT: u8 = 0x7F;
+}
+
+/// NPC states in one packet (46 bytes each: under 1200 bytes in all).
+pub const NPCS_PER_PACKET: usize = 25;
 /// How often the host sends its NPCs.
 pub const NPC_HZ: u32 = 10;
 /// How often the host sends the lines its NPCs are saying (and at once when they change).
@@ -385,9 +397,22 @@ pub struct HitView {
     pub dealt: f32,
     pub weapon: u32,
     pub location: i32,
+    /// Critical hit (wire bit 0, `0x01`, of the hit-kind byte).
     pub critical: bool,
+    /// A melee power attack (a block does not stop it: it breaks through, as against the
+    /// host's own NPCs' blocks). Sent in wire bit 1 (`0x02`) of the hit-kind byte alongside
+    /// `critical` in bit 0 (`0x01`); unassigned bits `0xFC` are rejected on decode.
+    pub power: bool,
     pub limb: Option<LimbView>,
 }
+
+/// Wire bits of the [`HitView`] hit-kind byte: bit 0 = `critical`, bit 1 = `power`;
+/// bits 2..=7 (`!HIT_BITS_KNOWN`) are unassigned and rejected on decode. Decoders must mask
+/// bit 0 (`& HIT_BIT_CRITICAL`) rather than testing `!= 0` so a power-only (`0x02`) hit is
+/// never misread as critical.
+const HIT_BIT_CRITICAL: u8 = 1 << 0;
+const HIT_BIT_POWER: u8 = 1 << 1;
+const HIT_BITS_KNOWN: u8 = HIT_BIT_CRITICAL | HIT_BIT_POWER;
 
 impl HitView {
     /// [`HitView::location`] of a shot on a placed object that is not an actor: its hit
@@ -526,6 +551,10 @@ pub struct PlayerState {
     pub attack_kind: u8,
     /// Reloads begun so far.
     pub reloads: u16,
+    /// Blows this player's block took, wrapping, counted as [`Self::attacks`] are: the others'
+    /// copy plays one block hit whenever the count goes up, however far. The host counts them (a
+    /// guest's own count is not used: the host gives its own in what it passes on).
+    pub blocks: u8,
     /// Worn armour and clothing (ARMO FormIDs), the first `worn_len`.
     pub worn: [u32; MAX_WORN],
     pub worn_len: u8,
@@ -617,12 +646,17 @@ pub mod more_flag {
     /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
     pub const MELTDOWN: u8 = 0x10;
+    /// The player holds a block (Block held with fists or a melee weapon out): the others
+    /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Uses 0x40
+    /// rather than 0x20 so it stays distinct from the loading-screen bit (`0x20`), while
+    /// leaving `0x80` unassigned.
+    pub const BLOCKING: u8 = 0x40;
 }
 
 impl PlayerState {
     /// A state with nothing in hand and nothing worn.
     pub fn at(place: Place, feet: [f32; 3], yaw: f32) -> Self {
-        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
+        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, blocks: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -657,6 +691,11 @@ pub enum Msg {
     /// "Still here", from a game with no state to send (a guest choosing its save).
     Ping,
     Bye { id: u8 },
+    /// From the host to its guests: its game starts again to load a save, and the new run
+    /// hosts the same lobby ([`Link::hand_over`]). A guest waits for it (Hello, as for a host
+    /// lost) and takes nothing more from the old run; only the new run's Welcome (or a
+    /// goodbye) ends the wait (#5908).
+    Restarting,
     /// Every player's name, from the host (the host is id 0): a guest learns the host's
     /// and the other guests' names from it.
     Names { names: Vec<(u8, String)> },
@@ -706,6 +745,8 @@ pub enum Msg {
     /// One frame of proximity voice ([`crate::voice`]), unreliable: a guest's to the host,
     /// and from it to the other players. Sent once, never resent.
     Voice(VoiceFrame),
+    /// Unreliable code-mod channel datagram (`crate::codemod_net`).
+    CodemodUnreliable { payload: Vec<u8> },
     /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
     /// to the host, and from it to the other guests that negotiated the lane.
     ItemUse(ItemUse),
@@ -723,6 +764,7 @@ impl Msg {
             Msg::State { .. } => Kind::State,
             Msg::Ping => Kind::Ping,
             Msg::Bye { .. } => Kind::Bye,
+            Msg::Restarting => Kind::Restarting,
             Msg::Names { .. } => Kind::Names,
             Msg::Look { .. } => Kind::Look,
             Msg::Rel { .. } => Kind::Rel,
@@ -739,6 +781,7 @@ impl Msg {
             Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
+            Msg::CodemodUnreliable { .. } => Kind::CodemodUnreliable,
             Msg::ItemUse(_) => Kind::ItemUse,
         }
     }
@@ -763,6 +806,10 @@ pub enum Event {
     Left(u8),
     /// The host went quiet (guests only); trying to reconnect.
     HostLost,
+    /// The host said its game starts again to load a save (guests only,
+    /// [`Msg::Restarting`]): the host is lost until the new run welcomes this guest
+    /// ([`Event::HostBack`]), and no [`Event::HostLost`] follows for it.
+    HostRestarting,
     /// The host answered again (guests only).
     HostBack,
     /// The host left, or did not answer for [`GRACE`] (guests only).
@@ -827,6 +874,8 @@ pub enum Event {
     /// ones dropped). On the host, a guest's reaches the other players only through
     /// [`Session::relay_voice`].
     Voice(VoiceFrame),
+    /// Unreliable code-mod channel datagram from player `id` (the host: 0).
+    CodemodUnreliable { id: u8, payload: Vec<u8> },
     /// An animated item use from player `item.player`, taken once and in order on the
     /// optional lane. On the host, a guest's reaches the other guests only through
     /// [`Session::relay_item_use`].
@@ -839,8 +888,8 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } => Some(*id),
-            Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
+            Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
     }
@@ -882,11 +931,14 @@ struct Peer {
     hits: VecDeque<u16>,
     /// A guest's unlocks, doors and revives lately (host only).
     copies: Copies,
+    /// The blows this guest's block took, wrapping: put in the state passed on to the others
+    /// ([`PlayerState::blocks`]; host only).
+    block_hits: u8,
 }
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -913,6 +965,9 @@ enum Role {
         last_heard: Instant,
         last_hello: Option<Instant>,
         host_lost: bool,
+        /// The host said its game starts again for a load ([`Msg::Restarting`]): lost until
+        /// the new run's Welcome.
+        restarting: bool,
         /// The host asked who this is (it knows this guest by another address): say
         /// Hello again.
         asked: bool,
@@ -1044,6 +1099,7 @@ impl Session {
             last_heard: Instant::now(),
             last_hello: None,
             host_lost: false,
+            restarting: false,
             asked: false,
             gone: false,
         };
@@ -1250,6 +1306,39 @@ impl Session {
         }
     }
 
+    /// Send an unreliable code-mod datagram: host to guest `to` (None: every guest),
+    /// guest to host (`to` ignored). Drops cleanly if oversized or disconnected.
+    pub fn send_codemod_unreliable(&mut self, to: Option<u8>, payload: Vec<u8>) -> bool {
+        if payload.len() > crate::codemod_net::CODEMOD_UNREL_MAX {
+            return false;
+        }
+        if self.is_host() {
+            let addrs: Vec<SocketAddr> = self
+                .peers
+                .iter()
+                .filter(|p| to.is_none_or(|t| t == p.id))
+                .filter_map(|p| p.addr)
+                .collect();
+            let msg = Msg::CodemodUnreliable { payload };
+            for addr in addrs {
+                self.sock_send(&msg, addr);
+            }
+            true
+        } else {
+            let Role::Guest {
+                host: Some(host),
+                id: Some(_),
+                ..
+            } = &self.role
+            else {
+                return false;
+            };
+            let host = *host;
+            self.sock_send(&Msg::CodemodUnreliable { payload }, host);
+            true
+        }
+    }
+
     /// The host's NPCs as it draws them now; [`Session::tick`] sends them at [`NPC_HZ`]
     /// (host only).
     pub fn set_npcs(&mut self, npcs: Vec<NpcState>) {
@@ -1312,6 +1401,14 @@ impl Session {
         self.world.hit_seq = self.world.hit_seq.wrapping_add(1);
         let msg = Msg::Hit { id: self.world.hit_seq, by, hit };
         self.send_hit_copies(msg, addr);
+    }
+
+    /// A blow met guest `id`'s block in the host's world: the state passed on to the other
+    /// players counts it ([`PlayerState::blocks`], host only).
+    pub fn count_block_hit(&mut self, id: u8) {
+        if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+            p.block_hits = p.block_hits.wrapping_add(1);
+        }
     }
 
     /// The host's game clock now; [`Session::tick`] sends it every [`CLOCK_EVERY`].
@@ -1557,7 +1654,7 @@ impl Session {
         self.receive(now);
         self.check_peers(now);
         self.send_due_hit_copies(now);
-        if let Role::Guest { candidates, host, token, lobby, name, id, last_heard, last_hello, host_lost, asked, gone } = &mut self.role {
+        if let Role::Guest { candidates, host, token, lobby, name, id, last_heard, last_hello, host_lost, asked, gone, .. } = &mut self.role {
             if *gone {
                 self.world.hit_copies.clear();
                 return;
@@ -1735,6 +1832,9 @@ impl Session {
             return;
         }
         if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
+            return;
+        }
+        if matches!(msg, Msg::Restarting) && !self.supports(to, features::RESTART) {
             return;
         }
         if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
@@ -1936,6 +2036,7 @@ impl Session {
                 };
                 p.last_heard = now;
                 let id = p.id;
+                let block_hits = p.block_hits;
                 let back = std::mem::take(&mut p.lost);
                 let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
                 if !stale {
@@ -1947,6 +2048,8 @@ impl Session {
                 if stale {
                     return;
                 }
+                // The blows its block took are the host's count, not the guest's.
+                let state = PlayerState { blocks: block_hits, ..state };
                 let relay = Msg::State { id, seq, state };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
@@ -2056,6 +2159,10 @@ impl Session {
                     self.push_event(Event::ReviveAsked { by, target, perks });
                 }
             }
+            Msg::CodemodUnreliable { payload } => {
+                let Some(id) = peer else { return };
+                self.push_event(Event::CodemodUnreliable { id, payload });
+            }
             Msg::ReviveAnswer { by, answer, .. } => {
                 // The answering player is the sender, whatever `target` says
                 // (`crate::world` drops one that names another).
@@ -2069,7 +2176,7 @@ impl Session {
                 }
             }
             // Dropped by the guard: only the host sends these.
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } | Msg::Restarting => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
             // Checked by the guard (size, the sender's own id, rate); late and repeated
             // frames end here, the rest wait for [`Session::relay_voice`].
@@ -2136,8 +2243,14 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
-        let Role::Guest { host, token, id, last_heard, host_lost, gone, .. } = &mut self.role else { return };
+        let Role::Guest { host, token, id, last_heard, host_lost, restarting, gone, .. } = &mut self.role else { return };
         if *gone {
+            return;
+        }
+        // The host's game starts again for a load (#5908): nothing more of the old run
+        // counts (a state late on the way would say the host is back); the new run's answer
+        // to this guest's Hello ends the wait, and so do a goodbye and a kick.
+        if *restarting && !matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Bye { id: 0 } | Msg::Kicked { .. }) {
             return;
         }
         // An answer must prove the lobby's secret: one that does not is forged.
@@ -2179,7 +2292,21 @@ impl Session {
             _ if self.host_agreement.is_none() => return,
             _ => {}
         }
+        // The lane is taken only from a host that agreed to it (`handle` drops the rest).
+        if matches!(msg, Msg::Restarting) {
+            // Only from the host that welcomed this guest, once.
+            let told = id.is_some() && !*restarting;
+            if told {
+                *restarting = true;
+                *host_lost = true;
+                *last_heard = now;
+                self.world.hit_copies.clear();
+                self.push_event(Event::HostRestarting);
+            }
+            return;
+        }
         *last_heard = now;
+        *restarting = false;
         let back = std::mem::take(host_lost);
         let me = *id;
         if back {
@@ -2341,6 +2468,9 @@ impl Session {
                 let here_ms = self.started.elapsed().as_millis() as u32;
                 self.push_event(Event::Actors { ms, here_ms, poses });
             }
+            Msg::CodemodUnreliable { payload } => {
+                self.push_event(Event::CodemodUnreliable { id: 0, payload });
+            }
             Msg::Lines { seq, lines } => {
                 if self.world.heard_lines.is_some_and(|l| !fresh(seq, l)) {
                     return;
@@ -2384,8 +2514,8 @@ impl Session {
                     self.push_event(Event::ItemUse(u));
                 }
             }
-            // A guest's messages, for the host only.
-            Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping => {}
+            // A guest's messages, for the host only; the host's restart is taken above.
+            Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping | Msg::Restarting => {}
         }
     }
 
@@ -2396,6 +2526,21 @@ impl Session {
         }
         self.peers.push(Peer::new(peer, now));
         true
+    }
+
+    /// Tell every guest this host's game starts again to load a save
+    /// ([`Msg::Restarting`]), [`BYE_COPIES`] times, [`BYE_GAP`] apart, as a goodbye goes.
+    /// Nothing on a guest.
+    fn restarting(&self) {
+        if !self.is_host() {
+            return;
+        }
+        for i in 0..BYE_COPIES {
+            if i > 0 {
+                std::thread::sleep(BYE_GAP);
+            }
+            self.to_all(&Msg::Restarting);
+        }
     }
 
     fn relay_bye(&self, id: u8) {
@@ -2584,6 +2729,11 @@ impl Link {
         self.with(|s| s.send_reliable(to, item))
     }
 
+    /// [`Session::send_codemod_unreliable`].
+    pub fn send_codemod_unreliable(&self, to: Option<u8>, payload: Vec<u8>) -> bool {
+        self.with(|s| s.send_codemod_unreliable(to, payload))
+    }
+
     pub fn traffic(&self) -> Vec<Traffic> {
         self.with(|s| s.traffic())
     }
@@ -2615,6 +2765,11 @@ impl Link {
     /// [`Session::send_hit_to`].
     pub fn send_hit_to(&self, id: u8, by: u32, hit: HitView) {
         self.with(|s| s.send_hit_to(id, by, hit));
+    }
+
+    /// [`Session::count_block_hit`].
+    pub fn count_block_hit(&self, id: u8) {
+        self.with(|s| s.count_block_hit(id));
     }
 
     /// [`Session::set_clock`].
@@ -2715,6 +2870,15 @@ impl Link {
     /// Stop without saying Bye: the game starts again (to load a save) and comes back
     /// with the same token before the host even marks it lost.
     pub fn abandon(mut self) {
+        self.quiet = true;
+    }
+
+    /// A host whose game starts again to load a save, its new run hosting the same lobby:
+    /// tells its guests so ([`Msg::Restarting`]), then stops without a Bye, so each guest
+    /// says why it waits and waits for the new run (#5908). On a guest, as
+    /// [`Link::abandon`].
+    pub fn hand_over(mut self) {
+        self.with(|s| s.restarting());
         self.quiet = true;
     }
 
@@ -2836,6 +3000,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&state.attacks.to_le_bytes());
             b.push(state.attack_kind);
             b.extend_from_slice(&state.reloads.to_le_bytes());
+            b.push(state.blocks);
             let worn = state.worn();
             b.push(worn.len() as u8);
             for w in worn {
@@ -2856,6 +3021,12 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
+        // An empty body on the host-restart lane (#5908).
+        Msg::Restarting => {
+            b.push(32);
+            b.extend_from_slice(&features::RESTART.to_le_bytes());
+            b.extend_from_slice(&0u16.to_le_bytes());
+        }
         Msg::Rel { epoch, frame } => {
             b.push(30);
             b.extend_from_slice(&epoch.to_le_bytes());
@@ -2880,6 +3051,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.push(n.flags);
                 b.extend_from_slice(&n.weapon.to_le_bytes());
                 b.push(n.attacks);
+                b.push(n.blocks);
                 b.extend_from_slice(&n.furniture.to_le_bytes());
                 b.extend_from_slice(&n.base.to_le_bytes());
                 b.extend_from_slice(&((n.level & 0x7FFF) | if n.hostile { 0x8000 } else { 0 }).to_le_bytes());
@@ -2895,7 +3067,15 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&hit.dealt.to_le_bytes());
             b.extend_from_slice(&hit.weapon.to_le_bytes());
             b.extend_from_slice(&hit.location.to_le_bytes());
-            b.push(u8::from(hit.critical));
+            // Hit-kind byte: bit 0 = critical (0x01), bit 1 = power (0x02); bits 2..=7 unassigned.
+            let mut hit_bits = 0u8;
+            if hit.critical {
+                hit_bits |= HIT_BIT_CRITICAL;
+            }
+            if hit.power {
+                hit_bits |= HIT_BIT_POWER;
+            }
+            b.push(hit_bits);
             match hit.limb {
                 Some(l) => {
                     b.push(1);
@@ -3013,6 +3193,12 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 p.write(&mut b);
             }
         }
+        Msg::CodemodUnreliable { payload } => {
+            b.push(45);
+            let payload = &payload[..payload.len().min(crate::codemod_net::CODEMOD_UNREL_MAX)];
+            b.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            b.extend_from_slice(payload);
+        }
     }
     b
 }
@@ -3063,6 +3249,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             state.attacks = r.u16()?;
             state.attack_kind = r.u8()?;
             state.reloads = r.u16()?;
+            state.blocks = r.u8()?;
             let n = r.u8()? as usize;
             if n > MAX_WORN {
                 return None;
@@ -3139,20 +3326,25 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 let reference = r.u32()?;
                 let feet = [r.finite()?, r.finite()?, r.finite()?];
                 let (heading, pitch) = (r.finite()?, r.finite()?);
-                let (flags, weapon, attacks, furniture, base, level, look, space) = (r.u8()?, r.u32()?, r.u8()?, r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u32()?);
-                npcs.push(NpcState { reference, feet, heading, pitch, flags, weapon, attacks, furniture, base, level: level & 0x7FFF, all_levels: look & 128 != 0, rolls: look & 127, hostile: level & 0x8000 != 0, space });
+                let (flags, weapon, attacks, blocks, furniture, base, level, look, space) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?, r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u32()?);
+                npcs.push(NpcState { reference, feet, heading, pitch, flags, weapon, attacks, blocks, furniture, base, level: level & 0x7FFF, all_levels: look & 128 != 0, rolls: look & 127, hostile: level & 0x8000 != 0, space });
             }
             Msg::Npcs { seq, npcs }
         }
         10 => {
             let (id, by) = (r.u16()?, r.u32()?);
-            let (target, dealt, weapon, location, critical) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()? != 0);
+            // Hit-kind byte: bit 0 = critical (0x01), bit 1 = power (0x02); reject unknown bits (0xFC).
+            let (target, dealt, weapon, location, hit_bits) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()?);
+            if hit_bits & !HIT_BITS_KNOWN != 0 {
+                return None;
+            }
+            let (critical, power) = (hit_bits & HIT_BIT_CRITICAL != 0, hit_bits & HIT_BIT_POWER != 0);
             let limb = match r.u8()? {
                 0 => None,
                 1 => Some(LimbView { condition: r.u16()?, health_percent: r.finite64()?, damage: r.finite64()?, points: r.u8()? != 0 }),
                 _ => return None,
             };
-            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, limb } }
+            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, power, limb } }
         }
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
@@ -3241,14 +3433,23 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let (id, body) = extension(b)?;
-            let msg = match id {
-                features::VOICE => Msg::Voice(voice::decode(body)?),
-                features::ITEM_USE => Msg::ItemUse(item_use::decode(body)?),
+            let msg = match extension(b)? {
+                (features::VOICE, body) => Msg::Voice(voice::decode(body)?),
+                (features::RESTART, []) => Msg::Restarting,
+                (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
                 _ => return None,
             };
             r.0 = &[];
             msg
+        }
+        45 => {
+            let n = usize::from(r.u16()?);
+            if n > crate::codemod_net::CODEMOD_UNREL_MAX {
+                return None;
+            }
+            Msg::CodemodUnreliable {
+                payload: r.take(n)?.to_vec(),
+            }
         }
         _ => return None,
     };
@@ -3390,11 +3591,12 @@ mod tests {
                     attacks: 65535,
                     attack_kind: attack::POWER_LEFT,
                     reloads: 3,
+                    blocks: 250,
                     worn: [1, 2, 3, 0, 0, 0, 0, 0, 0, 0],
                     worn_len: 3,
                     pipboy: 2,
                     furniture: 0x0011_C601,
-                    more: more_flag::SWIMMING,
+                    more: more_flag::SWIMMING | more_flag::BLOCKING,
                     emote: EmoteState { id: 5, variant: 1, phase: emote::STAY, step: 2, t: 3.25 },
                     ..state(4.0)
                 },
@@ -3404,17 +3606,73 @@ mod tests {
             Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
             Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
+            Msg::Restarting,
         ] {
             assert_eq!(decode(&encode(&msg)), Some(msg));
         }
     }
 
     fn npc(reference: u32) -> NpcState {
-        NpcState { reference, feet: [1.5, -2.0, 300.25], heading: 1.0, pitch: -0.25, flags: npc_flag::MOVING | npc_flag::DRAWN, weapon: 0x0E37, attacks: 200, furniture: 0, base: 0x00AB_C104, level: 20, all_levels: true, rolls: 3, hostile: true, space: 0xDA726 }
+        NpcState { reference, feet: [1.5, -2.0, 300.25], heading: 1.0, pitch: -0.25, flags: npc_flag::MOVING | npc_flag::DRAWN, weapon: 0x0E37, attacks: 200, blocks: npc_block::BLOCKING | 5, furniture: 0, base: 0x00AB_C104, level: 20, all_levels: true, rolls: 3, hostile: true, space: 0xDA726 }
+    }
+
+    #[test]
+    fn every_more_flag_is_a_bit_of_its_own() {
+        // Two states on one bit are read as each other (a held block as a loading screen).
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING];
+        let mut seen = 0u8;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b:#04x} is one bit");
+            assert_eq!(seen & b, 0, "{b:#04x} is taken twice");
+            seen |= b;
+        }
+        assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40, leaving 0x20 for LOADING");
+        assert_eq!(seen & 0x80, 0, "0x80 remains unassigned");
+    }
+
+    #[test]
+    fn a_block_is_told_and_counted_on_the_wire() {
+        // Blocking rides its own bit, not the aiming one, and the count goes with the state.
+        let s = PlayerState { flags: flag::DRAWN, more: more_flag::BLOCKING, blocks: 9, ..state(1.0) };
+        let Some(Msg::State { state: got, .. }) = decode(&encode(&Msg::State { id: 1, seq: 1, state: s })) else { panic!() };
+        assert_eq!((got.more & more_flag::BLOCKING, got.blocks, got.has(flag::AIMING)), (more_flag::BLOCKING, 9, false));
+        let n = NpcState { blocks: npc_block::BLOCKING | 3, ..npc(5) };
+        let Some(Msg::Npcs { npcs, .. }) = decode(&encode(&Msg::Npcs { seq: 1, npcs: vec![n] })) else { panic!() };
+        assert_eq!(npcs[0].blocks, npc_block::BLOCKING | 3);
+        // A full packet of NPCs still fits one datagram with the longer states.
+        assert!(encode(&Msg::Npcs { seq: 1, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() }).len() <= 1200);
+    }
+
+    #[test]
+    fn a_power_attack_goes_with_a_hit() {
+        // Magic (5), kind (1), id (2), by (4), target (4), dealt (4), weapon (4) and location (4) = 28.
+        const HIT_BITS_AT: usize = 28;
+        // Round-trip neither, critical-only, power-only and both, checking both the exact wire bit
+        // and the decoded fields (power-only 0x02 must never decode as critical).
+        for (critical, power, expected_byte) in [
+            (false, false, 0x00),
+            (true, false, HIT_BIT_CRITICAL),
+            (false, true, HIT_BIT_POWER),
+            (true, true, HIT_BIT_CRITICAL | HIT_BIT_POWER),
+        ] {
+            let msg = Msg::Hit { id: 1, by: 0, hit: HitView { critical, power, ..hit(3) } };
+            let encoded = encode(&msg);
+            assert_eq!(encoded[HIT_BITS_AT], expected_byte, "wire byte for critical={critical} power={power}");
+            let Some(Msg::Hit { hit: got, .. }) = decode(&encoded) else { panic!("valid hit_bits {expected_byte:#04x} must decode") };
+            assert_eq!((got.critical, got.power), (critical, power));
+            assert_eq!(decode(&encoded), Some(msg));
+        }
+        // Reject every unassigned bit in the hit-kind byte (bits 2..=7) and combinations with them.
+        let base = encode(&Msg::Hit { id: 1, by: 0, hit: hit(3) });
+        for bad in [0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x05, 0x06, 0x07, 0xFF] {
+            let mut b = base.clone();
+            b[HIT_BITS_AT] = bad;
+            assert_eq!(decode(&b), None, "unassigned hit-kind bits {bad:#04x} must be rejected");
+        }
     }
 
     fn hit(target: u32) -> HitView {
-        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
+        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, power: false, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
     }
 
     fn line() -> LineView {
@@ -3426,7 +3684,7 @@ mod tests {
     }
 
     fn pose(reference: u32) -> ActorPose {
-        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3 }.quantised()
+        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3, blocks: npc_block::BLOCKING | 9 }.quantised()
     }
 
     #[test]
@@ -3435,7 +3693,7 @@ mod tests {
             Msg::Npcs { seq: 7, npcs: Vec::new() },
             Msg::Npcs { seq: u32::MAX, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() },
             Msg::Hit { id: 65_000, by: 0, hit: hit(0x00AB_C104) },
-            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, limb: None } },
+            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None } },
             Msg::Unlock { reference: 0x0001_2345, terminal: true },
             Msg::Clock(ClockView { year: 2281.0, month: 9.0, day: 19.0, hour: 13.25, days_passed: 6.05 }),
             Msg::Scene(SceneView::default()),
@@ -3476,6 +3734,16 @@ mod tests {
             assert!(decode(&encode(&Msg::Lines { seq: 1, lines: vec![LineView { remaining: bad, ..line() }] })).is_none());
             assert!(decode(&encode(&Msg::Scene(SceneView { mods: vec![(1, bad)], ..SceneView::default() }))).is_none());
         }
+    }
+
+    #[test]
+    fn codemod_wire_rejects_legacy_frames() {
+        let msg = Msg::CodemodUnreliable { payload: vec![1, 2, 3] };
+        let bytes = encode(&msg);
+        assert_eq!(decode(&bytes), Some(msg));
+        let mut old = bytes;
+        old[4] = 200;
+        assert!(decode(&old).is_none());
     }
 
     /// Every world list on the wire has its bound: one past it does not parse.
@@ -4179,7 +4447,7 @@ mod tests {
         assert!(decode(&look).is_none());
         // Too many worn items.
         let mut s = encode(&Msg::State { id: 1, seq: 1, state: state(1.0) });
-        let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2;
+        let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2 + 1;
         assert_eq!(s[worn_at], 0);
         s[worn_at] = MAX_WORN as u8 + 1;
         assert!(decode(&s).is_none());
@@ -4806,6 +5074,103 @@ mod tests {
             }
             assert_eq!(seen.contains(&Event::HostGone), !quiet, "quiet {quiet}: {seen:?}");
         }
+    }
+
+    /// A host whose game starts again to load a save says so before it goes (#5908): its
+    /// guest is told once (each copy taken once), is not told the host was lost or gone
+    /// while it waits, and the new run on the same port welcomes it back as the same player.
+    #[test]
+    fn a_host_restarting_for_a_load_is_waited_for_and_comes_back() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+        let id = a.id().unwrap();
+
+        // The old run tells its guests and goes without a goodbye.
+        host.restarting();
+        drop(host);
+        let mut seen = run(&mut [&mut a], &mut clock, step, |seen| seen[0].contains(&Event::HostRestarting));
+        for _ in 0..20 {
+            clock += step;
+            a.tick(clock);
+            seen[0].extend(a.take_events());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(seen[0].iter().filter(|e| **e == Event::HostRestarting).count(), 1, "told once: {:?}", seen[0]);
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::HostGone | Event::HostBack)), "{:?}", seen[0]);
+
+        // A long load: past LOST_AFTER the guest is not told the host was lost as well.
+        clock += LOST_AFTER + Duration::from_secs(1);
+        a.tick(clock);
+        let events = a.take_events();
+        assert!(!events.iter().any(|e| matches!(e, Event::HostLost | Event::HostGone)), "{events:?}");
+
+        // The new run hosts on the same port: the guest is back, the same player.
+        let mut host = Session::host(addr.port(), secret()).unwrap();
+        let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].contains(&Event::HostBack) && seen[0].iter().any(|e| matches!(e, Event::Joined { .. })));
+        assert_eq!(a.id(), Some(id), "the same player again");
+        assert!(!seen[1].iter().any(|e| matches!(e, Event::HostGone | Event::HostRestarting)), "{:?}", seen[1]);
+
+        // A later quiet spell of the new run is a host lost again, as ever.
+        drop(host);
+        clock += LOST_AFTER + Duration::from_secs(1);
+        a.tick(clock);
+        assert!(a.take_events().contains(&Event::HostLost));
+    }
+
+    /// A host whose new run never comes (the load failed and nothing hosts again): the guest
+    /// waits GRACE, then is told the host is gone, so its game says the lobby ended (#5908).
+    #[test]
+    fn a_host_restarting_that_never_comes_back_is_gone_after_grace() {
+        let (mut host, mut g, _) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+        host.restarting();
+        drop(host);
+        run(&mut [&mut a], &mut clock, step, |seen| seen[0].contains(&Event::HostRestarting));
+        clock += GRACE - Duration::from_secs(1);
+        a.tick(clock);
+        assert!(!a.take_events().contains(&Event::HostGone), "not before GRACE");
+        clock += Duration::from_secs(2);
+        a.tick(clock);
+        assert!(a.take_events().contains(&Event::HostGone));
+    }
+
+    /// A Link handed over (a host's load, [`Link::hand_over`]) tells its guest it restarts
+    /// and says no goodbye; a guest's own Restarting is refused by the host's guard and
+    /// changes nothing there.
+    #[test]
+    fn a_handed_over_link_tells_its_guest_and_a_guest_cannot_say_it() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        host.set_state(state(5.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::State { .. })));
+        // The guest says it restarts: only the host may; the host's guest stays.
+        let _ = a.transport.send_to(&encode(&Msg::Restarting), addr);
+        let seen = run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[1].iter().filter(|e| matches!(e, Event::State { .. })).count() >= 5);
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::Left(_) | Event::Lost(_))), "{:?}", seen[0]);
+        assert!(!seen[1].contains(&Event::HostRestarting), "{:?}", seen[1]);
+
+        Link::new(host).unwrap().hand_over();
+        let mut seen = Vec::new();
+        for _ in 0..200 {
+            clock += step;
+            a.tick(clock);
+            seen.extend(a.take_events());
+            if seen.contains(&Event::HostRestarting) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(seen.contains(&Event::HostRestarting) && !seen.contains(&Event::HostGone), "{seen:?}");
     }
 
     /// A guest that stops hearing the host reports it lost, keeps saying Hello, and

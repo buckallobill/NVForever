@@ -221,10 +221,21 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
     stand still, the running game clock stops (only the waited hours are added), and
     scripts run their MenuMode blocks (code 1012), not their GameMode blocks. Whether the
     picture stands still as well is the menu pause switch (`--menu-pause`).
-    A script that counts real seconds across GameMode runs is stopped part-way by a
-    wait: the Strip's street-light show (VStreetLighting) waited through leaves its
-    beams on by day until the next night [observed: NVForever, #5766]; whether the
-    original does the same is observer check 5766-strip-lights-after-a-wait.
+    One exception, for quests: after each hour passes, the GameMode block of every
+    running quest's script runs once, and GetSecondsPassed in that run is the seconds
+    of play the hour stands for (3600 over TimeScale: 120 s at 30)
+    (`fnv_game::Game::run_quests_for_waited_hour`). The game clock is not moved for it:
+    object scripts, timers and the first GameMode run after the menu count no waited
+    time. Why: a quest that counts seconds of play across GameMode runs was stopped
+    part-way by a wait that ran MenuMode blocks only. The Strip's street-light show
+    (VStreetLighting) sets `LightsOn` only after its last stage, and by day turns the
+    lamps off only when `LightsOn` is 1, so a wait begun during the dusk show left the
+    beams on by day until the next night [observed: NVForever before the change, #5766].
+    Now the show's stages finish in the first waited hours of the night and the day
+    branch turns the lamps off [hypothesis: the original's wait runs quest scripts
+    during the waited hours; observer check 5766-strip-lights-after-a-wait settles it,
+    and if its beams stay on, this exception goes]. A save made with the beams stuck on
+    keeps them on until the next night's show ends, by the script's own rule.
   - The people (actors living by their packages, `--npc-packages`). They stand still
     while the menu is up, like everything else. For each hour that passes in it:
     1. every actor the periodic choice covers chooses its package for the new hour

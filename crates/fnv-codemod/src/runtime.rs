@@ -99,7 +99,13 @@ const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 /// uploaded feature matrices (docs/design/code-mods-0.4-animation.md §5.2).
 pub const MOTION_HOSTCALL_FUEL: usize = 4 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
-const VISUAL_EPOCHS: u64 = 2;
+/// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
+/// tick only with this much left.
+const VISUAL_TARGET_EPOCHS: u64 = 2;
+/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
+/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
+/// only a runaway one (#8093).
+const VISUAL_EPOCHS: u64 = 16;
 /// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
 /// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
 const AUDIO_EPOCHS: u64 = 4;
@@ -820,6 +826,19 @@ impl Host {
         Ok(())
     }
 
+    /// Install the API 0.3 Pillar 1 (Phase 3A) engine bridge (`coop-net`).
+    pub fn set_phase3a_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase3a::Phase3aHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 3A host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase3a(adapter);
+        Ok(())
+    }
+
     /// Install the API 0.3 Pillar 2 (Phase 3B) engine bridge (`world-builder`).
     pub fn set_phase3b_host(
         &mut self,
@@ -1033,8 +1052,12 @@ impl Host {
                 version.pre.is_empty(),
                 "{name} is incompatible with code-mod API {api}"
             );
-            let rule = capabilities::import_rule(import_api, (version.major, version.minor, version.patch), interface)?;
-            if rule == ImportRule::Ungated {
+            if capabilities::import_rule(
+                import_api,
+                (version.major, version.minor, version.patch),
+                interface,
+            )? == ImportRule::Ungated
+            {
                 continue;
             }
             let (functions, type_only): (Vec<_>, _) = match item.ty {
@@ -1066,12 +1089,6 @@ impl Host {
                 }
                 _ => (Vec::new(), false),
             };
-            // Local events share reserved WIT types with coop-net. Type-only
-            // imports preserve the ABI without granting access to networking.
-            ensure!(
-                rule != ImportRule::TypesOnly || type_only,
-                "interface {interface} is reserved and unavailable"
-            );
             // The bundled interpreter imports APIs for every script mod, so its
             // shared superset is not per-package declarations. Script packages check
             // declared `script-permissions` against `manifest.permissions` above, and
@@ -2280,7 +2297,11 @@ impl Host {
         if !self.call_stack.is_empty() {
             return;
         }
-        let kind_bit = event.kind().bit();
+        let kind = event.kind();
+        if kind.is_network() && ownership::lock(&self.scope).phase3a().is_none() {
+            return;
+        }
+        let kind_bit = kind.bit();
         let is_interop_topic = matches!(event, crate::phase3a::EventV03::InteropTopic { .. });
         let target_mod_id = event.target_mod_id().map(str::to_owned);
         let wit_event = v03::to_wit_event_v03(&event);
@@ -2303,6 +2324,9 @@ impl Host {
                     | crate::phase3a::EventV03::SimAgentMaterialized(_)
                     | crate::phase3a::EventV03::SimAgentDematerialized(_)
             );
+            if kind.is_network() && !data.permissions.contains("net.sync") {
+                continue;
+            }
             if is_interop_topic && !data.permissions.contains("interop.call") {
                 continue;
             }
@@ -3126,7 +3150,7 @@ impl Host {
             let Some(tier) = visual.as_mut() else {
                 continue;
             };
-            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_EPOCHS as u32 {
+            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_TARGET_EPOCHS as u32 {
                 break;
             }
             tier.set_time(self.time);
@@ -3454,7 +3478,7 @@ mod phase2c1_tests;
 mod phase2d_tests;
 
 #[cfg(test)]
-mod reserved_net_tests;
+mod phase3a_tests;
 #[cfg(test)]
 mod phase3b_tests;
 #[cfg(test)]

@@ -600,7 +600,7 @@ fn a_save_holding_mcm_stopped_loads_with_mcm_running() {
 fn pause_column_drawn(state: ScriptState) -> usize {
     let mut app = App::new();
     app.init_resource::<Paused>().insert_resource(Page::Main).init_resource::<Settings>();
-    app.insert_resource(PauseView { view_mode: tests::CLASSIC_VIEW, ..default() })
+    app.insert_resource(PauseView::default())
         .init_resource::<LoadList>()
         .init_resource::<PauseStatus>()
         .init_resource::<crate::pad::PadGlyphs>()

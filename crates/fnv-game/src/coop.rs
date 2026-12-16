@@ -150,6 +150,30 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 // scripts), so each fires once per world. `player.HasPerk` and `player.GetItemCount` stay
 // the host's.
 //
+// ---- triggers that ask the player's perks -------------------------------------------
+//
+// A placed trigger whose `OnTriggerEnter player` (or `OnTrigger player`) block asks
+// `player.HasPerk` and names no story (the Wild Wasteland traits' messages at the
+// special places: SCPT GenericWildWastelandTriggerSCRIPT, WWRatCaveSoundScript,
+// WWHolyFragGrenadeSoundScript, WWOwenBeruSoundScript) is
+// set off by any player who walks into it, run on the host for that player
+// ([`Game::coop_acting`]):
+// - `player.HasPerk` is that player's character's, as its own game told the host
+//   ([`Game::coop_player_perks`]);
+// - what the script shows and plays for "the player" (`ShowMessage`, `PlaySound`) goes to
+//   that player alone ([`CoopNotice`]), as in the original it reaches only the one
+//   player there is;
+// - what it does to the world (enabling things) is the world's, seen by all.
+// Each player gets such a trigger once, as each would in its own game [design]: a guest's
+// run has variables of its own (its `doonce`), and the trigger's own `disable` or
+// `MarkForDelete` spends it for the player it ran for ([`Game::coop_trigger_spent`]) and
+// leaves it standing for the others. In a co-op game the host's own player is kept the
+// same way, also alone, so a trigger it set off before anyone joined is still there for a guest who comes
+// later; the host never sees it again, as when it was disabled. The host's spent set is in
+// the save ([`GameSnapshot::perk_triggers_spent`]); a guest's, and the guests' variables,
+// are kept for the session. A save made before this keeps its triggers already disabled
+// disabled: a guest does not get those. Single player is as it was.
+//
 // Ambient creatures count too (a perched bird that takes off when someone comes near): the
 // script of a placed creature that names no story and reacts to the player's distance in
 // a GameMode block takes the nearest player's distance as the encounters' do, so such a
@@ -188,6 +212,8 @@ const ADD_SCRIPT_PACKAGE: u16 = 0x1097;
 const START_COMBAT: u16 = 0x1016;
 const GET_DISTANCE: u16 = 0x1001;
 const START_QUEST: u16 = 0x1036;
+/// HasPerk (`crate::functions::player`).
+const HAS_PERK: u16 = 0x11C1;
 /// The functions that read or move a quest's story: SetStage, GetStage, GetStageDone,
 /// SetObjectiveDisplayed, SetObjectiveCompleted, CompleteQuest, GetQuestRunning and
 /// GetQuestCompleted (`crate::functions`).
@@ -208,6 +234,9 @@ struct EncounterFacts {
     controls: BTreeSet<FormId>,
     /// One of its blocks makes it a core.
     core: bool,
+    /// One of its trigger blocks for the player asks the player's perks
+    /// ([`Game::coop_perk_trigger`]).
+    perk_trigger: bool,
     /// A GameMode block asks the player's distance.
     near: bool,
 }
@@ -302,9 +331,40 @@ fn encounter_facts(g: &Game, unit: &Compiled, days: Option<FormId>) -> Encounter
         let starts_off = enabled.iter().all(|r| g.world.placed.get(*r).is_some_and(|p| p.initially_disabled()));
         let trigger = event == Some(crate::game::event::ON_TRIGGER_ENTER) && by_player && enabled.len() >= 2 && starts_off;
         f.core |= respawn || ambush || trigger;
+        let on_trigger = matches!(event, Some(crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER));
+        f.perk_trigger |= on_trigger && by_player && b.calls.iter().any(|c| c.0 == HAS_PERK && c.1 == player);
         f.near |= event == Some(crate::game::event::GAME_MODE) && near;
     }
     f
+}
+
+/// The scripts on placed references with a trigger block for the player that asks the
+/// player's perks and name no story (the notes above).
+fn find_coop_perk_triggers(g: &Game) -> BTreeSet<FormId> {
+    let data = g.data;
+    let days = data.by_edid("GameDaysPassed");
+    let mut scripts: BTreeSet<FormId> = BTreeSet::new();
+    for &r in data.scripted_by_cell.values().chain(data.template_scripted_by_cell.values()).flatten() {
+        if let Some(s) = g.ref_script(r) {
+            scripts.insert(s);
+        }
+    }
+    scripts.into_iter().filter(|&s| data.script(s).is_some_and(|u| u.has_block(crate::game::event::ON_TRIGGER_ENTER) || u.has_block(crate::game::event::ON_TRIGGER))).filter(|&s| data.script(s).is_some_and(|u| {
+        let f = encounter_facts(g, u, days);
+        f.perk_trigger && !f.story
+    })).collect()
+}
+
+/// What a co-op host shows or plays for one other player alone: a script run on that
+/// player's behalf ([`Game::coop_acting`]) asked for it. The network side sends it to
+/// that player.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CoopNotice {
+    /// `ShowMessage` of a buttonless, non-box message without format arguments, for
+    /// player `to` (its actor).
+    Shown { to: FormId, message: FormId },
+    /// `PlaySound` (not placed), for player `to`.
+    Heard { to: FormId, sound: FormId, system: bool },
 }
 
 /// The forms the story's scripts name: every quest's script and stage results but those
@@ -1040,6 +1100,87 @@ impl Game<'_> {
     /// ([`Game::coop_encounters`]), with other players in the game.
     pub fn coop_encounter(&self, r: FormId) -> bool {
         !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_encounters().contains(&s))
+    }
+
+    /// The load order's triggers that ask the player's perks (the notes before
+    /// [`find_coop_encounters`]), found once.
+    pub fn coop_perk_triggers(&self) -> &BTreeSet<FormId> {
+        self.coop_perk_triggers.get_or_init(|| find_coop_perk_triggers(self))
+    }
+
+    /// `r`'s script is a trigger any player sets off that asks the player's perks
+    /// ([`Game::coop_perk_triggers`]) in a co-op game (a lobby hosted or joined, with or
+    /// without another player in it yet; single player is as it was): each
+    /// player has it once, the host's own too (its own `disable` is kept as "spent" so a
+    /// player who joins later still gets it; [`Game::spend_perk_trigger`]).
+    pub fn perk_trigger_script(&self, r: FormId) -> bool {
+        (self.coop_game || !self.coop_actors.is_empty())
+            && self.ref_script(r).is_some_and(|s| self.coop_perk_triggers().contains(&s))
+    }
+
+    /// `r`'s script is a trigger any player sets off that asks the player's perks
+    /// ([`Game::coop_perk_triggers`]), with other players in the game.
+    pub fn coop_perk_trigger(&self, r: FormId) -> bool {
+        !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_perk_triggers().contains(&s))
+    }
+
+    /// A perk trigger's script (`Game::coop_trigger_run`) disables or deletes the trigger
+    /// itself: it spends the trigger for the player it runs for, and the trigger stays for
+    /// the others. Whether `r` was that trigger (and so is left as it is).
+    pub fn spend_perk_trigger(&mut self, r: FormId) -> bool {
+        match self.coop_trigger_run {
+            Some((t, player)) if t == r => {
+                self.coop_trigger_spent.insert((t, player));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether another player's character holds `perk` ([`Game::coop_player_perks`]; a player
+    /// whose game has not told the host yet holds none).
+    pub fn coop_has_perk(&self, player: FormId, perk: FormId) -> bool {
+        self.coop_player_perks.get(&player).is_some_and(|p| p.contains(&perk))
+    }
+
+    /// Take a guest's perks (the forms it names that are perks of the load order) for its
+    /// actor `player`. A forged or stale form changes nothing it should not: the host asks
+    /// only about perks of its own data. Returns how many were kept.
+    pub fn set_coop_perks(&mut self, player: FormId, perks: &[u32]) -> usize {
+        if !self.is_coop_actor(player) {
+            return 0;
+        }
+        let kept: BTreeSet<FormId> = perks.iter().map(|&p| FormId(p)).filter(|p| self.data.perks.contains_key(p)).collect();
+        let n = kept.len();
+        self.coop_player_perks.insert(player, kept);
+        n
+    }
+
+    /// The messages and sounds for one other player alone that scripts asked for since
+    /// the last call.
+    pub fn take_coop_notices(&mut self) -> Vec<CoopNotice> {
+        std::mem::take(&mut self.coop_notices)
+    }
+
+    /// A message a co-op host's script showed for this player (a guest's game): shown in
+    /// the corner as `ShowMessage` shows one without buttons. A message with buttons or
+    /// format codes is not the host's to show here (it needs the script's variables or
+    /// the player's answer) and is left out.
+    pub fn coop_notice_message(&mut self, m: FormId) -> bool {
+        let Some(def) = self.data.messages.get(&m) else { return false };
+        if !def.buttons.is_empty() || self.message_flags(m) & 1 != 0 || self.message_disabled(m) {
+            return false;
+        }
+        let Some(text) = def.text.as_deref().and_then(|t| crate::functions::misc::format_message(t, &[])) else { return false };
+        let (icon, seconds) = (def.icon, def.display_seconds);
+        let text = self.expand_codes(&text);
+        self.emit(crate::trace::EventKind::MessageShown { message: m, text: Some(text.clone()), buttons: Vec::new(), hidden: Vec::new() });
+        let icon = match icon.and_then(|i| crate::nvse::record_value(self, i, "ICON", "")) {
+            Some(fnv_script::vm::XVal::Str(p)) => p,
+            _ => String::new(),
+        };
+        self.queue_corner_message(&text, &icon, seconds.map_or(crate::nvse_hud::CORNER_SECONDS, f64::from));
+        true
     }
 
     /// Where `r` is: its cell's space (worldspace or interior) and position.

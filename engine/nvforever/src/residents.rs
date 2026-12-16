@@ -2237,9 +2237,10 @@ fn hand_off_body(commands: &mut Commands, (spawned, root): (&mut bool, &mut Opti
     faded
 }
 
-/// A conversation or a greeting holds `actor` where it stands (`Core::think`).
+/// A conversation, a SayTo line between two actors or a greeting holds `actor` where it
+/// stands (`Core::think`).
 fn held_by_talk(game: &Game, ai: &Ai, actor: FormId) -> bool {
-    (game.in_actor_conversation(actor) && !game.conversation_moves(actor)) || ai.holds_for_chat(actor) || game.greets_player(actor)
+    (game.in_actor_conversation(actor) && !game.conversation_moves(actor)) || game.in_say_to_between_actors(actor) || ai.holds_for_chat(actor) || game.greets_player(actor)
 }
 
 /// The places around the player tried for an actor brought along through a door whose
@@ -3577,8 +3578,9 @@ impl Core {
         });
         // Whoever is on furniture, or getting off it, does not walk yet; nor do two actors
         // talking to each other (`fnv_ai::social`), unless the script that started their
-        // conversation allowed movement (`Game::conversation_moves`); nor one saying its
-        // Goodbye greeting at the player (`Game::greets_player`).
+        // conversation allowed movement (`Game::conversation_moves`); nor the two of a
+        // SayTo line between actors (`Game::in_say_to_between_actors`, #8281); nor one
+        // saying its Goodbye greeting at the player (`Game::greets_player`).
         let mut held: HashSet<u32> = self
             .list
             .iter()
@@ -4017,6 +4019,7 @@ impl Core {
                         | AiEvent::LookOver { .. }
                         | AiEvent::Search { .. }
                         | AiEvent::Hold { .. }
+                        | AiEvent::ToDoor { .. }
                         | AiEvent::Warn { .. }
                         | AiEvent::Close { .. }
                         | AiEvent::Pace { .. }
@@ -4368,6 +4371,10 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
         AiEvent::SearchLook { seconds, .. } => format!("looks about for {seconds:.0}s"),
         AiEvent::Hold { target, away } => format!(
             "stops and faces {}, {away:.0} units away",
+            if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
+        ),
+        AiEvent::ToDoor { target, length } => format!(
+            "runs to the load door {} went through, {length:.0} units to go, to follow",
             if *target == FormId::PLAYER_REF { "the player".to_string() } else { n(target) }
         ),
         AiEvent::Warn { target, away } => format!(

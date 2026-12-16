@@ -1,4 +1,5 @@
-//! API 0.3 host bindings for the `code-mod-host-v03` world and local events.
+//! API 0.3 host bindings: the `code-mod-host-v03` world, `coop-net` (`net.sync`),
+//! and `events-v03` (`events`).
 //!
 //! All 0.1 and 0.2 interfaces are mapped onto the existing generated modules so a
 //! 0.3 store reuses every 0.1 and 0.2 host implementation unchanged.
@@ -8,7 +9,10 @@ use super::{gameplay, types, v02, Data, ErrorCode};
 use crate::modifiers::LayerName;
 use crate::owned_handles::{self, HandleError, HandleToken, OwnedResource};
 use crate::phase2b1::Rgba;
-use crate::phase3a::{EventKindV03, EventV03};
+use crate::phase3a::{
+    self, EventKindV03, EventV03, LobbyStatus, ModSyncStatus, PeerInfo, Phase3aCommand,
+    ReplicatedEntityKind, ReplicatedEntitySpec, ReplicatedEntityState,
+};
 use crate::phase3b::{
     self, DoorPortalSpec, InteriorCellSpec, NavmeshQuad, NavmeshRegionSpec, Phase3bCommand,
     SpawnPoint, TerrainBrushKind, TerrainSculptSpec,
@@ -141,8 +145,129 @@ fn from_wit_quat(q: v02::vehicles::Quat) -> [f32; 4] {
     [q.x, q.y, q.z, q.w]
 }
 
+fn to_wit_quat(q: [f32; 4]) -> v02::vehicles::Quat {
+    v02::vehicles::Quat {
+        x: q[0],
+        y: q[1],
+        z: q[2],
+        w: q[3],
+    }
+}
+
+fn from_wit_entity_kind(k: coop_net::ReplicatedEntityKind) -> ReplicatedEntityKind {
+    match k {
+        coop_net::ReplicatedEntityKind::Weather => ReplicatedEntityKind::Weather,
+        coop_net::ReplicatedEntityKind::Quest => ReplicatedEntityKind::Quest,
+        coop_net::ReplicatedEntityKind::Vehicle => ReplicatedEntityKind::Vehicle,
+        coop_net::ReplicatedEntityKind::Prop => ReplicatedEntityKind::Prop,
+        coop_net::ReplicatedEntityKind::Custom => ReplicatedEntityKind::Custom,
+    }
+}
+
+fn to_wit_entity_kind(k: ReplicatedEntityKind) -> coop_net::ReplicatedEntityKind {
+    match k {
+        ReplicatedEntityKind::Weather => coop_net::ReplicatedEntityKind::Weather,
+        ReplicatedEntityKind::Quest => coop_net::ReplicatedEntityKind::Quest,
+        ReplicatedEntityKind::Vehicle => coop_net::ReplicatedEntityKind::Vehicle,
+        ReplicatedEntityKind::Prop => coop_net::ReplicatedEntityKind::Prop,
+        ReplicatedEntityKind::Custom => coop_net::ReplicatedEntityKind::Custom,
+    }
+}
+
+fn to_wit_peer_info(p: &PeerInfo) -> coop_net::PeerInfo {
+    coop_net::PeerInfo {
+        peer_id: p.peer_id,
+        name: p.name.clone(),
+        is_host: p.is_host,
+        ping_ms: p.ping_ms,
+    }
+}
+
+fn to_wit_mod_sync_status(s: ModSyncStatus) -> coop_net::ModSyncStatus {
+    match s {
+        ModSyncStatus::Matching => coop_net::ModSyncStatus::Matching,
+        ModSyncStatus::Missing => coop_net::ModSyncStatus::Missing,
+        ModSyncStatus::VersionMismatch => coop_net::ModSyncStatus::VersionMismatch,
+    }
+}
+
+fn to_wit_lobby_status(s: LobbyStatus) -> coop_net::LobbyStatus {
+    coop_net::LobbyStatus {
+        connected: s.connected,
+        is_host: s.is_host,
+        local_peer_id: s.local_peer_id,
+        peers: s.peers.iter().map(to_wit_peer_info).collect(),
+        mod_sync: s
+            .mod_sync
+            .into_iter()
+            .map(|e| coop_net::ModSyncEntry {
+                peer_id: e.peer_id,
+                mod_id: e.mod_id,
+                version: e.version,
+                sha256: e.sha256,
+                status: to_wit_mod_sync_status(e.status),
+            })
+            .collect(),
+    }
+}
+
+fn to_wit_entity_state(s: &ReplicatedEntityState) -> coop_net::ReplicatedEntityState {
+    coop_net::ReplicatedEntityState {
+        entity_key: s.entity_key.clone(),
+        owner_mod: s.owner_mod.clone(),
+        kind: to_wit_entity_kind(s.kind),
+        pos: to_wit_vec3(s.pos),
+        rot: to_wit_quat(s.rot),
+        vel: to_wit_vec3(s.vel),
+        meta: s.meta.clone(),
+        seq: s.seq,
+    }
+}
+
 pub(super) fn to_wit_event_v03(event: &EventV03) -> events_v03::EventV03 {
     match event {
+        EventV03::NetMessage {
+            sender_peer,
+            channel,
+            payload,
+            reliable,
+            ..
+        } => events_v03::EventV03::NetMessage(events_v03::NetMessageInfo {
+            sender_peer: *sender_peer,
+            channel: channel.clone(),
+            payload: payload.clone(),
+            reliable: *reliable,
+        }),
+        EventV03::ReplicatedStateChanged {
+            table_key,
+            entry_key,
+            value,
+            ..
+        } => events_v03::EventV03::ReplicatedStateChanged(events_v03::ReplicatedStateChangedInfo {
+            table_key: table_key.clone(),
+            entry_key: entry_key.clone(),
+            value: value.clone(),
+        }),
+        EventV03::ReplicatedEntityUpdated {
+            entity_key,
+            removed,
+            state,
+            ..
+        } => {
+            events_v03::EventV03::ReplicatedEntityUpdated(events_v03::ReplicatedEntityUpdatedInfo {
+                entity_key: entity_key.clone(),
+                removed: *removed,
+                state: state.as_ref().map(to_wit_entity_state),
+            })
+        }
+        EventV03::PeerJoined { peer } => {
+            events_v03::EventV03::PeerJoined(events_v03::PeerJoinedInfo {
+                peer: to_wit_peer_info(peer),
+            })
+        }
+        EventV03::PeerLeft { peer_id } => {
+            events_v03::EventV03::PeerLeft(events_v03::PeerLeftInfo { peer_id: *peer_id })
+        }
         EventV03::PortalTraversed {
             portal_handle,
             actor,
@@ -226,101 +351,386 @@ impl Data {
         Ok(())
     }
 
+    fn v03_net_stage(&self, is_mutation: bool) -> Result<(), types::Error> {
+        self.v03_stage("coop-net", "net.sync", is_mutation)?;
+        if self.scope.state().phase3a().is_none() {
+            return Err(failed("Code Mod multiplayer sync backend is unavailable"));
+        }
+        Ok(())
+    }
+
+    fn require_authoritative_host(&self, op: &str) -> Result<(), types::Error> {
+        let is_host = self
+            .scope
+            .state()
+            .phase3a()
+            .is_some_and(|h| h.is_authoritative_host());
+        if !is_host {
+            return Err(denied(format!(
+                "{op} is host-authoritative and cannot be called by a co-op client"
+            )));
+        }
+        Ok(())
+    }
+
+    fn check_replicated_entity_handle(
+        &self,
+        handle: coop_net::OwnedHandle,
+    ) -> Result<HandleToken, types::Error> {
+        let token = HandleToken::new(handle.token)
+            .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "invalid handle token"))?;
+        let owner = self.scope.owner.clone();
+        let state = self.scope.state();
+        if state
+            .handles()
+            .get(&owner, token, owned_handles::HandleKind::ReplicatedEntity)
+            .is_err()
+        {
+            return Err(gameplay::error(
+                ErrorCode::NotFound,
+                "unknown or foreign replicated-entity handle",
+            ));
+        }
+        Ok(token)
+    }
 }
 
-// Kept for the bundled interpreter and the reserved component ABI.
 impl coop_net::Host for Data {
     fn get_lobby_status(&mut self) -> coop_net::LobbyStatus {
-        coop_net::LobbyStatus { connected: false, is_host: false, local_peer_id: 0, peers: Vec::new(), mod_sync: Vec::new() }
+        if self.v03_net_stage(false).is_err() {
+            return to_wit_lobby_status(LobbyStatus::default());
+        }
+        let status = self
+            .scope
+            .state()
+            .phase3a()
+            .map(|h| h.lobby_status())
+            .unwrap_or_default();
+        to_wit_lobby_status(status)
     }
 
     fn send_to_peer(
         &mut self,
-        _peer_id: u32,
-        _channel: String,
-        _payload: Vec<u8>,
-        _reliable: bool,
+        peer_id: u32,
+        channel: String,
+        payload: Vec<u8>,
+        reliable: bool,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        if peer_id > u32::from(u8::MAX) {
+            return Err(invalid_arg(format!(
+                "peer-id {peer_id} exceeds maximum valid peer id {}",
+                u8::MAX
+            )));
+        }
+        phase3a::validate_net_key("channel", &channel).map_err(invalid_arg)?;
+        phase3a::validate_channel_payload(&payload, reliable).map_err(invalid_arg)?;
+        let cost = channel.len().saturating_add(payload.len());
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::SendToPeer {
+                peer_id,
+                channel,
+                payload,
+                reliable,
+            },
+        );
+        Ok(())
     }
 
     fn send_to_host(
         &mut self,
-        _channel: String,
-        _payload: Vec<u8>,
-        _reliable: bool,
+        channel: String,
+        payload: Vec<u8>,
+        reliable: bool,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        phase3a::validate_net_key("channel", &channel).map_err(invalid_arg)?;
+        phase3a::validate_channel_payload(&payload, reliable).map_err(invalid_arg)?;
+        let cost = channel.len().saturating_add(payload.len());
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::SendToHost {
+                channel,
+                payload,
+                reliable,
+            },
+        );
+        Ok(())
     }
 
     fn broadcast(
         &mut self,
-        _channel: String,
-        _payload: Vec<u8>,
-        _reliable: bool,
+        channel: String,
+        payload: Vec<u8>,
+        reliable: bool,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        phase3a::validate_net_key("channel", &channel).map_err(invalid_arg)?;
+        phase3a::validate_channel_payload(&payload, reliable).map_err(invalid_arg)?;
+        let cost = channel.len().saturating_add(payload.len());
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::Broadcast {
+                channel,
+                payload,
+                reliable,
+            },
+        );
+        Ok(())
     }
 
     fn set_replicated_state(
         &mut self,
-        _table_key: String,
-        _entry_key: String,
-        _value: Vec<u8>,
+        table_key: String,
+        entry_key: String,
+        value: Vec<u8>,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        self.require_authoritative_host("set-replicated-state")?;
+        phase3a::validate_net_key("table-key", &table_key).map_err(invalid_arg)?;
+        phase3a::validate_net_key("entry-key", &entry_key).map_err(invalid_arg)?;
+        phase3a::validate_replicated_value(&value).map_err(invalid_arg)?;
+        let cost = table_key
+            .len()
+            .saturating_add(entry_key.len())
+            .saturating_add(value.len());
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.can_insert_replicated_state(&owner, &self.id, &table_key, &entry_key) {
+            return Err(failed(format!(
+                "replicated state entry quota ({}) exceeded",
+                phase3a::MAX_REPLICATED_ENTRIES_PER_MOD
+            )));
+        }
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::SetReplicatedState {
+                table_key,
+                entry_key,
+                value,
+            },
+        );
+        Ok(())
     }
 
     fn delete_replicated_state(
         &mut self,
-        _table_key: String,
-        _entry_key: String,
+        table_key: String,
+        entry_key: String,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        self.require_authoritative_host("delete-replicated-state")?;
+        phase3a::validate_net_key("table-key", &table_key).map_err(invalid_arg)?;
+        phase3a::validate_net_key("entry-key", &entry_key).map_err(invalid_arg)?;
+        let cost = table_key.len().saturating_add(entry_key.len());
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::DeleteReplicatedState {
+                table_key,
+                entry_key,
+            },
+        );
+        Ok(())
     }
 
-    fn get_replicated_state(&mut self, _table_key: String, _entry_key: String) -> Option<Vec<u8>> {
-        None
+    fn get_replicated_state(&mut self, table_key: String, entry_key: String) -> Option<Vec<u8>> {
+        if self.v03_net_stage(false).is_err() {
+            return None;
+        }
+        if phase3a::validate_net_key("table-key", &table_key).is_err()
+            || phase3a::validate_net_key("entry-key", &entry_key).is_err()
+        {
+            return None;
+        }
+        self.scope
+            .state()
+            .phase3a()
+            .and_then(|h| h.get_replicated_state(&self.id, &table_key, &entry_key))
     }
 
-    fn list_replicated_keys(&mut self, _table_key: String) -> Vec<String> {
-        Vec::new()
+    fn list_replicated_keys(&mut self, table_key: String) -> Vec<String> {
+        if self.v03_net_stage(false).is_err() {
+            return Vec::new();
+        }
+        if phase3a::validate_net_key("table-key", &table_key).is_err() {
+            return Vec::new();
+        }
+        self.scope
+            .state()
+            .phase3a()
+            .map(|h| h.list_replicated_keys(&self.id, &table_key))
+            .unwrap_or_default()
     }
 
     fn register_replicated_entity(
         &mut self,
-        _spec: coop_net::ReplicatedEntitySpec,
+        spec: coop_net::ReplicatedEntitySpec,
     ) -> Result<coop_net::OwnedHandle, types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        self.require_authoritative_host("register-replicated-entity")?;
+        let domain = ReplicatedEntitySpec {
+            entity_key: spec.entity_key,
+            kind: from_wit_entity_kind(spec.kind),
+            pos: from_wit_vec3(spec.pos),
+            rot: from_wit_quat(spec.rot),
+            vel: from_wit_vec3(spec.vel),
+            meta: spec.meta,
+        };
+        let validated = phase3a::validate_replicated_entity_spec(&domain).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let current = state
+            .handles()
+            .owner_kind_len(&owner, owned_handles::HandleKind::ReplicatedEntity);
+        if current >= phase3a::MAX_REPLICATED_ENTITIES_PER_MOD {
+            return Err(failed(format!(
+                "replicated entity quota ({}) exceeded",
+                phase3a::MAX_REPLICATED_ENTITIES_PER_MOD
+            )));
+        }
+        if state.has_effective_entity_key(&owner, &self.id, &validated.entity_key) {
+            return Err(invalid_arg(format!(
+                "replicated entity key {:?} is already registered",
+                validated.entity_key
+            )));
+        }
+        let cost = 40usize
+            .saturating_add(validated.entity_key.len())
+            .saturating_add(validated.meta.len());
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        let token = state
+            .insert_handle(
+                &owner,
+                OwnedResource::new(owned_handles::HandleKind::ReplicatedEntity, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(scope_error)?;
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::RegisterReplicatedEntity {
+                token,
+                spec: validated,
+            },
+        );
+        Ok(coop_net::OwnedHandle {
+            token: token.get(),
+            kind: coop_net::NetHandleKind::ReplicatedEntity,
+        })
     }
 
     fn update_replicated_entity(
         &mut self,
-        _handle: coop_net::OwnedHandle,
-        _pos: types::Vec3,
-        _rot: v02::vehicles::Quat,
-        _vel: types::Vec3,
-        _meta: Option<Vec<u8>>,
+        handle: coop_net::OwnedHandle,
+        pos: types::Vec3,
+        rot: v02::vehicles::Quat,
+        vel: types::Vec3,
+        meta: Option<Vec<u8>>,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        self.require_authoritative_host("update-replicated-entity")?;
+        let token = self.check_replicated_entity_handle(handle)?;
+        let (pos, rot, vel) = phase3a::validate_replicated_entity_update(
+            from_wit_vec3(pos),
+            from_wit_quat(rot),
+            from_wit_vec3(vel),
+            meta.as_deref(),
+        )
+        .map_err(invalid_arg)?;
+        let cost = 40 + meta.as_ref().map_or(0, Vec::len);
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, cost) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state.record_phase3a_command(
+            &owner,
+            Phase3aCommand::UpdateReplicatedEntity {
+                token,
+                pos,
+                rot,
+                vel,
+                meta,
+            },
+        );
+        Ok(())
     }
 
     fn remove_replicated_entity(
         &mut self,
-        _handle: coop_net::OwnedHandle,
+        handle: coop_net::OwnedHandle,
     ) -> Result<(), types::Error> {
-        Err(failed("Code Mod multiplayer sync is unavailable"))
+        self.v03_net_stage(true)?;
+        self.require_authoritative_host("remove-replicated-entity")?;
+        let token = self.check_replicated_entity_handle(handle)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if !state.check_net_rate(&self.id, 16) {
+            return Err(failed("co-op mod channel rate limit exceeded"));
+        }
+        state
+            .release_handle(&owner, token, owned_handles::HandleKind::ReplicatedEntity)
+            .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        state.record_phase3a_command(&owner, Phase3aCommand::RemoveReplicatedEntity { token });
+        Ok(())
     }
 
     fn get_replicated_entity(
         &mut self,
-        _entity_key: String,
+        entity_key: String,
     ) -> Option<coop_net::ReplicatedEntityState> {
-        None
+        if self.v03_net_stage(false).is_err() {
+            return None;
+        }
+        if phase3a::validate_net_key("entity-key", &entity_key).is_err() {
+            return None;
+        }
+        self.scope
+            .state()
+            .phase3a()
+            .and_then(|h| h.get_replicated_entity(&self.id, &entity_key))
+            .map(|s| to_wit_entity_state(&s))
     }
 
     fn list_replicated_entities(&mut self) -> Vec<coop_net::ReplicatedEntityState> {
-        Vec::new()
+        if self.v03_net_stage(false).is_err() {
+            return Vec::new();
+        }
+        self.scope
+            .state()
+            .phase3a()
+            .map(|h| {
+                h.list_replicated_entities(&self.id)
+                    .iter()
+                    .map(to_wit_entity_state)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -1084,15 +1494,19 @@ impl render_fx::Host for Data {
     }
 }
 
-fn from_wit_event_kind_v03(kind: events_v03::EventKindV03) -> Option<EventKindV03> {
+fn from_wit_event_kind_v03(kind: events_v03::EventKindV03) -> EventKindV03 {
     match kind {
-        events_v03::EventKindV03::PortalTraversed => Some(EventKindV03::PortalTraversed),
-        events_v03::EventKindV03::InteropTopic => Some(EventKindV03::InteropTopic),
-        events_v03::EventKindV03::UiMenu => Some(EventKindV03::UiMenu),
-        events_v03::EventKindV03::SimAgentTick => Some(EventKindV03::SimAgentTick),
-        events_v03::EventKindV03::SimAgentMaterialized => Some(EventKindV03::SimAgentMaterialized),
-        events_v03::EventKindV03::SimAgentDematerialized => Some(EventKindV03::SimAgentDematerialized),
-        _ => None,
+        events_v03::EventKindV03::NetMessage => EventKindV03::NetMessage,
+        events_v03::EventKindV03::ReplicatedStateChanged => EventKindV03::ReplicatedStateChanged,
+        events_v03::EventKindV03::ReplicatedEntityUpdated => EventKindV03::ReplicatedEntityUpdated,
+        events_v03::EventKindV03::PeerJoined => EventKindV03::PeerJoined,
+        events_v03::EventKindV03::PeerLeft => EventKindV03::PeerLeft,
+        events_v03::EventKindV03::PortalTraversed => EventKindV03::PortalTraversed,
+        events_v03::EventKindV03::InteropTopic => EventKindV03::InteropTopic,
+        events_v03::EventKindV03::UiMenu => EventKindV03::UiMenu,
+        events_v03::EventKindV03::SimAgentTick => EventKindV03::SimAgentTick,
+        events_v03::EventKindV03::SimAgentMaterialized => EventKindV03::SimAgentMaterialized,
+        events_v03::EventKindV03::SimAgentDematerialized => EventKindV03::SimAgentDematerialized,
     }
 }
 
@@ -1300,18 +1714,18 @@ impl events_v03::Host for Data {
         if self.v03_stage("events-v03", "events", true).is_err() {
             return;
         }
-        if let Some(kind) = from_wit_event_kind_v03(kind) {
-            self.extensions.events_v03_mask |= kind.bit();
+        let kind = from_wit_event_kind_v03(kind);
+        if kind.is_network() && self.v03_net_stage(false).is_err() {
+            return;
         }
+        self.extensions.events_v03_mask |= kind.bit();
     }
 
     fn unsubscribe_v03(&mut self, kind: events_v03::EventKindV03) {
         if self.v03_stage("events-v03", "events", true).is_err() {
             return;
         }
-        if let Some(kind) = from_wit_event_kind_v03(kind) {
-            self.extensions.events_v03_mask &= !kind.bit();
-        }
+        self.extensions.events_v03_mask &= !from_wit_event_kind_v03(kind).bit();
     }
 }
 

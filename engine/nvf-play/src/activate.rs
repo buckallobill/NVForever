@@ -58,7 +58,7 @@ impl Plugin for ActivatePlugin {
             .init_resource::<HudMessage>()
             .init_resource::<ActivateNext>()
             .insert_resource(AutoActivate::from_env())
-            .add_systems(Update, (shift_talks, find_target, crate::quick_loot::follow, activate).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
+            .add_systems(Update, (shift_talks, find_target, crate::quick_loot::follow, activate).chain().in_set(PlaySet::Activation).before(crate::combat::CombatSteps).run_if(in_state(PlayState::Playing)))
             .add_systems(Update, sync_visuals.in_set(PlaySet::Sync));
     }
 }
@@ -854,12 +854,13 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
         return Action::Search;
     }
     let fighting_player = g.awareness.get(r).is_some_and(|a| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF));
-    // On a co-op guest, the host's word too (`Game::coop_hostile`, as the compass reads
-    // it): the host's quest stages turn people hostile (VMS16 stage 70's SetEnemy) in its
-    // world, which the guest's own factions don't know [observed: buckallobill, in game,
-    // NVForever co-op: the Powder Gangers fighting in Goodsprings offered Talk on the
-    // guest]. Empty outside co-op.
-    if fighting_player || g.coop_hostile.contains(&r) || g.would_attack(r, FormId::PLAYER_REF) {
+    // On a co-op guest, the host's verdict (`Game::would_attack_player_in_view`, as the
+    // compass reads it): the host's quest stages turn people hostile (VMS16 stage 70's
+    // SetEnemy) in its world, which the guest's own factions don't know [observed:
+    // buckallobill, in game, NVForever co-op: the Powder Gangers fighting in Goodsprings
+    // offered Talk on the guest], and its scripts make factions neutral the guest's table
+    // keeps hostile (Hidden Valley's Brotherhood, #8264).
+    if fighting_player || g.would_attack_player_in_view(r) {
         return Action::Hostile;
     }
     // In a conversation with another player (co-op): no second one, "Wait for <them>"

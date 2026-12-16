@@ -133,8 +133,40 @@ come from MO2; its code does not. Only this page changes.
     it back if the swap was cut off, and removes dead copies
     ([mod-folders.md](mod-folders.md), "Folders that are never mods").
 
+### Selection (X2)
+
+`[design]` The mod list selects like a file manager's list (`src/mod_select.rs`):
+
+- A plain click selects that mod alone and makes it the anchor.
+- Ctrl (Cmd on macOS) + click adds the mod to the selection or takes it out, and makes it the anchor.
+- Shift + click selects the visible mods between the anchor and the clicked mod, in either
+  direction. Separators and rows hidden by the search or the filter are skipped. The anchor
+  stays, so a second Shift + click grows or shrinks the range from the same mod. Without a
+  visible anchor it selects the clicked mod alone.
+- Ctrl + Shift + click adds that range to the selection.
+- A right click on a mod outside the selection selects it alone; on a selected mod it keeps
+  the selection.
+- A click no longer filters the Plugins tab. The mod's context menu has **Show only its
+  plugins** (**Show all plugins** while it is the one shown); the Plugins tab's **Show every
+  plugin** button still clears it.
+
 The page is `mods_page` in `src/app.rs`; the tabs, the split and the log's line count are
 its constants there.
+
+## New, missing and refreshed mods
+
+- A listed mod whose folder is not in `mods` keeps its row, marked "missing", on the page,
+  across restarts and in a loaded profile, until the player removes it. Its plugins keep
+  their lines, and the game is not given its folder [design].
+- `mod-plugins.txt` in the launcher home records each listed mod's plugins, `mod<TAB>plugin`
+  a line, the mod's name in lower case, so this works after a restart [design].
+- A folder put into `mods` by hand is listed off. With no `mod-order.txt` yet, every folder
+  is on. A mod the launcher installs is on [design].
+- The game loads a folder `mod-order.txt` does not name, so Play, Co-Op and the benchmark
+  first list any such folder, off [design].
+- **Refresh** finds new folders and their plugins, drops the lines of plugins whose files are
+  gone (not a missing mod's) and reads the launcher's profiles again. If the open profile's
+  folder is gone, no profile is open afterwards and the lists stay on the page [design].
 
 ## A profile is a name and two lists
 

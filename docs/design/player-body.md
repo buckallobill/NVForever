@@ -882,7 +882,7 @@ by eye]), the wiring `player_body.rs` [design throughout]:
 | Key | Row | Default | What it does |
 |---|---|---|---|
 | `third-person-motion` | Third-person body motion | off | Everything below; off, the body and the camera are as before, exactly, once its 0.2 s fade is over |
-| `third-person-head-look` | Head follows the view | Always | With the weapon away the head tilts with the view's pitch (at most 45°), always or only while moving; with it out the chest leads a quick look up or down instead (at most 10°) |
+| `third-person-head-look` | Head follows the view | Always | With the weapon away the head tilts with the view's pitch (at most 45°) and turns toward where the camera looks off the body's heading (the Detached camera, Toggle POV circling: at most 60°, held to 100° off, back to ahead by 140°, so a camera come round to the face lets the head go; #7805), always or only while moving; with it out the chest leads a quick look up or down instead (at most 10°) |
 | `third-person-diagonal` | Diagonal body turn | on | Running forward at an angle the hips turn into the run (at most 40°) and the spine turns back, so the upper body faces the aim |
 | `third-person-lean` | Body lean | 100 % | The body tips toward where it goes: about 6° ahead at a full run, less to the side (0–200 %, at most 12°) |
 | `third-person-lag` | Movement lag | 100 % | The body trails its movement (at most 12 units) and the camera trails a rise or a fall (at most 10 units) |
@@ -895,7 +895,8 @@ by eye]), the wiring `player_body.rs` [design throughout]:
   root takes the lean, the diagonal turn and the sway after the heading's turn and the
   sprint's lean (`sprint_view::lean`), about the feet, and the lag in the heading's frame;
   `pose_rig` turns `Bip01 Spine` (the diagonal's counter-turn), `Bip01 Spine2` (the chest's
-  lead) and `Bip01 Neck1` (the sway's counter-turn, the view's pitch) on top of the posed
+  lead) and `Bip01 Neck1` (the sway's counter-turn, the turn toward the view, and the view's pitch
+  about the right of the head so turned, so it nods without rolling) on top of the posed
   clips and of the turn back to the sights' facing (`keep_sights_facing`), each turn taken
   into the bone's parent's frame from the posed chain as `head_look.rs` turns heads
   (`turn_upper_body`); the third-person pivot (`BodyView::pivot`) takes the camera's

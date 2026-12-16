@@ -272,6 +272,54 @@ impl Package {
         }
         self.bytes()
     }
+
+    /// Compute a deterministic SHA-256 digest over `codemod.toml` and the
+    /// sorted payload files (`.wasm` component or script sources) for co-op
+    /// lobby manifest handshakes.
+    pub fn package_digest(&self, vfs: Option<&Vfs>) -> Result<[u8; 32]> {
+        use sha2::{Digest, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"nvf-codemod-pkg-v1\0");
+        let anchor = self.anchor()?;
+        let (file, meta) = anchor.open_file(std::ffi::OsStr::new("codemod.toml"), true)?;
+        let manifest_bytes = crate::read_bounded_handle(file, meta, MAX_MANIFEST_BYTES)?;
+        hasher.update(b"codemod.toml\0");
+        hasher.update((manifest_bytes.len() as u64).to_le_bytes());
+        hasher.update(&manifest_bytes);
+
+        match self.manifest.runtime {
+            crate::Runtime::Wasm => {
+                let wasm_bytes = self.read_bytes(vfs)?;
+                hasher.update(self.manifest.component.as_bytes());
+                hasher.update(b"\0");
+                hasher.update((wasm_bytes.len() as u64).to_le_bytes());
+                hasher.update(&wasm_bytes);
+            }
+            crate::Runtime::ScriptHost | crate::Runtime::Luau => {
+                let mut scripts = self.scripts()?;
+                scripts.sort_by(|a, b| a.0.cmp(&b.0));
+                for (path, bytes) in scripts {
+                    hasher.update(path.as_bytes());
+                    hasher.update(b"\0");
+                    hasher.update((bytes.len() as u64).to_le_bytes());
+                    hasher.update(&bytes);
+                }
+            }
+        }
+        Ok(hasher.finalize().into())
+    }
+
+    /// Lowercase 64-character hex encoding of [`Self::package_digest`].
+    pub fn package_digest_hex(&self, vfs: Option<&Vfs>) -> Result<String> {
+        let digest = self.package_digest(vfs)?;
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        Ok(out)
+    }
 }
 
 /// Read only the declared script files, in manifest order, from the package anchor.

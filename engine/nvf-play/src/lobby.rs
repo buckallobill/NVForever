@@ -494,6 +494,9 @@ pub struct LobbyScreen {
     list_first: Option<(ListKind, usize)>,
     /// The cursor was last moved by the pointer: the page's window does not follow it.
     hovered: bool,
+    /// The Custom multipliers the lobby's difficulty lock plays at while it is Custom
+    /// ([`lock_custom`]), as of this frame.
+    custom: Option<fnv_game::difficulty::CustomDifficulty>,
 }
 
 /// Which long list a [`List`] is.
@@ -956,6 +959,10 @@ fn input(
     let rows = lobby.as_deref().map(|l| crate::lobby_settings::views(l, hosting)).unwrap_or_default();
     if screen.rows != rows {
         screen.rows = rows;
+    }
+    let custom = lobby.as_deref().and_then(lock_custom);
+    if screen.custom != custom {
+        screen.custom = custom;
     }
     let sync = sync.as_deref().cloned().unwrap_or_default();
     if screen.sync != sync {
@@ -1775,6 +1782,29 @@ fn option_pieces(v: &mut Vec<Piece>, screen: &LobbyScreen, state: &LobbyState) {
     }
 }
 
+/// The Custom multipliers the lobby's difficulty lock plays at, while the lock is Custom: the
+/// host's as this guest received them, or this game's own (its Settings, live) while it hosts
+/// or sets the lobby up; `None` for any other lock, or a host's numbers that do not read.
+fn lock_custom(l: &crate::lobby_settings::LobbySettings) -> Option<fnv_game::difficulty::CustomDifficulty> {
+    if l.choice("difficulty-lock") != "Custom" {
+        return None;
+    }
+    match l.host() {
+        Some(_) => l.difficulty_lock().map(|(_, c)| c),
+        None => Some(crate::difficulty::custom()),
+    }
+}
+
+/// The Custom lock's numbers as the Lobby menu shows them, by the Settings page's own names
+/// for its three Custom rows [design: our own words].
+fn custom_text(c: fnv_game::difficulty::CustomDifficulty) -> String {
+    let pct = |m: f64| format!("{:.0}%", m * 100.0);
+    trf(
+        "Custom difficulty, from the host's Settings (Gameplay): {dealt_label} {dealt}, {taken_label} {taken}, {xp_label} {xp}.",
+        &[("dealt_label", &tr("Player damage")), ("dealt", &pct(c.dealt)), ("taken_label", &tr("NPC damage")), ("taken", &pct(c.taken)), ("xp_label", &tr("Kill XP")), ("xp", &pct(c.kill_xp))],
+    )
+}
+
 /// What a Lobby menu button does, said in the note under the buttons while it is chosen.
 fn act_note(act: Act) -> Option<&'static str> {
     match act {
@@ -1921,6 +1951,10 @@ fn pieces(screen: &LobbyScreen, state: &LobbyState) -> Vec<Piece> {
     // (The Emotes, Questlines and confirm screens returned above: this is the Lobby menu.)
     if screen.mode == Some(Mode::Options) {
         v.push(option_note(screen, state));
+        // The Custom lock's numbers, under everything (no button moves when they come or go).
+        if let Some(c) = screen.custom.filter(|_| screen.lobby_tab == LobbyTab::Gameplay) {
+            v.push(Line(custom_text(c), Shade::Dim));
+        }
     }
     v
 }
@@ -3326,5 +3360,31 @@ mod tests {
             browse.selected = i;
             assert_eq!(shown_first(&browse, &list_now(&browse, &bs).unwrap()), 4);
         }
+    }
+
+    /// The Custom lock's numbers: a guest reads the host's `difficulty-lock-custom`, the
+    /// Gameplay tab shows them under the note by the Settings page's names, and no other lock
+    /// shows any.
+    #[test]
+    fn the_custom_lock_shows_the_hosts_numbers() {
+        use crate::lobby_settings::{LobbySettings, CUSTOM_KEY};
+        let mut l = LobbySettings::default();
+        l.set_session(true);
+        l.set_host(Some(vec![("difficulty-lock".into(), "Custom".into()), (CUSTOM_KEY.into(), "1.5,0.75,1".into())]));
+        let c = lock_custom(&l).expect("the host's Custom numbers");
+        let text = custom_text(c);
+        assert_eq!(text, "Custom difficulty, from the host's Settings (Gameplay): Player damage 150%, NPC damage 75%, Kill XP 100%.");
+        l.set_host(Some(vec![("difficulty-lock".into(), "Hard".into())]));
+        assert_eq!(lock_custom(&l), None, "a level lock: no numbers");
+        l.set_host(Some(vec![("difficulty-lock".into(), "Custom".into()), (CUSTOM_KEY.into(), "fast".into())]));
+        assert_eq!(lock_custom(&l), None, "numbers that do not read: none shown");
+        let gs = guest_state();
+        let mut guest = opened(Mode::Options);
+        guest.custom = Some(c);
+        let p = pieces(&guest, &gs);
+        assert!(matches!(p.last(), Some(Piece::Line(t, Shade::Dim)) if *t == text), "{p:?}");
+        assert!(matches!(p[p.len() - 2], Piece::Note(..)), "under the note slot");
+        guest.lobby_tab = LobbyTab::Social;
+        assert!(!pieces(&guest, &gs).iter().any(|x| matches!(x, Piece::Line(t, _) if *t == text)), "Gameplay only");
     }
 }

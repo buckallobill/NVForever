@@ -4,8 +4,7 @@ source = "owner 2026-11-15 (\"simplify the Advanced Movement menu\"; engine/nvf-
 note = "With Sprint (#3000) the tab is 24 lines and Sprint's row: 25; with Light campfires (#4885) 26; with Poker tables and Pip-Boy glance after Sprint (the owner's word, 2026-11-27) 28; with Third-person body motion's eight rows after Camera Motion (owner 2026-12-07, #6536, #6510) 36. The window is 11 lines, but `settings_view::drawn_slots` leaves off its last lines while they are an empty line or a heading whose rows would only start in the next window (#2377: a heading is drawn with its first row): line 11 is the Pip-Boy glance row, so lines 1-11 are drawn, ending at it"
 areas = ["player-body", "settings"]
 paths = ["engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/settings.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:tab:NVF Features", NVF_PLAY_TEST_PAUSE_MENU = "12:inspect", NVF_PLAY_TEST_SHOTS = "13:advanced_movement_menu.png" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:tab:NVF Features", NVF_PLAY_TEST_PAUSE_MENU = "12:inspect", NVF_PLAY_TEST_SHOTS = "13:advanced_movement_menu.png" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 16
 expect = [

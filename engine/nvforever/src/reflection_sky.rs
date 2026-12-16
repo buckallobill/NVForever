@@ -65,7 +65,7 @@
 //!     lights.rs:70) and the inverse of the Tony McMapface table otherwise (`NVF_TONEMAP=tony`);
 //!   - lit ground ([`ground_texel`]): the fork's display-value sum writes a diffuse surface as
 //!     the linear colour of min(diffuse's display value x (ambient + direct), 1)
-//!     (lights/display_shader.rs `DISPLAY_EDITS`, then x exposure / exposure), with no
+//!     (the display-value sum in pbr_functions.wesl, then x exposure / exposure), with no
 //!     inverse tone map;
 //!   - indoors ([`texel`]): no sky is drawn, so the ambient-matched identity stays: a
 //!     display value v (with the ambient's share) is v x max(v, 1e-6)^1.2, so a direction
@@ -249,7 +249,7 @@ pub fn sky_texel(scaled: Vec3, clip: bool) -> Vec3 {
 
 /// Lit ground's units (module notes): what the fork's display-value sum writes for a diffuse
 /// surface of linear colour `albedo` under the display-value light `light` (ambient +
-/// direct, lights/display_shader.rs `DISPLAY_EDITS`): the linear colour of min(albedo's
+/// direct, the display-value sum in pbr_functions.wesl): the linear colour of min(albedo's
 /// display value x light, 1) per channel, no inverse tone map (the surface itself is
 /// tone-mapped like the mirror).
 pub fn ground_texel(albedo: Vec3, light: Vec3) -> Vec3 {
@@ -1096,7 +1096,7 @@ pub enum Decision {
 /// decides what the world view's environment map holds (graphics-enhanced.md §3.25): on, the
 /// sky's image-based diffuse light with the reflection cube's specular paired onto it
 /// ([`decide`] then makes the cube; physical_ibl.rs `select_specular_map`) and the pairing
-/// after the physical light loop (lights.rs, lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`:
+/// after the physical light loop (lights.rs, pbr_functions.wesl `NVF_LIGHTS_PAIRING`:
 /// authored materials alone read the cube); off, the sky's image-based light, diffuse and
 /// specular, on every surface. So there it is on only where the mount has an authored set,
 /// the one case in which [`decide`] makes a cube: without one, the run lights as with the row
@@ -1312,7 +1312,7 @@ fn interior_light(sky: &SkyState, sun: Option<(&DirectionalLight, &Transform)>, 
     let physical_gain = nvf_assets::authored::physical_pbr().then(|| sky.physical_directional_gain());
     let (sun, sun_dir) = directional(sun, physical_gain);
     let shown = |v: [u8; 3]| Vec3::from_array(v.map(|b| b as f32 / 255.0));
-    let fog_range = (!no_interior_fog).then_some([l.fog_near.max(0.0), l.fog_far, l.fog_power]);
+    let fog_range = (!no_interior_fog).then_some([l.fog_near.max(0.0), l.fog_far, crate::fog::interior_power(l.fog_power)]);
     Some(InteriorLight { cell, ambient: shown(l.ambient), fog: shown(l.fog_color), sun, sun_dir, fog_range })
 }
 

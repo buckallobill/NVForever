@@ -582,7 +582,7 @@ mod tests {
     }
 
     fn shot(target: u32, weapon: u32, dealt: f32) -> HitView {
-        HitView { target, dealt, weapon, location: 0, critical: false, limb: None }
+        HitView { target, dealt, weapon, location: 0, critical: false, power: false, limb: None }
     }
 
     #[test]

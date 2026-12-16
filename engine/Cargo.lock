@@ -5879,6 +5879,7 @@ dependencies = [
  "jiff",
  "nvf-assets",
  "nvf-build",
+ "nvf-coop",
  "nvf-settings-layout",
  "png",
  "proptest",
@@ -5933,6 +5934,7 @@ dependencies = [
  "bevy_asset",
  "bevy_shader",
  "naga",
+ "wesl",
 ]
 
 [[package]]

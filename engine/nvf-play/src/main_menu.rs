@@ -281,7 +281,7 @@ impl Plugin for MainMenuPlugin {
             }
             aid.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        app.init_resource::<MainMenu>().insert_resource(MenuAid(aid)).add_systems(Update, (follow_coop, open_at_start, choose.in_set(MenuChoice), slideshow, relabel, show_entries, continue_picture, theme).chain().in_set(PlaySet::Ui));
+        app.init_resource::<MainMenu>().insert_resource(MenuAid(aid)).add_systems(Update, (follow_coop, open_at_start, choose.run_if(crate::pause::no_form).in_set(MenuChoice), slideshow, relabel, show_entries, continue_picture, theme).chain().in_set(PlaySet::Ui));
     }
 }
 

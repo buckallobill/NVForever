@@ -103,8 +103,8 @@
 //! unmeasured); at 1280x720 the multisampling steps gave back 0-1 MB. The step is kept
 //! for larger windows (a 4x target at 2560x1440 is past the largest block) [hypothesis]. When this process holds over
 //! [`SHED_SHARE`] of the GPU budget at [`SHED_AFTER_CHECKS`] checks in a row, one step of
-//! [`next_shed`] is taken (shadow maps 4096 to 2048, then multisampling 8x to 4x, then 4x
-//! to off — 2x is not a sample count every device guarantees, #7298), at most one every
+//! [`next_shed`] is taken (shadow maps 4096 to 2048, then ALCS Quality to Performance and
+//! Performance to off, #8276, then multisampling 8x to 4x, then 4x to off — 2x is not a sample count every device guarantees, #7298), at most one every
 //! [`SHED_WAIT_SECS`]; each is logged with the use before, the next check logs the use
 //! after, and the player is told in a corner message what was lowered. The change is made as the settings page's own rows make it, so the page shows
 //! the lower value; it is kept in `NVForever.ini` only if the player saves the settings
@@ -193,6 +193,11 @@ pub enum Shed {
     /// The sun's shadow maps (and the other maps the Shadow resolution row sizes) from
     /// 4096² to 2048².
     Shadows,
+    /// ALCS (lamp shadows, light_shadows.rs) from Quality to Performance: 0.4-0.6 GB with
+    /// the static cache [observed: #8276, Lucky 38 and Novac, allocator report].
+    LampsQuality,
+    /// ALCS from Performance to Off: 0.2-0.3 GB [observed: #8276].
+    LampsPerformance,
     /// Multisampling from 8x to 4x.
     Msaa8,
     /// Multisampling from 4x to off (2x is not a guaranteed sample count, #7298).
@@ -204,19 +209,29 @@ impl Shed {
     pub fn what(self) -> &'static str {
         match self {
             Shed::Shadows => "shadow resolution lowered to 2048",
+            Shed::LampsQuality => "ALCS lowered to Performance",
+            Shed::LampsPerformance => "ALCS turned off",
             Shed::Msaa8 => "anti-aliasing lowered to 4x",
             Shed::Msaa4 => "anti-aliasing lowered to off",
         }
     }
 }
 
-/// The next step that gives memory back: the shadow maps' side now, and the multisampling
+/// The next step that gives memory back: the shadow maps' side now, the ALCS row's choice
+/// (light_shadows.rs `CHOICES`: 0 Off, 1 Performance, 2 Quality), and the multisampling
 /// drawn (`None` while the anti-aliasing is done after the picture or by an upscaler,
-/// where the samples are not drawn and lowering them gives nothing back).
-pub fn next_shed(shadow_side: usize, msaa_drawn: Option<bevy::render::view::Msaa>) -> Option<Shed> {
+/// where the samples are not drawn and lowering them gives nothing back). ALCS comes
+/// before the multisampling: its cube textures are the largest opt-in block and the
+/// allocation that failed first in 57 of 110 GPU out-of-memory crash logs (#8276).
+pub fn next_shed(shadow_side: usize, lamps: usize, msaa_drawn: Option<bevy::render::view::Msaa>) -> Option<Shed> {
     use bevy::render::view::Msaa;
     if shadow_side > 2048 {
         return Some(Shed::Shadows);
+    }
+    match lamps {
+        2.. => return Some(Shed::LampsQuality),
+        1 => return Some(Shed::LampsPerformance),
+        _ => {}
     }
     match msaa_drawn {
         Some(Msaa::Sample8) => Some(Shed::Msaa8),
@@ -233,9 +248,13 @@ fn shed_one(world: &mut World) -> Option<Shed> {
     let side = crate::sky::map_side(world.get_resource::<bevy::light::DirectionalLightShadowMap>());
     let samples_drawn = world.get_resource::<graphics::Graphics>().is_some_and(|g| g.screen_aa == ScreenAa::Off) && !crate::upscaler::temporal_active(world);
     let drawn = world.get_resource::<graphics::MsaaSetting>().map(|m| m.0).filter(|_| samples_drawn);
-    let step = next_shed(side, drawn)?;
+    let lamps = world.get_resource::<crate::light_shadows::LightShadows>().map_or(0, |l| l.choice);
+    let step = next_shed(side, lamps, drawn)?;
     match step {
         Shed::Shadows => graphics::set_shadow_resolution_choice(world, 0),
+        Shed::LampsQuality | Shed::LampsPerformance => {
+            world.insert_resource(crate::light_shadows::LightShadows { choice: lamps - 1 });
+        }
         // 8x to 4x, then 4x to off: a half-count step lands on 2x, which is not among the
         // sample counts every device guarantees (the WebGPU spec guarantees {1, 4}), so
         // memory_budget's own step must not ask for it — the last multisampling step is off
@@ -1166,16 +1185,21 @@ mod tests {
     }
 
     #[test]
-    fn memory_is_given_back_shadows_first_then_samples_to_off() {
+    fn memory_is_given_back_shadows_first_then_lamps_then_samples_to_off() {
         use bevy::render::view::Msaa;
-        assert_eq!(next_shed(4096, Some(Msaa::Sample8)), Some(Shed::Shadows));
-        assert_eq!(next_shed(2048, Some(Msaa::Sample8)), Some(Shed::Msaa8));
-        assert_eq!(next_shed(2048, Some(Msaa::Sample4)), Some(Shed::Msaa4));
+        assert_eq!(next_shed(4096, 2, Some(Msaa::Sample8)), Some(Shed::Shadows));
+        // #8276: ALCS steps down before the samples, Quality to Performance to off.
+        assert_eq!(next_shed(2048, 2, Some(Msaa::Sample8)), Some(Shed::LampsQuality));
+        assert_eq!(next_shed(2048, 1, Some(Msaa::Sample8)), Some(Shed::LampsPerformance));
+        assert_eq!(next_shed(2048, 1, None), Some(Shed::LampsPerformance), "with an upscaler ALCS is still a step");
+        assert_eq!(next_shed(2048, 0, Some(Msaa::Sample8)), Some(Shed::Msaa8));
+        assert_eq!(next_shed(2048, 0, Some(Msaa::Sample4)), Some(Shed::Msaa4));
         // The last multisampling step is off, not 2x: a device need not support a 2x count
         // (#7298), so the ladder's step lands on Msaa::Off in shed_one and stops here.
-        assert_eq!(next_shed(2048, Some(Msaa::Sample2)), None);
-        assert_eq!(next_shed(2048, None), None, "samples not drawn: nothing to give back");
-        assert_eq!(next_shed(4096, None), Some(Shed::Shadows));
+        assert_eq!(next_shed(2048, 0, Some(Msaa::Sample2)), None);
+        assert_eq!(next_shed(2048, 0, None), None, "samples not drawn: nothing to give back");
+        assert_eq!(next_shed(4096, 0, None), Some(Shed::Shadows));
+        assert_eq!(Shed::LampsQuality.what(), "ALCS lowered to Performance");
         // Shed::Msaa4 describes dropping 4x to off (what() reads "lowered to off").
         assert_eq!(Shed::Msaa4.what(), "anti-aliasing lowered to off");
     }

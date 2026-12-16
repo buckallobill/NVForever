@@ -139,14 +139,14 @@ impl Local {
                 self.versions.remove(&id);
                 self.enabled.remove(&id);
             }
-            if let Some(manifest) = read_manifest(&path)
+            if let Some(present) = read_present(&path)
                 .ok()
-                .filter(|m| id == m.id && APIS.contains(&m.info.api.as_str()))
+                .filter(|m| id == m.id && APIS.contains(&m.api.as_str()))
             {
-                if switched_on(&self.switches, &id, &manifest.info.permissions) {
+                if switched_on(&self.switches, &id, &present.permissions) {
                     self.enabled.insert(id.clone());
                 }
-                self.versions.insert(id.clone(), manifest.info.version);
+                self.versions.insert(id.clone(), present.version);
             }
             if owned {
                 self.installed.insert(id, receipt(&path).unwrap_or(None));
@@ -524,6 +524,25 @@ fn verify_owner(target: &Path, repo: &Repo, expected: Option<&Receipt>) -> Resul
         return Err("The installed version changed. Refresh the browser and try again.".into());
     }
     Ok(())
+}
+
+/// What the launcher needs of a mod already in the folder, however it got there (installed by
+/// hand, by a mod manager, a script mod): its ID, version, API and permissions. It takes a
+/// manifest with fields this build doesn't know, which only an install refuses.
+#[derive(Deserialize)]
+struct Present {
+    id: String,
+    version: String,
+    api: String,
+    #[serde(default)]
+    permissions: BTreeSet<String>,
+}
+
+fn read_present(folder: &Path) -> Result<Present, String> {
+    let bytes = read_local(&folder.join("codemod.toml"), MANIFEST)
+        .map_err(string)?
+        .ok_or("Missing codemod.toml.")?;
+    fnv_util::parse_toml(std::str::from_utf8(&bytes).map_err(string)?)
 }
 
 fn read_manifest(folder: &Path) -> Result<Manifest, String> {

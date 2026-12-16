@@ -451,6 +451,9 @@ pub enum AiEvent {
     SearchLook { at: [f32; 3], seconds: f32 },
     /// In Combat it stops and faces `target`, `away` units from it.
     Hold { target: FormId, away: f32 },
+    /// In a combat state it runs to the load door `target` went through, a way of
+    /// `length` units, to follow it (`crate::alert`, `fnv_game::door_pursuit`, #5580).
+    ToDoor { target: FormId, length: f32 },
     /// Giving aggro radius warnings, it stops and faces `target`, `away` units from it
     /// (`crate::alert`, `fnv_game::aggro`).
     Warn { target: FormId, away: f32 },

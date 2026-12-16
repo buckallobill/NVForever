@@ -73,5 +73,6 @@ command runs those too.
 | `crates/fnv-game/tests/quest_marker_data.rs` | `cargo test --release --locked -p fnv-game --test integration quest_marker_data::` |
 | `crates/fnv-game/tests/radio_data.rs` | `cargo test --release --locked -p fnv-game --test integration radio_data::` |
 | `crates/fnv-game/tests/spawn_placeholders.rs` | `cargo test --release --locked -p fnv-game --test integration spawn_placeholders::` |
+| `crates/fnv-game/tests/turret_death_data.rs` | `cargo test --release --locked -p fnv-game --test integration turret_death_data::` |
 | `crates/fnv-voice/tests/real_data.rs` | `cargo test --release --locked -p fnv-voice --test real_data` |
 <!-- game-data-tests:end -->

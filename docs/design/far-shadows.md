@@ -129,7 +129,8 @@ receivers never read S_all (`inner >= 1`), so A repeats S_out; only the 2-far-te
 ring that feeds the near edge blend computes S_all, marching only the short segment before
 `box_exit` seeded with S_out so nothing beyond the near window is walked twice.
 
-**Where the two results meet** [design]. In the receivers (sun_visibility.wesl):
+**Where the two results meet** [design]. In the receivers (sun_visibility.wesl, its reads in
+sun_visibility_lookup.wesl `nvf_terrain_map_near` and `nvf_terrain_map_far`):
 
 `T = mix(T_all, min(T_near, T_out), w)`,
 

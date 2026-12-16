@@ -1,5 +1,5 @@
 //! The quest lines at the left of the view, drawn as the original draws them
-//! (docs/spec-notes/quest-messages.md): "Quest added", "Quest done" or "Quest failed"
+//! (docs/spec-notes/quest-messages.md): "Quest added", "Quest completed" or "Quest failed"
 //! over the quest's name in large capitals, and the objectives a script shows or
 //! completes, each behind a box (filled when completed).
 //!
@@ -84,13 +84,14 @@ const FADE: f32 = 0.25;
 const SWEEP: f32 = 0.6;
 const MAX_WAITING: usize = 32;
 
-/// The words over the name: "Quest added" and "You have discovered" as the original shows
-/// them [observed: docs/spec-notes/screen-strings-observed.md, #5566]; "Quest done" and "Quest failed" NVForever's own until
-/// the original's are seen on its screen [design, #2984].
+/// The words over the name: "Quest added", "Quest completed" and "You have discovered" as
+/// the original shows them [observed: docs/spec-notes/screen-strings-observed.md, #5566,
+/// #7613]; "Quest failed" NVForever's own until the original's is seen on its screen
+/// [design, #2984].
 pub(crate) fn label(n: &QuestNotice) -> Option<&'static str> {
     match n {
         QuestNotice::Added(_) => Some(tr("Quest added")),
-        QuestNotice::Completed(_) => Some(tr("Quest done")),
+        QuestNotice::Completed(_) => Some(tr("Quest completed")),
         QuestNotice::Failed(_) => Some(tr("Quest failed")),
         // The same place and fonts as "Quest added".
         QuestNotice::Discovered(_) => Some(tr("You have discovered")),

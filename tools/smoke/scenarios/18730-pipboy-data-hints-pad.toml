@@ -10,11 +10,11 @@ run_seconds = 25
 expect = [
   { text = "controls: input device Controller", label = "the pause menu's settings aid sets the Input Device to Controller before the DATA steps" },
   { text = "hints: Xbox labels", label = "the DATA hints take the Xbox names before the Pip-Boy opens" },
-  { re = 'pipboy hints: data local map: Place Marker \[X\]$', label = "Local Map: Place Marker with its button, bright (#1954)" },
-  { re = 'pipboy hints: data world map: Travel \[A\]( \(dim\))?, Place Marker \[X\]$', label = "World Map: Travel (dim unless a marker is under the highlight box) and Place Marker" },
-  { re = 'pipboy hints: data quests: Set Active \[A\], Show Location \[X\]$', label = "Quests: the make-active hint and Show Location with their buttons" },
-  { re = 'pipboy hints: data misc: Play \[A\], Active Notes \[X\], Challenges \[Y\]$', label = "Misc: Play on the audio note, the notes' filter and Challenges" },
-  { re = 'pipboy hints: data misc: Stop \[A\], Active Notes \[X\], Challenges \[Y\]$', label = "Misc: Stop while the picked audio note plays" },
-  { re = 'pipboy hints: data radio: Tune In \[A\]$', label = "Radio: the tune hint with its button" },
+  { re = 'pipboy hints: data local map: Place Marker X\)$', label = "Local Map: Place Marker with its button, bright (#1954)" },
+  { re = 'pipboy hints: data world map: Travel A\)( \(dim\))?, Place Marker X\)$', label = "World Map: Travel (dim unless a marker is under the highlight box) and Place Marker" },
+  { re = 'pipboy hints: data quests: Set Active A\), Show Location X\)$', label = "Quests: the make-active hint and Show Location with their buttons" },
+  { re = 'pipboy hints: data misc: Play A\), Active Notes X\), Challenges Y\)$', label = "Misc: Play on the audio note, the notes' filter and Challenges" },
+  { re = 'pipboy hints: data misc: Stop A\), Active Notes X\), Challenges Y\)$', label = "Misc: Stop while the picked audio note plays" },
+  { re = 'pipboy hints: data radio: Tune In A\)$', label = "Radio: the tune hint with its button" },
 ]
 order = [["controls: input device Controller", "pipboy hints: data local map", "pipboy hints: data world map", "pipboy hints: data quests", "pipboy hints: data misc: Play", "pipboy hints: data misc: Stop", "pipboy hints: data radio"]]

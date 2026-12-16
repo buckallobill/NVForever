@@ -26,7 +26,7 @@
 //!   fragment inside a probe's box reads that probe's cube, any other the camera's
 //!   (bevy_pbr `environment_map_light`); Bevy takes the 8 probes nearest the camera
 //!   (`MAX_VIEW_LIGHT_PROBES`). Only authored materials read either: the reflection gate
-//!   (lights/reflection_gate.rs) still applies, and a view without a cube of its own keeps
+//!   (lights.rs, pbr_functions.wesl `NVF_LIGHTS_DISPLAY`) still applies, and a view without a cube of its own keeps
 //!   its authored metals at metallic 0 (nif_material.wesl `nvf_view_has_cube`).
 //! - **When**: checked with the camera's cube ([`CHECK_INTERVAL`]), each refilled on the
 //!   worker as the camera's is (a [`FillQueue`] of its own) when its inputs moved past a step

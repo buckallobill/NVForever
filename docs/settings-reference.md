@@ -646,6 +646,21 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   #3799).
 - Registered in `engine/nvf-play/src/menu.rs`
 
+### `restart-prompt`: Offer a restart after changes
+
+- On the page: On leaving Settings after changing a row that takes effect at the next start,
+  asks to restart NVForever now, in a game saving to a new slot first.
+- In full: Off by default (as the original, which has no such question: it keeps its
+  start-time options in its launcher). On: leaving the settings page after changing a row
+  read at the start (texture size, the UI and menu scale and the renderer's start-time rows,
+  those whose note says so) asks once whether to restart. In a game that can be saved,
+  Save to a new slot and restart writes a new manual save (`Save <n>`, never over an
+  existing one) and loads it in the restarted NVForever; Restart without saving (Restart
+  now at the main menu) starts again at the main menu; Later (Esc) does nothing and the same
+  changes do not ask again. The restart keeps the run's command line (`--data` and the
+  rest), as loading a save does (docs/design/settings-page.md §11, #5091).
+- Registered in `engine/nvf-play/src/pause/restart_prompt.rs`
+
 ## Gameplay › Bug Reports
 
 ### `send-reports`: Send reports to help fix NVForever
@@ -990,10 +1005,14 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `anti-aliasing`: Anti-aliasing
 
-- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
+- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and
+  8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with
+  Upscaler Off or Bilinear (FXAA/SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
-  edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
+  edges of plants too; 2x and 8x only where the device's adapter lists that sample count
+  for the view's colour and depth formats — WebGPU guarantees only 1 and 4 — and a saved
+  or --msaa count the device lacks is lowered to the nearest it supports, logged once),
+  or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
   --graphics-only fxaa, smaa or taa). Multisampling is the dearest, more at each step: at
   1920x1080 on an RTX 4070, 2x added about 0.8 ms a frame, 4x about 1.3 ms and 8x about 2.3
@@ -1174,17 +1193,16 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `settings-view`: Settings view
 
-- On the page: Simple lists the settings most players change, Advanced every one; the rail's
-  View line or F2 switches between them. Off: one list of every row, as before.
-- In full: Simple and Advanced (the default) opens the page in its Simple view, Advanced first
-  in its Advanced view; with either the page's rows stand in columns (two in Simple, up to
-  three in Advanced, as many as the view's width allows), the pause column folds away while
-  the page is open (Back goes to it), and the page is drawn a little smaller to fit them.
-  Off keeps the single list beside the pause column. The Simple view's rows are
-  `nvf_settings_layout::SIMPLE`; a tab with none (Tweaks, Debug, Code Mods) leaves the rail
-  in Simple, and the search and the Changed list always reach every row (choosing a row
-  Simple does not list goes to the Advanced view) [design proposal: #7674]. The launcher
-  shows every row whatever this says (owner 2026-12-12).
+- On the page: Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs
+  in a row across the top. The View button or F2 switches.
+- In full: which view the settings page opens in; both list every row and every tab. Simple
+  (the default) is the single list beside the pause column, as the page was before #7674.
+  Advanced lays the rows in columns (as many as the view's width allows, up to three) beside
+  the pause column, which keeps its place, puts the rail (Search, Changed, the tabs) in
+  a row of framed buttons across the top, and draws the page a little smaller to fit them, its rows spaced a little apart; a name too long for its
+  row goes on two smaller lines rather than being cut (owner 2026-12-14). The page keeps the view it was left in for the rest of the run
+  (owner 2026-12-13). The View button stands apart at the top right, in the same place in
+  both views (owner 2026-12-14). The launcher shows every row as one list whatever this says.
 - Registered in `engine/nvf-play/src/pause.rs`
 
 ### `sneak-gauges`: Light and noise gauges while sneaking
@@ -1996,8 +2014,12 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   edges by a fixed width. A point light's maps are in two sizes on Quality: the 8 lights
   nearest the camera take 1024², the rest 512²; a light changes size as you move, drawn anew
   in that frame. On Performance all are 512² (1024² with Shadow resolution 4096). The video
-  memory is logged at the start (`light shadows: … cast`): about 0.7 GB with 28 lights on
-  Quality. Under a loading screen every casting
+  memory is logged at the start (`light shadows: … cast`): about 0.25-0.3 GB on Performance
+  and 0.6-0.9 GB on Quality, the static shadow cache included [observed: #8276, Novac and
+  Lucky 38 at night]. The pools never grow past the mode's lights: lamps fading out give
+  their maps up to those arriving. When the game's GPU memory nears its budget, no more
+  lamps cast than the room left fits, and if it stays over the budget the row is lowered
+  (Quality to Performance, then Off) before the anti-aliasing (#8276). Under a loading screen every casting
   light's maps are drawn before play, those in view first, within 3 seconds. The flashlight
   casts as before.
   A lamp's shadow weighs 1.1: where a lamp is blocked in full the place loses that lamp's
@@ -2956,7 +2978,10 @@ graphics preset leaves the switch off. Enhanced turns it on.
   camera looks), or While moving (only as you move).
 - In full: A list: Off, Always, While moving; Always by default. With your weapon away the
   head turns up and down to where the camera looks (Always), or only while you move (While
-  moving); with the weapon out the upper body follows the view's quick tilts instead.
+  moving), and left and right too when the camera looks off your body's heading (the
+  Detached camera, Toggle POV circling), at most 60°; with the camera come round to your
+  face the head goes back ahead (#7805). With the weapon out the upper body follows the
+  view's quick tilts instead.
   Greyed while Third-person body motion is off.
 - Registered in `engine/nvforever/src/settings.rs`
 

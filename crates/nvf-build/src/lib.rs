@@ -138,6 +138,42 @@ pub fn commit() -> Option<&'static str> {
     option_env!("NVF_GIT_COMMIT").map(str::trim).filter(|c| !c.is_empty() && c.len() <= 64 && c.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
+/// What marks the commit stamp in the game's executable, [`stamp_of`]: the smoke runner
+/// (tools/smoke/smoke/runner.py `exe_commit`) finds the build's commit by these bytes in the
+/// file, without starting it (#7894).
+pub const STAMP_MARK: &[u8; 17] = b"NVF-BUILD-COMMIT=";
+
+/// The size of a [`stamp_of`] stamp: the mark, up to 64 characters of the commit, and zeros.
+pub const STAMP_LEN: usize = STAMP_MARK.len() + 64 + 1;
+
+/// The commit stamp of `raw`, a file that starts with the commit (a git ref file, `.git/HEAD`
+/// when detached, or the build script's own file): [`STAMP_MARK`], then the file's leading
+/// letters and digits (at most 64: a SHA-1 or SHA-256 commit, or `unknown`), then zeros.
+/// A `const fn`, so the game's binary holds the stamp as one run of bytes (#7894).
+pub const fn stamp_of(raw: &[u8]) -> [u8; STAMP_LEN] {
+    let mut out = [0u8; STAMP_LEN];
+    let mut i = 0;
+    while i < STAMP_MARK.len() {
+        out[i] = STAMP_MARK[i];
+        i += 1;
+    }
+    let mut j = 0;
+    while j < raw.len() && j < 64 && raw[j].is_ascii_alphanumeric() {
+        out[i + j] = raw[j];
+        j += 1;
+    }
+    out
+}
+
+/// The commit a [`stamp_of`] stamp holds: a hex commit, lowercased by git already; none for
+/// `unknown`, an empty stamp or anything else.
+pub fn stamp_commit(stamp: &[u8]) -> Option<&str> {
+    let rest = stamp.strip_prefix(STAMP_MARK.as_slice())?;
+    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+    let c = std::str::from_utf8(&rest[..end]).ok()?;
+    (c.len() >= 7 && c.bytes().all(|b| b.is_ascii_hexdigit())).then_some(c)
+}
+
 /// [`Build::describe`] of this build: `0.9.2` on a stable build.
 pub fn describe() -> &'static str {
     static S: OnceLock<String> = OnceLock::new();
@@ -328,6 +364,21 @@ mod tests {
         assert_eq!(tag_of(&nightly, &Provenance::Nightly, Some("3aa1dff56abcdef")), "NVForever 0.9.2+nightly.20261210.1 (official nightly, 3aa1dff)");
         assert_eq!(tag_of(&stable, &Provenance::Fork("someone/nvforever".into()), Some("abc")), "NVForever 0.9.2 (fork build: someone/nvforever, abc)");
         assert_eq!(tag_of(&stable, &Provenance::Fork(String::new()), None), "NVForever 0.9.2 (fork build)");
+    }
+
+    #[test]
+    fn a_stamp_holds_the_commit_after_its_mark() {
+        let sha = "3aa1dff56abcdef0123456789abcdef012345678";
+        let s = stamp_of(format!("{sha}\n").as_bytes());
+        assert!(s.starts_with(b"NVF-BUILD-COMMIT=3aa1dff"));
+        assert_eq!(stamp_commit(&s), Some(sha));
+        assert_eq!(stamp_commit(&stamp_of(b"unknown\n")), None);
+        assert_eq!(stamp_commit(&stamp_of(b"")), None);
+        assert_eq!(stamp_commit(&stamp_of(b"ref: refs/heads/main\n")), None, "a symbolic ref is no commit");
+        let long = "a".repeat(80);
+        assert_eq!(stamp_commit(&stamp_of(long.as_bytes())).map(str::len), Some(64), "at most 64 digits");
+        const AT_COMPILE_TIME: [u8; STAMP_LEN] = stamp_of(b"0123456789abcdef0123456789abcdef01234567\n");
+        assert_eq!(stamp_commit(&AT_COMPILE_TIME), Some("0123456789abcdef0123456789abcdef01234567"));
     }
 
     /// A test build sets none of the variables, so it is what a stable release is.

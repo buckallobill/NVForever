@@ -11,10 +11,15 @@
 //! key, the same code (an online code taken back from the service with the lobby's
 //! secret, `host_again`) and the same choices when matchmaking state survives the restart,
 //! so the guests' sessions start again (`nvf_coop::noise`, a host started again) [design].
+//! Before it goes, the old run tells its guests it is loading a save (`Link::hand_over`,
+//! `nvf_coop::net::Msg::Restarting`): each guest's corner says so, it waits for the new
+//! run, and once welcomed back it is taken beside the host again (`super::rejoin`) (#5908).
 //!
 //! Log: `co-op: hosting on UDP port <p> (encrypted; this game's key <fp>)`, `co-op: lobby
 //! code <code> ...`, `co-op: joining ...`, `co-op: online: <note>`, `co-op: <name> asks to
 //! join ...`, `co-op: a load restarts the game: the lobby goes with it (port <p>)`, `co-op:
+//! the guests are told the host is loading a save`, `co-op: the lobby the load handed over
+//! could not be opened again: <why>`, `co-op:
 //! the online lobby <code> again, through <service>`, and the online checks' own `co-op
 //! connect: ...` line (`nvf_coop::online`).
 
@@ -184,8 +189,16 @@ pub(super) fn hand_over(coop: &mut Coop) {
             None => std::env::remove_var(k),
         }
     }
+    let_go(coop);
+}
+
+/// The link of a host whose game starts again for a load: its guests are told the host is
+/// loading a save (`Link::hand_over`, so each says why it waits, #5908), and it goes
+/// without a goodbye; the lobby is this run's no longer.
+pub(super) fn let_go(coop: &mut Coop) {
     if let Some(link) = coop.link.take() {
-        link.abandon();
+        info!("co-op: the guests are told the host is loading a save");
+        link.hand_over();
     }
     coop.control = None;
     coop.handed_off = true;

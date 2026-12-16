@@ -2,7 +2,7 @@
 //! Opt-in guest API for `codemod.toml` manifests with `api = "0.3"`.
 //!
 //! API 0.3 keeps every 0.1 and 0.2 interface, type and callback unchanged and
-//! adds local `events-v03` (`events`). Multiplayer sync is [reserved (#6661)](https://github.com/LootJunkieAzza/NVForever/issues/6661). Use
+//! adds Pillar 1 `coop-net` (`net.sync`) and `events-v03` (`events`). Use
 //! [`CodeModV03`] with [`export_codemod_v03!`](crate::export_codemod_v03)
 //! instead of the 0.1/0.2 traits and macros.
 

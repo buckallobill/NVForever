@@ -137,14 +137,17 @@ above; "The march" below). The shadow-height form, the early stop and the cadenc
 engineering choices for this engine, not taken from those papers.
 
 **The pass** (`terrain_shadows.rs` module notes): a compute pass, one invocation per texel
-(8 × 8 workgroups), reading T0's image with `textureLoad` and writing an `Rg32Float` storage
-texture (`Rgba32Float` since T2): R = S, G = the horizontal distance to the texel that gave
-S (T2's penumbra), −1e30 / 0 where nothing casts, B = the ground's relief around the texel
-(T2's bias). `Rgba32Float` write-only storage is a guaranteed format in wgpu 30 without
-optional features [documented: wgpu-types 30.0.2
-`TextureFormat::guaranteed_format_features`]. It runs in the render graph's `Begin` set,
-only on a frame with a new job; the result is published when the render world has recorded
-the whole dispatch, into one of two targets (the other stays published meanwhile).
+(8 × 8 workgroups), reading T0's image with `textureLoad` and writing an `Rgba16Float`
+storage texture (#8249; previously `Rgba32Float`): R = relative shadow height `S − base_y`
+(`base_y = 0.5 · (bottom + top)`), G = the horizontal distance to the texel that gave S
+divided by 32 (T2's penumbra, fitting the 741,455-unit far diagonal cleanly in `f16`),
+−65,000 / 0 where nothing casts, B = the ground's relief around the texel (T2's bias),
+A = relative ground height `H − base_y` (near) or `S_all − base_y` (far). `Rgba16Float`
+write-only storage is a guaranteed core WebGPU format in wgpu 30 without optional features
+[documented: wgpu-types 30.0.2 `TextureFormat::guaranteed_format_features`]. It runs in the
+render graph's `Begin` set, only on a frame with a new job; the result is published when the
+render world has recorded the whole dispatch, into one of two targets (the other stays
+published meanwhile).
 
 **The march** (since #6074: a maximum-mipmap walk [documented: Tevs, Ihrke, Seidel, I3D
 2008, as above]; the details are [design]). From the receiver texel's centre along L, up to
@@ -263,21 +266,22 @@ objects, actors, grass, leaves, tree cards, water). The CPU mirrors in sun_visib
 (`terrain_visibility`, `terrain_lit`, `solid_visibility`) follow the shader line for line;
 the constants are in both, a test compares them [design: the files].
 
-**The map as read** (`terrain_shadows.rs` module notes): `Rgba32Float`, R = S, G = the
-caster's horizontal distance, B = the ground's relief around the texel (below), row 0 the
-southernmost; `uv = P.xz · uv_scale + uv_offset`, texel (i, j) spans uv `[i, i+1]/side`.
-Where nothing casts, and on texels with no terrain, R = −1e30 and B = 0.
+**The map as read** (`terrain_shadows.rs` module notes): `Rgba16Float` (#8249), R = `S − base_y`,
+G = caster horizontal distance / 32, B = the ground's relief around the texel (below), row 0
+the southernmost; `uv = P.xz · uv_scale + uv_offset`, texel (i, j) spans uv `[i, i+1]/side`.
+Where nothing casts, and on texels with no terrain, R = −65,000 (`NO_SHADOW_F16`) and B = 0;
+receivers subtract each half's `base_y` from `P.y` once before comparing against R or A.
 
 **A, the ground's height** [design, #6079]. Since #6079 the producer also writes the texel's
-own ground height (Bevy y, world units, the height input's R) into A, and −1e30
-(`NO_SHADOW`) on texels with no terrain; before, A was always 0. It is written whether or not
-there is a light to march towards (steps 0 included), so the map keeps the ground's height at
-night. The shadow filter above does not read A. Its one reader is the local-light and ground
-haze pass of the volumetric medium (`medium_air_local.wesl` `sample_terrain_haze`, under
-Physical lighting only), which mixes the four texels' A bilinearly, leaving out those below
-−1e18, to place the ground dust and the valley mist above the ground (graphics-enhanced.md,
-Volumetric light). The CPU mirror `produce_output` writes the same value (test
-`relief_is_the_slope_not_the_cliff` checks A against the input heights).
+own ground height (stored as `H − base_y` in `Rgba16Float`, and −65,000 `NO_SHADOW_F16` on
+texels with no terrain; before, A was always 0). It is written whether or not there is a
+light to march towards (steps 0 included), so the map keeps the ground's height at night.
+The shadow filter above does not read A. Its one reader is the local-light and ground haze
+pass of the volumetric medium (`medium_air_local.wesl` `sample_terrain_haze`, under Physical
+lighting only), which mixes the four texels' A bilinearly, leaving out those below −60,000
+and adding `base_y` back, to place the ground dust and the valley mist above the ground
+(graphics-enhanced.md, Volumetric light). The CPU mirror `produce_output` writes raw world
+heights (`produce_output_f16` applies the `Rgba16Float` encoding).
 
 **The filter.** The texel-space position `x = uv · side` is taken half a texel back
 (`c = x − 0.5`); the four texels around it (`floor(c)` and `+1`, indices clamped to the map,

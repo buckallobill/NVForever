@@ -904,16 +904,22 @@ pub fn drive_vfx(
                                     let v = nvf_play::space::to_bevy(*p);
                                     entry.resolved_pos = v.is_finite().then_some(v);
                                 }
-                                VfxAnchor::Bone { actor, bone, .. } => {
-                                    let same_bone = matches!(
+                                VfxAnchor::Bone {
+                                    actor,
+                                    bone,
+                                    local_offset,
+                                } => {
+                                    let same_bone_anchor = matches!(
                                         &entry.spec.anchor,
                                         VfxAnchor::Bone {
                                             actor: prev_actor,
                                             bone: prev_bone,
-                                            ..
-                                        } if prev_actor == actor && prev_bone == bone
+                                            local_offset: prev_offset,
+                                        } if prev_actor == actor
+                                            && prev_bone == bone
+                                            && prev_offset == local_offset
                                     );
-                                    if !same_bone {
+                                    if !same_bone_anchor {
                                         entry.resolved_pos = None;
                                     }
                                 }
@@ -1779,5 +1785,418 @@ mod tests {
             app.world().resource::<CodemodVfxState>().emitters[&(m, tok)].resolved_pos,
             Some(Vec3::new(1.0, 2.0, 3.0))
         );
+    }
+
+    fn setup_bone_vfx_test_app(
+        actor_ref: u32,
+        bones: &[(&str, Transform)],
+    ) -> (App, Phase2aBridge) {
+        use bevy::time::{TimePlugin, TimeUpdateStrategy};
+        use bevy::transform::TransformPlugin;
+        use nvf_assets::actor::{PreparedSkeleton, spawn_actor};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let mut app = App::new();
+        app.add_plugins((TimePlugin, TransformPlugin))
+            .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(
+                50,
+            )))
+            .init_resource::<Phase2aBridge>()
+            .init_resource::<CodemodVfxState>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<ForwardDecalMaterial<StandardMaterial>>>()
+            .init_resource::<Assets<Image>>()
+            .add_systems(Update, drive_vfx)
+            .add_systems(
+                PostUpdate,
+                update_ropes_post_propagate.after(bevy::transform::TransformSystems::Propagate),
+            );
+
+        let world_root = app
+            .world_mut()
+            .spawn((
+                WorldRoot,
+                Transform::from_rotation(Quat::from_rotation_x(-std::f32::consts::FRAC_PI_2)),
+                Visibility::Inherited,
+            ))
+            .id();
+
+        let mut names = vec![Some("Root".to_owned())];
+        let mut parents = vec![None];
+        let mut locals = vec![Transform::IDENTITY];
+        let mut bind_world = vec![bevy::math::Affine3A::IDENTITY];
+        let mut by_name = HashMap::from([("Root".to_owned(), 0)]);
+        for (idx, (name, tf)) in bones.iter().enumerate() {
+            names.push(Some((*name).to_owned()));
+            parents.push(Some(0));
+            locals.push(*tf);
+            bind_world.push(bevy::math::Affine3A::from_scale_rotation_translation(
+                tf.scale,
+                tf.rotation,
+                tf.translation,
+            ));
+            by_name.insert((*name).to_owned(), idx + 1);
+        }
+        let skel = PreparedSkeleton {
+            names,
+            parents,
+            locals,
+            bind_world,
+            by_name,
+            bbx_half_width: None,
+        };
+        let mut commands = app.world_mut().commands();
+        let spawned = spawn_actor(&mut commands, world_root, Transform::IDENTITY, &skel, &[]);
+        commands.entity(spawned.root).insert(ActorRig {
+            reference: actor_ref,
+            base: 1,
+            body: 1,
+            skeleton: String::new(),
+            skel: Arc::new(skel),
+            nodes: spawned.nodes,
+            base_scale: 1.0,
+        });
+        app.world_mut().flush();
+
+        let bridge = app.world().resource::<Phase2aBridge>().clone();
+        (app, bridge)
+    }
+
+    fn test_bone_emitter_spec(
+        actor: u32,
+        bone: &str,
+        local_offset: [f32; 3],
+        rate: f32,
+    ) -> ParticleEmitterSpec {
+        ParticleEmitterSpec {
+            anchor: VfxAnchor::Bone {
+                actor,
+                bone: bone.into(),
+                local_offset,
+            },
+            velocity: [0.0, 0.0, 0.0],
+            spread_angle: 0.0,
+            rate,
+            lifetime: 10.0,
+            size_start: 2.0,
+            size_end: 1.0,
+            color_start: Rgb::new(1.0, 1.0, 1.0),
+            color_end: Rgb::new(1.0, 1.0, 1.0),
+            alpha: 1.0,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 0,
+            additive: false,
+            emit_radius: 0.0,
+        }
+    }
+
+    #[test]
+    fn bone_emitter_local_offset_change_avoids_stale_origin_particles() {
+        let actor = 0x2000;
+        let bone_pos = [10.0, 20.0, 30.0];
+        let (mut app, bridge) = setup_bone_vfx_test_app(
+            actor,
+            &[("Weapon", Transform::from_translation(Vec3::from_array(bone_pos)))],
+        );
+
+        let m = owner("vfx-offset-test", 1);
+        let tok = HandleToken::new(11).unwrap();
+        let mut spec = test_bone_emitter_spec(actor, "Weapon", [0.0, 0.0, 5.0], 20.0);
+
+        // Frame 1 (first activation): Update does not emit while bone origin is unresolved;
+        // PostUpdate resolves [10, 20, 30] + [0, 0, 5].
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
+            owner: m.clone(),
+            token: tok,
+            spec: spec.clone(),
+        }));
+        app.update();
+        let expected_old = nvf_play::space::to_bevy([10.0, 20.0, 35.0]);
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 0);
+            assert!(state.particles.is_empty());
+            let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
+            assert!((resolved - expected_old).length() < 1e-4, "resolved={resolved:?}");
+        }
+
+        // Frame 2: emission occurs at the resolved [0, 0, 5] offset.
+        app.update();
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 1);
+            assert_eq!(state.particles.len(), 1);
+            let p = &state.particles[0];
+            assert!((p.pos - expected_old).length() < 1e-4, "pos={:?}", p.pos);
+            let tf = app.world().get::<Transform>(p.entity).unwrap();
+            assert!(
+                (tf.translation - expected_old).length() < 1e-4,
+                "tf={:?}",
+                tf.translation
+            );
+        }
+
+        // Frame 3: change ONLY local_offset ([0, 0, 5] -> [0, 0, 25]).
+        // No particle may be born at the stale [0, 0, 5] origin during Update;
+        // PostUpdate resolves the new [0, 0, 25] offset.
+        spec.anchor = VfxAnchor::Bone {
+            actor,
+            bone: "Weapon".into(),
+            local_offset: [0.0, 0.0, 25.0],
+        };
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::UpdateParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: spec.clone(),
+            },
+        ));
+        app.update();
+        let expected_new = nvf_play::space::to_bevy([10.0, 20.0, 55.0]);
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(
+                state.particles_emitted, 1,
+                "must not emit at stale origin on local_offset change"
+            );
+            assert_eq!(state.particles.len(), 1);
+            let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
+            assert!((resolved - expected_new).length() < 1e-4, "resolved={resolved:?}");
+        }
+
+        // Frame 4: subsequent emission occurs at the new [0, 0, 25] offset.
+        app.update();
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 2);
+            assert_eq!(state.particles.len(), 2);
+            let p = &state.particles[1];
+            assert!((p.pos - expected_new).length() < 1e-4, "pos={:?}", p.pos);
+            let tf = app.world().get::<Transform>(p.entity).unwrap();
+            assert!(
+                (tf.translation - expected_new).length() < 1e-4,
+                "tf={:?}",
+                tf.translation
+            );
+        }
+    }
+
+    #[test]
+    fn bone_emitter_rotated_bone_offset_continuity_and_bone_switch() {
+        let actor = 0x2001;
+        let (mut app, bridge) = setup_bone_vfx_test_app(
+            actor,
+            &[
+                (
+                    "Weapon",
+                    Transform::from_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                ),
+                ("Hand", Transform::from_translation(Vec3::new(100.0, 0.0, 0.0))),
+            ],
+        );
+
+        let m = owner("vfx-rotated-test", 1);
+        let tok = HandleToken::new(12).unwrap();
+        let mut spec = test_bone_emitter_spec(actor, "Weapon", [0.0, 0.0, 5.0], 20.0);
+
+        // Frame 1: first activation defers emission until PostUpdate resolves rotated bone+offset.
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
+            owner: m.clone(),
+            token: tok,
+            spec: spec.clone(),
+        }));
+        app.update();
+        // Rx(+90 deg) in game space maps local [0, 0, 5] -> [0, -5, 0], which in Bevy space is [0, 0, 5].
+        let expected_rot_5 = Vec3::new(0.0, 0.0, 5.0);
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 0);
+            let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
+            assert!((resolved - expected_rot_5).length() < 1e-4, "resolved={resolved:?}");
+        }
+
+        // Frame 2: emits 1 particle at rotated [0, 0, 5].
+        app.update();
+        assert_eq!(app.world().resource::<CodemodVfxState>().particles_emitted, 1);
+
+        // Frame 3: rate/color-only update with unchanged actor, bone, and local_offset
+        // must preserve continuity and emit immediately on the same frame.
+        spec.rate = 40.0;
+        spec.color_start = Rgb::new(0.2, 0.8, 0.4);
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::UpdateParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: spec.clone(),
+            },
+        ));
+        app.update();
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(
+                state.particles_emitted, 3,
+                "rate/color-only update must retain continuity without dropping emission"
+            );
+            for p in &state.particles[1..3] {
+                assert!((p.pos - expected_rot_5).length() < 1e-4, "pos={:?}", p.pos);
+                let tf = app.world().get::<Transform>(p.entity).unwrap();
+                assert!(
+                    (tf.translation - expected_rot_5).length() < 1e-4,
+                    "tf={:?}",
+                    tf.translation
+                );
+            }
+        }
+
+        // Frame 4: local_offset change on the rotated bone clears resolved_pos for that frame.
+        spec.rate = 20.0;
+        spec.anchor = VfxAnchor::Bone {
+            actor,
+            bone: "Weapon".into(),
+            local_offset: [0.0, 0.0, 25.0],
+        };
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::UpdateParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec: spec.clone(),
+            },
+        ));
+        app.update();
+        let expected_rot_25 = Vec3::new(0.0, 0.0, 25.0);
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 3);
+            let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
+            assert!(
+                (resolved - expected_rot_25).length() < 1e-4,
+                "resolved={resolved:?}"
+            );
+        }
+
+        // Frame 5: emits at the newly resolved rotated offset [0, 0, 25].
+        app.update();
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 4);
+            let p = &state.particles[3];
+            assert!((p.pos - expected_rot_25).length() < 1e-4, "pos={:?}", p.pos);
+            let tf = app.world().get::<Transform>(p.entity).unwrap();
+            assert!(
+                (tf.translation - expected_rot_25).length() < 1e-4,
+                "tf={:?}",
+                tf.translation
+            );
+        }
+
+        // Frame 6: changing bone behaves identically (no emission on Update, resolves in PostUpdate).
+        spec.anchor = VfxAnchor::Bone {
+            actor,
+            bone: "Hand".into(),
+            local_offset: [0.0, 0.0, 25.0],
+        };
+        bridge.apply_action(Phase2aAction::Command(
+            Phase2aCommand::UpdateParticleEmitter {
+                owner: m.clone(),
+                token: tok,
+                spec,
+            },
+        ));
+        app.update();
+        let expected_hand = nvf_play::space::to_bevy([100.0, 0.0, 25.0]);
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 4);
+            let resolved = state.emitters[&(m, tok)].resolved_pos.unwrap();
+            assert!(
+                (resolved - expected_hand).length() < 1e-4,
+                "resolved={resolved:?}"
+            );
+        }
+
+        // Frame 7: emits at the new bone's resolved position.
+        app.update();
+        {
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(state.particles_emitted, 5);
+            let p = &state.particles[4];
+            assert!((p.pos - expected_hand).length() < 1e-4, "pos={:?}", p.pos);
+            let tf = app.world().get::<Transform>(p.entity).unwrap();
+            assert!(
+                (tf.translation - expected_hand).length() < 1e-4,
+                "tf={:?}",
+                tf.translation
+            );
+        }
+    }
+
+    #[test]
+    fn bone_emitter_signed_zero_offset_preserves_continuity() {
+        let actor = 0x2002;
+        let (mut app, bridge) = setup_bone_vfx_test_app(
+            actor,
+            &[("Weapon", Transform::from_translation(Vec3::new(10.0, 20.0, 30.0)))],
+        );
+
+        let m = owner("vfx-signed-zero-test", 1);
+        let tok = HandleToken::new(13).unwrap();
+        let mut spec = test_bone_emitter_spec(actor, "Weapon", [0.0, 0.0, 5.0], 20.0);
+
+        // Frame 1: resolve initial [0.0, 0.0, 5.0] offset in PostUpdate.
+        bridge.apply_action(Phase2aAction::Command(Phase2aCommand::SpawnParticleEmitter {
+            owner: m.clone(),
+            token: tok,
+            spec: spec.clone(),
+        }));
+        app.update();
+        let expected = nvf_play::space::to_bevy([10.0, 20.0, 35.0]);
+        assert_eq!(app.world().resource::<CodemodVfxState>().particles_emitted, 0);
+
+        // Frame 2: confirm baseline emission at [0.0, 0.0, 5.0].
+        app.update();
+        assert_eq!(app.world().resource::<CodemodVfxState>().particles_emitted, 1);
+
+        // Frames 3..6: alternating signed-zero equivalent offsets must keep resolved_pos
+        // and emit one additional particle at the expected position on every frame.
+        let signed_zero_offsets = [
+            [-0.0, -0.0, 5.0],
+            [0.0, 0.0, 5.0],
+            [-0.0, 0.0, 5.0],
+            [0.0, -0.0, 5.0],
+        ];
+        for (idx, local_offset) in signed_zero_offsets.into_iter().enumerate() {
+            spec.anchor = VfxAnchor::Bone {
+                actor,
+                bone: "Weapon".into(),
+                local_offset,
+            };
+            bridge.apply_action(Phase2aAction::Command(
+                Phase2aCommand::UpdateParticleEmitter {
+                    owner: m.clone(),
+                    token: tok,
+                    spec: spec.clone(),
+                },
+            ));
+            app.update();
+            let expected_count = (idx + 2) as u32;
+            let state = app.world().resource::<CodemodVfxState>();
+            assert_eq!(
+                state.particles_emitted, expected_count,
+                "signed-zero equivalent local_offset {local_offset:?} must not clear resolved_pos or drop emission"
+            );
+            let resolved = state.emitters[&(m.clone(), tok)].resolved_pos.unwrap();
+            assert!((resolved - expected).length() < 1e-4, "resolved={resolved:?}");
+            let p = &state.particles[idx + 1];
+            assert!((p.pos - expected).length() < 1e-4, "pos={:?}", p.pos);
+            let tf = app.world().get::<Transform>(p.entity).unwrap();
+            assert!(
+                (tf.translation - expected).length() < 1e-4,
+                "tf={:?}",
+                tf.translation
+            );
+        }
     }
 }

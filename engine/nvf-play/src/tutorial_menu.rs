@@ -90,10 +90,11 @@ const HINT_KEYS: [&[KeyCode]; 3] = [&[KeyCode::KeyA], &[KeyCode::KeyS], &[KeyCod
 
 /// The key hints after Next, Previous and Close, in the menus' usual button style and
 /// following the input device: "A)", "S)", "E)" with the keyboard, the controller's
-/// buttons ("RT)", "LT)", "B)") with a controller [observed, issue #1904: the original
-/// shows "Close E)" with the keyboard and "Close B)" with a controller; Next and Previous
-/// in the same style: design]. The file's `&-sPCMenuHint*;` strings are in no plugin and
-/// were NVForever's own "[A]" labels (§2 of docs/spec-notes/tutorial-menu.md).
+/// buttons ("RT)", "LT)", "B)") with a controller [observed: screen-strings-observed.md,
+/// "Close E)" on the Pip-Boy's first Apparel help box, `o40f_pip.094.data_tab1_click`;
+/// "Close B)" with a controller, issue #1904; Next and Previous in the same style: design].
+/// The file's `&-sPCMenuHint*;` strings are in no plugin; the built-in labels write them the
+/// same way (§2 of docs/spec-notes/tutorial-menu.md).
 pub fn hints(l: crate::pad::Labels) -> [String; 3] {
     HINT_KEYS.map(|keys| crate::pad::hint_as(keys, crate::pad::at_menu(fnv_game::game::menus::TUTORIAL), l))
 }
@@ -727,9 +728,9 @@ mod tests {
     #[test]
     fn hints_follow_the_input_device() {
         use crate::pad::Labels;
-        assert_eq!(hints(Labels::Keys), ["[A]", "[S]", "[E]"]);
-        assert_eq!(hints(Labels::Xbox), ["[RT]", "[LT]", "[B]"]);
-        assert_eq!(hints(Labels::PlayStation), ["[R2]", "[L2]", "[Circle]"]);
+        assert_eq!(hints(Labels::Keys), ["A)", "S)", "E)"]);
+        assert_eq!(hints(Labels::Xbox), ["RT)", "LT)", "B)"]);
+        assert_eq!(hints(Labels::PlayStation), ["R2)", "L2)", "Circle)"]);
     }
 
     #[test]

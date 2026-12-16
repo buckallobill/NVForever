@@ -459,7 +459,8 @@ radio.md §5):
 places Run Immediately results at conversation generation. It does not define the precise
 selection point used here.
 
-[design] NVForever runs begin, then the flagged end, when the selected line starts:
+[design] NVForever runs begin, then the flagged end, when the selected line starts
+(except a Goodbye line between actors, below):
 player conversation (`crates/fnv-game/src/dialogue.rs`, `speak`), actor conversation,
 Say/SayTo and hello (`crates/fnv-game/src/game.rs`, `say_line`), and radio
 (`crates/fnv-game/src/radio.rs`, `radio_line_begins`). Line/state publication and response
@@ -469,6 +470,37 @@ the replacement. Completion, interruption and snapshot/load do not repeat that e
 Radio completion still dispatches its line-end notification, but skips the flagged end
 script; interruption has no completion call (`engine/nvf-play/src/radio.rs`). These are
 shared runtime timing choices, not a claim of an observed original selection point.
+
+**A Goodbye line between actors keeps its end for the end of the line** (#3407,
+[hypothesis]). In a conversation between actors (`LineKind::Conversation`), a line that
+has both Goodbye and Run Immediately runs its begin result as it starts and its end result
+when it is over, as a line without the flag does; cut short (the speaker disabled, dead or
+saying another line), its end result runs as it is cut, once, so that what the flag
+promised (the results are not lost with the line) still holds
+(`game::end_waits_for_line`, `Game::cut_line`). Every other line with the flag keeps the
+rule above: the player's conversations and their farewells, a Goodbye greeting, Say/SayTo,
+hellos, radio, and a line between actors without Goodbye. The evidence, and why it is a
+hypothesis:
+
+- [documented] The flag's only description is the one above (results at conversation
+  generation, "not when the line is spoken"). It does not say when a conversation between
+  two actors counts as generated, nor how the flag combines with Goodbye.
+- [observed: Fallout3.esm through TTW, as read for #2239 and #4126] Mister Burke's arrest
+  talk is `MS11BattleTopic`, eight Conversation lines started by Lucas Simms' Say To
+  package `MS11SimmsBattle`. Its last line, Burke's INFO 0x0603DA1A (9.18 s of voice), has
+  Goodbye and Run Immediately, and its end result sets `MS11.battle` to 2. That ends
+  Burke's seated package, and Simms' script (`LucasSimmsScript`: `BurkeShouldShootMe`,
+  Burke off his chair, a 3 s timer, `UseWeapon`) has Burke shoot within seconds, inside
+  the line.
+- [observed: owner's report of the original, #2235] "Simms confronts Burke, Burke answers
+  him and then turns on Simms and tries to kill him". Two player reports on NVForever
+  (v0.8.1, v0.9.0, #3407) say Burke fires before his line ends, which they took as a fault.
+- [hypothesis] So in the original the end result of that line comes after the line, or
+  something else holds Burke until it is over. The narrower of the two readings is taken:
+  only a Goodbye line of a conversation between actors, the one kind the observation
+  covers. Whether the original runs such an end at the line's start, at its end, or in
+  between, and whether a non-Goodbye line between actors behaves the same, is observer
+  check 3407-run-immediately-goodbye-between-actors.
 
 [design] Synthetic ordering, completion, interruption, replacement and saved speech
 coverage is in `crates/fnv-game/tests/dialogue.rs`; existing Goodbye coverage remains there.

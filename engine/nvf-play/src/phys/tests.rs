@@ -1710,3 +1710,110 @@ fn a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655() {
     let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), |s| PreparedTerrain::from_surface(&params, (0, 0), s));
     assert!(surface.expect("a surface").side() > SIDE && terrain.is_some());
 }
+
+/// Grub n' Gulp's figures (#6651): the terrain at 4176, the road deck's top at 4231 and the
+/// navmesh under it at 4201.5 [observed: issue #6651].
+const GNG_TERRAIN: f32 = 4176.0;
+const GNG_DECK: f32 = 4231.0;
+const GNG_NAVMESH: f32 = 4201.5;
+
+/// A made-up exterior cell with no references and level terrain at [`GNG_TERRAIN`].
+fn level_cell(job: &Job) -> Prepared {
+    let heights = vec![GNG_TERRAIN; SIDE * SIDE];
+    let PhysCell::Exterior(gx, gy) = job.cell else { panic!("exterior cells only") };
+    let terrain = Some(PreparedTerrain::new(&PhysParams::default(), (gx, gy), &heights));
+    Prepared { cell: job.cell, surface: Some(fnv_world::land_surface::Surface::stored(&heights)), terrain, refs: Vec::new(), times: LoadTimes::default() }
+}
+
+/// [`level_cell`] (0, 0) loaded, with a road deck at [`GNG_DECK`] over x, y 1000..3000: a
+/// zero-thickness triangle mesh whose two triangles face up and down (as
+/// HighwayEndCap01's do, #6651).
+fn under_a_deck() -> PhysState {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(level_cell), loader: loader::Loader::manual(), ..Default::default() };
+    p.load(&ctx, PhysCell::Exterior(0, 0));
+    assert_eq!(p.terrain_z(2000.0, 2000.0), Some(GNG_TERRAIN));
+    let vertices = vec![[-1000.0, -1000.0, 0.0], [1000.0, -1000.0, 0.0], [1000.0, 1000.0, 0.0], [-1000.0, 1000.0, 0.0]];
+    // The first faces up, the second down.
+    let deck = Shape::TriMesh { vertices, triangles: vec![[0, 1, 2], [0, 2, 3]], materials: Vec::new() };
+    box_at(&mut p, 0x0900_0020, [2000.0, 2000.0, GNG_DECK], LEVEL, CollisionObject { shape: deck.into(), ..object(0.0, Motion::Static) });
+    p
+}
+
+/// An actor standing without a character at the navmesh's height under a road deck is
+/// drawn on the deck (#6651); at furniture, under a table, under a high bridge or off the
+/// deck it stays where its feet are.
+#[test]
+fn an_actor_standing_at_the_navmesh_under_a_road_deck_is_drawn_on_it() {
+    use super::deck::{DECK_FOOT_GAP, DECK_REACH};
+    let mut p = under_a_deck();
+    for (id, (x, y)) in [(1, (1500.0, 1500.0)), (2, (2500.0, 2500.0))] {
+        // Both triangles: the one facing up and the one facing down.
+        let feet = [x, y, GNG_NAVMESH];
+        let drawn = p.standing_drawn_feet(id, feet, true);
+        assert!((drawn[2] - GNG_DECK).abs() < 0.01, "drawn on the deck: {drawn:?}");
+        assert!((p.drawn_sink_of(id) - (GNG_NAVMESH - GNG_DECK)).abs() < 0.01, "raised: a negative sink");
+        // At furniture: where its feet are.
+        assert_eq!(p.standing_drawn_feet(10 + id, feet, false), feet);
+    }
+    // Off the deck: where its feet are.
+    let off = [500.0, 500.0, GNG_NAVMESH];
+    assert_eq!(p.standing_drawn_feet(3, off, true), off);
+    // Feet more than the reach under the deck: under a bridge, not in it.
+    let deep = [1500.0, 1500.0, GNG_DECK - DECK_REACH - 1.0];
+    assert!(deep[2] - GNG_TERRAIN > DECK_FOOT_GAP);
+    assert_eq!(p.standing_drawn_feet(4, deep, true), deep);
+    // A table: its top 30 over the terrain, feet 2 over the terrain under it (on the floor).
+    box_at(&mut p, 0x0900_0021, [3500.0, 3500.0, GNG_TERRAIN + 25.0], LEVEL, object(5.0, Motion::Static));
+    let under_table = [3500.0, 3500.0, GNG_TERRAIN + 2.0];
+    assert_eq!(p.standing_drawn_feet(5, under_table, true), under_table);
+    // On the deck already: drawn on it, as a character's resting feet are.
+    let on = [1500.0, 1500.0, GNG_DECK];
+    assert_eq!(p.standing_drawn_feet(6, on, true), on);
+}
+
+/// Feet inside a closed slab (a box whose top is the deck) stand on its top (#6651).
+#[test]
+fn an_actor_standing_inside_a_closed_slab_is_drawn_on_its_top() {
+    let (mut p, t) = steep();
+    // A slab 30 thick over the slope at (2000, 2000), its top 55 over the terrain there.
+    let slab = CollisionObject { shape: Shape::Box { half_extents: [200.0, 200.0, 15.0] }.into(), ..object(0.0, Motion::Static) };
+    box_at(&mut p, 0x0900_0022, [2000.0, 2000.0, t + 40.0], LEVEL, slab);
+    let feet = [2000.0, 2000.0, t + 30.0];
+    let drawn = p.standing_drawn_feet(1, feet, true);
+    assert!((drawn[2] - (t + 55.0)).abs() < 0.01, "{drawn:?} against the top {}", t + 55.0);
+}
+
+/// A ragdoll about to start straddling a road deck its lowest bone is under (a corpse
+/// killed at the navmesh's height, #6651) is lifted whole onto the deck; one under a table
+/// top, on the deck or standing on the floor under a low deck is not.
+#[test]
+fn a_ragdoll_started_straddling_a_road_deck_rises_onto_it() {
+    use super::sinking::{SANK_NOTE, START_CLEARANCE};
+    let mut p = under_a_deck();
+    // Feet at the navmesh's height, the pelvis and the head over the deck.
+    let pose = [(0, [1500.0, 1500.0, GNG_NAVMESH + 4.0]), (1, [1510.0, 1500.0, GNG_NAVMESH + 50.0]), (2, [1505.0, 1500.0, GNG_NAVMESH + 110.0])];
+    let lift = p.lift_onto_deck(&pose, 0.0).expect("straddling the deck");
+    assert_eq!(lift.index, 0);
+    let foot_under = GNG_DECK - (GNG_NAVMESH + 4.0);
+    assert!((lift.under - foot_under).abs() < 0.01, "{lift:?}");
+    assert!((lift.up - (foot_under + START_CLEARANCE)).abs() < 0.01, "{lift:?}");
+    assert!(lift.onto.starts_with("ref 09000020"), "{lift:?}");
+    // The lift from under the terrain finds nothing: the pose is over the terrain.
+    assert_eq!(p.lift_from_under(&pose, 0.0), None);
+    // A saved pose only 10 under is left as it is.
+    let saved = [(0, [1500.0, 1500.0, GNG_DECK - 10.0]), (1, [1510.0, 1500.0, GNG_DECK + 20.0])];
+    assert_eq!(p.lift_onto_deck(&saved, SANK_NOTE), None);
+    assert!(p.lift_onto_deck(&saved, 0.0).is_some());
+    // Lying on the deck: nothing to do.
+    let lying = [(0, [1500.0, 1500.0, GNG_DECK + 6.0]), (1, [1550.0, 1500.0, GNG_DECK + 8.0])];
+    assert_eq!(p.lift_onto_deck(&lying, 0.0), None);
+    // Under a table top 30 over the terrain, wholly under it: not lifted onto it.
+    box_at(&mut p, 0x0900_0021, [3500.0, 3500.0, GNG_TERRAIN + 25.0], LEVEL, object(5.0, Motion::Static));
+    let under_table = [(0, [3500.0, 3500.0, GNG_TERRAIN + 5.0]), (1, [3510.0, 3500.0, GNG_TERRAIN + 15.0])];
+    assert_eq!(p.lift_onto_deck(&under_table, 0.0), None);
+    // Standing on the floor with the head through a low shelf: its feet have footing.
+    let through_shelf = [(0, [3500.0, 3500.0, GNG_TERRAIN + 5.0]), (1, [3505.0, 3500.0, GNG_TERRAIN + 60.0])];
+    assert_eq!(p.lift_onto_deck(&through_shelf, 0.0), None);
+}

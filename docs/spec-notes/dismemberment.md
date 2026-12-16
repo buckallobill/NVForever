@@ -192,6 +192,10 @@ replacement model):
 | Eyebot, ceiling turrets, NVTumbleweed, NVraven | torso E 100 (the whole thing) |
 | Bloatfly, Liberty Prime, floor turrets, spore plant, Void, Zax eye | nothing |
 
+A killed turret (ceiling or floor) does not take these rules: it blows up whole and is gone,
+its body part data's explodable torso's explosion and debris or else the robots'
+([turret-death.md](turret-death.md), #8149); its hits roll no dismemberment.
+
 - Debris is per kind:
   - GoreBits01 (flesh: geckos, rats, ghouls, people);
   - InsectGoreBits01 (0xB5B9E: scorpions, ants, mantises);

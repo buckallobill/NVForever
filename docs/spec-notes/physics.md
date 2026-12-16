@@ -1478,7 +1478,7 @@ means someone at the game.
 | body radius | 22 | **[observed, §6.4.1]** from `mv_diag_fence_edge`: drops rested on the fence edge 22.6 off it (radius + 0.7 shell ≥ 22.6) and fell at 25.7; the game stops 21.45 from the fence face (`move_fence_stop`, face measured to 0.05), which would give 20.75: about 1.2 apart, not explained; the candidate now stops 22.7 from the face (keeping a static shell's 0.7 from walls, no longer the terrain's 3.5) |
 | bottom shape | cone: flat tip of radius 3.2, then rising 1.58 per unit to the radius | **[observed, §6.4.1]** fitted to 26 fence-edge drops from 50 and 200 units (RMS 2.9); the depth depends on the speed of the fall, which the model does not have |
 | capsule height | 128.9, with a top mirroring the bottom cone | **[observed, capture `pc_head`, 2026-10-09]** see "Capsule height" below; crouched: not captured |
-| step height | 24 | [hypothesis]; `move_porch_steps` exercises steps of Doc Mitchell's porch; the limit needs ledges of graded heights (design open, §6.3); steps with shallow tops are climbed by the controller's own step-up (§6.9) |
+| step height | 24 (34 for a stair's riser during a stair climb, §6.9.6) | [hypothesis]; `move_porch_steps` exercises steps of Doc Mitchell's porch; the limit needs ledges of graded heights (design open, §6.3; observer check `5797-step-height-ledges`); steps with shallow tops are climbed by the controller's own step-up (§6.9) |
 | max slope | 47° (`PLAYER_MAX_SLOPE_DEG`; actors 56°, §6.9.2) | [hypothesis] inside an **[observed]** range: the player walked up banks of 45.1–45.4° and stood below 49.3° (§6.6, leaving the water); 47 is the middle. Was 45 until #6041 (§6.9.3) |
 | jump apex | 61.6 | **[observed]** apex 61.6 above the standing feet, §6.3 (`fJumpHeightMin` reads 64) |
 | air control | gain 0.30 per 1/60 s towards the keys' velocity (full when a key was held at take-off or pressed within 4 steps after it, else 14.7 units/s); release decays with the same gain | **[observed]** `mv_air`, `mv_air2` (§6.4.1); `fJumpMoveMult` reads 0.30 |
@@ -3459,6 +3459,77 @@ none moves 10 units. Then in game, at each spot, a 2 s run and a 2 s walk in 8 h
   at the plane too [hypothesis: §4.1, what a CollisionMarker plane does; whether the
   original's player can land in the pit is not known].
 
+### 6.9.6 The neoclassical stairs' 32-unit top riser (issue #5797, 2026-12-14)
+
+Players reported (project Discord, The Pitt's Haven Entrance and Dukov's Place, TTW, v0.9.0)
+that the neoclassical "free stairs" stop the player on the twelfth tread; only a jump gets
+onto the landing.
+
+- **The stairs** [observed: issue #5797, `fnvtool nif decode` of the packed tri-strip
+  collision's up-facing triangles, Havok scale 7]: `neormpitfreestairs01.nif` (the same
+  in the Fallout 3 and New Vegas archives) and The Pitt's
+  `dlcpittneormpfreestairs01.nif` have treads at 24, 48, ... 288 and the landing at 320:
+  twelve risers of 24, then one of 32. Placed in FalloutNV.esm at
+  `HooverDamIntODeckStairs` (four, one of them 0x001321AC), in Fallout3.esm in the cells
+  `MuseumTech02NEW`, `MuseumTech01NEW`, `Tenpenny01`, `Tenpenny01Attack`,
+  `MuseumAmerican01`, `PFallsEulogysPad` and `DukovsPlace01`, and in ThePitt.esm at
+  `DLC01TowerEntrance` [observed: `fnvtool world refs
+  --interiors`, issue #5797]. The tread depth is not in the issue; the tests walk 16 to 32.
+- **Cause**: `step_height` is 24 [hypothesis]. rapier's autostep, `step_up_move`'s lift
+  and the crest rule all stop at 24, so the cone stood on the twelfth tread with its
+  side against the 32-unit riser. The original lets the player walk up these stairs
+  [hypothesis: the player reports; not measured in a capture]. Actors walk with the same
+  controller (`plan_move`, `npc_params`), so followers and NPCs stopped there too.
+- **What the controller did with ledges before** [observed: synthetic runs of
+  `CharacterParams::default()` at 60 Hz into a box ledge from level ground, 2026-12-14]:
+  how high a ledge the character gets onto already depends on its speed. The cone's face
+  perches on the edge and `step_up_move` climbs on from the perch. At 30 units/s it gets
+  onto none of 28 to 34. At 77 to 200 it gets onto 28 and 30 (at 115.5, 30 only past a
+  short landing), not 32. At 250 it gets onto 32, and at 344 onto everything up to 36.
+  This change leaves that as it is (the tests compare it); it is not measured in the
+  original.
+- **Fix** (`CharacterParams::stair_step_height`, `StairClimb`, `step_up_move`'s tall step)
+  [design]: a riser above `step_height` and up to `stair_step_height` (34
+  [hypothesis]: the 32 riser and a margin) is climbed only if all of the following hold:
+  - **A stair climb is under way.** A walkable footing at least 12 above the one
+    before (half a 24 riser), rising more than the slope limit allows over the distance
+    walked between them, counts as a step up. After one, a tall riser is climbed while
+    the character has walked less than 64 on the ground (past a tread's depth). Leaving
+    the ground, swimming, a jump or a placement ends the climb. A cone perched on a
+    tread's edge (treads shallower than the radius 22, run up fast) has that tread as its
+    footing, but only when it is no more than `step_height` above the last footing. The
+    cone's face rests on a 32-unit box's top edge from the ground too, and that edge
+    starts no climb.
+  - **The top is one to stand on.** It is a walkable top (no crest, no gap fallback)
+    within 34 of the tread the character stands on. It is found at the axis or just past
+    the radius ahead (the cone meets a riser this high with its full radius, so the
+    axis rests the radius short of the edge), and it reaches `step_width` (22) beyond
+    that at the same height within 2. A thin wall, a railing panel and a wall's narrow
+    top are not climbed.
+  - **It is measured from the tread.** The height counts from the tread the character
+    stands on, or the tread whose edge the cone rests on, not from perched feet.
+
+  `step_height` stays 24 and the crest rule (§6.9.2), the thin-wall limits (#2511) and
+  rapier's autostep are unchanged. Every ledge met from level ground, and one met past
+  the end of a climb, ends the walk exactly where it did before. Actors get the same
+  default (`npc_params` takes `CharacterParams::default()`). `fnvtool phys walk`
+  scripts can set `stair_step_height`; 24 turns the rule off.
+- **Checked** [observed: `crates/fnv-phys/tests/stair_risers.rs`]: the staircase built as
+  boxes and as one triangle mesh, treads 16, 20, 24 and 32 deep, at 115.5, 150 and
+  344 units/s at 60 Hz, 115.5 at 30 Hz and 344 at 144 Hz, from three starts, for the
+  player and an actor. All 120 walks reach the landing (24 of 120 with the rule off:
+  only some fast runs), with no landing from a fall. With the rule off the walk at
+  150 units/s stops on the twelfth tread. Ledges of 26 to 36 met from level ground, and
+  ledges of 28 to 34 met 300 past two steps, end where they did with the rule off, at
+  speeds from 30 to 344. A 40 riser at the top of a stair, a zero-thickness wall of 28 or
+  32 and a 10-thick wall of 32 on a tread stay walls. Walking down the stairs works. Not
+  run (no game data on the machine that made the change): `fnvtool phys walk` up the
+  placed stairs at Hoover Dam, smoke, the parity lab.
+- **Open**: the original's step height and whether it has a separate stair rule at all.
+  Observer check `5797-step-height-ledges` asks for ledges of 24, 28, 32 and 36 walked and
+  run into, from level ground and at the top of a stair. If the original climbs 32 from
+  level ground, `step_height` itself should rise and this rule can go.
+
 ### 6.10 Heavy bodies do not give way to characters (playtest list 7 item 37, 2026-10-23)
 
 The cars could be pushed by running into them; the owner reports that in the game they
@@ -3620,6 +3691,62 @@ the RMS vertical acceleration of the view fell from 203 to 61 units/s² (the bod
 walked 145 → 88. Runs are unchanged (the road run's view 290 for the body's 363). The
 cost: walking, the body is drawn up to 22 units off the feet for a moment after those
 drops, and 9.1 over the top of a 30° slope (6.6).
+
+### 6.11.1 Actors and corpses under a road deck (issue #6651, 2026-12-14)
+
+At Grub n' Gulp Rest Stop (cell GrubnGulp 0x000DDEEA, WastelandNV (1, 14)) the navmesh
+(NAVM 0x0015FA02, triangle 280872) runs about 30 units under the top of the static road slab
+HighwayEndCap01 (0x000F0E5B): at (4860, 58950) the navmesh is at z 4201.5, the deck's
+collision at 4230.95 and the terrain at 4176.00 [observed: `fnvtool nav near`, `fnvtool phys
+cell --drop`, issue #6651]. The slab's collision is a zero-thickness triangle mesh whose deck
+triangles face up and down [observed: issue #6651]. Two things went wrong there
+[observed: `nvforever.exe`, issue #6651]:
+
+- An actor drawn standing without a character (no AI packages, so no character body) at the
+  navmesh's height had its feet looked at only downwards (`PhysState::standing_drawn_feet`,
+  REST_TOLERANCE §6.2): nothing rests within 5 units under them, so it was drawn at the
+  navmesh's height, 30 units inside the slab, its knees buckled by foot IK up to the deck.
+- Killed there, its ragdoll started straddling the deck. The start's lift (§4.3, #2753) and
+  the fell-through guard (`FELL_THROUGH`, 150 units) measure against the terrain only; the
+  pose is over the terrain, so neither moved it, and it wedged into the slab and did not
+  settle.
+
+How the original game resolves this is not known: whether it draws such an actor on the deck,
+at the navmesh's height or moves it, and where such a corpse comes to rest [hypothesis;
+observer check 6651-actor-under-a-road-deck]. So [design, #6651; `engine/nvf-play/src/phys/
+deck.rs`]:
+
+- **A deck** is a fixed (not dynamic), near-level (its normal within about 45° of the up or
+  the down axis, `DECK_MIN_COS` 0.7, either way up because of the mesh's mixed triangles)
+  collision other than the terrain and the actors, whose top lies over a point by at most
+  `DECK_REACH`, 40 units: the first collision a ray straight down meets, which must not
+  start inside a solid. 40 is over the 29.5 observed at Grub n' Gulp and under the height of
+  every character but the smallest, so a body standing at such feet would be inside it.
+- **Feet stand on nothing** when no collision (the terrain included) lies within
+  `DECK_FOOT_GAP`, 12 units, under them, from a ray that starts 1 unit over them and not
+  inside a solid. Navmesh and authored heights lie within a few units of the floor they were
+  made on (up to 8 off the smoothed landscape, #2149); 25 units of air lay under the navmesh
+  at Grub n' Gulp. A radroach under a table stands on the floor and is not put on the top.
+- **An actor drawn standing without a character** (not at furniture) whose feet do not rest on
+  the collision and stand on nothing under a deck is drawn on the deck's drawn surface (a
+  negative drawn sink); its feet, and with them the reference's position and every query, are
+  not changed. Feet resting on the collision, feet under a deck more than 40 units over them
+  (a bridge) and feet with footing keep the rules before.
+- **A ragdoll about to start** whose pose is not under the terrain (that lift comes first) and
+  whose lowest body has a deck over it, seen from over the pose's highest body (a pose wholly
+  under a table top sees none), and stands on nothing, is lifted whole until each body with a
+  deck over it is 5 units (`START_CLEARANCE`) over the deck: `ragdoll: actor … starts with bone
+  … under a deck over it: lifted N units onto …`. A saved pose is lifted only past 20 units
+  (`SANK_NOTE`), as under the terrain.
+- **The fell-through guard's recovery** lifts a corpse onto what stands on the terrain where it
+  last lay (the first collision a ray finds coming down from 100 units over the terrain,
+  `PhysState::surface_over`: a rock, a road deck) and `LIFT_ABOVE` over it, rather than onto
+  the bare terrain, which at Grub n' Gulp lies inside the slab. The guard's trigger stays the
+  terrain's: a corpse lying on the terrain under a bridge deck has fallen off it, not through.
+- Not changed: the static triangle meshes are still built without rapier's internal-edge fix
+  (`TriMeshFlags::FIX_INTERNAL_EDGES`, which the terrain uses); a body that straddles a
+  zero-thickness mesh after the start can still catch on it. A character (`PhysMover`) is
+  placed by `PhysWorld::character_spot` (#4826, #4849) and is not touched here.
 
 ### 6.12 Fall damage (playtest list 7 item 21, 2026-10-23; `engine/nvf-play/src/falls.rs`)
 

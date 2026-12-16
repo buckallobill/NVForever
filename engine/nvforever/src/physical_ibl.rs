@@ -1321,8 +1321,8 @@ fn compute_cloud_ibl(
 
 /// Choose the specular cubemap handle for a world camera under Physical lighting: when the
 /// camera carries a ready authored `ReflectionCube` (#5367) and the reflection pairing is in
-/// the light loop (`gate_installed`, nvforever lights.rs, lights/reflection_gate.rs
-/// `PHYSICAL_PAIR_EDITS`), pair its specular cube with the sky's physical diffuse irradiance
+/// the light loop (`gate_installed`, nvforever lights.rs, pbr_functions.wesl
+/// `NVF_LIGHTS_PAIRING`), pair its specular cube with the sky's physical diffuse irradiance
 /// cube; otherwise keep the sky's own specular cube. Without the pairing every fragment would
 /// read the cube's specular, so the cube stays off then.
 fn select_specular_map<'a>(

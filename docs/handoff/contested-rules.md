@@ -150,6 +150,27 @@ What `SetPersistent 0/1` changes, on whom, and whether the change outlives a sav
 Open: does the original keep a SetPersistent change across a save and load, for a placed
 reference and for the player? What does the call return (7902-set-persistent-across-save)?
 
+## interior-fog-power: the curve an interior's stored fog power gives
+
+What share of the fog colour an interior draws at a distance, for the fog power its XCLL (or
+lighting template) stores (world.md §6 "Fog power", "Interior fog power"). The near, far,
+colour and the unset-range rule are not contested.
+
+- Evidence: [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
+- Check: 5330-interior-fog-power
+- Code: engine/nvforever/src/fog.rs
+- Pinned: engine/nvforever/src/fog.rs interior_fog_is_a_straight_line_whatever_the_stored_power bb6f5d33116f23ab
+
+| Date | Commit | Rule | Evidence it had |
+|---|---|---|---|
+| before 10-23 | | a straight line from near to far; the power stored only | [hypothesis] (Bevy's linear fog) |
+| 2026-10-23 | `claude/dm-fog` | ((d − near) / (far − near))^power indoors and outdoors, blended in linear light indoors | the power curve fitted on Dead Money's Villa and the Mojave's frames (exteriors); indoors the saloon and Doc Mitchell's bedroom scored as before or better [observed: lab frame scenarios]; no interior with a power other than 1 compared |
+| 2026-12-14 | #5330 | indoors a straight line again, whatever the stored power; outdoors unchanged | Calvert Mansion (DLC04Mansion01, 0..3,000, power 0.5) drew a third of its fog 300 units away, "unlike the original" [observed: NVForever; the original by a tester's account] |
+
+Open: does the original's interior fog follow the stored power at all, and which way (a power
+under 1 thicker near, as outdoors, or thinner)? A comparison capture of the same spot settles
+it (5330-interior-fog-power).
+
 ## angles-between-points-heading: JIP LN's GetAnglesBetweenPoints signs
 
 The signs and range of the pitch and heading `GetAnglesBetweenPoints` writes

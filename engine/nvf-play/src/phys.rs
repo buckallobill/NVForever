@@ -37,6 +37,7 @@
 //! `NVF_PLAY_TEST_PHYS_TRACE`, `phys/trace.rs`, logs what moves after a cell loads).
 
 pub mod cells;
+pub mod deck;
 pub mod deferred;
 pub mod drawn;
 mod loader;
@@ -2705,7 +2706,9 @@ impl PhysState {
     /// ([`PhysState::ground_drawn`]). Feet where its character was taken away from it
     /// ([`PhysState::remove_npc`]) are drawn as the character was. Others (a placed
     /// height, the navmesh's height) are drawn at `feet`, except that with `on_landscape`
-    /// (not for an actor under the furniture's control) feet standing on the bare
+    /// (not for an actor under the furniture's control) feet standing on nothing under a
+    /// fixed surface just over them are drawn on that surface ([`PhysState::deck_over_feet`],
+    /// a road deck the navmesh runs under, #6651), and feet standing on the bare
     /// landscape follow the smoothed surface: drawn as far above it as they were above the
     /// stored triangles ([`PhysState::landscape_lift`], #2149). Looked up again when the
     /// feet or `on_landscape` change and when collision comes or goes next to them.
@@ -2734,12 +2737,17 @@ impl PhysState {
     }
 
     /// [`PhysState::standing_drawn_feet`]'s sink for feet that did not come from a
-    /// character: on the drawn ground when they rest on the collision, else lifted with
-    /// the landscape when `on_landscape` and they stand on it, else none.
+    /// character: on the drawn ground when they rest on the collision; else, when
+    /// `on_landscape` (not at furniture), on a fixed surface just over feet that stand on
+    /// nothing ([`PhysState::deck_over_feet`]: a road deck the navmesh runs under, #6651),
+    /// or lifted with the landscape when they stand on it; else none.
     fn authored_sink(&mut self, feet: [f32; 3], down: f32, on_landscape: bool) -> f32 {
         match self.ground_under([feet[0], feet[1], feet[2] + 1.0], down, None, false) {
             Some(g) if (feet[2] - g.bare - g.shell).abs() <= REST_TOLERANCE => feet[2] - g.drawn,
-            _ if on_landscape => self.landscape_lift(feet).map_or(0.0, |lift| -lift),
+            _ if on_landscape => match self.deck_over_feet(feet) {
+                Some(deck) => feet[2] - deck.drawn,
+                None => self.landscape_lift(feet).map_or(0.0, |lift| -lift),
+            },
             _ => 0.0,
         }
     }

@@ -68,6 +68,9 @@ pub const FADE_OUT_HOLD: f64 = 2.0;
 /// `ScriptLooks::disabled_after_fade`). A plain Disable during the hold disables at once.
 pub fn disable(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    if g.spend_perk_trigger(r) {
+        return none();
+    }
     if has_enable_parent(g, r) {
         return none();
     }
@@ -565,6 +568,9 @@ pub fn get_parent_ref(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
 /// The reference is removed (the engine removes it a few frames later; here at once
 /// [hypothesis]).
 pub fn mark_for_delete(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    if ctx.subject().is_ok_and(|r| g.spend_perk_trigger(r)) {
+        return none();
+    }
     let r = ctx.subject()?;
     g.extra.entry(r).or_default().marked_for_delete = true;
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;

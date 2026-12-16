@@ -2188,6 +2188,9 @@ pub struct Game<'a> {
     /// (`crate::followers`), for the engine's log; they are in [`Game::teleported`] too.
     /// Not part of the saved state.
     pub brought_along: BTreeSet<FormId>,
+    /// Fighters following the player through a load door (`crate::door_pursuit`, #5580).
+    /// Not part of the saved state (fights are not saved).
+    pub door_pursuits: crate::door_pursuit::DoorPursuits,
     /// Doors locked or unlocked by packages' door flags (`crate::ai`), for the engine's
     /// log: actor, package, locked (else unlocked), how many. Not part of the saved state.
     pub package_door_notes: Vec<(FormId, FormId, bool, usize)>,
@@ -2272,6 +2275,31 @@ pub struct Game<'a> {
     /// treat as they treat the player (`crate::coop`, [`Game::as_player`]), with the
     /// player's name. Not part of the saved state: a save leaves them out.
     pub coop_actors: BTreeMap<FormId, String>,
+    /// A co-op host's: the perks and traits each other player's character holds, by its
+    /// actor ([`Game::coop_actors`]), as that player's game told it (`crate::coop`, the
+    /// trigger notes). Only forms that are perks of the load order. Not saved.
+    pub coop_player_perks: BTreeMap<FormId, BTreeSet<FormId>>,
+    /// A co-op host's: the player a perk-trigger script run is on behalf of, while it runs
+    /// (another player's actor that walked into a perk trigger): the script's `player` is
+    /// that player for `HasPerk`, and what it shows or plays for "the player" goes to that
+    /// player alone ([`Game::coop_notices`]). Not set for random encounters.
+    pub coop_acting: Option<FormId>,
+    /// A co-op host's: messages and sounds scripts showed or played for one other player,
+    /// for the network side to send to that player (`crate::coop::CoopNotice`).
+    pub coop_notices: Vec<crate::coop::CoopNotice>,
+    /// A co-op host's: the variables of a perk trigger's script (`Game::coop_perk_trigger`)
+    /// for each other player that set it off, by trigger and player, so each player gets
+    /// its `doonce` of its own. Kept for the session, not saved; dropped with the player.
+    pub coop_player_vars: BTreeMap<(FormId, FormId), BTreeMap<u16, Value>>,
+    /// A co-op host's: the perk triggers each player has spent, by trigger and player
+    /// (`FormId::PLAYER_REF` for the host's own): the script reached its own `Disable` or
+    /// `MarkForDelete` for that player, which in a shared world must not end it for the
+    /// others. A spent trigger does not run again for that player. Only in a co-op game.
+    /// The host's own are saved (`GameSnapshot::perk_triggers_spent`), the others' are
+    /// kept for the session and dropped with the player.
+    pub coop_trigger_spent: BTreeSet<(FormId, FormId)>,
+    /// The perk trigger run now and the player it runs for (`Game::ref_blocks`).
+    pub(crate) coop_trigger_run: Option<(FormId, FormId)>,
     /// This game is a co-op guest's (`crate::coop`): the host runs the world and its
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
@@ -2291,6 +2319,10 @@ pub struct Game<'a> {
     /// host's world (fighting one or ready to attack one), which this game's compass marks
     /// hostile as its own would be; this game runs none of the scripts that turned them.
     pub coop_hostile: BTreeSet<FormId>,
+    /// A co-op replication guest's: the host's actors whose verdict ([`Game::coop_hostile`]
+    /// or not) the host has sent. For these the host's verdict is the guest's view
+    /// ([`Game::would_attack_player_in_view`], #8264).
+    pub coop_verdicts: BTreeSet<FormId>,
     /// A co-op guest's: deaths of each base this game counts (`PlayerState::dead_count`)
     /// that the host's world doesn't have, taken back by [`Game::coop_revive`] while in
     /// the host's world, so GetDeadCount reads as there. Never saved: the count itself is
@@ -2347,6 +2379,8 @@ pub struct Game<'a> {
     pub(crate) guest_lines: std::sync::OnceLock<BTreeSet<FormId>>,
     /// The load order's random-encounter scripts, found once ([`Game::coop_encounters`]).
     pub(crate) coop_encounters: std::sync::OnceLock<BTreeSet<FormId>>,
+    /// The load order's perk-gated player triggers, found once ([`Game::coop_perk_triggers`]).
+    pub(crate) coop_perk_triggers: std::sync::OnceLock<BTreeSet<FormId>>,
     /// A co-op host's connected guests with their characters and join choice
     /// (`crate::coop_joint`), by actor. Not saved: the link refills it.
     pub coop_joint_guests: BTreeMap<FormId, crate::coop_joint::JointGuest>,
@@ -3012,6 +3046,12 @@ pub struct GameSnapshot {
     /// (`Game::restored_onload`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restored_onload: Vec<FormId>,
+    /// The perk triggers (`Game::perk_trigger_script`) the host's own player has had
+    /// (`Game::coop_trigger_spent` for `FormId::PLAYER_REF`), so a trigger the host's
+    /// player set off alone is still there for a player who joins later. Absent in older
+    /// saves, whose triggers already disabled stay disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perk_triggers_spent: Vec<FormId>,
     /// Saved by a build that runs template-scripted actors' OnLoad when their cell loads
     /// (#3228 on), so their OnLoad has run. Absent in older saves, whose living
     /// placeholders may never have run it: a load of one queues them all
@@ -3338,7 +3378,7 @@ pub(crate) const LAMBDA_SNAPSHOT_FORMAT: &str = "fnv.game.state/2-lambda-handles
 /// `fnv_save::remap_json_with`: in a save's JSON such a tuple looks like a list of form
 /// IDs, and the remap must not shorten it when a plugin is gone (#1981). Every such
 /// field is listed, saved or not (`tests/save_pairs.rs` reads the sources for them).
-pub const SAVE_PAIR_FIELDS: [&str; 12] = ["trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
+pub const SAVE_PAIR_FIELDS: [&str; 13] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
 
 /// What the default action of the player's own activation did
 /// ([`Game::default_activation_by_hand`]).
@@ -3898,6 +3938,7 @@ impl<'a> Game<'a> {
             npc_stimpaks: Default::default(),
             rearms: Default::default(),
             brought_along: BTreeSet::new(),
+            door_pursuits: Default::default(),
             package_door_notes: Vec::new(),
             hour_jump: None,
             rest: Default::default(),
@@ -3929,12 +3970,19 @@ impl<'a> Game<'a> {
             player: PlayerState::default(),
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
+            coop_player_perks: BTreeMap::new(),
+            coop_acting: None,
+            coop_notices: Vec::new(),
+            coop_player_vars: BTreeMap::new(),
+            coop_trigger_spent: BTreeSet::new(),
+            coop_trigger_run: None,
             coop_guest: false,
             coop_disarms: BTreeSet::new(),
             extra_games: false,
             arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),
             coop_hostile: BTreeSet::new(),
+            coop_verdicts: BTreeSet::new(),
             coop_deaths_taken_back: BTreeMap::new(),
             world_logic_off: false,
             guest_own_quests: BTreeSet::new(),
@@ -3949,6 +3997,7 @@ impl<'a> Game<'a> {
             script_image_modifiers: BTreeSet::new(),
             guest_lines: std::sync::OnceLock::new(),
             coop_encounters: std::sync::OnceLock::new(),
+            coop_perk_triggers: std::sync::OnceLock::new(),
             coop_story_wait: None,
             script_talks: Vec::new(),
             story_speakers: None,
@@ -6602,14 +6651,28 @@ impl<'a> Game<'a> {
     pub(crate) fn ref_blocks(&mut self, r: FormId, event: u16, mut subject: Option<Value>, mut action_ref: Option<FormId>) -> bool {
         // Another player's hit, kill or step into a co-op random encounter is the
         // player's (`crate::coop`, the encounter notes): `OnHit player`, `OnDeath player`
-        // and `OnTriggerEnter player` take it.
-        if self.coop_encounter(r) {
+        // and `OnTriggerEnter player` take it, while keeping the host's perks, messages
+        // and sounds as before.
+        // A guest stepping into a perk trigger (`Game::coop_perk_trigger`) runs
+        // `OnTriggerEnter player` / `OnTrigger player` on that player's behalf: its
+        // `HasPerk` and what it shows or plays for the player are that player's
+        // ([`Game::coop_acting`]).
+        let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
+        let perk_trigger = trigger_event && self.coop_perk_trigger(r);
+        let mut acting = None;
+        if self.coop_encounter(r) || perk_trigger {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
+                    if perk_trigger {
+                        acting = Some(FormId(a));
+                    }
                     subject = Some(Value::Ref(FormId::PLAYER_REF.0));
                 }
             }
-            if action_ref.is_some_and(|a| self.is_coop_actor(a)) {
+            if let Some(a) = action_ref.filter(|a| self.is_coop_actor(*a)) {
+                if perk_trigger {
+                    acting = acting.or(Some(a));
+                }
                 action_ref = Some(FormId::PLAYER_REF);
             }
         }
@@ -6624,13 +6687,32 @@ impl<'a> Game<'a> {
         if !has || self.host_runs_script_of(r, event) {
             return false;
         }
-        let ran = self.run_event(
-            InstKey::Ref { reference: r },
-            script,
-            event,
-            subject,
-            RunCtx { self_ref: Some(r), action_ref, quest: None },
-        );
+        // A perk trigger is each player's own once (`crate::coop`, the trigger notes): a
+        // player that has spent it does not run it again, another player's run has that
+        // player's variables, and its own Disable spends it for that player alone.
+        let player = acting.unwrap_or(FormId::PLAYER_REF);
+        // The host's spent set a co-op save kept holds in a single player load of it too
+        // (empty in every other game, so nothing changes there).
+        if trigger_event && self.coop_trigger_spent.contains(&(r, player)) {
+            return false;
+        }
+        let per_player = trigger_event && self.perk_trigger_script(r);
+        let key = InstKey::Ref { reference: r };
+        let shared = (per_player && acting.is_some()).then(|| {
+            let mine = self.coop_player_vars.remove(&(r, player)).unwrap_or_default();
+            std::mem::replace(&mut self.instances.entry(key).or_default().vars, mine)
+        });
+        let was_run = std::mem::replace(&mut self.coop_trigger_run, per_player.then_some((r, player)));
+        let before = acting.map(|a| self.coop_acting.replace(a));
+        let ran = self.run_event(key, script, event, subject, RunCtx { self_ref: Some(r), action_ref, quest: None });
+        if let Some(b) = before {
+            self.coop_acting = b;
+        }
+        self.coop_trigger_run = was_run;
+        if let Some(shared) = shared {
+            let mine = std::mem::replace(&mut self.instances.entry(key).or_default().vars, shared);
+            self.coop_player_vars.insert((r, player), mine);
+        }
         if ran {
             let block = self.data.table.block_name(event).unwrap_or("?").to_string();
             let unit = self.data.script(script).map(|u| u.key()).unwrap_or_default();
@@ -6806,6 +6888,8 @@ impl<'a> Game<'a> {
             }
         }
         self.itr_tick();
+        // Fighters due to follow the player through a load door (`crate::door_pursuit`).
+        self.door_pursuit_tick();
         let (dt, frame) = (self.cfg.frame_seconds, self.frame);
         self.gaps.sounds.tick(dt, frame);
         self.projectiles_tick(dt as f32);
@@ -7133,6 +7217,55 @@ impl<'a> Game<'a> {
             let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Ref { reference: r }, script, event::MENU_MODE, subject, RunCtx { self_ref: Some(r), ..Default::default() }, !any);
             self.start_script_ends(script, began);
+        }
+    }
+
+    /// One hour of a wait or a sleep has passed (the Sleep / Wait menu, [`Game::rest`]):
+    /// the GameMode block of every running quest's script runs once, and GetSecondsPassed
+    /// in that run is `seconds`, the seconds of play the hour stands for (3600 over the
+    /// TimeScale global), as if the quest had run an hour of play before. The game clock
+    /// ([`Game::time`]) is not moved, so object scripts, timers and the GameMode run after
+    /// the menu closes count no waited time; that run's GetSecondsPassed is one frame.
+    /// Object scripts and carried items do not run here: only quests, whose scripts keep
+    /// the world's state over time (docs/spec-notes/wait-menu.md §7).
+    ///
+    /// Why: a quest that counts seconds of play across GameMode runs was stopped part-way
+    /// by a wait, which ran MenuMode blocks only. The Strip's street-light show
+    /// (VStreetLighting, FalloutNV.esm SCPT 0x00127E9E) sets `LightsOn` only when its
+    /// last stage has flickered through, and by day turns the lamps off only when
+    /// `LightsOn` is 1, so a wait begun during the dusk show left the beams on by day
+    /// until the next night [observed: NVForever, #5766]. [hypothesis: the original's wait
+    /// runs quest scripts during the waited hours; observer check
+    /// 5766-strip-lights-after-a-wait settles it.] A quest whose script has not run yet
+    /// gets 0, as on any first run. Nothing runs while no hours are passing, under a
+    /// loading screen, with scripts off, or for a co-op guest's story quests (as in
+    /// [`Game::run_frame_blocks`]). Quests run in FormID order; one stopped by an earlier
+    /// one does not run. The quest delay counts from here.
+    pub fn run_quests_for_waited_hour(&mut self, seconds: f64) {
+        if self.toggles.scripts_off || self.loading || !self.rest.time_passing() {
+            return;
+        }
+        let data = self.data;
+        let story: &[u8] = if self.world_logic_off { &self.story_plugins } else { &[] };
+        let due: Vec<(FormId, FormId)> = self
+            .quests
+            .iter()
+            .filter(|(_, s)| s.running)
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter_map(|(q, _)| Some((*q, data.quests.get(q)?.script?)))
+            .filter(|(_, s)| data.script(*s).is_some_and(|u| u.has_block(event::GAME_MODE)))
+            .collect();
+        let now = functions::clock_now(self.time);
+        let seconds = seconds.max(0.0);
+        for (q, script) in due {
+            let Some(s) = self.quests.get_mut(&q).filter(|s| s.running) else { continue };
+            s.since_run = 0.0;
+            let key = InstKey::Quest { quest: q };
+            let inst = self.instance(key, Some(script));
+            // GetSecondsPassed reads `run_last - run_prev` while `run_last` is now.
+            inst.run_prev = inst.run_last.map(|_| now - seconds);
+            inst.run_last = Some(now);
+            self.run_event(key, script, event::GAME_MODE, None, RunCtx { quest: Some(q), ..Default::default() });
         }
     }
 
@@ -8208,7 +8341,9 @@ impl<'a> Game<'a> {
     /// The speaker starts saying the line `info` outside a conversation with the player:
     /// a line it was saying stops, the line is remembered for Say Once, and its begin
     /// result script runs, followed by a Run Immediately end result (dialogue.md section
-    /// 3.6 [design]; [`Game::say`]; [`LineKind`]). A line of a conversation
+    /// 3.6 [design]; [`Game::say`]; [`LineKind`]), save for a Goodbye line of a
+    /// conversation between actors, whose end waits for the line ([`end_waits_for_line`],
+    /// [hypothesis], #3407). A line of a conversation
     /// between actors lasts as long as its first response.
     pub(crate) fn say_line(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, kind: LineKind) {
         self.say_line_through(speaker, target, topic, info, kind, None)
@@ -8247,8 +8382,10 @@ impl<'a> Game<'a> {
         }
         self.cover_info(info);
         let (say_to, greeting, hello) = (kind == LineKind::SayTo, kind == LineKind::Greeting, kind == LineKind::Hello);
-        // [design] Mark this line before callbacks can finish it or replace it.
-        let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY);
+        // [design] Mark this line before callbacks can finish it or replace it. A Goodbye
+        // line of a conversation between actors keeps its end for when it is over
+        // ([`end_waits_for_line`], dialogue.md section 3.6 [hypothesis], #3407).
+        let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY) && !end_waits_for_line(def, conversation.is_some());
         self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to, greeting, farewell: false, conversation, earlier_topics: Vec::new(), hello, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: immediate, remote: false, leads_on: false, through });
         if let Some(&first) = def.response_order().first() {
             self.start_spoken_response(speaker, target, Some(topic), info, first);
@@ -8386,6 +8523,16 @@ impl<'a> Game<'a> {
             let s = self.speech.remove(k);
             let speaker = s.speaker;
             self.emit(EventKind::LineEnded { speaker, info: s.info, cut: true });
+            // A Run Immediately line whose end waited for it ([`end_waits_for_line`]) runs
+            // that end now: cut short, it still runs once, as it would have at its start
+            // [hypothesis, dialogue.md section 3.6, #3407].
+            let dv = self.dialogue_view();
+            if let Some(def) = dv.info(&s.info).filter(|d| !s.end_ran && !s.remote && d.has(crate::data::info_flag::RUN_IMMEDIATELY) && end_waits_for_line(d, s.conversation.is_some())) {
+                if let Some(u) = def.end {
+                    let conversation_line = s.conversation.and(s.target).map(|target| [speaker, target, s.topic]);
+                    self.run_speech_result(u, speaker, def.quest, conversation_line);
+                }
+            }
             if let (Some(lines), Some(target)) = (s.conversation, s.target) {
                 self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
             }
@@ -9344,7 +9491,7 @@ impl<'a> Game<'a> {
                 if enter_cell {
                     self.player_entered(cell);
                 }
-                self.bring_through_door(from);
+                self.bring_through_door(Some(target), from);
             }
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
@@ -9375,12 +9522,21 @@ impl<'a> Game<'a> {
     pub fn complete_door_crossing(&mut self, door: FormId, cell: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         self.arrived_through(door, cell);
         self.player_entered(cell);
-        self.bring_through_door(from)
+        // No fighter follows across a seamless door yet: the place left stays staged
+        // behind it, and its fighters stay there (smoke `seamless-door-chase`;
+        // docs/spec-notes/combat-door-pursuit.md §3) [design, #5580].
+        self.bring_through_door(None, from)
     }
 
-    /// [`Game::bring_teammates`] after the player went through a door, logged: how many came.
-    fn bring_through_door(&mut self, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
+    /// [`Game::bring_teammates`] after the player went through a door, logged: how many
+    /// came. Through the load door `door` (behind a loading screen), the fighters pursuing
+    /// the player near it are noted to follow after a delay ([`Game::note_door_pursuers`],
+    /// #5580).
+    fn bring_through_door(&mut self, door: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         let brought = self.bring_teammates(from).len();
+        if let Some(door) = door {
+            self.note_door_pursuers(door, from);
+        }
         if brought > 0 {
             tracing::info!("script: {brought} teammate(s) or follower(s) come along through the door");
         }
@@ -10458,6 +10614,7 @@ impl<'a> Game<'a> {
             time: self.time,
             pending_onload: self.pending_onload.iter().copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),
             restored_onload: self.restored_onload.iter().copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),
+            perk_triggers_spent: self.coop_trigger_spent.iter().filter(|(_, p)| *p == FormId::PLAYER_REF).map(|(t, _)| *t).collect(),
             template_onloads_run: true,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             forms,
@@ -10605,6 +10762,7 @@ impl<'a> Game<'a> {
         g.time = s.time;
         g.pending_onload = s.pending_onload.clone();
         g.restored_onload = s.restored_onload.clone();
+        g.coop_trigger_spent = s.perk_triggers_spent.iter().map(|t| (*t, FormId::PLAYER_REF)).collect();
         g.forms = s.forms.clone();
         g.names_changed();
         g.refresh_actor_inventory_sources(true);
@@ -12087,4 +12245,16 @@ End
             ]
         );
     }
+}
+
+/// Whether a Run Immediately line's end result waits until the line is over instead of
+/// running as the line starts: a Goodbye line said in a conversation between actors
+/// (`conversation`) [hypothesis, docs/spec-notes/dialogue.md section 3.6, #3407: Fallout
+/// 3's Mister Burke answers Lucas Simms and only then turns on him (owner's report of the
+/// original, #2235), yet his Goodbye, Run Immediately line's end result is what starts the
+/// fight, which Simms' script turns into the shot within seconds, inside the 9.18 s line
+/// (#3407, #4126); observer check 3407-run-immediately-goodbye-between-actors]. Cut short, such a line runs its end then
+/// (`Game::cut_line`). Every other Run Immediately line keeps its end at its start.
+pub(crate) fn end_waits_for_line(def: &crate::data::InfoDef, conversation: bool) -> bool {
+    conversation && def.goodbye
 }

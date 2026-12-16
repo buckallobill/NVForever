@@ -852,6 +852,78 @@ pub fn with_world<R>(rt: &mut Runtime, sim: &mut SimState, f: impl FnOnce(&mut R
     r
 }
 
+/// Where the player plays: the load order and the worldspace a script's ray (a land
+/// texture's hit reads the worldspace's LAND) is cast in.
+#[derive(Clone, Copy)]
+pub(crate) struct Place {
+    pub play: PlayData,
+    pub worldspace: u32,
+}
+
+/// What a script reaches of the engine besides the played world: the physics world for
+/// the ray functions (`fnv_game::ray`) and the code mods' spatial queries
+/// (`crate::codemod_p2b`), in the [`Place`] played.
+pub(crate) struct WorldReach<'a> {
+    pub phys: &'a mut PhysState,
+    pub place: Place,
+}
+
+impl<'a> WorldReach<'a> {
+    pub(crate) fn new(phys: Option<&'a mut PhysState>, place: Option<Place>) -> Option<Self> {
+        Some(WorldReach { phys: phys?, place: place? })
+    }
+}
+
+/// The [`Place`] as a system reads it, for a system that already holds the physics state
+/// (`ScriptPlace::reach`).
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ScriptPlace<'w> {
+    play: Option<Res<'w, PlayWorld>>,
+    location: Option<Res<'w, Location>>,
+}
+
+impl ScriptPlace<'_> {
+    pub(crate) fn get(&self) -> Option<Place> {
+        Some(Place { play: self.play.as_deref()?.0, worldspace: self.location.as_deref()?.world })
+    }
+
+    pub(crate) fn reach<'a>(&self, phys: &'a mut PhysState) -> Option<WorldReach<'a>> {
+        WorldReach::new(Some(phys), self.get())
+    }
+}
+
+/// The physics state and the [`Place`], for a system that does not hold the physics
+/// state otherwise.
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct ScriptReach<'w> {
+    phys: Option<ResMut<'w, PhysState>>,
+    place: ScriptPlace<'w>,
+}
+
+impl ScriptReach<'_> {
+    pub(crate) fn get(&mut self) -> Option<WorldReach<'_>> {
+        let place = self.place.get();
+        WorldReach::new(self.phys.as_deref_mut(), place)
+    }
+}
+
+/// A script run outside `run_scripts`' frame (an extender event a menu, a save, the
+/// console or a camera fires): the played world ([`with_world`]) with the ray caster and
+/// the spatial queries lent as `run_scripts` lends them to the frame's scripts, so a
+/// handler's ray or spatial function answers there as it does in GameMode (#7915). Every
+/// such dispatch goes through here, so none can lend one and forget the other. Without a
+/// physics world (headless runs, tests) only the world is lent, and a ray hits nothing,
+/// as before.
+pub(crate) fn with_script_world<R>(rt: &mut Runtime, sim: &mut SimState, reach: Option<WorldReach<'_>>, f: impl FnOnce(&mut Runtime) -> R) -> R {
+    let Some(WorldReach { phys, place }) = reach else { return with_world(rt, sim, f) };
+    // As `run_scripts`: the spatial candidates are read from the simulation before its
+    // world is lent, and only when a code mod can ask for them.
+    let candidates = if rt.codemods.is_some() { crate::codemod_p2b::collect_spatial_candidates(sim, phys, None) } else { Vec::new() };
+    let data = rt.game.data;
+    let regions = rt.codemods.is_some().then_some(&data.regions);
+    with_world(rt, sim, |rt| with_ray_and_p2b(phys, &place.play, place.worldspace, &candidates, regions, || f(rt)))
+}
+
 /// The placed actors whose carried items are another actor base's (template flag
 /// "Inventory", or a leveled pick), each pick made as the game makes it: at the level the
 /// reference reads leveled lists at in `sim`'s world, with its pick seed (a saved
@@ -2339,7 +2411,29 @@ impl Plugin for ScriptPlugin {
             .init_resource::<ClockScale>()
             .init_resource::<PlayerTimeScale>()
             .add_plugins((crate::script_hud::ScriptHudPlugin, crate::script_draw::ScriptDrawPlugin, crate::dialogue::DialoguePlugin))
-            .add_systems(Update, (take_pending_game, crate::script_hud::menu_keys, crate::tutorial_menu::keys, (crate::book_menu::keys, crate::book_menu::consume_keys).chain(), (sync_player_heading_to_sim, run_scripts, apply_script_player_heading).chain(), start_world_aids, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done).chain().in_set(PlaySet::Scripts))
+            // The script set's steps (`crate::ScriptStep`, #7899).
+            .configure_sets(
+                Update,
+                (
+                    crate::ScriptStep::Handover,
+                    crate::ScriptStep::Keys,
+                    crate::ScriptStep::PipBoy,
+                    crate::ScriptStep::Chargen,
+                    crate::ScriptStep::CodeModForms,
+                    crate::ScriptStep::CodeModWorld,
+                    crate::ScriptStep::CodeModVehicles,
+                    crate::ScriptStep::Dialogue,
+                    crate::ScriptStep::Tutorial,
+                    crate::ScriptStep::Run,
+                    crate::ScriptStep::CodeModHooks,
+                    crate::ScriptStep::After,
+                )
+                    .chain()
+                    .in_set(PlaySet::Scripts),
+            )
+            .add_systems(Update, (take_pending_game, crate::script_hud::menu_keys, crate::tutorial_menu::keys, (crate::book_menu::keys, crate::book_menu::consume_keys).chain()).chain().in_set(crate::ScriptStep::Keys))
+            .add_systems(Update, (sync_player_heading_to_sim, run_scripts, apply_script_player_heading).chain().in_set(crate::ScriptStep::Run))
+            .add_systems(Update, (start_world_aids, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done).chain().in_set(crate::ScriptStep::After))
             .add_systems(
                 Last,
                 (
@@ -2389,12 +2483,12 @@ fn exit_game(
 /// The extender's ExitToMainMenu event when the game goes back to the main menu (the pause
 /// menu's Quit, ExitGame's credits) [documented: NVSE Event Handling, ExitToMainMenu, one
 /// of the plugin API's events; hypothesis: before the run hands over, #2275].
-fn exit_to_main_menu_event(mut script: ResMut<ScriptState>, mut sim: ResMut<SimState>, mut asked: MessageReader<crate::pause::MainMenuRequest>) {
+fn exit_to_main_menu_event(mut script: ResMut<ScriptState>, mut sim: ResMut<SimState>, mut reach: ScriptReach, mut asked: MessageReader<crate::pause::MainMenuRequest>) {
     if asked.read().count() == 0 {
         return;
     }
     let Some(rt) = script.rt.as_mut() else { return };
-    let n = with_world(rt, &mut sim, |rt| rt.game.dispatch_event("ExitToMainMenu", Vec::new(), None));
+    let n = with_script_world(rt, &mut sim, reach.get(), |rt| rt.game.dispatch_event("ExitToMainMenu", Vec::new(), None));
     info!("scripts: ExitToMainMenu ({n} handlers ran)");
 }
 
@@ -3062,7 +3156,8 @@ pub(crate) fn run_scripts(
     }
     // Scripts wait until the player stands in the world (its cell is known), and do not
     // run under the pause menu (`crate::pause`): no MenuMode code of the original's pause
-    // menu is known, so script time simply stops there [decision]. Nor do they run under
+    // menu is known, so script time simply stops there [decision; observer check
+    // 7915-menumode-under-pause-menu asks the original]. Nor do they run under
     // a loading screen (`crate::loading`) [observed: loading-screen time does not count,
     // layer5-captures.md §8.3 e].
     // The exception: the pause menu's Mods page (`crate::tiles::mods`, T11), under which
@@ -3072,7 +3167,8 @@ pub(crate) fn run_scripts(
         if let Some(rt) = st.rt.as_mut() {
             rt.game.cfg.frame_seconds = time.delta_secs_f64();
             // In the played world, as every run of the game's scripts (`with_world`).
-            with_world(rt, &mut sim, |rt| with_ray_caster(&mut phys, &play.0, location.world, || crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks)));
+            let place = Place { play: play.0, worldspace: location.world };
+            with_script_world(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), |rt| crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks));
             if mods_ticks.frames == 1 {
                 info!("scripts: MenuMode {} blocks run under the pause menu's Mods page", fnv_game::game::menus::START);
             }
@@ -3209,7 +3305,9 @@ pub(crate) fn run_scripts(
             // already rolled over in PreUpdate, so inline hook timings are retained.
             mods.begin_frame(&rt.game, &rt.game.world, frame.as_deref().map(|frame| frame.0));
         }
-        run_start_hooks(rt);
+        // LoadGame and PostLoadGame handlers reach the world as the frame's scripts do
+        // (`with_script_world`, #7915).
+        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || run_start_hooks(rt));
         rt.observe_inventory();
         let aid_from = rt.game.events.len();
         for &(item, limb) in &used {
@@ -3262,7 +3360,7 @@ pub(crate) fn run_scripts(
             // the console's CenterOnCell from the main menu, which runs none
             // [documented: NVSE Event Handling, NewGame "Doesn't run for entering the
             // game using CenterOnCell from the main menu"].
-            let n = rt.game.dispatch_event("NewGame", Vec::new(), None);
+            let n = with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || rt.game.dispatch_event("NewGame", Vec::new(), None));
             info!("scripts: NewGame ({n} handlers ran)");
             rt.start_opening();
             if let Some(clock) = new_game_clock.as_deref() {
@@ -4563,6 +4661,9 @@ mod player_angle_tests {
         assert_eq!(app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.take_player_heading(), None);
     }
 }
+
+#[cfg(test)]
+pub(crate) mod world_reach_tests;
 
 /// #7900: the start menu's frames and the Script Runner files' wait end on the game's
 /// state, not on the clock or a count of frames.

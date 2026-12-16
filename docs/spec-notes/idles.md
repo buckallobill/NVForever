@@ -236,6 +236,22 @@ below 30).
   whatever happens to the package [hypothesis from §2: the stand-up is 11.1 s and
   `RemoveScriptPackage` comes about 9.4 s into it; the stand-up plainly finishes in the
   game].
+- **`RemoveScriptPackage` stops the package's endless idle** (#6148): an idle that loops
+  until replaced (Loop Forever, 255 / 255, §3) and was asked for by the script package
+  that `RemoveScriptPackage` takes off stops at once and fades out from where it is
+  [hypothesis: the original ends it with the package; observer check
+  `docs/handoff/observer-checks/6148-birth-scene-idle-fade-mask.md`, question 1]; the
+  view it turned is the player's again once it has faded (§4). Leaving its loop as above
+  would not do: Tale of Two Wastelands' birth scene (CG00, `TaleOfTwoWastelands.esm`)
+  gives the player `LooseCG00PlayerSection05` (20.03 s, Loop Forever, loop 19.37 to
+  20.00 s) at stage 80 and removes the package at stage 100, together with CG01's move
+  to the playroom and the "One Year Later" film; the rest of the clip held the view up
+  to 13 s past the film [observed: player report R-Z8HNMN3X's log; `fnvtool script
+  decompile` of the stages]. An idle that plays once or a number of times still plays to
+  its end (the stand-up above, 9.4 s into its 11.1 s). A move in the same frame changes
+  nothing: the view's hold goes to the new place (§4) and ends with the idle. The engine
+  hears of the removal through `Game::package_idle_stops` and stops the idle before the
+  same step's owner check, which would otherwise have made the loop a last pass first.
 - With these rules the opening needs no special case: Section 0's begin idle loops until
   Section 1's begin idle (the sit-up) replaces it; after the sit-up the collection plays
   Bedsit, which loops until Section 2's begin idle (the stand-up); the package is

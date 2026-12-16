@@ -18,6 +18,8 @@ rules; two are the base game's.
   7902-is-in-chargen-new-game.
 - `set-persistent` (JIP LN SetPersistent, saves): whether the change is saved, and the
   return value. Check 7902-set-persistent-across-save.
+- `interior-fog-power` (interior fog): whether the stored fog power shapes an interior's fog,
+  and which way. Check 5330-interior-fog-power.
 
 Not here, as their evidence holds no hypothesis: `say-to-no-target-look` (observed and
 documented; check 7902-say-to-listener-look would firm up the target's part) and

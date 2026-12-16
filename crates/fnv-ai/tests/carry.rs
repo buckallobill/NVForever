@@ -196,6 +196,8 @@ const R_SB_OBJECTS: u32 = 0x896;
 const R_SB_OBJECTS_2: u32 = 0x897;
 // Two sandboxers near C whose only choice is an idle marker (IdleC; #5499).
 const P_SB_MARKERS: u32 = 0xF30;
+// A Guard at MarkA that continues during combat (#5580: it holds its fighter).
+const P_GUARD_HOLDS: u32 = 0xF40;
 const N_SB_MARKERS: u32 = 0xF31;
 const R_SB_MARKERS_1: u32 = 0xF32;
 const R_SB_MARKERS_2: u32 = 0xF33;
@@ -329,6 +331,7 @@ fn plugin_bytes() -> Vec<u8> {
         accompany(P_ACCOMPANY, "AccompanyTheTraveller", R_TRAVEL, 128),
         accompany(P_WITH_PLAYER, "AccompanyThePlayer", 0x14, 256),
         shoot(P_SHOOT, "ShootAtTheLoner", MARK_A, R_LONER),
+        pack(P_GUARD_HOLDS, "GuardMarkAInCombat", flags::CONTINUE_DURING_COMBAT, GUARD, (0, MARK_A, 256), None),
         // Travel near an object: the idle marker's base (location type 4, Near Object ID).
         pack(P_NEAR_OBJECT, "TravelNearAnIdleMarker", 0, TRAVEL, (4, IDLE_MARKER, 100), None),
         // A Guard staying near the reference it guards (Remain Near Reference to Guard),
@@ -9096,4 +9099,129 @@ fn a_fighter_set_to_prevent_weapon_switch_keeps_what_it_holds() {
     assert!(s.game.held_weapon(me).is_none(), "{:?}", s.events(R_SB_NOTHING));
     s.game.world.equip(me, FormId(PISTOL)).unwrap();
     assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(PISTOL)));
+}
+
+// ---- a fighter follows the player through a load door (#5580) ----------------------
+
+/// [`Sim::run`] as the engine runs a frame: the actors the game moved (a door pursuit
+/// among them) are handed to the AI (`Ai::moved_by_scripts`, the engine's `take_moved`)
+/// before it moves everyone.
+fn run_taking_moves(s: &mut Sim, seconds: f64) {
+    for _ in 0..(seconds * 2.0) as usize {
+        s.game.tick();
+        s.ai.moved_by_scripts(&mut s.game);
+        s.ai.update(&mut s.game, &s.nav, 0.5);
+    }
+}
+
+/// Puts the player beside ScriptDoor in cell A (the door at the origin, leading to cell B
+/// at `SCRIPT_DEST`), sets `fighters` on the player, and sends the player through the
+/// door. Returns the time of the crossing.
+fn fight_then_cross(s: &mut Sim, fighters: &[u32]) -> f64 {
+    let player = FormId::PLAYER_REF;
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_A)), [60.0, 60.0, 0.0], [0.0; 3]);
+    }
+    for f in fighters {
+        assert!(s.game.start_combat(FormId(*f), player));
+    }
+    s.run(0.5);
+    s.game.run_source("ScriptDoor.Activate player", Default::default()).unwrap();
+    assert_eq!(s.game.cell_of(player), Some(FormId(CELL_B)), "the player went through");
+    s.game.time
+}
+
+/// The original's Fiend came into the saloon 1.7 s after the player and fought on
+/// (docs/spec-notes/combat-door-pursuit.md §1): ours runs to the door, comes through no
+/// earlier than `DOOR_PURSUIT_DELAY` after the crossing, on the destination marker beside
+/// the player, still fighting the player, and the engine takes it up as one brought along.
+#[test]
+fn a_fighter_follows_the_player_through_a_load_door_after_a_delay() {
+    use fnv_game::door_pursuit::{DOOR_PURSUIT_APART, DOOR_PURSUIT_DELAY, DOOR_PURSUIT_RUN_SPEED};
+    const START_LONER: [f32; 3] = [350.0, 50.0, 0.0];
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    let (loner, player) = (FormId(R_LONER), FormId::PLAYER_REF);
+    let crossed = fight_then_cross(&mut s, &[R_LONER]);
+    assert_eq!(s.game.door_pursuit(loner), Some(FormId(SCRIPT_DOOR)));
+    let mut came = None;
+    for _ in 0..12 {
+        run_taking_moves(&mut s, 0.5);
+        if came.is_none() && s.game.cell_of(loner) == Some(FormId(CELL_B)) {
+            came = Some(s.game.time - crossed);
+        }
+    }
+    let came = came.expect("it followed the player into cell B");
+    // No earlier than the delay; no later than the delay and its way to the door (354
+    // units) at `DOOR_PURSUIT_RUN_SPEED`, to the next 0.5 s frame.
+    let latest = DOOR_PURSUIT_DELAY + f64::from(dist(START_LONER, [0.0; 3]) / DOOR_PURSUIT_RUN_SPEED) + 0.5;
+    assert!(came >= DOOR_PURSUIT_DELAY && came <= latest, "came through {came:.1} s after the player");
+    assert!(s.events(R_LONER).iter().any(|e| matches!(e, AiEvent::ToDoor { target, .. } if *target == player)), "it ran to the door");
+    assert!(s.game.brought_along.contains(&loner));
+    assert!(s.game.awareness.state(loner).in_combat());
+    assert!(s.game.awareness.get(loner).is_some_and(|a| a.targets.contains_key(&player)), "still fighting the player");
+    assert_eq!(s.game.door_pursuit(loner), None);
+    // Not inside the player: on the marker if free, else beside it.
+    let (at, pp) = (s.game.world.peek(loner).unwrap().pos, s.game.world.peek(player).unwrap().pos);
+    assert!(dist(at, pp) >= DOOR_PURSUIT_APART - 0.5, "{at:?} against the player at {pp:?}");
+    assert!(dist(at, SCRIPT_DEST) <= 2.0 * DOOR_PURSUIT_APART + 0.5, "{at:?} by the marker");
+}
+
+/// Two fighters come through beside each other, not one inside the other; one that the
+/// player is out of reach of (beyond `fCombatSearchCheckDoorDistance` from the door) and
+/// one not fighting stay behind.
+#[test]
+fn fighters_through_a_door_keep_apart_and_only_those_near_follow() {
+    use fnv_game::door_pursuit::DOOR_PURSUIT_APART;
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER, R_SHOOTER, R_HUNTER]);
+    // The hunter stands far from the door: 2,000 units, beyond 1,536.
+    s.game.world.get(FormId(R_HUNTER)).unwrap().pos = [2000.0, 400.0, 0.0];
+    s.game.start_combat(FormId(R_HUNTER), FormId::PLAYER_REF);
+    fight_then_cross(&mut s, &[R_LONER, R_SHOOTER]);
+    assert_eq!(s.game.door_pursuit(FormId(R_HUNTER)), None, "too far from the door");
+    assert_eq!(s.game.door_pursuit(FormId(R_TRAVEL)), None, "not fighting");
+    run_taking_moves(&mut s, 4.0);
+    let a = s.game.world.peek(FormId(R_LONER)).unwrap();
+    let b = s.game.world.peek(FormId(R_SHOOTER)).unwrap();
+    assert_eq!((a.cell, b.cell), (Some(FormId(CELL_B)), Some(FormId(CELL_B))));
+    assert!(dist(a.pos, b.pos) >= DOOR_PURSUIT_APART - 0.5, "{:?} and {:?}", a.pos, b.pos);
+    assert_eq!(s.game.cell_of(FormId(R_HUNTER)), Some(FormId(CELL_A)));
+}
+
+/// A player who comes back out before the pursuer is due calls the pursuit off: it stays
+/// in the player's space, and is not taken through again at once (no door thrashing).
+#[test]
+fn a_door_pursuit_is_called_off_when_the_player_comes_back() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    let loner = FormId(R_LONER);
+    fight_then_cross(&mut s, &[R_LONER]);
+    assert!(s.game.door_pursuit(loner).is_some());
+    {
+        let p = s.game.world.get(FormId::PLAYER_REF).unwrap();
+        (p.cell, p.pos) = (Some(FormId(CELL_A)), [60.0, 60.0, 0.0]);
+    }
+    run_taking_moves(&mut s, 4.0);
+    assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_A)));
+    assert_eq!(s.game.door_pursuit(loner), None);
+    assert!(!s.game.brought_along.contains(&loner));
+}
+
+/// A fighter whose Guard package continues during combat is held to its post and does
+/// not follow (GECK wiki "Combat Package Flags"; combat-door-pursuit.md §2 item 4).
+#[test]
+fn a_fighter_held_by_its_guard_package_does_not_follow_through_a_door() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    let loner = FormId(R_LONER);
+    s.game.extra.entry(loner).or_default().script_package = Some(FormId(P_GUARD_HOLDS));
+    s.game.evaluate_package(loner);
+    assert_eq!(s.game.current_package(loner), Some(FormId(P_GUARD_HOLDS)));
+    assert!(s.game.continues_during_combat(loner));
+    fight_then_cross(&mut s, &[R_LONER]);
+    assert_eq!(s.game.door_pursuit(loner), None);
+    run_taking_moves(&mut s, 4.0);
+    assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_A)));
 }

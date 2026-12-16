@@ -413,13 +413,16 @@ game beyond the field test below [documented: `engine/nvf-assets/src/authored.rs
   whose drawn mesh starts without tangents (no normal map in its own file) and gains a
   slot-3 map only through a record's texture set (TXST TX04) stays flat, as before #2979;
   drawing it would need the actor to draw the copy with its new tangents. Parallax at
-  grazing views is bounded by the vendored march's grazing clamp (the step's divisor held
-  at a view steepness of at least 0.15; engine/vendor/README.md). A shape whose tangents
+  grazing and oblique views is bounded by the vendored march's monotonic offset-limiting
+  denominator (`sqrt(c^2 + 0.40 * (1 - c^2)^2)`, plateau `~1.58x` at 90 deg, no backward
+  reversal) and smooth-normal screen-space UV Jacobian with a world-space depth cap of 8.0
+  game units (~11.4 cm) (`#8229`, engine/vendor/README.md). A shape whose tangents
   could not be made, or that may not draw the map, does not load the file.
-  - [design] **Intentional changes to authored materials too** (#2979, in the shared
-    vendored march; engine/vendor/README.md): the grazing clamp also bounds an authored
-    `_p`'s step (an unflagged floor seen at |Vt.z| = 0.05 now steps a third as far as
-    before), kept for both sources so no view gives runaway or non-finite coordinates;
+  - [design] **Intentional changes to authored materials too** (#2979, #8229, in the shared
+    vendored march; engine/vendor/README.md): the monotonic grazing denominator, smooth-normal
+    UV Jacobian (with Gram-Schmidt orthonormal vertex-TBN fallback), and 8.0-unit world-space
+    depth cap apply to authored `_p` maps too so curved rocks, stretched/skewed UVs, mixed-`w`
+    triangles, and coarsely-mapped meshes do not warp or produce runaway coordinates;
     the sampled height is held to 0..1 before the inversion (a signed texture cannot leave
     the march's layers); and the occlusion method (`NVF_PBR_PARALLAX_METHOD=occlusion`)
     interpolates only when the march brackets a hit, keeping the last layer otherwise. It applies **whatever the
@@ -632,7 +635,7 @@ What holds for a texture swap and overlapping fades (#3105):
 surroundings, blurred by their roughness, and the `_orm`'s metallic channel acts. NVForever's
 own rendering: the original draws no ambient reflection. Legacy materials, terrain, trees,
 grass and water get no direct contribution from the cube (the gate below keeps it from their
-shaders) [documented: `engine/nvforever/src/lights/reflection_gate.rs`]; that is parity of
+shaders) [documented: `engine/vendor/bevy_pbr/src/render/pbr_functions.wesl`, its `NVF_LIGHTS_DISPLAY` reflection gate]; that is parity of
 the cube's direct contribution, not a pixel comparison with the build before the feature,
 which has not been made (water's own screen trace, for one, shows the authored pixels it
 reflects as they are now drawn). The setting Reflections on authored
@@ -649,7 +652,7 @@ it acts only with Authored materials on, and changes no picture without a pack.
   cube) to every lit shader of that view. NVForever patches bevy_pbr's `pbr_functions` at run
   time so both environment blocks compile only for a fragment that opts in with the shader
   def `NVF_PBR_REFLECT`, which only the NIF surface's main pass sets while the setting is on
-  (`engine/nvforever/src/lights/reflection_gate.rs`, `engine/nvf-assets/src/nif_material.rs`).
+  (`engine/vendor/bevy_pbr/src/render/pbr_functions.wesl` under `NVF_LIGHTS_DISPLAY`, `engine/nvf-assets/src/nif_material.rs`).
   Inside it the reflection is weighted by the authored mark, the ORM's occlusion (red) and,
   under the mesh terrain blend, the mesh's share (1 - w); every other NIF material weighs 0
   and reads no cube (`nif_material.wesl`). If the patch cannot be made, no cube is ever
@@ -667,8 +670,8 @@ it acts only with Authored materials on, and changes no picture without a pack.
   alone read the cube's reflection; every other surface (terrain and NIF materials that are
   not authored, whose weight is 0 as above) takes the sky's linear diffuse cube along its
   reflection as a blurred stand-in for the sky's specular light, never the cube's (the
-  physical light loop's pairing, `engine/nvforever/src/lights/reflection_gate.rs`
-  `PHYSICAL_PAIR_EDITS`). Without a pack the sky's light, diffuse and specular, reaches every
+  physical light loop's pairing, `@if(NVF_LIGHTS_PAIRING)` in
+  `engine/vendor/bevy_pbr/src/render/pbr_functions.wesl`). Without a pack the sky's light, diffuse and specular, reaches every
   surface (`docs/design/graphics-enhanced.md` §3.25, #5131, #5367).
 - **Metallic.** [design] With the setting on, authored materials are built with metallic 1, so the
   ORM's blue acts, but the NIF fragment holds it at 0 in any view without a cube of its own
@@ -773,7 +776,7 @@ it acts only with Authored materials on, and changes no picture without a pack.
   layer for that run only, so the mount has authored sets; no mods folder is written
   [documented: `pbr_field/reflect.rs` `seed_mount_pack`, `fnv_vfs::Vfs::add_loose_root`]): with the setting on, the world camera's cube is
   filled from Goodsprings' sky and attached; off, none is made. Log lines only.
-- **Composition.** `engine/nvf-shader-tests/tests/reflection_gate.rs` composes the patched
+- **Composition.** `engine/nvf-shader-tests/tests/reflection_gate.rs` composes the hooked
   `pbr_functions` for the NIF fragment with and without the opt-in and for Bevy's own
   fragment, terrain, grass and tree leaves in a view with a cube: only the opted-in NIF
   fragment reads the cube, and only it compiles the metal base colour's lift.
@@ -1409,9 +1412,11 @@ and is off by default and in both presets [design].
   the last layer above the surface and the first below it, so the hit ends within a
   thirty-second of a step of where the ray meets the surface (Policarpo, Oliveira and Comba,
   "Real-Time Relief Mapping on Arbitrary Polygonal Surfaces", I3D 2005); a pixel whose plain
-  place is already at the surface is not moved; the step's divisor stops at a steepness of
-  0.15 (`PARALLAX_GRAZING`, the shapes' grazing clamp, #2979), so the full-depth shift stays
-  under about 6.7 x the depth; and 16 layers (Bevy's default count), at which no ridge of
+  place is already at the surface is not moved; the step uses an orthonormalized tangent view
+  (`parallax_tangent_view`) and monotonic grazing denominator
+  `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` (`PARALLAX_GRAZING_K = 0.25`, #8229), so
+  the full-depth shift stays strictly monotonic and under 2 x the depth (`PARALLAX_GRAZING = 0.25`
+  is kept for the self-shadow march); and 16 layers (Bevy's default count), at which no ridge of
   the pack's width is stepped over from about 12 degrees up. Checked on a CPU copy of the
   march (terrain.rs tests `the_march_moves_a_sunk_layer_by_its_depth_over_the_views_slope`,
   `the_march_is_bounded_at_grazing_views`,
@@ -1456,9 +1461,9 @@ and is off by default and in both presets [design].
   field (`parallax_shift_taps`: `parallax_shift` line for line but for its depth reads, which
   go through `parallax_depth_at_taps`; the test
   `the_anti_tiled_march_is_the_plain_march_over_the_frozen_taps` keeps the two in step, so a
-  change to one march has to be made to both: #6403's grazing attenuation, the smoothstep
-  `grazing_fade` over the view's steepness from 0.08 to 0.34 on every step and the divisor held
-  at 0.25, is in both). The taps
+  change to one march has to be made to both: #8229's orthonormalized tangent view
+  (`parallax_tangent_view`) and monotonic grazing denominator
+  `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` (`PARALLAX_GRAZING_K = 0.25`) are in both). The taps
   and their weights are taken once at the plain place and kept for the whole march, and so
   are the layers' weights (the anti-tiled path's: its ordered shares, or height blending's
   from the plain taps' texels with its global reference; "Weights, once" above). Then every
@@ -1476,8 +1481,8 @@ and is off by default and in both presets [design].
   path is not touched (below), and the plain march's `in.uv` shift is fenced off from the
   anti-tiled path, where it moved nothing.
   - *The frozen taps.* At a shifted place the lattice weights would differ a little; the shift
-    stays under 4 x the depth since #6403's divisor of 0.25 (0.32 of a repeat at 0.08 and
-    100 %, 0.64 at 200 %)
+    stays under 2 x the depth under #8229's monotonic plateau `1 / sqrt(0.25)` (0.16 of a repeat
+    at 0.08 and 100 %, 0.32 at 200 %)
     against a lattice 4 repeats on a side, and the weights are continuous, so freezing them
     leaves no seam [hypothesis on the look; on the CPU: one turned tap gives the turned plain
     shift (terrain.rs `one_turned_tap_gives_the_turned_plain_shift`), a tap fading to 0 fades

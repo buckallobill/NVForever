@@ -216,11 +216,17 @@ pub const EDGE_TOLERANCE_TEXELS: f32 = 0.5;
 pub const MIN_LIGHT_SIN: f32 = 0.1 * 0.099_833_42;
 /// Below this horizontal share the light is overhead: no direction to march in.
 pub const MIN_HORIZONTAL: f32 = 1.0e-4;
-/// The output image's format: R shadow height, G caster distance, B the ground's relief
-/// ([`texel_relief`]), A unused.
-pub const OUTPUT_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
-/// Bytes of one output texel (four `f32`).
-pub const OUTPUT_TEXEL_BYTES: usize = 16;
+/// The output image's format: R relative shadow height (`S - base_y`), G caster distance / 32,
+/// B the ground's relief ([`texel_relief`]), A near ground height (`H - base_y`) or far `S_all - base_y`.
+pub const OUTPUT_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// Bytes of one output texel (four `f16`).
+pub const OUTPUT_TEXEL_BYTES: usize = 8;
+/// Finite `Rgba16Float` sentinel for "no shadow / invalid" (mirrors `terrain_shadows.wesl`).
+pub const NO_SHADOW_F16: f32 = -65_000.0;
+/// Threshold separating valid encoded relative heights from [`NO_SHADOW_F16`].
+pub const NO_SHADOW_F16_CUTOFF: f32 = -60_000.0;
+/// Scale factor dividing caster horizontal distance in `G` (`dist / 32.0`).
+pub const DIST_SCALE: f32 = 32.0;
 /// Invocations per workgroup side (`terrain_shadows.wesl` `@workgroup_size`).
 pub const WORKGROUP: u32 = 8;
 /// Bytes of the shader's `Params` uniform (since the far map: its row, its flag and the skip
@@ -514,6 +520,30 @@ pub fn texel_relief(heights: &[f32], valid: &[u8], side: usize, (col, row): (usi
         (None, None) => 0.0,
     };
     axis(1, 0) + axis(0, 1)
+}
+
+/// Encode one raw world-space `(S, dist, relief, h_or_s_all)` texel into the quantized
+/// `Rgba16Float` representation written by `terrain_shadows.wesl`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn encode_texel_f16(v: Vec4, base_y: f32) -> Vec4 {
+    let q = |x: f32| half::f16::from_f32(x).to_f32();
+    let enc_h = |h: f32| {
+        if h <= NO_SHADOW * 0.5 {
+            q(NO_SHADOW_F16)
+        } else {
+            q((h - base_y).clamp(-59_000.0, 65_000.0))
+        }
+    };
+    let enc_d = |d: f32| q((d / DIST_SCALE).clamp(0.0, 65_000.0));
+    Vec4::new(enc_h(v.x), enc_d(v.y), q(v.z.min(65_000.0)), enc_h(v.w))
+}
+
+/// [`produce_output`] encoded into the quantized `Rgba16Float` texels and its `base_y`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn produce_output_f16(heights: &[f32], valid: &[u8], p: &MarchParams) -> (Vec<Vec4>, f32) {
+    let base_y = 0.5 * (p.bottom + p.top);
+    let out = produce_output(heights, valid, p).into_iter().map(|v| encode_texel_f16(v, base_y)).collect();
+    (out, base_y)
 }
 
 /// The whole output on the CPU, as the GPU writes it: (S, G, relief) per texel (tests; the
@@ -832,7 +862,9 @@ pub fn terrain_slot(wanted: bool, out: &TerrainShadows) -> (bool, Option<crate::
         uv_offset: out.uv_offset,
         texel: out.texel,
         side: out.side,
+        base_y: out.base_y(),
         far_offset: out.far.as_ref().filter(|f| f.side == out.side).map(|f| f.uv_offset),
+        far_base_y: out.far.as_ref().filter(|f| f.side == out.side).map_or(0.0, |f| f.base_y),
     });
     (wanted, terrain)
 }
@@ -927,9 +959,16 @@ pub struct FarMap {
     pub near_origin: Vec2,
     /// The light it was marched for, towards the light, Bevy axes.
     pub light_dir: Vec3,
+    /// Height baseline `0.5 * (bottom + top)` subtracted from `Rgba16Float` far heights.
+    pub base_y: f32,
 }
 
 impl TerrainShadows {
+    /// Height baseline `0.5 * (min + max)` subtracted from `Rgba16Float` near heights.
+    pub fn base_y(&self) -> f32 {
+        0.5 * (self.min + self.max)
+    }
+
     /// The world-to-uv transform for a map with south-west corner `origin` (game x, y) of
     /// `side` texels of `texel` units: Bevy (x, z) is game (x, −y), v grows northwards.
     pub fn uv_transform(origin: Vec2, texel: f32, side: u32) -> (Vec2, Vec2) {
@@ -1434,6 +1473,7 @@ fn publish(p: &Pending, image: Handle<Image>, now: f32, far_ok: bool, producer: 
             heightfield_generation: b.generation,
             near_origin: b.near_origin,
             light_dir: b.toward_bevy,
+            base_y: 0.5 * (b.params.bottom + b.params.top),
         }
     });
     if p.near_copied {
@@ -1779,7 +1819,11 @@ fn write_dump(path: &Path, data: &[u8], s: &DumpSnapshot) {
         warn!("terrain shadows: dump read back {} bytes for a {side}x{side} map; nothing written", data.len());
         return;
     }
-    let shadow_at = |i: usize| f32::from_le_bytes([data[i * stride], data[i * stride + 1], data[i * stride + 2], data[i * stride + 3]]);
+    let base_y = 0.5 * (s.min + s.max);
+    let shadow_at = |i: usize| {
+        let rel = half::f16::from_le_bytes([data[i * stride], data[i * stride + 1]]).to_f32();
+        if rel <= NO_SHADOW_F16_CUTOFF { NO_SHADOW } else { rel + base_y }
+    };
     let (lo, hi) = (s.min, s.max.max(s.min + 1.0));
     let grey = |v: f32| (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8;
     let (mut shadow, mut height, mut mask) = (vec![0u8; n], vec![0u8; n], vec![0u8; n]);
@@ -2407,8 +2451,8 @@ mod tests {
         }
         match &module.types[binding("shadow_out").2].inner {
             naga::TypeInner::Image { class: naga::ImageClass::Storage { format, access }, .. } => {
-                assert_eq!(*format, naga::StorageFormat::Rgba32Float);
-                assert_eq!(OUTPUT_FORMAT, TextureFormat::Rgba32Float);
+                assert_eq!(*format, naga::StorageFormat::Rgba16Float);
+                assert_eq!(OUTPUT_FORMAT, TextureFormat::Rgba16Float);
                 assert_eq!(OUTPUT_FORMAT.block_copy_size(None), Some(OUTPUT_TEXEL_BYTES as u32));
                 assert!(access.contains(naga::StorageAccess::STORE));
             }
@@ -2444,7 +2488,7 @@ mod tests {
         assert!(source.contains("let o = march_range(own, max(own_t, exit_t + CELL_EPS), 1.0e30, NO_SHADOW);"));
         assert!(source.contains("if needs_skip_all(own) {"));
         assert!(source.contains("let a = march_range(own, own_t, exit_t, o.x);"));
-        assert!(source.contains("textureStore(shadow_out, own + vec2<i32>(0, i32(params.out_row)), result);"));
+        assert!(source.contains("textureStore(shadow_out, own + vec2<i32>(0, i32(params.out_row)), encoded);"));
         // B: the relief, mirrored by `texel_relief`.
         assert!(source.contains("result.z = relief(own, h0.r);"));
         assert!(source.contains("return axis_relief(own, vec2<i32>(1, 0), h0) + axis_relief(own, vec2<i32>(0, 1), h0);"));
@@ -3015,6 +3059,33 @@ mod tests {
             "new near heights upgrade a pending NearJob::Copy to NearJob::March"
         );
         assert!(!app.world().resource::<Producer>().pending.as_ref().unwrap().near_copied);
+    }
+
+    /// #8249: `Rgba16Float` relative-height encoding keeps Mojave heights within 2 world units,
+    /// fits the 741,455-unit far diagonal cleanly via `DIST_SCALE`, preserves finite `NO_SHADOW_F16`
+    /// strictly below `NO_SHADOW_F16_CUTOFF`, and clamps extreme negative relative heights above it.
+    #[test]
+    fn rgba16f_encoding_bounds_and_parity() {
+        let base_y = 0.5 * (3_376.0 + 15_112.0);
+        // Mojave extremes + far diagonal distance (524,288 * sqrt(2) ~= 741,455).
+        let far_diag = 524_288.0 * std::f32::consts::SQRT_2;
+        for &h in &[3_376.0f32, 6_250.0, base_y, 12_400.0, 15_112.0] {
+            let enc = encode_texel_f16(Vec4::new(h, far_diag, 420.0, h), base_y);
+            assert!(enc.x.is_finite() && enc.y.is_finite() && enc.z.is_finite() && enc.w.is_finite());
+            assert!(enc.x > NO_SHADOW_F16_CUTOFF && enc.w > NO_SHADOW_F16_CUTOFF);
+            assert!((enc.x + base_y - h).abs() <= 2.0, "height {h} err {}", (enc.x + base_y - h).abs());
+            assert!((enc.w + base_y - h).abs() <= 2.0);
+            assert!((enc.y * DIST_SCALE - far_diag).abs() / far_diag < 1.0e-3);
+            assert!((enc.z - 420.0).abs() <= 0.5);
+        }
+        // Unshadowed / invalid sentinel stays finite in f16 and strictly below cutoff.
+        let none = encode_texel_f16(Vec4::new(NO_SHADOW, 0.0, 0.0, NO_SHADOW), base_y);
+        assert!(none.x.is_finite() && none.w.is_finite());
+        assert!(none.x <= NO_SHADOW_F16_CUTOFF && none.w <= NO_SHADOW_F16_CUTOFF);
+        assert_eq!(none.x, half::f16::from_f32(NO_SHADOW_F16).to_f32());
+        // Extreme negative relative shadow height clamps cleanly above cutoff without colliding.
+        let deep = encode_texel_f16(Vec4::new(-100_000.0, 0.0, 0.0, -100_000.0), base_y);
+        assert!(deep.x.is_finite() && deep.x > NO_SHADOW_F16_CUTOFF);
     }
 }
 

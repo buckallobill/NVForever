@@ -336,7 +336,7 @@ in closed form, ¼(−cos(2h − γ) + cos γ + 2h sin γ) for each horizon h.
 An engineering choice for the enhanced look, like the rest of this page, and the switch's
 default placement since stage b. Code: `ssao.rs` (the producer, the extraction, the debug
 switch), `ssao_lighting.rs` / `ssao_lighting.wesl` (the uniform, the upsample, the lamps'
-factor), `ssao_lighting/hook.rs` (the text hook in `pbr_functions`), the vendored mesh view
+factor), the `NVF_AMBIENT_OCCLUSION` hooks written in the vendored `pbr_functions.wesl` (#6219), the vendored mesh view
 bindings (engine/vendor/README.md, "NVForever ambient occlusion").
 
 **Why.** On the picture the factor darkens everything a crease receives, the sun included:
@@ -370,8 +370,9 @@ Switching the row rebuilds the world's material pipelines, which the pause menu'
 covers [observed 2026-11-18, the main session's run: off and on again in play, `pipelines
 waited 0.62 s, capped false`, no white or black frame in 14 screenshots].
 
-**The hook** (`ssao_lighting/hook.rs`, applied after lights.rs's display-value patch and the
-sun visibility's hook): every statement it adds is under `@if(NVF_AMBIENT_OCCLUSION)` and the
+**The hook** (`NVF_AMBIENT_OCCLUSION` in the vendored `pbr_functions.wesl`, inside the
+display-value sum's `NVF_LIGHTS_DISPLAY` blocks and after the sun visibility's hook; text
+patches until #6219): every statement it adds is under `@if(NVF_AMBIENT_OCCLUSION)` and the
 lines it replaces are kept word for word under the def's negation, so without the def the text
 compiled is the one before (unit tests). Bevy's own ambient call and `diffuse_occlusion` are
 left alone: the NIF and terrain shaders subtract exactly that ambient highlight with the
@@ -547,7 +548,7 @@ and a unit test holds that copy equal to lights/display_shader.rs `DISPLAY_HELPE
 that is already linear takes the plain fit on the factor as it is
 (`nvf_ao_multibounce_linear`, the 2026-11-18 function unchanged). That light is Physical
 lighting's lamps, sky light (`nvf_ibl_diff_ao`) and fallback ambient (`nvf_ambient_lin`,
-#4287), and the RTGI volume's bounce (`rtgi_volume/hook.rs`, the values it took before)
+#4287), and the RTGI volume's bounce (its `NVF_RTGI_VOLUME` hooks in the vendored pbr_functions.wesl, the values it took before)
 [design]. The 2026-11-18 numbers above were measured with the plain fit on the display
 value. With the decode, the fit lifts a deep crease on a light surface less than before.
 At albedo 0.8 a factor of 0.3 gives 0.48 against 0.62, and 0.5 gives 0.73 against 0.81.
@@ -645,16 +646,16 @@ test: "basically not noticeable even at 4k native".
 - *Environment-map occlusion.* In display-value lighting the hook scales the environment
   map's light (`ENV_LIGHT_HOOKED`) by the highlights' factor `nvf_ao_spec`, both its
   `.specular` and its `.diffuse`. The display sum's patch sets the surface's diffuse colour to 0
-  there (lights/display_shader.rs `DISPLAY_EDITS`), so `.diffuse` holds only the multi-scatter part of the
+  there (`NVF_LIGHTS_DISPLAY` in the vendored pbr_functions.wesl), so `.diffuse` holds only the multi-scatter part of the
   reflection. An authored reflection then dims in a crease as a lamp's highlight does
   [design]. The hook leaves alone `diffuse_occlusion`, `specular_occlusion` (the NIF and
-  terrain shaders subtract Bevy's ambient highlight with them), the reflection gate's anchors
-  (`lights/reflection_gate.rs`) and every view outside the world (`nvf_display` false).
+  terrain shaders subtract Bevy's ambient highlight with them), the reflection gate's blocks
+  (`ENVIRONMENT_MAP && NVF_PBR_REFLECT` under `NVF_LIGHTS_DISPLAY`) and every view outside the world (`nvf_display` false).
   Physical lighting is not touched by this step: it already has its own occlusion of the
   sky's reflection (`nvf_ibl_spec_ao`, #4287).
 - *Subsurface lamps.* The subsurface hook is installed only under Physical lighting
   (`nvf_assets::authored::sss_enabled`), so this acts there, in world views (`nvf_display`
-  marks a world view in both sums). Its clustered lamps (`sss/hook.rs`: skin, foliage, hair and
+  marks a world view in both sums). Its clustered lamps (`NVF_LIGHTS_SSS` in the vendored pbr_functions.wesl: skin, foliage, hair and
   outfit) take the lamps' factor as the
   display-value hook's lamps do (`POINT_LINE_HOOKED`). A lamp whose shadow is looked up here
   moves from `nvf_ao_lamps` toward the shadowed share `nvf_ao_shadowed` by what is left of the
@@ -884,6 +885,32 @@ with it, 7.1 without [observed 2026-11-02, RTX 4070, 1920x1080, `enhanced`]. The
 its own set of the sun's cascades (Bevy's renderer needs them for every view the sun lights);
 emptying their caster lists was tried and saved 0.12 ms of shadow-pass GPU time and nothing of
 the frame, so the reflected world keeps its shadows.
+
+**Placed pools (#5125).** With no cell water within two cells, a placed reflecting pool (a PWAT
+that sets "Reflects") gives the plane: drawn, its material reflecting, flat (bounds no taller
+than 1 unit, the top being its surface), below the camera, and the camera within one cell of
+its edge (`reflection.rs` `placed_reflection_height`, `POOL_REACH`). Of several, the nearest
+below the camera. Cell water keeps precedence, so lakes behave as before. The camera then runs
+only while the pool is on screen and the GPU counts its pixels, as for cell water. 17 of the
+base game's and DLC's 23 exterior references to reflecting PWATs have no visible cell water
+within two cells [observed: read-only scan of the masters, #5125], e.g. the Monticello Park
+pools (`00153C6D`).
+
+A first try in #5095 showed a flat beige sheet with dark specks and a jagged edge in the
+Monticello Park pool. The code was checked for faults that would give that picture, and none
+was found [checked in code, 2026-12-14; no game data]:
+- Lengyel's oblique near plane, worked through numerically for eye heights of 5 to 150 units
+  above the plane and pitches of -20° to +10°: with Bevy's infinite reverse-z projection it
+  clips nothing beyond its far plane that lies in the view.
+- Water is depth-tested like everything else (no depth bias).
+- The reflection camera's frustum is built from its matrix's `back()` column, which the
+  mirror keeps.
+
+[hypothesis] So the sheet is what the oblique plane keeps: scenery just above the waterline,
+such as a sandy bank rising more steeply than the view looks down, mirrored in front of the
+slope behind. A bank like that is the true reflection of a pool sunk in a bowl, not a fault.
+To be checked with game data at the Monticello Park pool (smoke `reflection-placed-pool` and
+its screenshot), together with the camera's cost there, which has not been measured yet.
 
 ### 3.8.2 Enhanced water effects (`water-effects`)
 
@@ -2422,7 +2449,7 @@ size (Performance), and never narrower than that on Quality; Quality's cubes are
 logged). The soft size goes to the renderer in `HoldLightShadowMaps::soft_size` and no
 longer through the light's `radius`, which the lighting reads too (a lamp's highlight grew,
 dimmed and popped). The ambient occlusion's lamp factor (§3.1) now follows a lamp's shadow
-fade (`ssao_lighting/hook.rs`): a lamp fading its shadow in or out had neither shadow nor
+fade (the `NVF_AMBIENT_OCCLUSION` hooks): a lamp fading its shadow in or out had neither shadow nor
 occlusion for the fade's length. Open from the occlusion's audit, for the player: with ALCS
 on, the casting lamps' light takes no occlusion (it is their shadow's job), so indoors the
 occlusion is left on the ambient term alone; its radius is capped at 80 render pixels, about
@@ -5324,14 +5351,14 @@ has no `_orm` set, and always on the water mirror and the scope's lens (Reflecti
 LensCamera), which carry no cube [design]. This scale is the one place pack presence
 changes the diffuse fill on every surface (before the hold, up to 4 times the paired unit
 without a pack; since, only a dimming preset's darker fill, which a paired view does not
-take); the pairing below (`PHYSICAL_PAIR_EDITS`)
+take); the pairing below (`NVF_LIGHTS_PAIRING`)
 changes, in a run whose world camera pairs a cube, the specular of every surface that is
 not authored, on every view (the sky's diffuse cube read along the reflection instead of the
 sky's specular cube) [design, from the
 code; #7711's blow-out appears only under a visual preset, so the scale is the likely
 amplifier, hypothesis]. The reflection pairing goes in after the physical light
-loop and its hooks (lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`), and only then is the
-cube paired; if its anchor is missing no cube is paired and the sky's light reaches every
+loop and its hooks (`NVF_LIGHTS_PAIRING` in the vendored pbr_functions.wesl), and only then is the
+cube paired; if the def cannot be set no cube is paired and the sky's light reaches every
 surface as without a pack. With the pairing:
 - every surface (terrain, trees, grass, every NIF shape, authored or not) takes the sky's
   directional diffuse light from the sky's diffuse cube, never flat ambient;
@@ -5363,7 +5390,7 @@ ones needs a second specular cube on the view (a second binding beside Bevy's, o
 specular in the authored materials' own bind group); that is a follow-up.
 The ray-traced bounce light (#3009) acts with the pairing and without it, in the place of the
 sky's diffuse cube's light and of the flat ambient, the reflections left as they are (its
-hook edits only those lines, rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`; rtgi-volume.md "Under
+hook edits only those lines, the physical `NVF_RTGI_VOLUME` hooks in the vendored pbr_functions.wesl; rtgi-volume.md "Under
 Physical lighting").
 
 The reflection cube (reflection_sky.rs) is built in display values, as in the display-value
@@ -5590,7 +5617,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   shadow's march included [design]. Since #5170 the macro horizon's steps from 8 pixels out
   read §3.1's depth pyramid, by `gtao_visibility`'s rule, and the wide stage skips its
   target's load as the other passes do (§3.1.2, "Frame order"). The lighting reads them inside the physical light
-  loop (ssao_lighting/hook.rs `PHYSICAL_HOOK_EDITS`, ssao_lighting.wesl
+  loop (`NVF_LIGHTS_PHYSICAL` and `NVF_AMBIENT_OCCLUSION` in the vendored pbr_functions.wesl, ssao_lighting.wesl
   `nvf_physical_occlusion`):
   - a 3 × 3 depth-aware tent upsample of the texture, with a near and a soft depth
     tolerance, the soft one taken over foliage and with distance;
@@ -5610,7 +5637,7 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
 - *Bent normals* (#6076; with Ambient occlusion on): the sky's image-based diffuse light is
   looked up along the occlusion's bent normal (§3.1.1, "Bent normal output") instead of
   the shading normal, so walls, overhangs, porches and boulders take the light of the open
-  part of the sky and ground (ssao_lighting/hook.rs `PHYSICAL_ENV_LIGHT_HOOKED`,
+  part of the sky and ground (the physical environment light's `NVF_AMBIENT_OCCLUSION` hook,
   ssao_lighting.wesl `nvf_physical_bent_normal`; world views only, never first-person
   shapes) [design]. The reflection vector R is left as it was, but the specular is not
   wholly: the hook hands the bent normal to Bevy's whole environment lookup, whose specular
@@ -5768,9 +5795,9 @@ limit, occlusion culling, and the World and Animation rows.
 | `shadow-distance` | the cascades' reach, a share of the farthest shadow distance (0%: no sun shadows) | same | sky.rs:2520-2522, :2617-2653; no `physical_pbr()` in them |
 | `fine-shadows` | cascades reach 1.5 times as far (§3.2) | same | graphics.rs:1294-1298, :659 |
 | `cloud-shadows` | the clouds shade the sun through the sun visibility hook: the weather's layer map, or (Auto) the volumetric clouds' light volume where the refined march swept it | different while the archetype march draws the clouds (see `volumetric-clouds`): the layer slot holds a map made from the archetype cloud maps with the same drift, and Auto takes it in place of the light volume, which is not swept; otherwise same: the hook goes into the physical loop too | cloud_shadows.rs:822-834; cloud_archetypes.rs:1126-1128, :1154-1160, :1177-1189, :1259-1261; sun_visibility.rs:421-440, :1148-1155; medium.rs:2295-2299; volumetric_clouds_lightvol.rs:1431-1434; lights.rs:340-346 |
-| `terrain-shadows` | the land shades the sun by the same hook, `min(cascade, land)`, so alone beyond the cascades; a map of LAND heights; past it a far map of 128x128 cells at 1,024 units raised by the Level-4 object LOD blocks within their drawn reach (far-shadows.md); the near map raised by the placed statics' full models (far-shadows.md §9) | different: a finer map (half the texel size, over the same 32x32 cells) whose cells are raised by the Level-4 object LOD blocks, except cells within the last cascade's reach while the sun casts maps (#6482); the far map at 512 units; the same placed statics; the max-height mipmap walk is the same under both | sun_heightfield.rs `grid_layout`, `near_spec`, `far_spec`, `Work::new`, `drive`; terrain_shadows.wesl `march`; sun_visibility.wesl `nvf_terrain_visibility`; lights.rs:340-346 |
-| `light-shadows` | a lamp's weighted shadow `1 - weight x (1 - shadow)`, the weight above 1 (`SHADOW_STRENGTH`), can go under 0; the display sum takes it as it is (its total held at 0 or more), the highlight `max(shadow, 0)` | different: the lamp's light and highlight take `max(shadow, 0)` as one line (#6215), so a fully shaded place loses that lamp's light only, never other light; the weight, set by eye on the display sum, still steepens the half-shadow | lights/display_shader.rs:415-430, :440-450 against :503-528; vendor bevy_pbr shadows.wesl:59-71, :86-99; ssao_lighting/hook.rs:211-227; light_shadows.rs:1886 |
-| `ambient-occlusion` | occlusion on the display sum's ambient, its lamps (those with a shadow here a share), the lamps' highlights and the environment reflections (specular factor) (§3.1); `Rg16Float` texture | different: `Rgba16Float` texture adding sky visibility (.b, a macro horizon whose occlusion counts a quarter indoors) and a contact shadow (.a) for the key directional light, sun or moon: outdoors only, while that light casts shadow maps with an illuminance above 0, faded in just above the horizon; a second, wide denoise stage; GTAO bent normals, second outputs of the occlusion and denoise passes, steer the sky's image-based light where the surface is occluded. Its own hook in the physical loop: each lamp's whole light (diffuse and highlight together) by the linear multi-bounce fit, a share of it where the lamp's shadow is looked up (switched outright, not blended through the shadow's fade as under Display); the sky's light (fit) and reflection (specular occlusion) by the occlusion times `mix(0.28, 1, sky visibility)`; the contact shadow on the key light picked by a GPU flag bit, not index 0 (#6217) | ssao.rs:558, :709-731, :773-775, :786-791, :1102-1108, :1495-1501, :1502-1549, :2080-2154; ssao.wesl:827; lights.rs:351-359; ssao_lighting/hook.rs:181-195 (lamps :75-85, :91-101) against :211-227, :236-353; ssao_lighting.rs:227-242 |
+| `terrain-shadows` | the land shades the sun by the same hook, `min(cascade, land)`, so alone beyond the cascades; a map of LAND heights; past it a far map of 128x128 cells at 1,024 units raised by the Level-4 object LOD blocks within their drawn reach (far-shadows.md); the near map raised by the placed statics' full models (far-shadows.md §9) | different: a finer map (half the texel size, over the same 32x32 cells) whose cells are raised by the Level-4 object LOD blocks, except cells within the last cascade's reach while the sun casts maps (#6482); the far map at 512 units; the same placed statics; the max-height mipmap walk is the same under both | sun_heightfield.rs `grid_layout`, `near_spec`, `far_spec`, `Work::new`, `drive`; terrain_shadows.wesl `march`; sun_visibility.wesl `nvf_terrain_visibility` (its reads in sun_visibility_lookup.wesl `nvf_terrain_map_near`, `nvf_terrain_map_far`); lights.rs:340-346 |
+| `light-shadows` | a lamp's weighted shadow `1 - weight x (1 - shadow)`, the weight above 1 (`SHADOW_STRENGTH`), can go under 0; the display sum takes it as it is (its total held at 0 or more), the highlight `max(shadow, 0)` | different: the lamp's light and highlight take `max(shadow, 0)` as one line (#6215), so a fully shaded place loses that lamp's light only, never other light; the weight, set by eye on the display sum, still steepens the half-shadow | lights/display_shader.rs:415-430, :440-450 against :503-528; vendor bevy_pbr shadows.wesl:59-71, :86-99; vendor bevy_pbr pbr_functions.wesl `NVF_AMBIENT_OCCLUSION` lamp hooks; light_shadows.rs:1886 |
+| `ambient-occlusion` | occlusion on the display sum's ambient, its lamps (those with a shadow here a share), the lamps' highlights and the environment reflections (specular factor) (§3.1); `Rg16Float` texture | different: `Rgba16Float` texture adding sky visibility (.b, a macro horizon whose occlusion counts a quarter indoors) and a contact shadow (.a) for the key directional light, sun or moon: outdoors only, while that light casts shadow maps with an illuminance above 0, faded in just above the horizon; a second, wide denoise stage; GTAO bent normals, second outputs of the occlusion and denoise passes, steer the sky's image-based light where the surface is occluded. Its own hook in the physical loop: each lamp's whole light (diffuse and highlight together) by the linear multi-bounce fit, a share of it where the lamp's shadow is looked up (switched outright, not blended through the shadow's fade as under Display); the sky's light (fit) and reflection (specular occlusion) by the occlusion times `mix(0.28, 1, sky visibility)`; the contact shadow on the key light picked by a GPU flag bit, not index 0 (#6217) | ssao.rs:558, :709-731, :773-775, :786-791, :1102-1108, :1495-1501, :1502-1549, :2080-2154; ssao.wesl:827; lights.rs:351-359; vendor bevy_pbr pbr_functions.wesl `NVF_AMBIENT_OCCLUSION` hooks under `NVF_LIGHTS_DISPLAY` against those under `NVF_LIGHTS_PHYSICAL`; ssao_lighting.rs:227-242 |
 | `volumetric-clouds` | clouds lit by the weather's colours in display values, composed for the view's curve (§3.23) | different: once the archetype bake (begun the first time this row or Cloud shadows is on), the cover and the aerial table are ready, the archetype march draws them (the weathers' archetype cloud maps, the aerial table applied at the hit distance), otherwise the refined march; under both, lit in linear light by the physical sky and a physical sun colour (the refined march the surfaces' physical sun colour, the archetype march its own blend of the weather's Sunlight toward a cloud-altitude transmittance, built the same way but not the same value; the air's haze from the physical dome too, but only while the aerial table is not bound (the trace binds it only together with the archetype maps): with it bound the haze is switched off and the table is applied at the hit distance under either march), composed with no Tony inverse and with bicubic far upsampling, cast in smaller tiles and, at High, into a finer buffer; under the archetype march the ground's cloud shadows come from the archetype map. The water's mirrored clouds are composed the same way and, once the aerial and archetype bind groups are ready, traced by the archetype march too, the far ones blended toward the horizon colour in place of the aerial table | volumetric_clouds.rs:2038-2042, :2630, :2646-2649, :2744, :2851-2857, :2873-2896; volumetric_clouds.wesl:38-42; volumetric_clouds_air.rs:86-89; cloud_archetypes.rs:1154-1160, :1259-1261, :1416-1422, :1932-1964; medium.rs:300-306, :374-382, :2564-2568; medium_trace.wesl:155-174, :198-211, :242-255; volumetric_clouds_lightvol.rs:1431-1434; cloud_shadows.rs:822-834; medium/reflection.rs:148-171; reflection/clouds.rs:105, :125 |
 | `light-shafts` | sun shafts after the tonemapper (§3.7); they yield on a view where Volumetric light composed the sun's light in the air | same | shafts.rs:96-106, :147-189; medium_air_compose.rs:512-516 |
 | `heat-haze` | distortion after the tonemapper (§3.15) | same | heat_haze.rs:343-355; no `physical_pbr()` in heat_haze.rs |
@@ -5788,15 +5815,15 @@ limit, occlusion culling, and the World and Animation rows.
 | `eye-adaptation` | brightens dark pictures only; needs Light glow | different: a two-way curve (brightens dark pictures, darkens bright ones, a dead band between), the meter leaves the brightest 2 % out, indoors the image space's Target LUM held to at most the base one; runs with Light glow off. The game's page greys the row only with both Light glow and Physical lighting off, the launcher by the glow alone | eye_adapt.rs:185-197, :202-234, :242-255, :277-279; graphics.rs:1213-1217; settings.rs:1943, :2025-2027; nvf-settings-layout lib.rs:1165 |
 | `neon-glow` | the bright pass on the HDR view where Bright Scale is high, added before the tonemapper; needs Light glow | same | graphics.rs:1218-1222; post.rs:302-308, :332, :407 |
 | `water-reflections` | screen-space reflections on water where the mirror camera does not show the plane (§3.8) | same; under Physical the view is always HDR, so a hit is always mixed in before the fog, never by the swap after an in-shader tonemap that a Display view without HDR takes | reflection.rs:724-728; water.wesl:639-647, :701-706; graphics.rs:1208-1210 |
-| `water-mirror` | the reflection camera draws the world for the water (§3.8.1) | different: in every Physical run that camera takes the physical loop and the sky's image-based light (as the world and lens cameras do), at the visual preset's sky and ambient scale. It never carries the reflection cube, which only the world camera gets (#6124). In a run with the pairing (see `authored-reflections`) the pairing edit is in its shader too: authored materials read the sky's specular cube and every other surface the sky's diffuse cube along its reflection; without the pairing, diffuse and specular as they are. Its mirrored volumetric clouds: see `volumetric-clouds` | physical_ibl.rs:68-70, :1395-1404, :1446-1477, :1353-1367; reflection_sky.rs:1267-1272, :1399-1414; lights.rs:316-317, :329-337, :397-409; lights/reflection_gate.rs:102-129 |
+| `water-mirror` | the reflection camera draws the world for the water (§3.8.1) | different: in every Physical run that camera takes the physical loop and the sky's image-based light (as the world and lens cameras do), at the visual preset's sky and ambient scale. It never carries the reflection cube, which only the world camera gets (#6124). In a run with the pairing (see `authored-reflections`) the pairing edit is in its shader too: authored materials read the sky's specular cube and every other surface the sky's diffuse cube along its reflection; without the pairing, diffuse and specular as they are. Its mirrored volumetric clouds: see `volumetric-clouds` | physical_ibl.rs:68-70, :1395-1404, :1446-1477, :1353-1367; reflection_sky.rs:1267-1272, :1399-1414; lights.rs:316-317, :329-337, :397-409; vendor bevy_pbr pbr_functions.wesl `NVF_LIGHTS_PAIRING` |
 | `water-effects` | caustics, flow and rings (§3.8.2) | same | water.rs:306-309, :314-323, :1067-1084; underwater.rs:169, :217-218; underwater_caustics.rs:181-183 |
 | `distant-lod` | distant LOD land and object blocks with their own values; the generated Level-4 land chunks take the loaded land's roughness and reflectance | different: the game's LOD land chunks and object blocks with no specular map, authored mark or metallic get at least the loaded land's roughness and at most its reflectance (#6158); the generated chunks as under Display | lod.rs:1198-1216, :1294-1299, :1352-1359, :1568-1569; nvf-assets nif_surface_blend.rs:145-146 |
 | `full-detail` | full models of static scenery past the loaded cells (§3.20) | same (no `physical_pbr()` in full_detail.rs); its models get the material values every NIF gets under Physical lighting (roughness floors, faint reflectance) | nvf-assets nif_spawn.rs:847-888, :963-983, :1694, :1705-1717 |
 | `distant-objects` | models of scenery the LOD leaves out (§3.21) | same (no `physical_pbr()` in distant_objects.rs); its models go through the same model spawn as `full-detail`'s, so they get the material values every NIF gets under Physical lighting (see `full-detail`) | distant_objects.rs:1847; full_detail.rs:930; nvf-assets nif_spawn.rs:963-983, :1705-1717 |
-| `grass` | grass lit with its own weights on the ambient and sun parts of the display sum (`GrassConfig::light`, the `--grass-light` option, not a record value); it casts no shadow | different: weights (1, 1) and canopy shading: tuft normals that lean with the wind, each plant's tint varied a little, the root darker. It casts for the sun and moon only, into the first cascade only (not for lamps, the flashlight or the arms' shade light). Without Subsurface scattering, backlit translucency and rim sheen come from each directional light not more than a little below the horizon (skipped where `L.y <= -0.05`), each shaded by its cascade shadow, Bevy's contact shadow and, for the outdoor sun, the sun visibility, as in the loop; but the occlusion pass's contact shadow goes on directional light index 0 of a world view (`i == 0u`), where the loop puts it on the key light marked by its flag bit (#6217). With it on, the loop's foliage transmission from every light (lamps too) replaces them, and direct diffuse is ×0.78 (#6127) | grass.rs:115-125, :218, :379, :449, :458-466, :631, :650-654; main.rs:2571; grass.wesl:173-176, :185-191, :221-228, :235-236, :244-293; ssao_lighting/hook.rs:262-265; sky.rs:2446-2448; light_shadow_casters.rs:197, :223; player_body.rs:455; sss/hook.rs:26-34, :152-159, :229-247; nvf-assets nif_material.rs:563-569 |
+| `grass` | grass lit with its own weights on the ambient and sun parts of the display sum (`GrassConfig::light`, the `--grass-light` option, not a record value); it casts no shadow | different: weights (1, 1) and canopy shading: tuft normals that lean with the wind, each plant's tint varied a little, the root darker. It casts for the sun and moon only, into the first cascade only (not for lamps, the flashlight or the arms' shade light). Without Subsurface scattering, backlit translucency and rim sheen come from each directional light not more than a little below the horizon (skipped where `L.y <= -0.05`), each shaded by its cascade shadow, Bevy's contact shadow and, for the outdoor sun, the sun visibility, as in the loop; but the occlusion pass's contact shadow goes on directional light index 0 of a world view (`i == 0u`), where the loop puts it on the key light marked by its flag bit (#6217). With it on, the loop's foliage transmission from every light (lamps too) replaces them, and direct diffuse is ×0.78 (#6127) | grass.rs:115-125, :218, :379, :449, :458-466, :631, :650-654; main.rs:2571; grass.wesl:173-176, :185-191, :221-228, :235-236, :244-293; vendor bevy_pbr pbr_functions.wesl contact shadow hook (`NVF_AMBIENT_OCCLUSION`); sky.rs:2446-2448; light_shadow_casters.rs:197, :223; player_body.rs:455; vendor bevy_pbr pbr_functions.wesl `NVF_LIGHTS_SSS` hooks; nvf-assets nif_material.rs:563-569 |
 | `anisotropic` | 16x in place of 8x on the game's textures; Bevy's default sampler 16x in place of none, set at the start | same | graphics.rs:803; settings.rs:1759; main.rs:2427-2434 |
 | `authored-materials` | pack maps shade surfaces; metallic factor 1 only while the run's reflections switch is on (else 0), held at 0 in any view without a cube | different: metallic factor 1 with Reflections off too (`NVF_PBR_METAL`), with the same hold in a view without a cube and the metal gain in one that has it, which here includes the sky's image-based light | nvf-assets authored.rs:830-832; nif_material.rs:459-461, :1165; nif_material.wesl:134-136, :1369-1374, :1437 |
-| `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back. The row's Scene (#6035) adds no capture here and reflects as Sky and room does (scene_cube.rs `run_mode`) | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; lights/reflection_gate.rs:34-74, :102-129 |
+| `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back. The row's Scene (#6035) adds no capture here and reflects as Sky and room does (scene_cube.rs `run_mode`) | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; vendor bevy_pbr pbr_functions.wesl `NVF_LIGHTS_DISPLAY` gate and `NVF_LIGHTS_PAIRING` |
 | `screen-space-reflections` | (#6151, §3.28) where the world camera has a cube, authored materials' cube reflection replaced by what the depth march hits on the screen, by the surface buffer's weight; the view kept HDR | same pass and weight: the cube it replaces is the reflection cube paired onto the view (the world camera's `EnvironmentMapLight` specular, which is what the pass reads), and where the mount has no authored set with an `_orm` there is no cube and the pass does not run | surface_buffer/reflect.rs (`running`, `extract_cube`); surface_reflections.wesl; main.rs (`ssr_cube`); graphics.rs (`apply`, the HDR rule) |
 | `terrain-height-blend` | height-based layer blending (§3.12) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:634-642; terrain_weights.wesl); the landscape's own def: terrain.rs:679-683 |
 | `terrain-anti-tiling` | layer anti-tiling (§3.13) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:676-678; nvf-assets terrain_sampling.rs, terrain_sampling.wesl, terrain_pbr.wesl) |
@@ -5956,8 +5983,8 @@ Community Shaders code was read or used (the clean-room rule of #1503).
 - **The flashlight on first-person shapes** (#5133): the skin's, foliage's, hair's and
   cloth's terms for a point or spot light take the flashlight's first-person diffuse share
   of §3.25 (0.15, `nvf_first_person_diffuse`), the skin's oil lobe and the sheen included,
-  so the player's arms take the share the display-value look gives them (sss/hook.rs
-  `FIRST_PERSON_SCALE`) [design].
+  so the player's arms take the share the display-value look gives them (the `NVF_LIGHTS_SSS` hooks'
+  first-person scale) [design].
 
 - **Outfits and armour** (under Physical lighting, without an authored set): each shape
   is sorted by its diffuse texture's path into leather, cloth or metal (`nif_spawn.rs`

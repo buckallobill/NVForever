@@ -1542,7 +1542,7 @@ impl Plugin for WorldSoundsPlugin {
             // Before Activation so combat (weapon_sounds, fire, melee, actor_attacks) sees
             // overrides from console, load, or previous frame; after Scripts before Ui so
             // UI sounds, world pickup/drop, and NPC weapon idles see same-frame script edits.
-            .add_systems(Update, script_weapon_sounds.before(PlaySet::Activation))
+            .add_systems(Update, script_weapon_sounds.after(PlaySet::Physics).before(PlaySet::Activation))
             .add_systems(Update, script_weapon_sounds.after(PlaySet::Scripts).before(PlaySet::Ui))
             .add_systems(Update, (knocks, objects, object_sources, water_sources, script_sound_files).in_set(PlaySet::Sync))
             .add_systems(Last, report);

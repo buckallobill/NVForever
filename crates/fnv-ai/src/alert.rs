@@ -552,6 +552,13 @@ impl Ai {
         let now = game.time;
         let a = &self.agents[&actor];
         let space = a.walker.space;
+        // Following the player through the load door it saw them take
+        // (`fnv_game::door_pursuit`, #5580): it runs to the door, and the game moves it
+        // through once it is due.
+        if let Some(door) = game.door_pursuit(actor).and_then(|d| goal::place_of_ref(game, d)).filter(|d| d.space == space) {
+            self.door_pursuit_step(game, nav, actor, door.pos);
+            return true;
+        }
         if state == State::Combat {
             // Just in combat it stands a moment on its heading before it turns and sets
             // off ([`COMBAT_REACTION_SECONDS`]).
@@ -785,6 +792,57 @@ impl Ai {
             }
         }
         true
+    }
+
+    /// A fighter noted to follow the player through the load door at `door`
+    /// (`fnv_game::door_pursuit`; docs/spec-notes/combat-door-pursuit.md §2): it runs
+    /// there, at its combat run, and stands once within
+    /// `fnv_game::door_pursuit::DOOR_PURSUIT_REACH` or at the end of its walk there,
+    /// telling the game it is at the door.
+    /// Without a way there it stands and tries again after [`NO_WAY_RETRY_SECONDS`]; the
+    /// game moves it through at the pursuit's latest time all the same [design].
+    fn door_pursuit_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, door: [f32; 3]) {
+        let now = game.time;
+        let player = FormId::PLAYER_REF;
+        let a = &self.agents[&actor];
+        let space = a.walker.space;
+        // There: near the door, or at the end of its walk to it (the navmesh may end
+        // short of a door set in a wall).
+        let walked = a.activity != Activity::Travelling && matches!(a.search, Some(Search::Closing { target, to, .. }) if target == player && goal::dist(to, door) < 1.0);
+        if walked || flat(a.walker.feet, door) <= fnv_game::door_pursuit::DOOR_PURSUIT_REACH {
+            let a = self.agents.get_mut(&actor).expect("listed");
+            if a.activity == Activity::Travelling {
+                a.walker.follower = None;
+                a.activity = Activity::There;
+            }
+            game.door_pursuit_reached(actor);
+            return;
+        }
+        let on_way = a.activity == Activity::Travelling && matches!(a.search, Some(Search::Closing { target, to, .. }) if target == player && goal::dist(to, door) < 1.0);
+        let retry_later = a.no_way_to.is_some_and(|(t, until, _)| t == player && now < until);
+        if on_way || retry_later {
+            return;
+        }
+        let params = self.path_params(game, actor);
+        let speed = self.alert_speeds(actor).run * game.awareness.pace_of(actor);
+        let a = self.agents.get_mut(&actor).expect("listed");
+        (a.walker.speed, a.walk_pace) = (speed, None);
+        let point = nav.nearest(space, door, 512.0).map(|(_, p)| p);
+        let path = point.and_then(|p| a.walker.go_to(nav, Place { space, pos: p }, &params).ok());
+        match path {
+            Some(path) => {
+                a.no_way_to = None;
+                a.activity = Activity::Travelling;
+                a.search = Some(Search::Closing { target: player, to: door, since: now, drift: Drift::begin(door, now) });
+                let length = path.length;
+                self.log(game, actor, AiEvent::ToDoor { target: player, length });
+            }
+            None => {
+                a.walker.follower = None;
+                a.activity = Activity::There;
+                a.no_way_to = Some((player, now + NO_WAY_RETRY_SECONDS, NO_WAY_RETRY_SECONDS));
+            }
+        }
     }
 
     /// An actor giving aggro radius or trespass warnings (`Game::warning_to`) stops where

@@ -1030,6 +1030,44 @@ fn endpoint_must_be_outside_every_refusing_door_footprint() {
 }
 
 #[test]
+fn a_locked_door_closes_the_triangles_its_line_meets_not_all_its_deep_bounds_touch() {
+    // [design, #6065] A door whose bounds reach far to one side of its line, as Point
+    // Lookout's DLC04MDoorBig01 (OBND x -16..111). Its origin stands at x = 420; the
+    // bounds run 6 units west of it and 96 east, to x = 516 (model y -96..6, along game
+    // -x). The cells beyond x = 500 lie under the deep side only: they stay open; the
+    // line through the origin still closes the way.
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 1, 100.0, &[], flat), W)]);
+    let deep = crate::doors::InPlaceDoor { position: [420.0, 50.0, 0.0], bounds: ([-60.0, -96.0, 0.0], [60.0, 6.0, 200.0]), ..hinged(0xD00, 500.0, 0.0) };
+    g.set_in_place_doors(vec![deep], |_| Some(crate::graph::DoorLock { level: 255, key: None }));
+    for x in [510.0, 560.0] {
+        for y in [10.0, 90.0] {
+            let t = g.locate(W, [x, y, 0.0], 1.0).unwrap();
+            assert!(!g.door_tris.contains_key(&t), "({x}, {y}) is beyond the door's line");
+        }
+    }
+    let t = g.locate(W, [430.0, 50.0, 0.0], 1.0).unwrap();
+    assert_eq!(g.door_tris.get(&t), Some(&vec![0xD00]), "the line's own cell");
+    // Inside the bounds but beyond the line, an actor is not shut in.
+    let p = g.find_path(Place { space: W, pos: [510.0, 90.0, 0.0] }, Place { space: W, pos: [950.0, 50.0, 0.0] }, &PathParams::default());
+    assert!(p.is_ok(), "{p:?}");
+    // Through the doorway, still closed without the key.
+    assert!(g.find_path(Place { space: W, pos: [50.0, 50.0, 0.0] }, Place { space: W, pos: [950.0, 50.0, 0.0] }, &PathParams::default()).is_err());
+    assert!(g.find_path(Place { space: W, pos: [50.0, 50.0, 0.0] }, Place { space: W, pos: [950.0, 50.0, 0.0] }, &PathParams { open_locked: true, ..Default::default() }).is_ok());
+}
+
+#[test]
+fn a_door_whose_line_misses_the_navmesh_stands_where_its_bounds_do() {
+    // [design, #6065] The corridor ends at x = 1,000; the door's origin (its line) stands
+    // 4 units beyond it, its bounds reach 10 units back over the navmesh.
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 1, 100.0, &[], flat), W)]);
+    let edge = crate::doors::InPlaceDoor { position: [1004.0, 50.0, 0.0], bounds: ([-50.0, -2.0, 0.0], [50.0, 10.0, 200.0]), ..hinged(0xD00, 500.0, 0.0) };
+    g.set_in_place_doors(vec![edge], |_| None);
+    assert_eq!(g.stats.in_place_doors, 1);
+    let t = g.locate(W, [995.0, 50.0, 0.0], 1.0).unwrap();
+    assert_eq!(g.door_tris.get(&t), Some(&vec![0xD00]));
+}
+
+#[test]
 fn open_locked_in_place_door_does_not_refuse_paths_or_raycasts() {
     // [hypothesis, #2716] An open locked door is no barrier (observer check 206).
     let g = corridor_with_door(Some(crate::graph::DoorLock { level: 255, key: None }));

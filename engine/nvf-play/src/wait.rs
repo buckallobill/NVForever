@@ -252,8 +252,8 @@ impl Plugin for WaitPlugin {
             .add_systems(PreUpdate, aid_pointer.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
             // Before the scripts, as the running clock is (`crate::sim`): a frame's
             // scripts all see the hour that passed in it.
-            .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).before(PlaySet::Scripts))
-            .add_systems(Update, pass_behind_screen.run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()))
+            .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).after(PlaySet::Activation).before(PlaySet::Scripts))
+            .add_systems(Update, pass_behind_screen.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts).run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()))
             .add_systems(
                 Update,
                 (

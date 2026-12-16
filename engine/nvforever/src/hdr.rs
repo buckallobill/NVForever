@@ -75,7 +75,7 @@ fn set_wanted(on: bool) {
 
 /// The window system the game window belongs to, as its handle says (#6667).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowSystem {
+pub(crate) enum WindowSystem {
     Windows,
     Wayland,
     /// An X11 window: an X11 desktop, or XWayland on a Wayland one.
@@ -84,7 +84,7 @@ enum WindowSystem {
 }
 
 impl WindowSystem {
-    fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
+    pub(crate) fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
         use wgpu::rwh::RawWindowHandle as H;
         match handle.get_window_handle() {
             H::Win32(_) | H::WinRt(_) => Self::Windows,

@@ -383,6 +383,16 @@ impl Font {
         }
     }
 
+    /// Where `line`'s letters are drawn, from its start: the left edge of its first picture
+    /// and the right edge of its last ([`Line::width`] counts the empty room before the first
+    /// and after the last too); `None` for an empty line. Centring words in a box by these
+    /// puts the letters themselves in its middle.
+    pub fn ink(&self, line: &Line) -> Option<(f32, f32)> {
+        let (first, last) = (line.glyphs.first()?, line.glyphs.last()?);
+        let (g0, g1) = (self.bitmap_glyph(first), self.bitmap_glyph(last));
+        Some((first.x + g0.before, last.x + g1.before + g1.width))
+    }
+
     /// The width of a text set in one line.
     pub fn width(&self, text: &str) -> f32 {
         if text.is_ascii() {
@@ -580,6 +590,17 @@ mod tests {
         assert_eq!(texts(Some(30.0), "ab\n\nabcdef g"), vec![("ab".to_string(), 22.0), (String::new(), 0.0), ("abcdef".to_string(), 66.0), ("g".to_string(), 11.0)]);
         // The second word of a line starts after the space.
         assert_eq!(f.lines("ab cd", None)[0].glyphs[2], Placed { code: b'c', ch: 'c', x: 27.0 });
+    }
+
+    #[test]
+    fn ink_spans_the_pictures_not_their_room() {
+        let f = Font::parse(&file()).unwrap();
+        let line = &f.lines("ab cd", None)[0];
+        let (a, d) = (f.glyph(b'a'), f.glyph(b'd'));
+        let last = line.glyphs[3].x;
+        assert_eq!(f.ink(line), Some((a.before, last + d.before + d.width)));
+        assert!(f.ink(line).unwrap().1 <= line.width);
+        assert_eq!(f.ink(&Line::default()), None);
     }
 
     #[test]

@@ -298,13 +298,15 @@ fn names(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) 
 /// global and the writer's factor is 1.
 #[test]
 fn the_writers_occlusion_is_the_lightings() {
-    use support::production_ambient_occlusion_hook as hook;
-    // The text: each loop sets the factor once, to the value it multiplies the cube's light by.
-    assert!(hook::ENV_LIGHT_HOOKED.contains("        environment_light.specular *= nvf_ao_spec;\n        nvf_cube_spec_ao = nvf_ao_spec;\n"));
-    assert!(hook::PHYSICAL_IBL_AO_HOOKED.contains("    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);\n    @if(NVF_AMBIENT_OCCLUSION)\n    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;\n"));
-    for edits in [&hook::HOOK_EDITS[..], &hook::PHYSICAL_HOOK_EDITS[..]] {
-        let sets: usize = edits.iter().map(|(_, text, _)| text.matches("nvf_cube_spec_ao = ").count()).sum();
-        assert_eq!(sets, 1, "one place sets the factor in each loop");
+    use support::production_hook_resolve::{resolve, vendored};
+    // The text of the vendored pbr_functions.wesl's hooks (#6219), resolved for each loop:
+    // each loop sets the factor once, to the value it multiplies the cube's light by.
+    let display = resolve(&vendored(), &["NVF_LIGHTS_DISPLAY"]);
+    let physical = resolve(&vendored(), &["NVF_LIGHTS_PHYSICAL"]);
+    assert!(display.contains("        environment_light.specular *= nvf_ao_spec;\n        nvf_cube_spec_ao = nvf_ao_spec;\n"));
+    assert!(physical.contains("    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);\n    @if(NVF_AMBIENT_OCCLUSION)\n    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;\n"));
+    for run in [&display, &physical] {
+        assert_eq!(run.matches("nvf_cube_spec_ao = ").count(), 1, "one place sets the factor in each loop");
     }
     let nif = nif_source();
     assert!(nif.contains("* specular_occlusion * nvf_surface_cube_ao();\n}"), "W takes the factor");

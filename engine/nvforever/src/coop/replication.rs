@@ -142,6 +142,12 @@ pub(super) struct Repl {
     games_sent: Option<bool>,
     /// The lobby settings last sent to the guests (`games::sync_lobby_settings`).
     lobby_sent: Option<Vec<(String, String)>>,
+    /// The host's: each guest's perks as its game last told them, until the guest's actor
+    /// holds them (`fnv_game::Game::set_coop_perks`).
+    perks_in: HashMap<u8, Vec<u32>>,
+    /// A guest's: the perks it last told the host, and when (resent when they change, when
+    /// the stream starts again and now and then).
+    perks_sent: Option<(f32, Vec<u32>)>,
     /// The host's: guests whose stream started again, to be told the animation group
     /// each reference was last asked to play (a rocket bay a script opened before they
     /// joined stays open for them).
@@ -757,10 +763,14 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.shots.clear();
         if let Some(g) = game {
             g.coop_effects = None;
+            g.coop_notices.clear();
         }
         return moved;
     }
     sim.world.set_tracking(true);
+    // Each guest's actor in this world, for the perks it told and the messages and sounds
+    // that are its alone.
+    let actors_of: HashMap<u8, FormId> = coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?))).collect();
     // The script effects the host's scripts asked for go to every guest (§7, phase 4).
     let mut summons: Vec<(Effect, Vec<u8>)> = Vec::new();
     if let Some(g) = game {
@@ -873,6 +883,30 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 }
             }
         }
+        // What the host's scripts showed or played for one player alone (a trigger that
+        // player walked into) goes to that player.
+        for n in g.take_coop_notices() {
+            let (to, effect) = match n {
+                fnv_game::coop::CoopNotice::Shown { to, message } => (to, Effect::Shown { message: message.0 }),
+                fnv_game::coop::CoopNotice::Heard { to, sound, system } => (to, Effect::Heard { sound: sound.0, system }),
+            };
+            let Some((&id, _)) = actors_of.iter().find(|(_, a)| **a == to) else { continue };
+            info!("replication: player {} is shown or played a thing a script asked for it alone: {effect:?}", id + 1);
+            r.effects_sent += 1;
+            for item in repl::pack_effects(std::slice::from_ref(&effect), ITEM) {
+                let _ = link.send_reliable(Some(id), item);
+            }
+        }
+        // The perks each guest's game told, once its actor is in this world.
+        let told: Vec<u8> = r.perks_in.keys().copied().filter(|id| actors_of.contains_key(id)).collect();
+        for id in told {
+            if let Some(list) = r.perks_in.remove(&id) {
+                let n = g.set_coop_perks(actors_of[&id], &list);
+                info!("replication: player {} holds {n} perks and traits the host knows", id + 1);
+            }
+        }
+        // A guest that left before its actor was made takes its perks with it.
+        r.perks_in.retain(|id, _| coop.peers.contains_key(id));
         for (summon, to) in summons {
             r.effects_sent += 1;
             for &id in &to {
@@ -971,6 +1005,10 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                         r.blasts_in.push(b);
                     }
                     r.blasts.push((Some(id), None, b));
+                } else if let Some(perks) = repl::unpack_perks(&item) {
+                    // The perks and traits of a guest's character: the newest list is the
+                    // guest's (its actor takes them once it is in this world).
+                    r.perks_in.insert(id, perks);
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // A guest behind its syncing screen: its whole area again,
                     // at a sweep now, and then the answer.
@@ -1092,7 +1130,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         let mut poses = Vec::new();
         let eye = [feet[0], feet[1], feet[2] + 120.0];
         for n in &r.host_npcs {
-            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks }.quantised();
+            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
             let d = (n.feet[0] - feet[0]).hypot(n.feet[1] - feet[1]);
             let hz = repl::pose_hz(d, repl::in_view(eye, yaw, n.feet));
             let go = match sent.get(&n.reference) {
@@ -1116,6 +1154,32 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     moved
 }
 
+/// How often a guest tells the host its perks when they have not changed (seconds): the
+/// host may have missed it (a stream that started again, a guest that came back) [design].
+const PERKS_EVERY: f32 = 15.0;
+
+/// The item that tells the host the guest's perks, when they changed since `sent` or it
+/// is time again (`sent`: what went last, and when); notes it as sent. Compares without
+/// allocating when unchanged.
+fn perks_due<I>(sent: &mut Option<(f32, Vec<u32>)>, perks: I, now: f32) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = u32>,
+    I::IntoIter: Clone,
+{
+    let iter = perks.into_iter();
+    let due = match sent {
+        None => true,
+        Some((at, last)) => now - *at >= PERKS_EVERY || !last.iter().copied().eq(iter.clone()),
+    };
+    if !due {
+        return None;
+    }
+    let list: Vec<u32> = iter.collect();
+    let item = repl::pack_perks(&list);
+    *sent = Some((now, list));
+    Some(item)
+}
+
 /// A round's snapshot lag (ms) for the perf line: the (here - host) clock difference over
 /// the lowest seen (`floor`), which it lowers. A host started again resets `floor`
 /// (`Event::RelReset`).
@@ -1136,6 +1200,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         match e {
             Event::RelReset { .. } => {
                 info!("replication: the host's stream starts again");
+                r.perks_sent = None;
                 // A host started again counts its clock from zero: the lag is measured over
                 // the new run's lowest (124204 ms read after a load's handoff, 2-6 ms
                 // before, otherwise [observed: buckallobill, in game, FNV 1.4.0.525]). Only the perf line reads it.
@@ -1188,9 +1253,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                             }
                         }
                         // The host's verdict on whether it is hostile to the players,
-                        // for this game's compass.
+                        // this game's view of it (`Game::would_attack_player_in_view`).
                         if let (Value::Anim { hostile, .. }, Some(g)) = (&c.value, script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game)) {
                             let rf = FormId(c.reference);
+                            g.coop_verdicts.insert(rf);
                             if *hostile {
                                 g.coop_hostile.insert(rf);
                             } else {
@@ -1286,6 +1352,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                     }
                                     coop.host_lobby = Some(rows);
                                 }
+                                Effect::Shown { message } => {
+                                    g.coop_notice_message(FormId(message));
+                                }
+                                Effect::Heard { sound, system } => g.sound_requests.push(fnv_game::sound::SoundRequest { sound: FormId(sound), at: None, system, id: 0, point: None }),
                                 Effect::Rules { friendly_fire } => {
                                     if coop.friendly_fire != friendly_fire {
                                         info!("replication: the host's rules: friendly fire {}", if friendly_fire { "on" } else { "off" });
@@ -1311,6 +1381,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         flags,
                         weapon: s.weapon,
                         attacks: p.attacks,
+                        blocks: p.blocks,
                         furniture: s.furniture,
                         base: s.base,
                         level: s.level,
@@ -1333,6 +1404,13 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         }
     }
     guest_drops(link, r, sim, phys, now);
+    // The perks and traits of this game's character, for the host's scripts that run for
+    // it (a perk trigger it walks into that asks `player.HasPerk`).
+    if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
+        if let Some(item) = perks_due(&mut r.perks_sent, rt.game.player.perks.keys().map(|p| p.0), now) {
+            let _ = link.send_reliable(None, item);
+        }
+    }
     // The digest of what this game holds near its player.
     if now - r.last_digest >= DIGEST_EVERY {
         r.last_digest = now;
@@ -3612,5 +3690,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A guest tells the host its perks when they change, when the stream starts again
+    /// and now and then; not on every tick.
+    #[test]
+    fn a_guest_tells_the_host_its_perks_when_they_change_and_now_and_then() {
+        let mut sent = None;
+        let perks = vec![0x000E_D568, 0x0001_5A2C];
+        let first = perks_due(&mut sent, perks.iter().copied(), 1.0).expect("the first time");
+        assert_eq!(repl::unpack_perks(&first), Some(perks.clone()));
+        assert!(perks_due(&mut sent, perks.iter().copied(), 2.0).is_none(), "unchanged");
+        assert!(perks_due(&mut sent, perks.iter().copied(), 1.0 + PERKS_EVERY - 0.1).is_none());
+        assert!(perks_due(&mut sent, perks.iter().copied(), 1.0 + PERKS_EVERY).is_some(), "again, in case it was missed");
+        let more = vec![0x000E_D568, 0x0001_5A2C, 0x0100_0801];
+        assert_eq!(repl::unpack_perks(&perks_due(&mut sent, more.iter().copied(), 17.0).expect("changed")), Some(more));
+        // The stream started again: nothing sent yet.
+        sent = None;
+        assert!(perks_due(&mut sent, std::iter::empty(), 18.0).is_some(), "a character with none says so");
     }
 }

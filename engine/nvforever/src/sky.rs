@@ -3587,12 +3587,12 @@ pub(crate) fn apply_cell_fog_scaled(
             } else {
                 (l.fog_far * scale).max(near + 1.0)
             };
-            fog.falloff = crate::fog::falloff(near, far, l.fog_power, false, 1.0);
+            fog.falloff = crate::fog::falloff(near, far, crate::fog::interior_power(l.fog_power), false, 1.0);
         } else {
             // Unset interior fog range (e.g. 0..0) or preset cleared fog: disable fog via
             // alpha 0, matching exterior weathers (`Weather::fog_at`).
             fog.color = color.with_alpha(0.0);
-            fog.falloff = crate::fog::falloff(0.0, NO_FOG_FAR, l.fog_power, false, 1.0);
+            fog.falloff = crate::fog::falloff(0.0, NO_FOG_FAR, crate::fog::interior_power(l.fog_power), false, 1.0);
         }
     } else {
         let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
@@ -5309,6 +5309,31 @@ mod tests {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 
+    /// #5330: an interior of Calvert Mansion's kind (made-up values: fog 0..2,000, power 0.5,
+    /// no template) gets a straight-line fog from 0 to 2,000; the stored power is not drawn.
+    #[test]
+    fn interior_fog_draws_a_straight_line_with_a_stored_power_under_one() {
+        let room = fnv_world::lighting::CellLighting {
+            fog_color: [80, 64, 40],
+            fog_near: 0.0,
+            fog_far: 2000.0,
+            fog_power: 0.5,
+            directional_fade: 1.0,
+            ..Default::default()
+        };
+        let mut sky = SkyState::default();
+        sky.set_interior(Some(room));
+        let mut fog = DistanceFog::default();
+        apply_cell_fog(&sky, &mut fog, 1.0, false);
+        assert_eq!(fog.color.alpha(), 1.0);
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
+        match fog.falloff {
+            FogFalloff::Atmospheric { extinction, .. } => assert_eq!(extinction, Vec3::new(0.0, 2000.0, 1.0)),
+            FogFalloff::Linear { start, end } => assert_eq!((start, end), (0.0, 2000.0)),
+            other => panic!("unexpected fog falloff {other:?}"),
+        }
+    }
+
     #[test]
     fn interior_zero_fog_range_disables_fog_instead_of_clamping_to_one_unit() {
         // Synthetic reproduction of #3038: an interior cell with no lighting template and
@@ -5391,7 +5416,8 @@ mod tests {
         sky.set_interior(Some(neg_near));
         apply_cell_fog(&sky, &mut fog, 1.0, false);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.2, false, 1.0));
+        // The stored power 1.2 is not drawn indoors (#5330, fog.rs `interior_power`).
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
 
         // No Interior Fog tweak on an active interior range keeps opaque colour with NO_FOG_FAR.
         let tweaked = fnv_world::lighting::CellLighting {
@@ -5404,7 +5430,7 @@ mod tests {
         sky.set_interior(Some(tweaked));
         apply_cell_fog(&sky, &mut fog, 1.0, true);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.7, false, 1.0));
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.0, false, 1.0));
     }
     #[test]
     fn physical_sun_pcss_size_is_none_off_physical_and_softens_at_golden_hour() {

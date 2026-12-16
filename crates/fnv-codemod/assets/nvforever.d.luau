@@ -714,8 +714,82 @@ declare vehicles: {
     set_winch_length: (handle: OwnedHandle, rest_length: number) -> (boolean?, HostError?),
 }
 
-type EventKindV03 = "portal-traversed" | "interop-topic" | "ui-menu"
-    | "sim-agent-tick" | "sim-agent-materialized" | "sim-agent-dematerialized"
+--- API 0.3 Pillar 1 (net.sync / events): Co-op & Multiplayer Mod Sync ---
+declare class NetOwnedHandle end
+
+type ModSyncStatus = "matching" | "missing" | "version-mismatch"
+type ReplicatedEntityKind = "weather" | "quest" | "vehicle" | "prop" | "custom"
+type EventKindV03 =
+    | "net-message"
+    | "replicated-state-changed"
+    | "replicated-entity-updated"
+    | "peer-joined"
+    | "peer-left"
+    | "portal-traversed"
+    | "interop-topic"
+    | "ui-menu"
+    | "sim-agent-tick"
+    | "sim-agent-materialized"
+    | "sim-agent-dematerialized"
+
+type PeerInfo = {
+    peer_id: number,
+    name: string,
+    is_host: boolean,
+    ping_ms: number,
+}
+
+type ModSyncEntry = {
+    peer_id: number,
+    mod_id: string,
+    version: string,
+    sha256: string,
+    status: ModSyncStatus,
+}
+
+type LobbyStatus = {
+    connected: boolean,
+    is_host: boolean,
+    local_peer_id: number,
+    peers: { PeerInfo },
+    mod_sync: { ModSyncEntry },
+}
+
+type ReplicatedEntitySpec = {
+    entity_key: string,
+    kind: ReplicatedEntityKind,
+    pos: Vec3,
+    rot: { x: number, y: number, z: number, w: number },
+    vel: Vec3?,
+    meta: string?,
+}
+
+type ReplicatedEntityState = {
+    entity_key: string,
+    owner_mod: string,
+    kind: ReplicatedEntityKind,
+    pos: Vec3,
+    rot: { x: number, y: number, z: number, w: number },
+    vel: Vec3,
+    meta: string,
+    seq: number,
+}
+
+declare coop_net: {
+    get_lobby_status: () -> LobbyStatus,
+    send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    broadcast: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
+    set_replicated_state: (table_key: string, entry_key: string, value: string) -> (boolean?, HostError?),
+    delete_replicated_state: (table_key: string, entry_key: string) -> (boolean?, HostError?),
+    get_replicated_state: (table_key: string, entry_key: string) -> string?,
+    list_replicated_keys: (table_key: string) -> { string },
+    register_replicated_entity: (spec: ReplicatedEntitySpec) -> (NetOwnedHandle?, HostError?),
+    update_replicated_entity: (handle: NetOwnedHandle, pos: Vec3, rot: { x: number, y: number, z: number, w: number }, vel: Vec3, meta: string?) -> (boolean?, HostError?),
+    remove_replicated_entity: (handle: NetOwnedHandle) -> (boolean?, HostError?),
+    get_replicated_entity: (entity_key: string) -> ReplicatedEntityState?,
+    list_replicated_entities: () -> { ReplicatedEntityState },
+}
 
 declare events_v03: {
     subscribe: (kind: EventKindV03) -> (),

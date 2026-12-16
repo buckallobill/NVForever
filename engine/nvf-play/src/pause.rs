@@ -47,7 +47,8 @@
 //! Tweaks and Debug. Code Mods follows Debug when packages are discovered
 //! (`crate::settings_layout` says each row's tab and category; a row it does
 //! not name stays under the group it registered with) [design: #1953, the menu overhaul].
-//! Left of the column, from the rows' top, the rail lists Search, Changed and the tabs; the
+//! Left of the column, from the rows' top, the rail lists Changed and the tabs; the search's
+//! box is over the rows on every tab ([design: #6625]); the
 //! chosen tab's rows are in the middle over the darkened band (from near the view's top, as
 //! wide as the room left of the rail allows up to 1300 units and centred in it, the band
 //! clear of the rail: [`ListBox::of`], #1210, #2377), under bright category headings in the
@@ -75,8 +76,9 @@
 //! closes it, Left closes, Right opens); Page Up/Page Down the category before or after, its
 //! first row while open, else its heading (a controller's LB/RB; "Previous Category" and
 //! "Next Category" under the note take a click too); Tab the next tab, Shift+Tab or F1 the one before (a controller's RT and LT); F6
-//! (Y) puts the keys on the rail, where Up/Down choose among Search, Changed, the tabs,
-//! Defaults and Back, Enter (A) takes one and F6 gives the keys back to the rows; a click
+//! (Y) puts the keys on the rail, where Up/Down choose among Changed, the tabs, Defaults
+//! and Back (Up from its first line puts them in the search's box), Enter (A) takes one
+//! and F6 gives the keys back to the rows; a click
 //! on a tab shows it. Enter, Space, Left or Right flip a switch, as does a click on it; a
 //! flip acts at once and is kept in `NVForever.ini` (`crate::settings`). A colour's red,
 //! green and blue rows show only while the colour's list has Custom (`crate::ui_colour`);
@@ -93,30 +95,36 @@
 //! to the rail (on the tab's line), and from the rail to the column (`pause menu: back to
 //! the rail (<line>)`) [design].
 //!
-//! **The search** [design: #1953 point 5]: the rail's Search line (a click, or Enter on it
-//! with the keys on the rail) or Ctrl+F anywhere on the page (not while a key is awaited,
-//! a dropdown is open or the keep question is up: those have the keys) opens it. Its line
-//! over the rows shows "Search:" and the text typed, the keys in it; what is typed (the
-//! window's text, `KeyboardInput`, read every frame in `PreUpdate` so nothing typed before
-//! comes in late) goes into it, Backspace takes the last letter off, and while it is open
-//! the letters are its own: N, L, S, Q, W/S, A/D and Space do nothing else, and the game's
-//! controls read no key (`crate::bindings::KeyboardCapture`; nvforever's hand-report form
-//! holds the keys the same way while it is over the menu, [`FormOver`]). It finds every row of every
+//! **The search** [design: #1953 point 5; #6625]: its box is over the rows on every tab,
+//! the Changed list and the results alike, "Search:" and the text typed. Ctrl+F anywhere on
+//! the page (not while a key is awaited, a dropdown is open or the keep question is up:
+//! those have the keys), a click on the box, or Up from the rail's first line (a
+//! controller's Y, then D-pad Up) put the keys in it; what is listed stays until a letter
+//! is typed. What is typed (the window's text, `KeyboardInput`, read every frame in
+//! `PreUpdate` so nothing typed before comes in late) goes into it and lists the results
+//! at once, Backspace takes the last letter off, and taking the last one off shows again
+//! what was listed before (the tab, its row and first line), the keys still in the box.
+//! While the keys are in the box, or the results are listed, the letters are its own: N, L,
+//! S, Q, W/S, A/D and Space do nothing else, and the game's controls read no key
+//! (`crate::bindings::KeyboardCapture`; nvforever's hand-report form holds the keys the
+//! same way while it is over the menu, [`FormOver`]). It finds every row of every
 //! tab whose label or note (in the language shown or in English) or INI key holds each
 //! word typed, any case (`crate::settings_view::search`), the Controls tab's own rows too
-//! by their label, note and INI name; an empty text lists every row. The results are in
+//! by their label, note and INI name. The results are in
 //! the page's order, under crumbs saying where each lives ("Gameplay > Dialogue"), which
 //! open and close as headings do, for the run only;
 //! a hidden row is listed as the row that stands for it (a colour's channel as its colour;
 //! a controller's row, a binding or sensitivity of the device not in use, as Input Device,
 //! so it is never edited through the device in use), its note naming what it stands for.
-//! Down or Enter put the keys on the results, where they act as on the row's own tab
+//! Down or Enter (D-pad Down, A) put the keys on the results (or on an empty box, on the
+//! tab's rows), where they act as on the row's own tab
 //! (Enter, Left/Right, a click; Page Up/Down from place to place) and the search stays
-//! open; typing again goes back to the text. A frame's keys go in the order typed. Esc,
-//! Back or the rail's Back closes it and shows what was listed before, the same row
-//! chosen, and goes no further.
-//! With a controller the rail's keys pass over Search, which says "Keyboard search": a
-//! controller types nothing yet, but works the results a keyboard found.
+//! open; typing again goes back to the text; F6 (Y) puts the keys on the rail. A frame's
+//! keys go in the order typed. Esc (B), Back or the rail's Back clears the text and shows
+//! what was listed before, the same row chosen, the keys on its rows, and goes no further;
+//! from an empty box Esc (B) only gives the keys back to the rows.
+//! A controller reaches and leaves the box but types nothing of its own (a keyboard, the
+//! phone's soft keyboard or the system's on-screen one types), and works the results.
 //!
 //! **The Changed list** [design: #1953 point 6]: every row of every tab set away from
 //! what Defaults puts back (`crate::settings::changed_rows`: a switch by its state, a
@@ -242,11 +250,11 @@
 //! Down`: the key the controller's button presses on this menu, `crate::pad::menu_key_at`)
 //! and `inspect` (logs the tab, the chosen row, the lines shown, every shown row's key and
 //! the words drawn) [design: #1953]. These press the keys they stand for, so they go the
-//! keys' way. `search` (the rail's Search), `settings` (the column's Settings, as S: the
+//! keys' way. `search` (the keys in the search's box, as Ctrl+F), `settings` (the column's Settings, as S: the
 //! page where it was left), and as real input the next frame, through the
 //! window's messages: `type:<text>` (each character's key pressed with its text, so the
 //! keys' state has them too), `backspace`, `ctrl-f`; `point:<target>` (the pointer onto the
-//! middle of what is drawn: `search`, `search-field`, `changed`, `defaults`, `back`,
+//! middle of what is drawn: `search` or `search-field` (the search's box), `changed`, `defaults`, `back`,
 //! `heading-up`, `heading-down`, `tab:<name>`, `row:<key>`, `choice:<n>`), `press` and
 //! `release` (the left mouse button) [design: #1953].
 
@@ -262,6 +270,7 @@ use crate::settings_view::{ControlRow, Folding, Found, RailItem, RowId, Settings
 use fnv_util::words::{tr, tr_str, trf};
 
 mod fos_import;
+pub mod restart_prompt;
 use crate::start_menu::{color, highlight_colors, text as sm_text, Faces, Shade, BASE, COLUMN, ITEM, LINE, RIGHT, SUB_RIGHT, SUB_WIDTH};
 use crate::{PlaySet, PlayState};
 use bevy::ecs::system::SystemParam;
@@ -764,7 +773,7 @@ pub struct ReportEntry {
 /// The report entry's words [design: NVForever's own].
 const REPORT_LABEL: &str = "Report a Bug";
 
-fn no_form(form: Option<Res<FormOver>>) -> bool {
+pub(crate) fn no_form(form: Option<Res<FormOver>>) -> bool {
     !form.is_some_and(|f| f.0)
 }
 
@@ -1066,9 +1075,9 @@ struct PauseRoot;
 enum PauseButton {
     /// An entry of the column at the right (its index).
     Column(usize),
-    /// A line of the settings page's rail: Search, Changed or a tab.
+    /// A line of the settings page's rail: Changed or a tab.
     Rail(RailItem),
-    /// The search's line over its results: a click puts the keys in its text.
+    /// The search's box over the rows: a click puts the keys in it.
     SearchField,
     /// A row of the settings page.
     Row(RowId),
@@ -1202,11 +1211,14 @@ impl Entry {
     }
 }
 
-/// The quit question and its choices [design: NVForever's own words, #2984; the title is
-/// the Quit entry's own word].
-const WARNING_TITLE: &str = "Quit";
-const WARNING: &str = "Progress since your last save will not be kept.";
-const QUESTION: &str = "Leave the game?";
+/// The quit question and its choices [observed: screen-strings-observed.md,
+/// `o40a_probe.059.quit_click`: "WARNING:  Any unsaved progress will be lost." over "Are you
+/// sure you want to quit?", beside Main Menu, Exit Game and Cancel]. The original writes
+/// the warning word and its sentence on one line; here the word is the bold title line of
+/// the owner's layout [design: owner 2026-11-15].
+const WARNING_TITLE: &str = "Warning";
+const WARNING: &str = "Any unsaved progress will be lost.";
+const QUESTION: &str = "Are you sure you want to quit?";
 const CONFIRM: [&str; 3] = ["Main Menu", "Exit Game", "Cancel"];
 /// The keep question's answers [design].
 const KEEP_ANSWERS: [&str; 2] = ["Keep", "Revert"];
@@ -1216,9 +1228,6 @@ const KEEP_ANSWERS: [&str; 2] = ["Keep", "Revert"];
 const NO_ROWS: &str = "No settings here.";
 const NO_RESULTS: &str = "No results.";
 const NO_CHANGED: &str = "No changed settings.";
-/// The rail's Search line while a controller works the controls: the search is typed, and
-/// the controller's keys pass over it [design: #1953].
-const KEYBOARD_SEARCH: &str = "Keyboard search";
 /// The mark after the search's text while it has the keys [design].
 const CARET: &str = "_";
 /// The links under the note to the category before and after [design: #1953; the menu
@@ -1343,18 +1352,17 @@ const WHEEL_PIXELS: f32 = 20.0;
 const LEFT_MARGIN: f32 = 60.0;
 const OPTIONS_MAX: f32 = 1300.0;
 /// While the Settings View row has its views (#7674) the page is drawn this much smaller, so
-/// two columns of rows fit a 16:9 view beside the rail with the pause column folded away.
+/// two columns of rows fit a 16:9 view beside the pause column, the rail in a row over them.
 const COLUMNS_SCALE: f32 = 0.8;
 /// A column of rows is at least this wide (room for a label beside a list's box) and at most
 /// as wide as a row of the single list, the columns this far apart (#7674).
 const COLUMN_MIN: f32 = 640.0;
 const COLUMN_MAX: f32 = ROW_BASE;
 const COLUMN_GAP: f32 = 40.0;
-/// The most columns in the Simple and the Advanced view (#7674).
-const SIMPLE_COLUMNS: usize = 2;
+/// The most columns in the Advanced view (#7674).
 const ADVANCED_COLUMNS: usize = 3;
 /// The Settings View row's note (#7674).
-const SETTINGS_VIEW_NOTE: &str = "Simple lists the settings most players change, Advanced every one; the rail's View line or F2 switches between them. Off: one list of every row, as before.";
+const SETTINGS_VIEW_NOTE: &str = "Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs in a row across the top. The View button or F2 switches.";
 /// The row the in-row places below were laid out in: the list's width before #2377. Each
 /// place is kept as its distance from the row's right end ([`RowX`]), so a row of this width
 /// is drawn as before and a wider row gives its extra room to the label [design: #2377].
@@ -1366,6 +1374,11 @@ const ROW_BASE: f32 = 820.0;
 const LABEL_GAP: f32 = 16.0;
 const LABEL_MIN: f32 = 160.0;
 const CUT_MARK: &str = "...";
+/// A row narrower than [`ROW_BASE`] (a column of the Advanced view) takes the difference, up
+/// to this much, from its list's box and its slider's meter, so its label keeps the room
+/// [design: owner 2026-12-14, "is there anyway we can get the setting name to not be cut
+/// off"]. The meter keeps a little more than [`METER_MIN`] for wide words.
+const VALUE_NARROW_MAX: f32 = METER_WIDTH - METER_MIN - 4.0;
 /// A value's text keeps this far from the row's right end, and a slider's words this far
 /// from its right arrow [design: #2377].
 const VALUE_PAD: f32 = 6.0;
@@ -1802,13 +1815,13 @@ pub struct PauseView {
     /// [`SettingsTabStore`]).
     folding: Folding,
     /// The Settings View row's choice (#7674): its index in
-    /// `settings_layout::SETTINGS_VIEW_CHOICES` (0, the default: Simple and Advanced).
+    /// `settings_layout::SETTINGS_VIEW_CHOICES` (0, the default: Simple).
     view_mode: usize,
-    /// The Simple view is shown (#7674): set by the row's choice as the page first opens
+    /// The Advanced view is shown (#7674): set by the row's choice as the page first opens
     /// (and when the row changes), then kept as the player leaves it, as the tab is; the
-    /// rail's View line and F2 switch it.
-    simple_view: bool,
-    /// The row's choice has set [`PauseView::simple_view`] this run.
+    /// View button (top right) and F2 switch it. Not shown: the Simple view, the single list.
+    advanced_view: bool,
+    /// The row's choice has set [`PauseView::advanced_view`] this run.
     view_seeded: bool,
     /// The settings list's columns as last laid out (0 until then: one) (#7674).
     cols: usize,
@@ -1827,35 +1840,41 @@ impl PauseView {
     /// the layout's; with columns, every column's lines (#7674).
     fn lines(&self) -> usize {
         if self.lines == 0 {
-            window_lines() * self.columns()
+            window_lines_at(row_step(self.advanced())) * self.columns()
         } else {
             self.lines
         }
     }
 
-    /// The Settings View row has the views (#7674): the switch on the rail, the rows in
-    /// columns, the pause column folded away while the page is open.
-    fn switch_shown(&self) -> bool {
-        self.view_mode < 2
+    /// The Advanced view is shown (#7674): the rows in columns, the rail in a row over them.
+    fn advanced(&self) -> bool {
+        self.advanced_view
     }
 
-    /// The Simple view is shown (#7674).
+    /// The Simple view is shown (#7674): the single list beside the pause column.
     pub fn simple(&self) -> bool {
-        self.switch_shown() && self.simple_view
+        !self.advanced()
     }
 
-    /// The settings list's columns now: as last laid out, one without the views.
+    /// The settings list's columns now: as last laid out in Advanced, one in Simple.
     fn columns(&self) -> usize {
-        if self.switch_shown() {
+        if self.advanced() {
             self.cols.max(1)
         } else {
             1
         }
     }
 
-    /// The settings page's scale from the menu's (`base`): smaller with the views' columns.
+    /// The settings window's last first line over a list of `len` lines: in columns a
+    /// column's start, so the last column may be part-filled and every line reachable (#7958).
+    fn window_last(&self, len: usize) -> usize {
+        let (lines, cols) = (self.lines(), self.columns());
+        if cols > 1 { column_last(len, lines, lines / cols) } else { len.saturating_sub(lines) }
+    }
+
+    /// The settings page's scale from the menu's (`base`): smaller in Advanced's columns.
     fn page_scale(&self, base: f32) -> f32 {
-        if self.switch_shown() {
+        if self.advanced() {
             base * COLUMNS_SCALE
         } else {
             base
@@ -1866,9 +1885,9 @@ impl PauseView {
     /// count is logged, and the first line shown is brought into the new window by
     /// `settings_now` (`settings_view::follow`) [design: #2377].
     fn set_lines(&mut self, settings_scale: f32) {
-        let _units = settings_units(settings_scale, self.switch_shown());
+        let _units = settings_units(settings_scale, self.advanced());
         let cols = self.columns();
-        let lines = window_lines() * cols;
+        let lines = window_lines_at(row_step(self.advanced())) * cols;
         if lines != self.lines {
             if cols > 1 {
                 info!("pause menu: settings window of {} lines in {cols} columns", lines / cols);
@@ -1987,11 +2006,10 @@ struct Drawn {
     /// (`crate::tiles::mods::pause_overlay_active`): hide the native Pause right
     /// column, report link, and version while the overlay is open [design].
     pause_overlay: bool,
-    /// The settings page with the views (#7674): the pause column folded away, the rows in
-    /// [`Drawn::cols`] columns, the Simple view shown or not.
-    folded: bool,
+    /// The settings page's Advanced view (#7674): the rows in [`Drawn::cols`] columns, the
+    /// rail in a row over them, the pause column in its place.
+    advanced: bool,
     cols: usize,
-    simple: bool,
     /// The load page's thumbnail: the row it is of and whether there is one.
     thumb: Option<(usize, bool)>,
     load_codemod_warnings: Vec<String>,
@@ -2055,7 +2073,7 @@ struct Drawn {
     /// The language's count of changes (`fnv_util::words::generation`): a new language
     /// draws the page again in it.
     language: u32,
-    /// On the search: its text and whether the keys are in it.
+    /// On the settings page (every tab): the search's text and whether the keys are in it.
     search: Option<(String, bool)>,
     /// On the search and the Changed list: the rows listed as another row, by that row,
     /// their names as the page shows them (`crate::settings_view::stands_for`).
@@ -2162,20 +2180,38 @@ struct Window {
 /// one; 11 with today's layout [design: #2377, the menu overhaul; observed: `pause menu: inspect: window 11 lines` at 1280x720, 2026-11-22, #3375]. Worked out here only and carried as a value
 /// ([`PauseView::lines`], [`Drawn::lines`]) to everything that draws, scrolls or points at
 /// the window, so a later layout can make it depend on the view.
+#[cfg(test)]
 fn window_lines() -> usize {
+    window_lines_at(OPTION_ROW)
+}
+
+/// [`window_lines`] for rows `step` apart: the Advanced view's ([`row_step`]).
+fn window_lines_at(step: f32) -> usize {
     let room = note_bottom() - OPTIONS_TOP - NOTE_GAP - NOTE_LINES as f32 * NOTE_STEP - LINKS_GAP - ITEM;
-    ((room / OPTION_ROW).floor().max(1.0)) as usize
+    // The last row needs only its own height, not the gap after it.
+    (((room + step - OPTION_ROW) / step).floor().max(1.0)) as usize
+}
+
+/// The room between the Advanced view's rows, so its columns read less busy [design: owner
+/// 2026-12-14, "on the advanced can we add more spacing between rows"].
+const ADVANCED_ROW_GAP: f32 = 14.0;
+
+/// How far apart the settings page's lines are: [`OPTION_ROW`], with [`ADVANCED_ROW_GAP`]
+/// in the Advanced view.
+fn row_step(advanced: bool) -> f32 {
+    if advanced { OPTION_ROW + ADVANCED_ROW_GAP } else { OPTION_ROW }
 }
 
 /// The settings page's (and the Controls tab's) window of `lines` rows.
 #[cfg(test)]
 fn settings_window(lines: usize) -> Window {
-    settings_window_in(lines, 1)
+    settings_window_in(lines, 1, OPTION_ROW)
 }
 
-/// The window of `lines` lines in `cols` columns (#7674): its scroll bar as tall as a column.
-fn settings_window_in(lines: usize, cols: usize) -> Window {
-    Window { shown: lines.max(1), row: OPTION_ROW / cols.max(1) as f32 }
+/// The window of `lines` lines `step` apart in `cols` columns (#7674): its scroll bar as
+/// tall as a column.
+fn settings_window_in(lines: usize, cols: usize, step: f32) -> Window {
+    Window { shown: lines.max(1), row: step / cols.max(1) as f32 }
 }
 /// The load page's window of saves.
 const LOAD_WINDOW: Window = Window { shown: LOAD_ROWS, row: ITEM };
@@ -2215,18 +2251,13 @@ impl Window {
     }
 }
 
-/// Whether the settings page shows its Simple view now (#7674; `crate::settings_view::Visibility`).
-pub fn simple_view_now(world: &World) -> bool {
-    world.get_resource::<PauseView>().is_some_and(PauseView::simple)
-}
-
 /// The Settings View row's choice now (#7674).
 fn settings_view_chosen(w: &World) -> String {
     let k = w.get_resource::<PauseView>().map_or(0, |v| v.view_mode);
     crate::settings_layout::SETTINGS_VIEW_CHOICES[k.min(crate::settings_layout::SETTINGS_VIEW_CHOICES.len() - 1)].to_string()
 }
 
-/// Take the Settings View row's choice `text` (#7674): Off shows every row at once.
+/// Take the Settings View row's choice `text` (#7674): the view the page opens in.
 fn take_settings_view(w: &mut World, text: &str) -> bool {
     let Some(k) = crate::settings_layout::SETTINGS_VIEW_CHOICES.iter().position(|n| n.eq_ignore_ascii_case(text.trim())) else { return false };
     let mut v = w.get_resource_or_insert_with(PauseView::default);
@@ -2235,9 +2266,6 @@ fn take_settings_view(w: &mut World, text: &str) -> bool {
         v.view_seeded = false;
     }
     v.view_mode = k;
-    if !v.switch_shown() {
-        v.simple_view = false;
-    }
     v.lines = 0;
     v.drawn = None;
     true
@@ -2382,6 +2410,7 @@ impl Plugin for PausePlugin {
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close);
+        restart_prompt::add(app);
         add_setting(
             app,
             Setting {
@@ -2403,10 +2432,7 @@ impl Plugin for PausePlugin {
 pub fn use_touch_fixture(app: &mut App, tab: &'static str) {
     app.insert_resource(PauseLook::plain());
     app.insert_resource(SettingsTouch::enabled_fixture());
-    let mut view = app.world_mut().resource_mut::<PauseView>();
-    view.scope = SettingsScope::Tab(tab);
-    // The fixture's geometry is the single list's: the "Off" choice of the Settings view row.
-    view.view_mode = 2;
+    app.world_mut().resource_mut::<PauseView>().scope = SettingsScope::Tab(tab);
 }
 
 #[cfg(feature = "test-fixtures")]
@@ -2569,7 +2595,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
         return;
     }
     let f = &look.faces;
-    let _units = matches!(d.page, Page::Settings { .. }).then(|| settings_units(d.scale(), d.folded));
+    let _units = matches!(d.page, Page::Settings { .. }).then(|| settings_units(d.scale(), d.advanced));
     // The settings list's place, clear of the categories.
     let (lb, _) = list_box(d, f);
     commands.spawn((PauseRoot, full(), GlobalZIndex(110))).with_children(|root| {
@@ -2627,8 +2653,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
             }
             let on_column = d.page == Page::Main && d.confirm.is_none();
             let lit = d.page_entry();
-            // With the views the settings page folds the column away: Back goes to it (#7674).
-            if !d.pause_overlay && !d.folded {
+            if !d.pause_overlay {
                 for (i, (label, ok)) in d.column.iter().enumerate() {
                     let shade = if (on_column && *ok) || (!on_column && i == lit) { Shade::Bright } else { Shade::Dim };
                     right_entry(root, &f.title, tr_str(label), from_right(RIGHT, top + i as f32 * ITEM, COLUMN - 5.0, ITEM), COLUMN - 5.0, shade, on_column && i == d.main_selected, PauseButton::Column(i), glyphs);
@@ -2680,7 +2705,6 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                 }
                 Page::Settings { selected } => {
                     settings_page(root, d, look, settings, selected, lb, glyphs);
-                    slim_column(root, f, d, glyphs);
                 }
                 Page::Save { selected } => save_page(root, d, look, list, selected, glyphs),
                 Page::Load { selected } => load_page(root, d, look, list, selected, glyphs),
@@ -2691,14 +2715,14 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                 let on = |item| matches!(d.page, Page::Settings { .. }) && d.focus == SettingsFocus::Rail(item);
                 right_entry(root, &f.title, &back_label(), from_right(RIGHT, back_top(), 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Back), PauseButton::Back, glyphs);
                 if matches!(d.page, Page::Settings { .. }) && d.scope != codemod_settings::SCOPE {
-                    right_entry(root, &f.title, tr("Defaults"), from_right(RIGHT, back_top() - ITEM, 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Defaults), PauseButton::Defaults, glyphs);
+                    right_entry(root, &f.title, tr("Defaults"), from_right(RIGHT, back_top() - ITEM, DEFAULTS_WIDTH, ITEM), DEFAULTS_WIDTH, Shade::Bright, on(RailItem::Defaults), PauseButton::Defaults, glyphs);
                 }
             }
             // Under the column's last entry, after an empty line: "Report a Bug" (over a
             // game) and the version under it, right-aligned with the entries [design: owner
             // 2026-11-15, the menu overhaul; before it the bottom left]. A mod's own page
             // keeps the view to itself.
-            if d.page != Page::Mods && !d.pause_overlay && !d.folded {
+            if d.page != Page::Mods && !d.pause_overlay {
                 let below = top + (d.column.len() + 1) as f32 * ITEM;
                 if let Some(hovered) = d.report {
                     report_entry(root, f, hovered, glyphs, below);
@@ -2729,11 +2753,13 @@ const SCREEN_TINT_MAX: f32 = 8.0;
 
 /// The settings list's place on page `d` and its columns (#7674).
 fn list_box(d: &Drawn, f: &Faces) -> (ListBox, usize) {
-    let tabs_w = rail_width(f, &d.rail, d.device.1);
-    if d.folded {
-        ListBox::columns(d.view_w as f32, tabs_w, if d.simple { SIMPLE_COLUMNS } else { ADVANCED_COLUMNS })
+    if d.advanced {
+        // The rail is the row over the rows (#7674): the room at the right is the pause
+        // column's, in its place as in Simple [design: owner 2026-12-13, "move the main pause
+        // menu options back to their original place in advanced mode"].
+        ListBox::columns(d.view_w as f32, PAUSE_COLUMN_W, ADVANCED_COLUMNS)
     } else {
-        (ListBox::of(d.view_w as f32, tabs_w), 1)
+        (ListBox::of(d.view_w as f32, rail_width(f, &d.rail)), 1)
     }
 }
 
@@ -2769,13 +2795,18 @@ fn keep_question(root: &mut ChildSpawnerCommands, f: &Faces, label: &str, left: 
 #[derive(Component)]
 struct KeepLine;
 
-/// The settings page (module notes): the rail left of the column, the search's line over the
-/// rows while it is open, the listed lines (headings, crumbs and rows) in a window of
+/// The settings page (module notes): the rail left of the column, the search's box over the
+/// rows on every tab, the listed lines (headings, crumbs and rows) in a window of
 /// [`Drawn::lines`] round the chosen line, the chosen line's note under them and the heading
 /// links under the note.
 fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &[Setting], selected: Option<RowId>, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let f = &look.faces;
-    rail_column(root, f, d, glyphs);
+    view_button(root, f, d, glyphs);
+    if d.advanced {
+        rail_row(root, f, d, lb, glyphs);
+    } else {
+        rail_column(root, f, d, glyphs);
+    }
     let top = OPTIONS_TOP;
     let left = lb.left;
     let entries = &d.entries;
@@ -2783,23 +2814,26 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     // The window's lines in columns, each `per` lines down, filled one after the other (#7674).
     let cols = d.cols.clamp(1, lines);
     let per = (lines / cols).max(1);
+    let step = row_step(d.advanced);
     if d.touch {
-        root.spawn((touch::Surface::Rows, from_middle(lb.left, top, lb.width, per as f32 * OPTION_ROW)));
+        root.spawn((touch::Surface::Rows, from_middle(lb.left, top, lb.width, per as f32 * step)));
     }
     if entries.is_empty() {
         root.spawn(from_middle(left, top, lb.width, OPTION_ROW)).with_children(|t| sm_text(t, &f.entry, tr(empty_words(d.scope)), 10.0, BASE, color(Shade::Dim)));
     }
-    // The search's line over the rows, their whole width [design: #1953].
+    // The search's box over the rows, their whole width, on every tab [design: #1953, #6625].
     if let Some((query, typing)) = &d.search {
-        search_line(root, f, query, *typing, left, lb.width - 10.0, SEARCH_TOP);
+        // In Advanced the rail's row has the search's place: the line goes over it.
+        let at = if d.advanced { RAIL_ROW_TOP - ITEM - 8.0 } else { SEARCH_TOP };
+        search_line(root, f, query, *typing, left, lb.width - 10.0, at);
     }
     let first = if cols > 1 { d.scroll.min(entries.len()) } else { d.scroll.min(entries.len().saturating_sub(lines)) };
     let drawn = crate::settings_view::drawn_slots(entries, first, lines);
-    scroll_bar(root, look, entries.len(), first, top, lb, settings_window_in(lines, cols));
+    scroll_bar(root, look, entries.len(), first, top, lb, settings_window_in(lines, cols, step));
     // Line `k`'s column and its top.
     let place = |k: usize| {
         let n = k - first;
-        (lb.column(n / per, cols), top + (n % per) as f32 * OPTION_ROW)
+        (lb.column(n / per, cols), top + (n % per) as f32 * step)
     };
     for k in drawn.clone() {
         let (lb, y) = place(k);
@@ -2819,7 +2853,8 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     };
     root.spawn((SwitchNote, Text::new(note.clone()), Node { display: Display::None, ..default() }));
     let shown = (entries.len() - first.min(entries.len())).min(per) as f32;
-    let note_top = top + shown * OPTION_ROW + NOTE_GAP;
+    // Under the last row drawn, not the gap after it.
+    let note_top = top + (shown * step - (step - OPTION_ROW)).max(0.0) + NOTE_GAP;
     let selected_key = selected.and_then(|id| match id { RowId::Setting(i) => list.get(i), _ => None }).map(|s| s.key);
     let appearance_row = selected_key.is_some_and(crate::dialogue_touch::appearance::is_row);
     // The crosshair's rows show their preview the same way (`crate::reticle::look`, #6663).
@@ -2866,14 +2901,15 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     let lb = row_lb;
     let y = if row_top + OPTION_ROW + h > page_h() - 10.0 { (row_top - h).max(10.0) } else { row_top + OPTION_ROW };
     let (line, _) = highlight_colors();
-    root.spawn((touch::Surface::Choices, Node { border: UiRect::all(u(LINE)), ..from_middle(left + lb.row().list_left(), y, LIST_WIDTH, h) }, BorderColor::all(line), BackgroundColor(Color::BLACK), GlobalZIndex(111))).with_children(|b| {
+    let list_w = lb.row().list_width();
+    root.spawn((touch::Surface::Choices, Node { border: UiRect::all(u(LINE)), ..from_middle(left + lb.row().list_left(), y, list_w, h) }, BorderColor::all(line), BackgroundColor(Color::BLACK), GlobalZIndex(111))).with_children(|b| {
         for (k, name) in names.iter().enumerate().skip(o.first).take(shown) {
-            let name = fit_text(|t| f.entry.font.width(t), &on_page(d.choice_words(o.row, k, name)), LIST_WIDTH - 2.0 * LINE - 2.0 * VALUE_PAD);
+            let name = fit_text(|t| f.entry.font.width(t), &on_page(d.choice_words(o.row, k, name)), list_w - 2.0 * LINE - 2.0 * VALUE_PAD);
             let name = name.as_str();
             let shade = if d.choice_reason(o.row, k).is_some() { Shade::Dim } else { Shade::Bright };
             let nw = f.entry.font.width(name);
-            b.spawn((Button, PauseButton::Choice(o.row, k), boxed(at(0.0, (k - o.first) as f32 * DROP_ITEM, LIST_WIDTH - 2.0 * LINE, DROP_ITEM), k == o.at)))
-            .with_children(|r| sm_text(r, &f.entry, name, (LIST_WIDTH - nw) / 2.0 - LINE, crate::start_menu::base_in(&f.entry, DROP_ITEM), color(shade)));
+            b.spawn((Button, PauseButton::Choice(o.row, k), boxed(at(0.0, (k - o.first) as f32 * DROP_ITEM, list_w - 2.0 * LINE, DROP_ITEM), k == o.at)))
+            .with_children(|r| sm_text(r, &f.entry, name, (list_w - nw) / 2.0 - LINE, crate::start_menu::base_in(&f.entry, DROP_ITEM), color(shade)));
         }
     });
 }
@@ -2966,9 +3002,10 @@ fn empty_words(scope: SettingsScope) -> &'static str {
     }
 }
 
-/// The search's line over its results, from the rows' left edge, `width` wide: "Search:"
-/// and its text (its start left out when it does not fit), the mark after it and the box
-/// round it while the keys are in it; a click puts them there [design: #1953].
+/// The search's box over the rows, from the rows' left edge, `width` wide, on every tab:
+/// "Search:" and its text (its start left out when it does not fit), the mark after it and
+/// the box filled while the keys are in it, outlined otherwise; a click puts them there
+/// [design: #1953, #6625].
 fn search_line(root: &mut ChildSpawnerCommands, f: &Faces, query: &str, typing: bool, left: f32, width: f32, top: f32) {
     let width = width.max(160.0);
     let caret = if typing { CARET } else { "" };
@@ -2979,7 +3016,16 @@ fn search_line(root: &mut ChildSpawnerCommands, f: &Faces, query: &str, typing: 
     }
     let words = line(&shown);
     root.spawn((SearchText, Text::new(words.clone()), Node { display: Display::None, ..default() }));
-    root.spawn((Button, PauseButton::SearchField, boxed(from_middle(left, top, width, ITEM), typing))).with_children(|t| sm_text(t, &f.entry, &words, 10.0, BASE, color(Shade::Bright)));
+    // Always there, so it reads as a box to type in: outlined while the keys are elsewhere,
+    // its words dim while it is empty [design: #6625].
+    let shade = if typing || !query.is_empty() { Shade::Bright } else { Shade::Dim };
+    root.spawn((Button, PauseButton::SearchField, boxed(from_middle(left, top, width, ITEM), typing))).with_children(|t| {
+        if !typing {
+            let (line, _) = highlight_colors();
+            t.spawn((crate::menu_shapes::filling(), Pickable::IGNORE)).with_children(|c| crate::menu_shapes::framed(c, line, Color::NONE, LINE));
+        }
+        sm_text(t, &f.entry, &words, 10.0, BASE, color(shade));
+    });
 }
 
 /// The search's line, kept as text too (tests read it).
@@ -2994,9 +3040,10 @@ fn heading_links(root: &mut ChildSpawnerCommands, f: &Faces, lb: ListBox, glyphs
     // box, the box 20 wider than the words.
     let mut left = lb.left + 10.0 - (20.0 - ENTRY_BOX_PAD);
     for (k, key) in [(0, KeyCode::PageUp), (1, KeyCode::PageDown)] {
-        // The keyboard's keys by their short names ("[PgUp]") [design: the menu overhaul].
+        // The keyboard's keys by their short names ("PgUp)"): the original's "R)" shape
+        // reads broken after two words [design: the menu overhaul].
         let hint = match crate::pad::labels() {
-            crate::pad::Labels::Keys => format!("[{}]", if key == KeyCode::PageUp { "PgUp" } else { "PgDn" }),
+            crate::pad::Labels::Keys => format!("{})", if key == KeyCode::PageUp { "PgUp" } else { "PgDn" }),
             _ => crate::pad::hint(&[key], crate::pad::PAUSE_AT),
         };
         let label = format!("{}  {hint}", tr(HEADING_LINKS[k]));
@@ -3033,14 +3080,14 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                 if let Some(slider) = &s.slider {
                     let value = slider.text(v);
                     let parts = parts(ValueKind::Slider(width(tr_str(&value))));
-                    sm_text(r, &f.entry, &fit_text(width, label, parts.label_room()), parts.label.0, BASE + 2.0, label_shade);
+                    row_label(r, f, label, &parts, label_shade);
                     slider_row(r, look, &parts, id, v, &value, value_shade, disabled.is_none(), d.touch);
                     return;
                 }
                 if let Some((_, chosen)) = d.list(i) {
                     let shown = d.chosen_words(i, chosen);
                     let parts = parts(ValueKind::List(width(tr_str(shown.0))));
-                    sm_text(r, &f.entry, &fit_text(width, label, parts.label_room()), parts.label.0, BASE + 2.0, label_shade);
+                    row_label(r, f, label, &parts, label_shade);
                     list_row(r, look, &parts, id, chosen, (shown.0, shown.1 || disabled.is_some()), d.dropdown.is_some_and(|o| o.row == i), disabled.is_none());
                     return;
                 }
@@ -3049,8 +3096,8 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                     r.spawn((SwitchState(id), Text::new(value), Node { display: Display::None, ..default() }));
                 }
                 let parts = parts(ValueKind::Centred(width(value)));
-                let (label, value) = fit_row(width, &parts, label, value);
-                sm_text(r, &f.entry, &label, parts.label.0, BASE + 2.0, label_shade);
+                let value = fit_text(width, value, parts.text_room());
+                row_label(r, f, label, &parts, label_shade);
                 sm_text(r, &f.entry, &value, parts.text_x(width(&value)), BASE + 2.0, color(value_shade));
             });
         }
@@ -3072,14 +3119,14 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                         r.spawn((SwitchState(id), Text::new(tr(reason)), Node { display: Display::None, ..default() }));
                     }
                     let parts = parts(ValueKind::Slider(width(tr_str(&value))));
-                    sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, shade);
+                    row_label(r, f, name, &parts, shade);
                     slider_row(r, look, &parts, id, crate::bindings::sensitivity_part(m), &value, value_shade, greyed.is_none(), d.touch);
                     return;
                 }
                 let vw = crate::pad::button_width(&f.entry, &value, glyphs);
                 let parts = parts(ValueKind::Binding(vw));
                 // Draw unavailable bindings dim; the state below retains the reason.
-                sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, shade);
+                row_label(r, f, name, &parts, shade);
                 // The full words stay in the state the aids read; what is drawn is cut to the
                 // row (a button's picture is narrow and always fits).
                 let state = greyed.map_or_else(|| value.clone(), |why| tr(why).to_string());
@@ -3105,7 +3152,7 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
             let group = d.group.unwrap_or("");
             root.spawn((Button, PauseButton::Row(id), node)).with_children(|r| {
                 let parts = parts(ValueKind::List(width(tr(group))));
-                sm_text(r, &f.entry, &fit_text(width, &on_page(GROUP_ROW), parts.label_room()), parts.label.0, BASE + 2.0, color(Shade::Bright));
+                row_label(r, f, &on_page(GROUP_ROW), &parts, color(Shade::Bright));
                 list_row(r, look, &parts, id, group, (group, false), d.dropdown.is_some_and(|o| o.row == GROUP_LIST), true);
             });
         }
@@ -3229,44 +3276,113 @@ fn list_row(r: &mut ChildSpawnerCommands, look: &PauseLook, parts: &RowParts, i:
     crate::menu_shapes::shape(r, look.shapes.as_ref(), Kind::Triangle, Dir::Down, centre, LIST_ARROW, bright);
 }
 
-/// One entry of the slim column and the room over it (#7674).
-const SLIM_STEP: f32 = 34.0;
-const SLIM_GAP: f32 = 24.0;
+/// Defaults' (and Back's) line at the bottom right.
+const DEFAULTS_WIDTH: f32 = 200.0;
 
-/// The height the slim column takes over Defaults (0 without it).
-fn slim_height(d: &Drawn) -> f32 {
-    if d.folded && !d.pause_overlay {
-        d.column.len() as f32 * SLIM_STEP + SLIM_GAP
-    } else {
-        0.0
+/// The pause column's width at the view's right, from [`RIGHT`] (its entries' and the version's).
+const PAUSE_COLUMN_W: f32 = COLUMN - 5.0;
+
+/// The rail's row just over the rows and their scroll bar, where Simple's search line is
+/// [design: owner 2026-12-13, "bring the top buttons so they are in line just above the
+/// scroll bar"].
+const RAIL_ROW_TOP: f32 = SEARCH_TOP;
+/// The room between the rail row's lines.
+const RAIL_ROW_GAP: f32 = 16.0;
+
+/// The rail of the Advanced view (#7674): Changed and the tabs in a
+/// row just over the rows, from their left edge to the scroll bar's right, in the title face, or the small one
+/// where the title face's would run past the list; framed buttons ([`row_button`])
+/// [design: owner 2026-12-13, "move the side options ... into a button row across the top"].
+fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
+    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| on_rail(*r)).collect();
+    let widths = |face: &Face| -> Vec<f32> { lines.iter().map(|r| crate::pad::hint_width(face, rail_label(*r), glyphs) + 2.0 * ENTRY_BOX_PAD).collect() };
+    // From the list's left edge to the scroll bar's right one [design: owner 2026-12-13, a
+    // box drawn over the screenshot from the rows' left to the bar's right, just over them].
+    let room = lb.width + BAR_GAP + BAR_W;
+    let total = |w: &[f32]| w.iter().sum::<f32>() + RAIL_ROW_GAP * w.len().saturating_sub(1) as f32;
+    let (face, w) = {
+        let title = widths(&f.title);
+        if total(&title) <= room { (&f.title, title) } else { (&f.small, widths(&f.small)) }
+    };
+    // The buttons widened alike to fill that span.
+    let spare = ((room - total(&w)) / w.len().max(1) as f32).max(0.0);
+    let mut x = lb.left;
+    for (item, w) in lines.iter().zip(w.into_iter().map(|w| w + spare)) {
+        let hovered = d.rail_hover == Some(*item);
+        let state = RowButton { shown: RailItem::of(d.scope) == Some(*item), hovered, focused: d.focus == SettingsFocus::Rail(*item) };
+        row_button(root, face, rail_label(*item), from_middle(x, RAIL_ROW_TOP, w, ITEM), w, state, PauseButton::Rail(*item), glyphs);
+        x += w + RAIL_ROW_GAP;
     }
 }
 
-/// The pause column kept, slim, while the settings page folds it away (#7674): its entries
-/// in the small face over Defaults and Back, Settings lit; a click does what one on the
-/// column does from a page (Save and Load open theirs, the others go back to the column on
-/// that entry), so Save, Load and Quit stay in sight [design: owner 2026-12-13, "can we
-/// try the slim columns"].
-fn slim_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
-    if slim_height(d) == 0.0 {
-        return;
-    }
-    let lit = d.page_entry();
-    let top = back_top() - ITEM - slim_height(d);
-    for (i, (label, _)) in d.column.iter().enumerate() {
-        let shade = if i == lit { Shade::Bright } else { Shade::Dim };
-        let w = SUB_WIDTH.max(f.small.font.width(tr_str(label)) + 20.0);
-        right_entry(root, &f.small, tr_str(label), from_right(RIGHT, top + i as f32 * SLIM_STEP, w, SLIM_STEP), w, shade, false, PauseButton::Column(i), glyphs);
-    }
+/// Whether a rail item is drawn on the rail (its column or its row): not Defaults and Back,
+/// at the bottom right, nor the View switch, a button of its own ([`view_button`]).
+fn on_rail(item: RailItem) -> bool {
+    !matches!(item, RailItem::Defaults | RailItem::Back | RailItem::View(_))
 }
 
-/// The rail left of the column, from the rows' top: Search, Changed and the tabs, what the
+/// The View switch's button at the top right, apart from the tabs, in the same place in
+/// both views: its right edge on the pause column's, level with Advanced's tab row, as wide
+/// as the longer of its two words so it does not move when they change [design: owner
+/// 2026-12-14, "move the advanced view simple view button to the top right separate from
+/// the options and do the same on the simple view"]. Still the rail's first item for the
+/// keys (F6, the arrows) and the aids.
+fn view_button(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
+    let Some(item) = d.rail.iter().copied().find(|r| matches!(r, RailItem::View(_))) else { return };
+    let face = &f.title;
+    let w = [true, false].map(|simple| crate::pad::hint_width(face, rail_label(RailItem::View(simple)), glyphs)).into_iter().fold(0.0, f32::max) + 2.0 * ENTRY_BOX_PAD;
+    let state = RowButton { shown: false, hovered: d.rail_hover == Some(item), focused: d.focus == SettingsFocus::Rail(item) };
+    row_button(root, face, rail_label(item), from_right(RIGHT, VIEW_BUTTON_TOP, w, ITEM), w, state, PauseButton::Rail(item), glyphs);
+}
+
+/// The View switch's top: the rail row's, in both views.
+const VIEW_BUTTON_TOP: f32 = RAIL_ROW_TOP;
+
+/// How a button of [`rail_row`] (or [`view_button`]) stands: the tab the page lists, under the pointer, or
+/// holding the keys.
+#[derive(Clone, Copy)]
+struct RowButton {
+    shown: bool,
+    hovered: bool,
+    focused: bool,
+}
+
+/// A button of the top row: every one framed on a dark backing so the row reads apart from
+/// the screen behind it, the frame brighter on the tab the page lists and under the pointer,
+/// filled on the button the keys are on [design: owner 2026-12-13, "top level buttons are
+/// too blended into the background ... maybe even a button border"].
+#[allow(clippy::too_many_arguments)]
+fn row_button(p: &mut ChildSpawnerCommands, face: &Face, label: &str, node: Node, width: f32, state: RowButton, b: PauseButton, glyphs: &crate::pad::PadGlyphs) {
+    let w = crate::pad::hint_width(face, label, glyphs);
+    let (bright_line, focus_fill) = highlight_colors();
+    let lit = state.shown || state.hovered || state.focused;
+    let line = if lit { bright_line } else { bright_line.with_alpha(0.55) };
+    let fill = if state.focused { focus_fill } else { Color::BLACK.with_alpha(0.55) };
+    let text = if lit { color(Shade::Bright) } else { color(Shade::Bright).with_alpha(0.8) };
+    p.spawn((node, Pickable::IGNORE)).with_children(|t| {
+        t.spawn((Button, b, at(0.0, 0.0, width, ITEM))).with_children(|bt| {
+            bt.spawn((Node { position_type: PositionType::Absolute, left: u(0.0), right: u(0.0), top: u(0.0), bottom: u(0.0), ..default() }, BackgroundColor(fill), Pickable::IGNORE));
+            bt.spawn((crate::menu_shapes::filling(), Pickable::IGNORE)).with_children(|c| crate::menu_shapes::framed(c, line, Color::NONE, if state.shown { 2.0 * LINE } else { LINE }));
+            // Centred by the letters' drawn edges, not the room the font keeps round them, which
+            // set the words a few units right of the middle [design: owner 2026-12-13, "the button
+            // bar text is not centered properly in the buttons"]. A pad glyph in the words: by width.
+            let line = face.font.lines(label, None).into_iter().next().unwrap_or_default();
+            let x = match face.font.ink(&line).filter(|_| !crate::pad::hint_has_glyph(label)) {
+                Some((l, r)) => (width - (r - l)) / 2.0 - l,
+                None => (width - w) / 2.0,
+            };
+            crate::pad::set_hint(bt, face, label, x, crate::start_menu::entry_base(face), text, glyphs);
+        });
+    });
+}
+
+/// The rail left of the column, from the rows' top: Changed and the tabs, what the
 /// page lists bright, the others dim, the box round the line the keys are on (F6)
 /// [design: #1953]. Defaults and Back keep their place at the bottom right.
 fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
-    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).collect();
+    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| on_rail(*r)).collect();
     let count = lines.len().max(1) as f32;
-    let avail_bottom = back_top() - ITEM - 10.0 - slim_height(d);
+    let avail_bottom = back_top() - ITEM - 10.0;
     let (rail_top, rail_step) = if OPTIONS_TOP + count * ITEM <= avail_bottom {
         (OPTIONS_TOP, ITEM)
     } else {
@@ -3275,12 +3391,12 @@ fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &c
         (lifted, step)
     };
     for (i, item) in lines.iter().enumerate() {
-        let name = rail_label(*item, d.device.1);
+        let name = rail_label(*item);
         let w = SUB_WIDTH.max(f.title.font.width(name) + 20.0);
         // The line shown and the line under the pointer bright; the keys' line boxed
         // filled, the pointer's boxed unfilled [design: #1953].
         let hovered = d.rail_hover == Some(*item);
-        let shade = if RailItem::of(d.scope) == *item || hovered { Shade::Bright } else { Shade::Dim };
+        let shade = if RailItem::of(d.scope) == Some(*item) || hovered { Shade::Bright } else { Shade::Dim };
         let look = if d.focus == SettingsFocus::Rail(*item) {
             BoxLook::Filled
         } else if hovered {
@@ -3288,7 +3404,7 @@ fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &c
         } else {
             BoxLook::None
         };
-        let right = if d.folded { RIGHT } else { SUB_RIGHT };
+        let right = if d.advanced { RIGHT } else { SUB_RIGHT };
         right_entry_look(root, &f.title, name, from_right(right, rail_top + i as f32 * rail_step, w, ITEM), w, shade, look, PauseButton::Rail(*item), glyphs);
     }
 }
@@ -3335,15 +3451,13 @@ fn note_fit(lines: usize, top: f32) -> usize {
 }
 
 /// The rail's width: its widest line's, translated ([`rail_column`]).
-fn rail_width(f: &Faces, rail: &[RailItem], controller: bool) -> f32 {
-    rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r, controller)) + 20.0)).fold(SUB_WIDTH, f32::max)
+fn rail_width(f: &Faces, rail: &[RailItem]) -> f32 {
+    rail.iter().filter(|r| on_rail(**r)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r)) + 20.0)).fold(SUB_WIDTH, f32::max)
 }
 
-/// A rail line's words, translated: Search says "Keyboard search" while a controller works
-/// the controls (its keys pass over it) [design: #1953].
-fn rail_label(item: RailItem, controller: bool) -> &'static str {
+/// A rail line's words, translated [design: #1953].
+fn rail_label(item: RailItem) -> &'static str {
     match item {
-        RailItem::Search if controller => tr(KEYBOARD_SEARCH),
         // The View line names the view it goes to (#7674).
         RailItem::View(true) => tr("Advanced View"),
         RailItem::View(false) => tr("Simple View"),
@@ -3377,7 +3491,7 @@ impl ListBox {
     }
 
     /// The list of the page with the views (#7674): the rail at the view's right edge (the
-    /// pause column folded away), as many columns as fit, up to `most`, each at most
+    /// pause column beside them), as many columns as fit, up to `most`, each at most
     /// [`COLUMN_MAX`] wide; with the columns.
     fn columns(view_w: f32, tabs_w: f32, most: usize) -> (ListBox, usize) {
         let right = RIGHT + tabs_w + TABS_GAP;
@@ -3418,26 +3532,41 @@ impl RowX {
         self.0 - (ROW_BASE - at)
     }
 
-    /// A switch's state's and a reason's centre.
+    /// How much narrower than in a [`ROW_BASE`] row the list's box and the meter are: the
+    /// row's shortfall, up to [`VALUE_NARROW_MAX`]. Their left edges move right by it, their
+    /// right ends stay.
+    fn narrow(self) -> f32 {
+        (ROW_BASE - self.0).clamp(0.0, VALUE_NARROW_MAX)
+    }
+
+    /// A switch's state's and a reason's centre: the list box's words' (left of its arrow).
     fn value_at(self) -> f32 {
-        self.kept_from_right(VALUE_AT)
+        self.kept_from_right(VALUE_AT) + self.narrow() / 2.0
     }
 
     /// The left edge of the row's value part: a slider's left arrow, a list's box.
     fn value_left(self) -> f32 {
-        self.kept_from_right(LIST_LEFT)
+        self.list_left()
     }
 
     fn meter_left(self) -> f32 {
-        self.kept_from_right(METER_LEFT)
+        self.kept_from_right(METER_LEFT) + self.narrow()
+    }
+
+    fn meter_width(self) -> f32 {
+        METER_WIDTH - self.narrow()
     }
 
     fn arrows(self) -> [f32; 2] {
-        METER_ARROWS.map(|a| self.kept_from_right(a))
+        [self.kept_from_right(METER_ARROWS[0]) + self.narrow(), self.kept_from_right(METER_ARROWS[1])]
     }
 
     fn list_left(self) -> f32 {
-        self.kept_from_right(LIST_LEFT)
+        self.kept_from_right(LIST_LEFT) + self.narrow()
+    }
+
+    fn list_width(self) -> f32 {
+        LIST_WIDTH - self.narrow()
     }
 }
 
@@ -3527,31 +3656,94 @@ fn row_parts(x: RowX, kind: ValueKind) -> RowParts {
     let (value, text, centre, meter_w, right_arrow) = match kind {
         ValueKind::Centred(vw) => {
             let left = fixed.min(right - vw).max(floor);
-            ((left, right), (left, right), x.value_at(), METER_WIDTH, right_arrow)
+            ((left, right), (left, right), x.value_at(), x.meter_width(), right_arrow)
         }
         ValueKind::Slider(vw) => {
             // The meter between its arrows, the number right-aligned after them at the cell's
             // right end; wide words take room from the meter, down to its least, the right
             // arrow moving left with its end.
-            let text_right = x.list_left() + LIST_WIDTH - VALUE_PAD;
-            let extra = (vw - READOUT_W).clamp(0.0, METER_WIDTH - METER_MIN);
+            let text_right = x.list_left() + x.list_width() - VALUE_PAD;
+            let extra = (vw - READOUT_W).clamp(0.0, x.meter_width() - METER_MIN);
             let right_arrow = right_arrow - extra;
             let text = (right_arrow + METER_ARROW.x + READOUT_GAP, text_right);
-            ((left_arrow, text_right + VALUE_PAD), text, text_right - vw / 2.0, METER_WIDTH - extra, right_arrow)
+            ((left_arrow, text_right + VALUE_PAD), text, text_right - vw / 2.0, x.meter_width() - extra, right_arrow)
         }
         ValueKind::List(_) => {
             let left = x.list_left();
-            let text = (left + VALUE_PAD, left + LIST_WIDTH - LIST_ARROW_STRIP - VALUE_PAD);
-            ((left, left + LIST_WIDTH), text, x.value_at(), METER_WIDTH, right_arrow)
+            let text = (left + VALUE_PAD, left + x.list_width() - LIST_ARROW_STRIP - VALUE_PAD);
+            ((left, left + x.list_width()), text, x.value_at(), x.meter_width(), right_arrow)
         }
         ValueKind::Binding(vw) => {
             // Within the row: words wider than from `floor` to its right end are cut.
             let left = (x.value_at() - vw / 2.0).min(w - vw - 14.0).max(floor);
             let text = (left, (left + vw).min(right));
-            ((left.min(fixed), right), text, (text.0 + text.1) / 2.0, METER_WIDTH, right_arrow)
+            ((left.min(fixed), right), text, (text.0 + text.1) / 2.0, x.meter_width(), right_arrow)
         }
     };
     RowParts { label: (label_left, (value.0 - LABEL_GAP).max(label_left)), value, text, centre, meter: (x.meter_left(), meter_w), right_arrow }
+}
+
+/// How a row's label is drawn in its room.
+#[derive(Clone, Debug, PartialEq)]
+enum LabelFit {
+    /// On one line in the entry face: the whole label where it fits.
+    One(String),
+    /// Too long for that: on two lines in the small face, the second cut with [`CUT_MARK`]
+    /// only where even both lines are too short.
+    Two(String, String),
+}
+
+impl LabelFit {
+    /// Whether the label is drawn whole.
+    fn whole(&self, label: &str) -> bool {
+        match self {
+            LabelFit::One(t) => t == label,
+            LabelFit::Two(a, b) => !a.ends_with(CUT_MARK) && !b.ends_with(CUT_MARK),
+        }
+    }
+}
+
+/// `label` laid out in `room`: one line of the entry face where it fits, else two of the
+/// small face, so a name is cut only where even they do not hold it [design: owner
+/// 2026-12-14, "is there anyway we can get the setting name to not be cut off"].
+fn label_fit(f: &Faces, label: &str, room: f32) -> LabelFit {
+    if f.entry.font.width(label) <= room + 0.01 {
+        return LabelFit::One(label.to_string());
+    }
+    let small = &f.small.font;
+    let width = |t: &str| small.width(t);
+    // Wrapped by words (the font's lines keep no spaces in their text).
+    let mut lines: Vec<String> = Vec::new();
+    for word in label.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if width(&format!("{line} {word}")) <= room + 0.01 => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    match lines.as_slice() {
+        [] => LabelFit::One(String::new()),
+        [one] if width(one) <= room + 0.01 => LabelFit::Two(one.clone(), String::new()),
+        [one] => LabelFit::Two(fit_text(width, one, room), String::new()),
+        [first, rest @ ..] => LabelFit::Two(fit_text(width, first, room), fit_text(width, &rest.join(" "), room)),
+    }
+}
+
+/// A row's label in its room ([`label_fit`]): one line level with the value, or two small
+/// lines filling the row's height.
+fn row_label(r: &mut ChildSpawnerCommands, f: &Faces, label: &str, parts: &RowParts, shade: Color) {
+    match label_fit(f, label, parts.label_room()) {
+        LabelFit::One(t) => sm_text(r, &f.entry, &t, parts.label.0, BASE + 2.0, shade),
+        LabelFit::Two(a, b) if b.is_empty() => sm_text(r, &f.small, &a, parts.label.0, crate::start_menu::base_in(&f.small, OPTION_ROW), shade),
+        LabelFit::Two(a, b) => {
+            let half = OPTION_ROW / 2.0;
+            let base = crate::start_menu::base_in(&f.small, half);
+            sm_text(r, &f.small, &a, parts.label.0, base + 2.0, shade);
+            sm_text(r, &f.small, &b, parts.label.0, half + base - 2.0, shade);
+        }
+    }
 }
 
 /// A row's label and value words as drawn in `parts`, each cut to its room where it does
@@ -4205,7 +4397,7 @@ fn show_scope(page: &mut Page, view: &mut PauseView, scope: SettingsScope) {
 /// view it was left in.
 fn enter_view(page: &Page, view: &mut PauseView) {
     if !matches!(*page, Page::Settings { .. }) && !view.view_seeded {
-        view.simple_view = view.view_mode == 0;
+        view.advanced_view = view.view_mode == 1;
         view.view_seeded = true;
     }
 }
@@ -4223,14 +4415,9 @@ fn show_scope_in(page: &mut Page, view: &mut PauseView, scope: SettingsScope) {
     *page = Page::Settings { selected: None };
 }
 
-/// Show row `id` chosen, on its tab: in the Advanced view where the Simple view does not list
-/// it (#7674).
-fn show_row(page: &mut Page, view: &mut PauseView, layout: &ResolvedLayout, list: &[Setting], id: RowId) {
+/// Show row `id` chosen, on its tab.
+fn show_row(page: &mut Page, view: &mut PauseView, layout: &ResolvedLayout, id: RowId) {
     enter_view(page, view);
-    if view.simple() && !crate::settings_view::in_simple(list, id) {
-        view.simple_view = false;
-        info!("pause menu: Advanced view, for {}", id.name(list));
-    }
     show_scope_in(page, view, SettingsScope::Tab(crate::settings_view::home_tab(layout, id)));
     *page = Page::Settings { selected: Some(id) };
 }
@@ -4312,8 +4499,26 @@ fn changed_defaults(view: &PauseView, list: &[Setting], commands: &mut Commands)
     });
 }
 
-/// Open the settings page's search with the keys in its text, noting what was listed for
-/// Esc to go back to; on the search already, the keys go back to its text [design: #1953].
+/// Put the keys in the search's box over the rows, whatever is listed: a tab or the Changed
+/// list stays listed until a letter is typed [design: #6625].
+fn focus_search(view: &mut PauseView) {
+    if view.focus != SettingsFocus::SearchText {
+        view.focus = SettingsFocus::SearchText;
+        info!("pause menu: the keys in the search box");
+    }
+}
+
+/// The rail's line for what is listed; on the search's results, the line of what the
+/// search came from [design: #6625].
+fn rail_line(view: &PauseView) -> RailItem {
+    RailItem::of(view.scope)
+        .or_else(|| view.search.from.and_then(|(scope, _, _)| RailItem::of(scope)))
+        .unwrap_or(RailItem::Tab(crate::settings_layout::TAB_ORDER[0]))
+}
+
+/// List the search's results with the keys in its text, noting what was listed for Esc
+/// (or the last letter taken off) to go back to; on the search already, the keys go back
+/// to its text [design: #1953, #6625].
 fn open_search(view: &mut PauseView, selected: Option<RowId>) {
     if view.search.from.is_none() {
         view.search = SearchState { from: Some((view.scope, selected, view.scroll)), ..default() };
@@ -4441,12 +4646,31 @@ fn read_settings_tab(file: Option<Res<crate::settings::SettingsFile>>, mut store
 /// it opened shown again, its first line too, the keys on its rows; the row chosen then.
 fn leave_search(view: &mut PauseView, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) -> Option<RowId> {
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
-    let (scope, sel, scroll) = close_search(view).unwrap_or((SettingsScope::default(), None, 0));
-    view.scope = scope;
-    view.scroll = scroll;
+    let sel = back_from_search(view);
     view.focus = SettingsFocus::Rows;
     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Back });
     sel
+}
+
+/// The search closed and what was listed when it opened shown again, its first line too;
+/// the keys stay where they are (the last letter taken off leaves them in the box)
+/// [design: #6625]. The row chosen then.
+fn back_from_search(view: &mut PauseView) -> Option<RowId> {
+    match close_search(view) {
+        Some((scope, sel, scroll)) => {
+            view.scope = scope;
+            view.scroll = scroll;
+            sel
+        }
+        // Only the keys in an empty box: what is listed stays.
+        None => {
+            if view.scope == SettingsScope::Search {
+                view.scope = SettingsScope::default();
+                view.scroll = 0;
+            }
+            None
+        }
+    }
 }
 
 /// Close the search, its text cleared; what was listed when it opened (`None`: it was not
@@ -4539,7 +4763,7 @@ fn collect_search_keys(
     let keys = keys.snapshot();
     let events: Vec<KeyboardInput> = typed.read().filter(|e| switching.as_ref().is_none_or(|s| s.allows(e))).cloned().collect();
     let open = paused.is_some_and(|p| p.0) && page.is_some_and(|p| matches!(*p, Page::Settings { .. })) && view.is_some_and(|v|
-        v.scope == SettingsScope::Search || (v.scope == codemod_settings::SCOPE && v.code_mods.editing())
+        v.scope == SettingsScope::Search || v.focus == SettingsFocus::SearchText || (v.scope == codemod_settings::SCOPE && v.code_mods.editing())
     );
     let modifiers = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
     out.0 = if open { search_keys(&events, modifiers) } else { Vec::new() };
@@ -4610,8 +4834,7 @@ fn points_at(at: &PointAt, b: PauseButton, list: &[Setting]) -> bool {
 fn parse_point(t: &str) -> Option<PointAt> {
     let t = t.trim();
     Some(match t {
-        "search" => PointAt::Button(PauseButton::Rail(RailItem::Search)),
-        "search-field" => PointAt::Button(PauseButton::SearchField),
+        "search" | "search-field" => PointAt::Button(PauseButton::SearchField),
         "changed" => PointAt::Button(PauseButton::Rail(RailItem::Changed)),
         "defaults" => PointAt::Button(PauseButton::Defaults),
         "back" => PointAt::Button(PauseButton::Back),
@@ -4674,9 +4897,9 @@ fn log_layout(list: &[Setting], layout: &ResolvedLayout) {
 }
 
 /// `inspect`: what the settings page lists and shows (module notes).
-fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entries: &[ViewEntry], rail: &[RailItem], controller: bool) {
+fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entries: &[ViewEntry], rail: &[RailItem]) {
     let lines = view.lines();
-    let first = view.scroll.min(entries.len().saturating_sub(lines));
+    let first = view.scroll.min(view.window_last(entries.len()));
     let drawn = crate::settings_view::drawn_slots(entries, first, lines);
     let focus = match view.focus {
         SettingsFocus::Rows => "rows".to_string(),
@@ -4694,12 +4917,10 @@ fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entr
     info!("pause menu: inspect: shown {}", entries[drawn].iter().map(line).collect::<Vec<_>>().join(", "));
     let rows: Vec<String> = entries.iter().filter(|e| matches!(e, ViewEntry::Row(_))).map(line).collect();
     info!("pause menu: inspect: rows {}", rows.join(","));
-    // The words drawn: the rail's, the search's line and the headings' (translated), or
-    // the empty list's.
-    let mut words: Vec<String> = rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| rail_label(*r, controller).to_string()).collect();
-    if view.scope == SettingsScope::Search {
-        words.push(format!("{}: {}", tr(SEARCH), view.search.query));
-    }
+    // The words drawn: the rail's, the search's box (on every tab) and the headings'
+    // (translated), or the empty list's.
+    let mut words: Vec<String> = rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| rail_label(*r).to_string()).collect();
+    words.push(format!("{}: {}", tr(SEARCH), view.search.query));
     let crumbs = !matches!(view.scope, SettingsScope::Tab(_));
     words.extend(entries.iter().filter_map(|e| match e {
         ViewEntry::Heading(p) | ViewEntry::Crumb(p) => Some(heading_words(*p, crumbs)),
@@ -4858,7 +5079,6 @@ fn choose(
     let lines = view.lines();
     let device = bindings.as_ref().map_or(InputDevice::KeyboardMouse, |b| b.device);
     let mut vis = Visibility::of(device, colours.as_deref()).with_hidden(hidden.as_deref());
-    vis.simple = view.simple();
     if matches!(*page, Page::Settings { .. }) {
         vis.package_rows = crate::settings_view::package_rows(menu.code_mods.as_deref());
     }
@@ -4879,7 +5099,7 @@ fn choose(
             let parsed = b.split_once('=').and_then(|(c, i)| Some((Bindings::by_name(c)?, crate::bindings::parse_input(i)?)));
             match parsed {
                 Some((c, input)) => {
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Binding(c, device)));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Binding(c, device)));
                     commands.queue(move |world: &mut World| crate::bindings::rebind(world, c, input));
                 }
                 None => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected bind:<control>=<key or mouse button name>"),
@@ -4892,7 +5112,7 @@ fn choose(
             let parsed = b.split_once('=').and_then(|(c, i)| Some((Bindings::by_name(c)?, crate::pad::binding::PadBinding::parse(i).ok()?)));
             match parsed {
                 Some((c, p)) => {
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Binding(c, device)));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Binding(c, device)));
                     commands.queue(move |world: &mut World| crate::bindings::rebind_pad_binding(world, c, p));
                 }
                 None => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected padbind:<control>=<controller binding> (A, Hold X, Double Y, LB + A)"),
@@ -4908,7 +5128,7 @@ fn choose(
             // timing rows set so.
             match v.trim().parse::<f32>() {
                 Ok(s) if s > 0.0 => {
-                    show_row(&mut page, &mut view, layout, list, control(shown));
+                    show_row(&mut page, &mut view, layout, control(shown));
                     commands.queue(move |world: &mut World| crate::bindings::set_timing(world, row, s));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected hold-time:, double-tap: or combo-window:<seconds>"),
@@ -4920,7 +5140,7 @@ fn choose(
             match v {
                 "1" | "0" => {
                     let on = v == "1";
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Rumble));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Rumble));
                     commands.queue(move |world: &mut World| crate::bindings::set_rumble(world, on));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected rumble:1 or rumble:0"),
@@ -4932,7 +5152,7 @@ fn choose(
             match v {
                 "1" | "0" => {
                     let on = v == "1";
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Invert));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Invert));
                     commands.queue(move |world: &mut World| crate::bindings::set_invert_y(world, on));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected invert:1 or invert:0"),
@@ -4943,7 +5163,7 @@ fn choose(
             match v {
                 "0" | "1" => {
                     let on = v == "1";
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::AutomaticInput));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::AutomaticInput));
                     commands.queue(move |world: &mut World| crate::bindings::set_automatic_input_switching(world, on));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected automatic-input:0 or 1"),
@@ -4956,7 +5176,7 @@ fn choose(
             match v.trim_end_matches('%').parse::<f32>() {
                 Ok(p) if p.is_finite() => {
                     let m = crate::bindings::step_sensitivity(p / 100.0, 0);
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Sensitivity(device)));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Sensitivity(device)));
                     commands.queue(move |world: &mut World| crate::bindings::set_sensitivity(world, m));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected sensitivity:<percent>"),
@@ -4969,7 +5189,7 @@ fn choose(
             match v.trim_end_matches('%').parse::<f32>() {
                 Ok(p) if p.is_finite() => {
                     let m = crate::bindings::step_sensitivity(p / 100.0, 0);
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Vertical(device)));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Vertical(device)));
                     commands.queue(move |world: &mut World| crate::bindings::set_vertical(world, m));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected vertical:<percent>"),
@@ -4980,7 +5200,7 @@ fn choose(
             match v {
                 "0" | "1" => {
                     let on = v == "1";
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::AimPixelVelocity(device)));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::AimPixelVelocity(device)));
                     commands.queue(move |world: &mut World| crate::bindings::set_aim_pixel_velocity(world, on));
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected aim-pixel-velocity:1 or aim-pixel-velocity:0"),
@@ -4992,7 +5212,7 @@ fn choose(
             // the sliders' steps).
             match v.trim_end_matches('%').parse::<f32>() {
                 Ok(p) if p.is_finite() => {
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::AimSensitivity(device)));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::AimSensitivity(device)));
                     if bindings.as_ref().is_some_and(|b| b.aim_pixel_velocity()) {
                         info!("test aid NVF_PLAY_TEST_SETTINGS: aim-sensitivity is greyed now ({AIM_PIXEL_VELOCITY_GREYED}): not changed");
                     } else {
@@ -5007,7 +5227,7 @@ fn choose(
         if let Some(d) = item.strip_prefix("device:") {
             match InputDevice::parse(d) {
                 Some(d) => {
-                    show_row(&mut page, &mut view, layout, list, control(ControlRow::Device));
+                    show_row(&mut page, &mut view, layout, control(ControlRow::Device));
                     commands.queue(move |world: &mut World| crate::bindings::set_device(world, d));
                 }
                 None => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected device:Keyboard and Mouse or device:Controller"),
@@ -5018,12 +5238,7 @@ fn choose(
             // `tab:<name>`: the tab shown on its first row (none on an empty one).
             match layout.tab_names().into_iter().find(|n| n.eq_ignore_ascii_case(t.trim())) {
                 Some(name) => {
-                    // A tab the Simple view leaves off the rail: in the Advanced view (#7674).
                     enter_view(&page, &mut view);
-                    if view.simple() && !sv::rail_shown(layout, list, &Visibility { simple: true, ..vis.clone() }, true).contains(&RailItem::Tab(name)) {
-                        view.simple_view = false;
-                        info!("pause menu: Advanced view, for the {name} tab");
-                    }
                     show_scope_in(&mut page, &mut view, SettingsScope::Tab(name));
                     log_tab = true;
                 }
@@ -5035,7 +5250,7 @@ fn choose(
             // `select:<key>`: the row chosen, nothing changed.
             match settings.index(k.trim()) {
                 Some(i) => {
-                    show_row(&mut page, &mut view, layout, list, RowId::Setting(i));
+                    show_row(&mut page, &mut view, layout, RowId::Setting(i));
                     log_select = Some(k.trim().to_string());
                 }
                 None => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: no row {:?}", k.trim()),
@@ -5051,6 +5266,11 @@ fn choose(
                     None
                 }
             };
+            // An empty text: the keys in the box, what is listed staying [design: #6625].
+            if q.trim().is_empty() {
+                focus_search(&mut view);
+                continue;
+            }
             open_search(&mut view, selected);
             view.search.query = q.trim().to_string();
             view.focus = SettingsFocus::Rows;
@@ -5074,7 +5294,7 @@ fn choose(
         };
         match (settings.index(&key), key.as_str()) {
             (Some(i), _) if is_list(i) => {
-                show_row(&mut page, &mut view, layout, list, RowId::Setting(i));
+                show_row(&mut page, &mut view, layout, RowId::Setting(i));
                 match item.split_once('=') {
                     // A number: as the INI takes it (a row that was a slider, the overhaul).
                     Some((_, v)) if value.is_some() => {
@@ -5103,21 +5323,21 @@ fn choose(
                 }
             }
             (Some(i), _) if is_slider(i) => {
-                show_row(&mut page, &mut view, layout, list, RowId::Setting(i));
+                show_row(&mut page, &mut view, layout, RowId::Setting(i));
                 match value {
                     Some(v) => fx.sets.push((i, v)),
                     None => warn!("NVF_PLAY_TEST_SETTINGS: {key} is a slider: give it a value, {key}=0.5"),
                 }
             }
             (Some(i), _) => {
-                show_row(&mut page, &mut view, layout, list, RowId::Setting(i));
+                show_row(&mut page, &mut view, layout, RowId::Setting(i));
                 fx.flips.push(i);
             }
             (None, _) if settings.alias(&key).is_some() => {
                 // An older list's key (settings::set_list_alias): its row shown, its choice taken
                 // by the older row's name.
                 if let Some(i) = settings.alias(&key).and_then(|(_, a)| a.rows.first()).and_then(|row| settings.index(row)) {
-                    show_row(&mut page, &mut view, layout, list, RowId::Setting(i));
+                    show_row(&mut page, &mut view, layout, RowId::Setting(i));
                 }
                 match item.split_once('=') {
                     Some((_, v)) => {
@@ -5130,7 +5350,7 @@ fn choose(
                 }
             }
             (None, "page") => show_scope(&mut page, &mut view, SettingsScope::default()),
-            (None, "controls") => show_row(&mut page, &mut view, layout, list, RowId::Control(ControlRow::Device)),
+            (None, "controls") => show_row(&mut page, &mut view, layout, RowId::Control(ControlRow::Device)),
             (None, _) => warn!("NVF_PLAY_TEST_SETTINGS: no switch {key:?}; there are {:?}", list.iter().map(|s| s.key).collect::<Vec<_>>()),
         }
     }
@@ -5297,7 +5517,6 @@ fn choose(
         if view.scope == SettingsScope::Search {
             refresh_search(&mut view, layout, list);
         }
-        vis.simple = view.simple();
         let (scope, sel, e) = sv::normalize(layout, list, view.scope, selected, &vis, &view.found, &view.folding);
         view.scope = scope;
         page.set_if_neq(Page::Settings { selected: sel });
@@ -5318,7 +5537,7 @@ fn choose(
     // takes a press.
     let load_first = view.scroll.min(menu.list.saves.len().saturating_sub(LOAD_WINDOW.shown));
     let save_first = view.scroll.min((1 + menu.list.saves.len()).saturating_sub(LOAD_WINDOW.shown));
-    let drawn = sv::drawn_slots(&rows, view.scroll.min(rows.len().saturating_sub(lines)), lines);
+    let drawn = sv::drawn_slots(&rows, view.scroll.min(view.window_last(rows.len())), lines);
     let on_settings = matches!(*page, Page::Settings { .. });
     let on_save = matches!(*page, Page::Save { .. });
     let load_selection_before = if let Page::Load { selected } = *page { Some(selected) } else { None };
@@ -5508,7 +5727,7 @@ fn choose(
     // other page [design: #1953].
     // Only a click that leaves the page closes it: on the main menu, an entry the column
     // does nothing with (New Game, a greyed one) leaves the search as it is.
-    let search_open = matches!(*page, Page::Settings { .. }) && view.search.from.is_some();
+    let search_open = matches!(*page, Page::Settings { .. }) && (view.search.from.is_some() || view.focus == SettingsFocus::SearchText);
     let column_exit = match clicked {
         Some(PauseButton::Column(_)) if !under_main => *page != Page::Main,
         Some(PauseButton::Column(i)) => main_menu.as_ref().and_then(|m| m.column().get(i).map(|c| c.0)).is_some_and(|l| page.opened_by(l) || l.starts_with("Load") || l.starts_with("Settings")),
@@ -5818,38 +6037,58 @@ fn choose(
             }
             // The frame's typing, in its order: text and Backspace into the text, Enter from
             // the text to the results, Esc closes (what came after it is dropped). An Enter
-            // alone on the results is the results' own (it acts on the row).
+            // alone on the results is the results' own (it acts on the row). The box is over
+            // every tab: the first letter typed lists the results, the last one taken off
+            // shows again what was listed before, the keys still in the box [design: #6625].
             let typing = view.focus == SettingsFocus::SearchText;
-            if in_search && clicked.is_none() && (typing || typed.iter().any(|k| *k != SearchKey::Enter)) && !typed.is_empty() {
+            let to_rows = |view: &mut PauseView, sounds: &mut MessageWriter<UiSound>| {
+                view.focus = SettingsFocus::Rows;
+                info!("pause menu: the keys on the {}", if view.scope == SettingsScope::Search { "results" } else { "rows" });
+                sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
+            };
+            if (in_search || typing) && clicked.is_none() && (typing || typed.iter().any(|k| *k != SearchKey::Enter)) && !typed.is_empty() {
                 let mut edited = false;
                 for k in typed {
                     match k {
                         SearchKey::Text(t) => {
+                            if view.scope != SettingsScope::Search {
+                                open_search(&mut view, sel);
+                            }
                             view.search.query.push_str(t);
                             view.focus = SettingsFocus::SearchText;
                             edited = true;
                         }
-                        SearchKey::Backspace => {
+                        SearchKey::Backspace if view.scope == SettingsScope::Search => {
                             view.search.query.pop();
                             view.focus = SettingsFocus::SearchText;
                             edited = true;
+                            if view.search.query.is_empty() {
+                                // Cleared: back to the tab it came from, the keys in the box.
+                                sel = back_from_search(&mut view);
+                                log_tab = true;
+                                edited = false;
+                            }
                         }
+                        // An empty box on a tab: nothing to take off.
+                        SearchKey::Backspace => {}
                         SearchKey::Enter => {
                             if view.focus == SettingsFocus::SearchText {
-                                view.focus = SettingsFocus::Rows;
-                                info!("pause menu: the keys on the results");
-                                sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
+                                to_rows(&mut view, &mut sounds);
                             }
                         }
                         SearchKey::Escape => {
-                            sel = leave_search(&mut view, &mut sounds);
-                            log_tab = true;
+                            if view.scope == SettingsScope::Search {
+                                sel = leave_search(&mut view, &mut sounds);
+                                log_tab = true;
+                            } else {
+                                to_rows(&mut view, &mut sounds);
+                            }
                             edited = false;
                             break;
                         }
                     }
                 }
-                if edited {
+                if edited && view.scope == SettingsScope::Search {
                     view.scroll = 0;
                     sel = None;
                 }
@@ -5858,32 +6097,33 @@ fn choose(
                 // B (Esc) and A (Enter) and D-pad Down, the aids' `back`, `pick` and `down`.
                 // A key the window typed was taken in its place above.
                 let typed_has = |k: SearchKey| typed.contains(&k);
-                if view.scope == SettingsScope::Search {
-                    if (pressed.just(KeyCode::Escape) && !typed_has(SearchKey::Escape)) || act("back") {
-                        sel = leave_search(&mut view, &mut sounds);
-                        log_tab = true;
-                    } else if view.focus == SettingsFocus::SearchText
-                        && ((pressed.any([KeyCode::Enter, KeyCode::NumpadEnter]) && !typed_has(SearchKey::Enter)) || pressed.just(KeyCode::ArrowDown) || act("down") || act("pick"))
-                    {
-                        view.focus = SettingsFocus::Rows;
-                        info!("pause menu: the keys on the results");
-                        sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
-                    }
+                let esc = (pressed.just(KeyCode::Escape) && !typed_has(SearchKey::Escape)) || act("back");
+                let enter = (pressed.any([KeyCode::Enter, KeyCode::NumpadEnter]) && !typed_has(SearchKey::Enter)) || pressed.just(KeyCode::ArrowDown) || act("down") || act("pick");
+                if view.scope == SettingsScope::Search && esc {
+                    sel = leave_search(&mut view, &mut sounds);
+                    log_tab = true;
+                } else if view.focus == SettingsFocus::SearchText && (esc || enter) {
+                    to_rows(&mut view, &mut sounds);
                 }
             } else if in_search && (pressed.just(KeyCode::Escape) || act("back") || clicked == Some(PauseButton::Back)) {
                 sel = leave_search(&mut view, &mut sounds);
                 log_tab = true;
                 handled = true;
-            } else if in_search && clicked.is_none() && view.focus == SettingsFocus::SearchText {
-                if pressed.any([KeyCode::ArrowDown, KeyCode::Enter, KeyCode::NumpadEnter]) || act("down") || act("pick") {
-                    view.focus = SettingsFocus::Rows;
-                    info!("pause menu: the keys on the results");
+            } else if typing && clicked.is_none() {
+                // The keys in the box (on a tab, or on the results with nothing typed this
+                // frame): Down, Enter (D-pad Down, A) or Esc (B) give them to the rows, F6 (Y)
+                // to the rail; every other key is the box's [design: #6625].
+                if pressed.any([KeyCode::ArrowDown, KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Escape]) || act("down") || act("pick") || act("back") {
+                    to_rows(&mut view, &mut sounds);
+                } else if pressed.just(KeyCode::F6) {
+                    let r = rail_line(&view);
+                    view.focus = SettingsFocus::Rail(r);
+                    info!("pause menu: the keys on the rail ({})", r.name());
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
                 }
                 handled = true;
             } else if find && clicked.is_none() {
-                open_search(&mut view, sel);
-                sel = None;
+                focus_search(&mut view);
                 sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
                 handled = true;
             }
@@ -5895,7 +6135,7 @@ fn choose(
             let to_rail = back && controller && clicked.is_none() && matches!(view.focus, SettingsFocus::Rows);
             if !handled { match clicked {
                 _ if to_rail => {
-                    let r = RailItem::of(view.scope);
+                    let r = rail_line(&view);
                     view.focus = SettingsFocus::Rail(r);
                     info!("pause menu: back to the rail ({})", r.name());
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Back });
@@ -5912,18 +6152,21 @@ fn choose(
                     row_act = Some((id, RowAction::Step(step)));
                 }
                 Some(PauseButton::Rail(item)) => rail_take = Some(item),
-                Some(PauseButton::SearchField) => rail_take = Some(RailItem::Search),
+                Some(PauseButton::SearchField) => {
+                    focus_search(&mut view);
+                    sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
+                }
                 Some(PauseButton::HeadingStep(step)) => {
                     view.focus = SettingsFocus::Rows;
                     heading = Some(step);
                 }
                 _ if pressed.just(KeyCode::Tab) && !pressed.shift() => to_scope = Some(SettingsScope::Tab(tab_from(view.scope, 1))),
                 _ if pressed.just(KeyCode::Tab) || pressed.just(KeyCode::F1) => to_scope = Some(SettingsScope::Tab(tab_from(view.scope, -1))),
-                // The Simple and Advanced views (#7674): F2, as the rail's View line.
-                _ if pressed.just(KeyCode::F2) && view.switch_shown() => rail_take = Some(RailItem::View(view.simple())),
+                // The Simple and Advanced views (#7674): F2, as the View button.
+                _ if pressed.just(KeyCode::F2) => rail_take = Some(RailItem::View(view.simple())),
                 _ if pressed.just(KeyCode::F6) => {
                     view.focus = match view.focus {
-                        SettingsFocus::Rows | SettingsFocus::SearchText => SettingsFocus::Rail(RailItem::of(view.scope)),
+                        SettingsFocus::Rows | SettingsFocus::SearchText => SettingsFocus::Rail(rail_line(&view)),
                         SettingsFocus::Rail(_) => SettingsFocus::Rows,
                     };
                     match view.focus {
@@ -5934,18 +6177,24 @@ fn choose(
                 }
                 _ => match view.focus {
                     SettingsFocus::Rail(item) => {
-                        // A controller's keys pass over Search: it is typed [design: #1953].
-                        vis.simple = view.simple();
-                        let items: Vec<RailItem> = settings_rail(layout, list, &vis, view.switch_shown(), view.scope).into_iter().filter(|r| !(controller && *r == RailItem::Search)).collect();
+                        let items: Vec<RailItem> = settings_rail(layout, view.simple(), view.scope);
                         let at = items.iter().position(|r| *r == item).unwrap_or(0);
-                        let step = if pressed.any(up.iter().copied()) || act("up") {
+                        // Advanced's rail is a row (#7674): Left and Right step along it too.
+                        let across = !view.simple();
+                        let step = if pressed.any(up.iter().copied()) || act("up") || (across && (pressed.just(KeyCode::ArrowLeft) || act("left"))) {
                             -1
-                        } else if pressed.any(down.iter().copied()) || act("down") {
+                        } else if pressed.any(down.iter().copied()) || act("down") || (across && (pressed.just(KeyCode::ArrowRight) || act("right"))) {
                             1
                         } else {
                             0
                         };
-                        if step != 0 {
+                        if step < 0 && at == 0 && (pressed.any(up.iter().copied()) || act("up")) {
+                            // Up from the rail's first line: the search's box over the rows,
+                            // the keyboard's and a controller's way to it [design: #6625];
+                            // Left there steps along Advanced's row as before (#7674).
+                            focus_search(&mut view);
+                            sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Focus });
+                        } else if step != 0 {
                             let to = items[step_row(at, step, items.len())];
                             view.focus = SettingsFocus::Rail(to);
                             info!("pause menu: rail {}", to.name());
@@ -5979,14 +6228,9 @@ fn choose(
             } }
             match rail_take {
                 Some(RailItem::Tab(t)) => to_scope = Some(SettingsScope::Tab(t)),
-                Some(RailItem::Search) => {
-                    open_search(&mut view, sel);
-                    sel = None;
-                    sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
-                }
                 Some(RailItem::Changed) => to_scope = Some(SettingsScope::Changed),
                 Some(RailItem::View(simple)) => {
-                    view.simple_view = !simple;
+                    view.advanced_view = simple;
                     if matches!(view.focus, SettingsFocus::Rail(RailItem::View(_))) {
                         view.focus = SettingsFocus::Rail(RailItem::View(!simple));
                     }
@@ -6014,11 +6258,10 @@ fn choose(
                     }
                     view.scope = scope;
                     sel = None;
-                    vis.simple = view.simple();
                     rows = sv::project(layout, list, scope, &vis, &view.found, &view.folding);
                     // On the rail the keys stay there, on the tab's line; a tab taken with
                     // rows to choose gives them to the rows (a click, Enter on the rail).
-                    view.focus = if on_rail && (rail_take.is_none() || rows.is_empty()) { SettingsFocus::Rail(RailItem::of(scope)) } else { SettingsFocus::Rows };
+                    view.focus = if on_rail && (rail_take.is_none() || rows.is_empty()) { SettingsFocus::Rail(rail_line(&view)) } else { SettingsFocus::Rows };
                     log_tab = true;
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
                 }
@@ -6246,7 +6489,6 @@ fn choose(
         if view.scope == SettingsScope::Search {
             refresh_search(&mut view, layout, list);
         }
-        vis.simple = view.simple();
         let (scope, sel, e) = sv::normalize(layout, list, view.scope, selected, &vis, &view.found, &view.folding);
         view.scope = scope;
         page.set_if_neq(Page::Settings { selected: sel });
@@ -6257,7 +6499,7 @@ fn choose(
     // window; else the window follows the choice (the keys'; the pointer takes only rows in
     // the window, so it never moves it).
     let window = match *page {
-        Page::Settings { .. } => Some((rows.len(), settings_window_in(lines, view.columns()))),
+        Page::Settings { .. } => Some((rows.len(), settings_window_in(lines, view.columns(), row_step(view.advanced())))),
         Page::Save { .. } if view.overwrite_ask.is_none() => Some((1 + menu.list.saves.len(), LOAD_WINDOW)),
         Page::Save { selected } => {
             view.scroll = crate::menu::model::keep_in_view(view.scroll, selected, 1 + menu.list.saves.len(), LOAD_ROWS);
@@ -6289,7 +6531,7 @@ fn choose(
         if cols > 1 {
             by *= per as i64;
         }
-        let last = if cols > 1 { n.saturating_sub(w.shown).div_ceil(per) * per } else { n.saturating_sub(w.shown) };
+        let last = if cols > 1 { column_last(n, w.shown, per) } else { n.saturating_sub(w.shown) };
         let mut first = view.scroll.min(last);
         let mut scrolled = by != 0;
         if let Some(next) = touch_action.first {
@@ -6321,7 +6563,13 @@ fn choose(
                 view.followed = *selected;
             }
             Page::Settings { selected } => {
-                first = sv::window_first(&rows, first, *selected, view.followed, w.shown);
+                let kept = sv::window_first(&rows, first, *selected, view.followed, w.shown);
+                // In columns the last window may run past the list's end (its last column
+                // part-filled): `window_first` would pull it back to a full window and the
+                // part-filled column out of reach (#7958). Kept while the choice is in it.
+                let past_end = cols > 1 && first > kept && kept == n.saturating_sub(w.shown);
+                let at = selected.and_then(|id| sv::slot_of(&rows, id));
+                first = if past_end && at.is_none_or(|k| sv::drawn_slots(&rows, first, w.shown).contains(&k)) { first } else { kept };
                 view.followed = *selected;
             }
             Page::Save { selected } | Page::Load { selected } if scrolled => *selected = (*selected).clamp(first, (first + w.shown).min(n) - 1),
@@ -6374,7 +6622,7 @@ fn choose(
             view.search.logged = Some(q);
         }
         if inspect {
-            log_inspect(list, &view, selected, &rows, &settings_rail(layout, list, &vis, view.switch_shown(), view.scope), device == InputDevice::Controller);
+            log_inspect(list, &view, selected, &rows, &settings_rail(layout, view.simple(), view.scope));
         }
     }
     if let Page::Save { selected } = *page {
@@ -6531,8 +6779,8 @@ fn show_status(mut done: MessageReader<crate::save::SaveDone>, mut status: ResMu
 /// The settings page made whole for the state the frame's changes left (a row hidden or
 /// shown since the keys moved): what it lists, its choice, its window, an open dropdown or
 /// drag on a row no longer listed closed; and the lines it lists and its rail.
-fn settings_rail(layout: &ResolvedLayout, list: &[Setting], vis: &Visibility, switch: bool, scope: SettingsScope) -> Vec<RailItem> {
-    let mut rail = crate::settings_view::rail_shown(layout, list, vis, switch);
+fn settings_rail(layout: &ResolvedLayout, simple: bool, scope: SettingsScope) -> Vec<RailItem> {
+    let mut rail = crate::settings_view::rail_shown(layout, simple);
     if scope == codemod_settings::SCOPE {
         rail.retain(|item| *item != RailItem::Defaults);
     }
@@ -6551,25 +6799,12 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
         if view.scope == SettingsScope::Search {
             refresh_search(&mut view, l, list);
         }
-        // A tab the Simple view leaves off the rail (Tweaks, Debug) gives way to the first
-        // tab it shows (#7674).
-        let switch = view.switch_shown();
-        let mut selected = selected;
-        if let SettingsScope::Tab(t) = view.scope {
-            let rail = settings_rail(l, list, &vis, switch, view.scope);
-            if !rail.contains(&RailItem::Tab(t)) {
-                if let Some(first) = rail.iter().find_map(|r| if let RailItem::Tab(t) = r { Some(*t) } else { None }) {
-                    view.scope = SettingsScope::Tab(first);
-                    view.scroll = 0;
-                    selected = None;
-                }
-            }
-        }
+        let simple = view.simple();
         let (scope, sel, entries) = sv::normalize(l, list, view.scope, selected, &vis, &view.found, &view.folding);
         // A Changed row put back leaves the list: the choice goes to the row after it.
         let before = view.drawn.as_ref().filter(|d| d.scope == SettingsScope::Changed && scope == SettingsScope::Changed).map(|d| d.entries.clone()).unwrap_or_default();
         let sel = sv::reselect(&before, &entries, selected).filter(|id| sv::slot_of(&entries, *id).is_some()).or(sel);
-        (scope, sel, entries, settings_rail(l, list, &vis, switch, scope))
+        (scope, sel, entries, settings_rail(l, simple, scope))
     });
     let settings_scale = world.get_resource::<SettingsMenuScale>().map_or(1.0, |s| s.scale());
     let mut view = world.resource_mut::<PauseView>();
@@ -6588,10 +6823,11 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
     view.set_lines(settings_scale);
     let lines = view.lines();
     let at = sel.and_then(|id| sv::slot_of(&entries, id));
-    let first = view.scroll.min(entries.len().saturating_sub(lines));
+    // In columns the window may end past the list (its last column part-filled, #7958).
+    let cols = view.columns();
+    let first = view.scroll.min(view.window_last(entries.len()));
     view.scroll = if at.is_some_and(|k| !sv::drawn_slots(&entries, first, lines).contains(&k)) { sv::follow(&entries, first, at, lines) } else { first };
     // In columns the window moves a column at a time, so a row keeps its column (#7674).
-    let cols = view.columns();
     if cols > 1 {
         view.scroll = settle_columns(view.scroll, view.settled, at, lines / cols, lines, entries.len());
     }
@@ -6633,7 +6869,15 @@ fn settle_columns(first: usize, before: usize, at: Option<usize>, per: usize, li
             first = ((k / per + 1) * per).saturating_sub(lines);
         }
     }
-    first.min(len.saturating_sub(lines).div_ceil(per) * per)
+    first.min(column_last(len, lines, per))
+}
+
+/// The last first line of a window of `lines` lines in columns of `per` over a list of `len`:
+/// a column's start, so the window's last column may be part-filled and every line reachable
+/// (#7958).
+fn column_last(len: usize, lines: usize, per: usize) -> usize {
+    let per = per.max(1);
+    len.saturating_sub(lines).div_ceil(per) * per
 }
 
 /// What the page shows now.
@@ -6644,7 +6888,7 @@ fn drawn_now(world: &mut World) -> Drawn {
     let aspect = world.query_filtered::<&bevy::window::Window, With<bevy::window::PrimaryWindow>>().iter(world).next().filter(|w| w.height() > 0.0).map_or(VIEW_W / 960.0, |w| w.width() / w.height());
     // Kept for the settings page's scope ([`settings_units`]): a narrow view draws it smaller.
     WINDOW_ASPECT.store(aspect.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    let _units = on_settings.then(|| settings_units(settings_scale, world.resource::<PauseView>().switch_shown()));
+    let _units = on_settings.then(|| settings_units(settings_scale, world.resource::<PauseView>().advanced()));
     let view_w = 960.0 * aspect * crate::interface::menu_room();
     // In the page's units: wider where a smaller menu scale leaves room (`page_h`).
     let view_w = view_w.round() as u32;
@@ -6795,9 +7039,8 @@ fn drawn_now(world: &mut World) -> Drawn {
                 .map(|e| (e.label_with(console_label), true))
                 .collect()
         }),
-        folded: matches!(page, Page::Settings { .. }) && view.switch_shown(),
+        advanced: matches!(page, Page::Settings { .. }) && view.advanced(),
         cols: if matches!(page, Page::Settings { .. }) { view.columns() } else { 1 },
-        simple: view.simple(),
         thumb,
         load_codemod_warnings,
         controls: world.get_resource::<crate::bindings::Bindings>().map(|b| b.all().map(|(c, _)| b.text_on(c)).collect()).unwrap_or_default(),
@@ -6829,7 +7072,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         new_save_name: matches!(page, Page::Save { .. }).then(|| world.resource::<LoadList>().next_name.clone()),
         view_w,
         language: fnv_util::words::generation(),
-        search: (matches!(page, Page::Settings { .. }) && view.scope == SettingsScope::Search).then(|| (view.search.query.clone(), view.focus == SettingsFocus::SearchText)),
+        search: matches!(page, Page::Settings { .. }).then(|| (view.search.query.clone(), view.focus == SettingsFocus::SearchText)),
         stand_ins,
         report: report_shown.then_some(view.report_hover),
         headings,
@@ -6954,7 +7197,7 @@ fn check_page_text(world: &mut World, f: &Faces) {
         world.init_resource::<SettingsLayout>();
     }
     let rail = world.resource_scope(|_, mut layout: Mut<SettingsLayout>| crate::settings_view::rail(layout.refresh(&list)));
-    let lb = ListBox::of(VIEW_W, rail_width(f, &rail, false));
+    let lb = ListBox::of(VIEW_W, rail_width(f, &rail));
     let x = lb.row();
     let width = |t: &str| f.entry.font.width(t);
     let settings = world.resource::<Settings>();
@@ -6964,8 +7207,8 @@ fn check_page_text(world: &mut World, f: &Faces) {
         let mut what = Vec::new();
         for (kind, value) in row_values(world, settings, i, width) {
             let parts = row_parts(x, kind);
-            let (l, v) = fit_row(width, &parts, label, &value);
-            if l != label && !what.iter().any(|w: &String| w.starts_with("label")) {
+            let (_, v) = fit_row(width, &parts, label, &value);
+            if !label_fit(f, label, parts.label_room()).whole(label) && !what.iter().any(|w: &String| w.starts_with("label")) {
                 what.push(format!("label \"{label}\" ({:.0} of {:.0} units)", width(label), parts.label_room()));
             }
             if v != value {
@@ -7037,7 +7280,7 @@ fn draw(world: &mut World) {
         let mut view = world.resource_mut::<PauseView>();
         log_list_box(&mut view, lb, now.view_w);
         // The columns that fit, for the next frame's window (#7674).
-        if now.folded && cols != view.cols {
+        if now.advanced && cols != view.cols {
             info!("pause menu: settings list in {cols} column(s)");
             view.cols = cols;
             view.lines = 0;
@@ -7234,8 +7477,8 @@ mod tests {
     fn back_names_its_key_and_button() {
         use crate::pad::Labels;
         assert_eq!(back_label_as(Labels::Keys), tr("Back"), "the keyboard's Back alone (owner, third test)");
-        assert_eq!(back_label_as(Labels::Xbox), format!("{}  [B]", tr("Back")));
-        assert_eq!(back_label_as(Labels::PlayStation), format!("{}  [Circle]", tr("Back")));
+        assert_eq!(back_label_as(Labels::Xbox), format!("{}  B)", tr("Back")));
+        assert_eq!(back_label_as(Labels::PlayStation), format!("{}  Circle)", tr("Back")));
     }
 
     fn resume_app() -> App {
@@ -7551,18 +7794,29 @@ mod tests {
         assert_eq!(settle_columns(0, 0, None, 10, 20, 5), 0, "a short list stays at its start");
     }
 
-    /// #7674: drawn at [`COLUMNS_SCALE`] with the pause column folded, a 16:9 view holds two
-    /// columns of rows, a 21:9 view three in Advanced (two in Simple), each wide enough for a
-    /// label beside a list's box.
+    /// #7958: a list that ends part-way down a column: the window scrolls on to show that last
+    /// column (past the list's end), never stops a whole window from the end with its lines
+    /// out of reach, and stays there with the choice in it.
+    #[test]
+    fn columns_reach_a_part_filled_last_column() {
+        // 45 lines in two columns of ten: the last window starts at 30, lines 31-45 shown.
+        assert_eq!(column_last(45, 20, 10), 30);
+        assert_eq!(column_last(50, 20, 10), 30);
+        assert_eq!(column_last(15, 20, 10), 0);
+        assert_eq!(settle_columns(25, 20, None, 10, 20, 45), 30, "down to the end: on to the last column");
+        assert_eq!(settle_columns(30, 30, Some(44), 10, 20, 45), 30, "kept there with the choice in it");
+        assert_eq!(settle_columns(25, 30, Some(44), 10, 20, 45), 30, "a window pulled back to a full one goes on again");
+    }
+
+    /// #7674: drawn at [`COLUMNS_SCALE`] beside the pause column, a 16:9 view holds two
+    /// columns of rows, a 21:9 view three, each wide enough for a label beside a list's box.
     #[test]
     fn the_views_columns_fit_the_view() {
-        for (view_w, simple, advanced) in [(VIEW_W, 2, 2), (2293.0, 2, 3)] {
-            for tabs_w in [SUB_WIDTH, 260.0] {
+        for (view_w, advanced) in [(VIEW_W, 2), (2293.0, 3)] {
+            for tabs_w in [SUB_WIDTH, PAUSE_COLUMN_W] {
                 let view_w = view_w / COLUMNS_SCALE;
-                let (lb, cols) = ListBox::columns(view_w, tabs_w, SIMPLE_COLUMNS);
-                assert_eq!(cols, simple, "{view_w} {tabs_w}");
-                assert!(lb.column(1, cols).width >= COLUMN_MIN && lb.column(1, cols).width <= COLUMN_MAX, "{lb:?}");
                 let (lb, cols) = ListBox::columns(view_w, tabs_w, ADVANCED_COLUMNS);
+                assert!(lb.column(1, cols).width >= COLUMN_MIN && lb.column(1, cols).width <= COLUMN_MAX, "{lb:?}");
                 assert_eq!(cols, advanced, "{view_w} {tabs_w}");
                 let last = lb.column(cols - 1, cols);
                 assert!((last.left + last.width - (lb.left + lb.width)).abs() < 0.01, "the last column ends at the list's end");
@@ -7603,7 +7857,7 @@ mod tests {
                 // as wide) inside the row.
                 let x = lb.row();
                 assert!(x.value_left() - 10.0 >= 150.0, "{view_w}/{tabs_w}: a label's room {}", x.value_left() - 10.0);
-                assert!(x.list_left() >= 0.0 && x.list_left() + LIST_WIDTH <= lb.width && x.meter_left() > x.arrows()[0] && x.arrows()[1] + METER_ARROW.x <= lb.width);
+                assert!(x.list_left() >= 0.0 && x.list_left() + x.list_width() <= lb.width && x.meter_left() > x.arrows()[0] && x.arrows()[1] + METER_ARROW.x <= lb.width);
             }
         }
         // 16:9 with a 220-unit rail: the list is about 1036 units wide (820 before #2377),
@@ -7833,7 +8087,7 @@ mod tests {
         for (key, group) in rows {
             add_setting(&mut app, Setting { key, group, label: key, note: "", switches: "", get: |w| w.resource::<Lamp>().0, set: |w, on| w.resource_mut::<Lamp>().0 = on, slider: None });
         }
-        app.insert_resource(PauseView { view_mode: CLASSIC_VIEW, ..default() }).init_resource::<LoadList>().init_resource::<PauseStatus>().init_resource::<crate::pad::PadGlyphs>().insert_resource(PauseLook::plain());
+        app.insert_resource(PauseView::default()).init_resource::<LoadList>().init_resource::<PauseStatus>().init_resource::<crate::pad::PadGlyphs>().insert_resource(PauseLook::plain());
         app.world_mut().resource_mut::<Paused>().0 = true;
         app.add_systems(Update, draw);
         app
@@ -7885,49 +8139,82 @@ mod tests {
         assert_eq!(rows_drawn.len(), 5, "{rows_drawn:?}");
         assert_eq!(rows_drawn.iter().filter(|r| matches!(r, RowId::Heading(_))).count(), 2);
         assert!(!rows_drawn.contains(&RowId::Setting(3)));
-        // The rail: Search, Changed, the tabs; the heading links.
+        // The rail: the View button (#7674, drawn at the top right), Changed, the tabs (no
+        // Search line: its box is over the rows, #6625); the heading links.
         let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
         let standard_tabs = crate::settings_layout::TAB_ORDER
             .into_iter()
             .filter(|tab| *tab != codemod_settings::TAB)
             .map(RailItem::Tab);
-        assert_eq!(rail, [RailItem::Search, RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
+        assert_eq!(rail, [RailItem::View(true), RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
+        // The search's box over the rows, on a tab, with nothing typed.
+        assert!(buttons.contains(&PauseButton::SearchField));
+        assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().search, Some((String::new(), false)));
         assert!(buttons.contains(&PauseButton::HeadingStep(-1)) && buttons.contains(&PauseButton::HeadingStep(1)));
         // Three rows, two headings and the empty line after the open Game: six lines.
         assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().entries.len(), 6);
     }
 
-    /// The Settings View row's Off (#7674): the single list beside the pause column, the
-    /// page these fixtures describe.
-    pub(super) const CLASSIC_VIEW: usize = 2;
-
-    /// #7674: with the views the settings page folds the pause column (and Report a Bug, the
-    /// version) away, the rail at the right edge keeps a View line, and the Simple view
-    /// leaves Debug's tab off it; Advanced brings it back.
+    /// #7674: the Simple view is the single list beside the pause column, its rail's View line
+    /// naming Advanced; the Advanced view folds the column (and Report a Bug, the version)
+    /// away, its View line naming Simple; both list every row and every tab.
     #[test]
     fn the_views_fold_the_column_and_switch_on_the_rail() {
         let rows = [("difficulty", "Gameplay"), ("menu-pause", "Gameplay"), ("god-mode", "Debug")];
         let mut app = settings_app(&rows, Page::Settings { selected: None });
         app.insert_resource(ReportEntry { shown: true, asked: false });
-        {
-            let mut v = app.world_mut().resource_mut::<PauseView>();
-            v.view_mode = 0;
-            v.simple_view = true;
+        let drawn = |app: &mut App| {
+            app.update();
+            let world = app.world_mut();
+            let buttons: Vec<PauseButton> = world.query::<&PauseButton>().iter(world).copied().collect();
+            let version = world.query::<&Text>().iter(world).any(|t| t.0.starts_with("NVForever"));
+            let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
+            let rows: Vec<RowId> = buttons.iter().filter_map(|b| if let PauseButton::Row(RowId::Setting(i)) = b { Some(RowId::Setting(*i)) } else { None }).collect();
+            (buttons.contains(&PauseButton::Report), version, rail, rows)
+        };
+        let (report, version, rail, rows_drawn) = drawn(&mut app);
+        assert!(report && version, "Simple keeps the column, Report a Bug and the version");
+        assert_eq!(rail.first(), Some(&RailItem::View(true)), "{rail:?}");
+        assert!(rail.contains(&RailItem::Tab("Debug")), "{rail:?}");
+        assert_eq!(rows_drawn, [RowId::Setting(0), RowId::Setting(1)], "Simple lists every row");
+        app.world_mut().resource_mut::<PauseView>().advanced_view = true;
+        let (report, version, rail, rows_drawn) = drawn(&mut app);
+        assert!(report && version, "Advanced keeps the column in its place, Report a Bug and the version");
+        assert_eq!(rail.first(), Some(&RailItem::View(false)), "{rail:?}");
+        assert!(rail.contains(&RailItem::Tab("Debug")), "{rail:?}");
+        assert_eq!(rows_drawn, [RowId::Setting(0), RowId::Setting(1)], "Advanced lists every row");
+    }
+
+    /// The View switch is a button of its own at the top right, in the same place and the
+    /// same width in both views, the tabs' row ending before it [design: owner 2026-12-14].
+    #[test]
+    fn the_view_switch_stands_at_the_top_right_in_both_views() {
+        let rows = [("difficulty", "Gameplay"), ("god-mode", "Debug")];
+        let mut app = settings_app(&rows, Page::Settings { selected: None });
+        let vh = |v: Val| if let Val::Vh(x) = v { x } else { panic!("{v:?}") };
+        // The button's right edge, top and width, as lengths of the view.
+        let place = |app: &mut App| {
+            app.update();
+            let world = app.world_mut();
+            let parent = world.query::<(&PauseButton, &ChildOf)>().iter(world).find(|(b, _)| matches!(b, PauseButton::Rail(RailItem::View(_)))).map(|(_, c)| c.parent()).expect("the View button is drawn");
+            let node = world.get::<Node>(parent).unwrap();
+            assert_eq!(node.left, Val::Auto, "placed from the right");
+            [vh(node.right), vh(node.top), vh(node.width)]
+        };
+        let simple = place(&mut app);
+        assert_eq!([simple[0], simple[1]], [vh(u(RIGHT)), vh(u(RAIL_ROW_TOP))], "{simple:?}");
+        app.world_mut().resource_mut::<PauseView>().advanced_view = true;
+        let advanced = place(&mut app);
+        // The same units in both: the Advanced page's scale on all three alike.
+        let k = advanced[0] / simple[0];
+        assert!(simple.iter().zip(advanced).all(|(s, a)| (a - s * k).abs() < 1e-4), "{simple:?} {advanced:?}");
+        let w = simple[2] / vh(u(1.0));
+        for view_w in VIEW_WIDTHS {
+            let view_w = view_w / COLUMNS_SCALE;
+            let (lb, _) = ListBox::columns(view_w, PAUSE_COLUMN_W, ADVANCED_COLUMNS);
+            let row_end = view_w / 2.0 + lb.left + lb.width + BAR_GAP + BAR_W;
+            assert!(row_end + RAIL_ROW_GAP <= view_w - RIGHT - w, "{view_w}: the tabs' row ends at {row_end}, the View button starts at {}", view_w - RIGHT - w);
         }
-        app.update();
-        let world = app.world_mut();
-        let buttons: Vec<PauseButton> = world.query::<&PauseButton>().iter(world).copied().collect();
-        assert!(!buttons.contains(&PauseButton::Report), "{buttons:?}");
-        assert!(!world.query::<&Text>().iter(world).any(|t| t.0.starts_with("NVForever")), "the version folds away with the column");
-        let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
-        assert!(rail.contains(&RailItem::View(true)) && !rail.contains(&RailItem::Tab("Debug")), "{rail:?}");
-        let rows_drawn: Vec<RowId> = buttons.iter().filter_map(|b| if let PauseButton::Row(RowId::Setting(i)) = b { Some(RowId::Setting(*i)) } else { None }).collect();
-        assert_eq!(rows_drawn, [RowId::Setting(0)], "Simple: difficulty, not the dialogue pause");
-        app.world_mut().resource_mut::<PauseView>().simple_view = false;
-        app.update();
-        let world = app.world_mut();
-        let rail: Vec<RailItem> = world.query::<&PauseButton>().iter(world).filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
-        assert!(rail.contains(&RailItem::View(false)) && rail.contains(&RailItem::Tab("Debug")), "{rail:?}");
     }
 
     #[test]
@@ -8293,6 +8580,159 @@ mod tests {
         assert!(!app.world().resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::KeyN), "the systems after it do not see N");
     }
 
+    /// [`search_app`] with no search: the page on Debug's god-mode, the keys `focus`.
+    fn tab_app(focus: SettingsFocus) -> App {
+        let mut app = search_app(&SEARCHED, "", focus);
+        let mut view = app.world_mut().resource_mut::<PauseView>();
+        view.scope = SettingsScope::Tab("Debug");
+        view.search = SearchState::default();
+        app.insert_resource(Page::Settings { selected: Some(RowId::Setting(2)) });
+        app
+    }
+
+    /// The view's scope, keys and text, and the row chosen.
+    fn page_state(app: &App) -> (SettingsScope, SettingsFocus, String, Page) {
+        let view = app.world().resource::<PauseView>();
+        (view.scope, view.focus, view.search.query.clone(), *app.world().resource::<Page>())
+    }
+
+    /// #6625: the box is over every tab; typing in it lists the results as each letter comes,
+    /// and taking the last letter off shows the tab again, its row chosen, the keys still in
+    /// the box.
+    #[test]
+    fn the_search_box_filters_live_from_a_tab_and_goes_back_to_it_when_cleared() {
+        let t = |s: &str| SearchKey::Text(s.to_string());
+        let mut app = tab_app(SettingsFocus::SearchText);
+        app.update();
+        // The keys in an empty box: the tab still listed.
+        assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+        // One letter: the results at once, from Debug's god-mode.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![t("p")];
+        app.update();
+        let view = app.world().resource::<PauseView>();
+        assert_eq!((view.scope, view.focus, view.search.query.as_str()), (SettingsScope::Search, SettingsFocus::SearchText, "p"));
+        assert_eq!(view.search.from, Some((SettingsScope::Tab("Debug"), Some(RowId::Setting(2)), 0)));
+        // Each letter narrows it: "god" finds god-mode alone, "pause" menu-pause alone.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace, t("god")];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().found.search, [RowId::Setting(2)]);
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace, SearchKey::Backspace, SearchKey::Backspace, t("pause")];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().found.search, [RowId::Setting(1)]);
+        assert_eq!(app.world().resource::<PauseView>().scope, SettingsScope::Search, "the results stay while there is text");
+        // Every letter taken off: Debug again, god-mode chosen, the keys still in the box.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace; 5];
+        app.update();
+        assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+        assert_eq!(app.world().resource::<PauseView>().search.from, None);
+        // A Backspace more on the empty box does nothing; typing lists the results again.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace, t("d")];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().scope, SettingsScope::Search);
+        // Esc: the text cleared, Debug again with the keys on its rows.
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Escape];
+        app.update();
+        back_on_debug(&app);
+    }
+
+    /// #6625: from the Changed list too, the box goes back to it when cleared.
+    #[test]
+    fn a_search_typed_from_the_changed_list_goes_back_to_it_when_cleared() {
+        let mut app = tab_app(SettingsFocus::SearchText);
+        app.world_mut().resource_mut::<PauseView>().scope = SettingsScope::Changed;
+        app.insert_resource(Page::Settings { selected: None });
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Text("g".into())];
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().scope, SettingsScope::Search);
+        app.world_mut().resource_mut::<SearchKeys>().0 = vec![SearchKey::Backspace];
+        app.update();
+        let view = app.world().resource::<PauseView>();
+        assert_eq!((view.scope, view.focus), (SettingsScope::Changed, SettingsFocus::SearchText));
+    }
+
+    /// #6625: Ctrl+F and a click put the keys in the box from a tab, leaving the tab listed;
+    /// Down, Enter or Esc (a controller's D-pad Down, A, B) give them back to the rows.
+    #[test]
+    fn ctrl_f_or_a_click_reach_the_box_and_down_enter_or_esc_leave_it() {
+        for leave in [KeyCode::ArrowDown, KeyCode::Enter, KeyCode::Escape] {
+            let mut app = tab_app(SettingsFocus::Rows);
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.press(KeyCode::ControlLeft);
+                keys.press(KeyCode::KeyF);
+            }
+            app.update();
+            assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+            {
+                let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+                keys.release_all();
+                keys.clear();
+                keys.press(leave);
+            }
+            app.update();
+            assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::Rows, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }), "{leave:?}");
+            assert!(!app.world().resource::<Lamp>().0, "{leave:?}: leaving the box acts on no row");
+        }
+        // A click on the box.
+        let mut app = tab_app(SettingsFocus::Rows);
+        app.world_mut().spawn((Button, PauseButton::SearchField, PointerState::Pressed));
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::SearchText);
+        assert_eq!(page_state(&app).0, SettingsScope::Tab("Debug"));
+    }
+
+    /// #6625: the rail has no Search line; Up from its first line (a controller's Y, then
+    /// D-pad Up) puts the keys in the box, and F6 (Y) from the box puts them on the rail on
+    /// the tab's line.
+    #[test]
+    fn the_rails_up_from_its_first_line_reaches_the_box_and_f6_leaves_it() {
+        // The rail's first line: the Simple and Advanced views' View line (#7674), over Changed.
+        let mut app = tab_app(SettingsFocus::Rail(RailItem::View(false)));
+        app.world_mut().resource_mut::<PauseAid>().actions = vec![(0.0, "up".into())];
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::SearchText);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::Rail(RailItem::Tab("Debug")));
+        // From the results, F6 goes to the line of the tab the search came from.
+        let mut app = search_app(&SEARCHED, "pa", SettingsFocus::SearchText);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        app.update();
+        assert_eq!(page_state(&app).1, SettingsFocus::Rail(RailItem::Tab("Debug")));
+    }
+
+    /// #6625: while the keys are in the box on a tab, the page's letter keys and Space act on
+    /// nothing (they are the box's text), and the game's controls are held.
+    #[test]
+    fn keys_in_the_box_on_a_tab_are_its_own() {
+        let mut app = tab_app(SettingsFocus::SearchText);
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            for k in [KeyCode::KeyS, KeyCode::KeyW, KeyCode::KeyD, KeyCode::Space, KeyCode::Tab, KeyCode::Backspace] {
+                keys.press(k);
+            }
+        }
+        app.update();
+        assert_eq!(page_state(&app), (SettingsScope::Tab("Debug"), SettingsFocus::SearchText, String::new(), Page::Settings { selected: Some(RowId::Setting(2)) }));
+        assert!(!app.world().resource::<Lamp>().0);
+        // The search's keys are read, and the keyboard held, with the keys in the box on a tab.
+        let mut app = App::new();
+        app.add_message::<KeyboardInput>().init_resource::<ButtonInput<KeyCode>>().init_resource::<SearchKeys>().init_resource::<crate::bindings::KeyboardCapture>();
+        app.insert_resource(Paused(true)).insert_resource(Page::Settings { selected: None });
+        app.insert_resource(PauseView { scope: SettingsScope::Tab("Debug"), focus: SettingsFocus::SearchText, ..default() });
+        app.add_systems(Update, collect_search_keys);
+        app.world_mut().write_message(aid_key(KeyCode::KeyW, Key::Character("w".into()), Some("w")));
+        app.update();
+        assert_eq!(app.world().resource::<SearchKeys>().0, [SearchKey::Text("w".into())]);
+        assert!(app.world().resource::<crate::bindings::KeyboardCapture>().0);
+        // The keys on the rows: nothing typed, the keyboard the game's.
+        app.world_mut().resource_mut::<PauseView>().focus = SettingsFocus::Rows;
+        app.world_mut().write_message(aid_key(KeyCode::KeyW, Key::Character("w".into()), Some("w")));
+        app.update();
+        assert!(app.world().resource::<SearchKeys>().0.is_empty());
+        assert!(!app.world().resource::<crate::bindings::KeyboardCapture>().0);
+    }
+
     #[test]
     fn a_result_of_the_device_not_in_use_names_what_its_input_device_row_stands_for() {
         use crate::bindings::{Bindings, Control, InputDevice};
@@ -8347,8 +8787,6 @@ mod tests {
             let mut view = app.world_mut().resource_mut::<PauseView>();
             view.scope = SettingsScope::Tab("Debug");
             view.search = SearchState::default();
-            // Left in the Advanced view (#7674), which Debug's tab is on.
-            view.view_seeded = true;
         }
         *app.world_mut().resource_mut::<Page>() = Page::Settings { selected: Some(god) };
         app.update();
@@ -8597,15 +9035,55 @@ mod tests {
     /// of value and long words, the label ends LABEL_GAP before the value, the value stays in
     /// its row, words drawn stay in their room, a slider's meter and arrows keep their order;
     /// a row of the width before #2377 draws a usual value where it did.
+    /// #7958: a column of the Advanced view gives its label the room its list box and meter
+    /// give up, and a name too long for one line goes on two small ones before it is cut
+    /// [design: owner 2026-12-14].
+    #[test]
+    fn advanced_columns_keep_the_names_whole() {
+        let (lb, cols) = ListBox::columns(VIEW_W / COLUMNS_SCALE, PAUSE_COLUMN_W, ADVANCED_COLUMNS);
+        let column = lb.column(0, cols);
+        let x = column.row();
+        assert!(column.width < ROW_BASE && x.narrow() > 0.0, "{column:?}");
+        for kind in [ValueKind::Centred(40.0), ValueKind::Slider(40.0), ValueKind::List(80.0)] {
+            let before = column.width - (ROW_BASE - LIST_LEFT) - 10.0 - LABEL_GAP;
+            assert!((row_parts(x, kind).label_room() - (before + x.narrow())).abs() < 0.01, "{kind:?}: the label gains what the value gives up");
+        }
+        assert!(x.meter_width() > METER_MIN && x.list_width() >= LIST_WIDTH - VALUE_NARROW_MAX, "{x:?}");
+        // A row as wide as before #2377 or wider keeps its value part as it was.
+        assert_eq!(RowX(ROW_BASE).narrow(), 0.0);
+        assert_eq!(RowX(1036.0).list_width(), LIST_WIDTH);
+        let f = Faces::plain();
+        let room = row_parts(x, ValueKind::List(80.0)).label_room();
+        assert_eq!(label_fit(&f, "Grass", room), LabelFit::One("Grass".into()));
+        let long = "Pip-Boy Glance Size, First Person";
+        assert!(f.entry.font.width(long) > room, "a name too long for one line");
+        let fit = label_fit(&f, long, room);
+        assert!(matches!(fit, LabelFit::Two(..)) && fit.whole(long), "{fit:?} in {room}");
+        if let LabelFit::Two(a, b) = &fit {
+            assert_eq!(format!("{a} {b}"), long);
+            assert!(f.small.font.width(a) <= room + 0.01 && f.small.font.width(b) <= room + 0.01);
+        }
+        let endless = "An extremely long translated label that cannot fit in any settings row at all, not even on two lines of the small face";
+        let fit = label_fit(&f, endless, room);
+        assert!(!fit.whole(endless), "{fit:?}");
+        if let LabelFit::Two(a, b) = &fit {
+            assert!(b.ends_with(CUT_MARK) && f.small.font.width(a) <= room + 0.01 && f.small.font.width(b) <= room + 0.01, "{fit:?}");
+        }
+    }
+
     #[test]
     fn a_rows_label_and_value_never_overlap() {
         let font = Faces::plain().entry.font;
         let width = |t: &str| font.width(t);
         let long = "An extremely long translated label that cannot fit in any settings row at all";
         let values = ["ON", "Off (upscaling active)", "Controlled by another setting entirely, with more words", "Performance", "Ultra Performance mode at a very long name", "50%", "Right Bracket, Middle Mouse", "Left Shift, Right Bracket, Middle Mouse, Mouse Wheel Down"];
-        for view_w in VIEW_WIDTHS {
-            for tabs_w in [SUB_WIDTH, 220.0] {
-                let lb = ListBox::of(view_w, tabs_w);
+        // The single list's rows and the Advanced view's columns (#7958).
+        let boxes = VIEW_WIDTHS.into_iter().flat_map(|view_w| {
+            let (cols_lb, cols) = ListBox::columns(view_w / COLUMNS_SCALE, PAUSE_COLUMN_W, ADVANCED_COLUMNS);
+            [(view_w, SUB_WIDTH, ListBox::of(view_w, SUB_WIDTH)), (view_w, 220.0, ListBox::of(view_w, 220.0)), (view_w, 0.0, cols_lb.column(0, cols))]
+        });
+        for (view_w, tabs_w, lb) in boxes {
+            {
                 let x = lb.row();
                 for value in values {
                     let vw = width(value);

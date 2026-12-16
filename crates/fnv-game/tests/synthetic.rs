@@ -1278,6 +1278,53 @@ fn menus_and_loading_screens_stop_game_time_for_scripts() {
     assert!(g.quest_state(q()).stages_done.contains(&20));
 }
 
+/// #5766: a quest that counts seconds of play across its GameMode runs goes on through a
+/// wait (the Strip's street-light show was stopped part-way and left its beams on by
+/// day). Each waited hour runs the running quests' GameMode once, GetSecondsPassed being
+/// the hour's seconds of play; object scripts and the game clock stay as in any menu.
+#[test]
+fn a_waited_hour_runs_the_quests_game_mode_with_the_hours_seconds() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    load_only(&mut g, CELL);
+    // The quest timer of the_quest_timer_runs_at_the_quest_delay_and_sets_the_complete_stage,
+    // counting: its script has run, and 1 s is far from over.
+    g.set_stage(q(), 10);
+    g.frames(30);
+    let quest = InstKey::Quest { quest: q() };
+    let act = InstKey::Ref { reference: FormId(ACT_REF) };
+    assert!(!g.quest_state(q()).stages_done.contains(&20));
+    assert_eq!(g.var(quest, 2), Value::Num(1.0));
+    let Value::Num(timer) = g.var(quest, 1) else { panic!("fTimer is a number") };
+    let frames = g.var(act, 3);
+    assert_ne!(frames, Value::Num(0.0), "the activator's GameMode runs in play");
+    let t0 = g.time;
+    g.menu = Some(1012);
+    // The menu is open, but no hours are passing: nothing runs.
+    g.run_quests_for_waited_hour(120.0);
+    assert_eq!(g.var(quest, 1), Value::Num(timer));
+    // An hour passes (TimeScale 30: 120 s of play).
+    g.begin_rest(false, 2);
+    g.run_quests_for_waited_hour(120.0);
+    let Value::Num(after) = g.var(quest, 1) else { panic!("fTimer is a number") };
+    assert!((after - (timer - 120.0)).abs() < 1e-6, "GetSecondsPassed was the hour's seconds: {timer} → {after}");
+    let s = g.quest_state(q());
+    assert!(s.stages_done.contains(&20), "the timer ran out during the wait");
+    assert_eq!(g.var(quest, 2), Value::Num(0.0));
+    // Only quests ran, and the game clock stood still.
+    assert_eq!(g.var(act, 3), frames);
+    assert_eq!(g.time, t0);
+    // Back in play, the next run counts one frame, not the hour again.
+    g.rest.end();
+    g.menu = None;
+    g.store(quest, Some(FormId(QUEST_SCRIPT)), 1, Value::Num(1.0), "test", true);
+    g.store(quest, Some(FormId(QUEST_SCRIPT)), 2, Value::Num(1.0), "test", true);
+    g.frames(40);
+    let Value::Num(left) = g.var(quest, 1) else { panic!("fTimer is a number") };
+    assert!(left > 0.0 && left < 1.0, "fTimer counts play time after the wait: {left}");
+}
+
 #[test]
 fn only_the_script_that_showed_a_message_box_gets_its_button() {
     use fnv_game::functions::Ctx;

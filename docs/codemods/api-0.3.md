@@ -1,7 +1,7 @@
 # Code Mods API 0.3 authoring guide
 
 Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly
-Component Model platform (`0.1` + `0.2`) with new local authoring and runtime features. API `0.1` is
+Component Model platform (`0.1` + `0.2`) across eight pillars. API `0.1` is
 frozen; APIs `0.2` and `0.3` are unstable until a named release freezes them and
 may still change between releases. Retaining binary and behavioral compatibility
 with `0.1` and `0.2` packages is a design goal [design, #6723]. Full
@@ -21,6 +21,7 @@ The shader members require API 0.3.1.
 
 | Capability token | WIT interface (`nvforever:api@0.3.0`) | Purpose |
 | --- | --- | --- |
+| `net.sync` | `coop-net` | Co-op messaging, host-authoritative KV state, replicated entities |
 | `world.build` | `world-builder` | Zero-ESP interior cells, door portals, runtime navmesh, terrain sculpts |
 | `render.rtt` | `render-fx` camera members | RTT cameras and HUD/mesh image bindings |
 | `render.material` | `render-fx` material members | PBR material layers |
@@ -60,6 +61,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 
 | WIT interface (`0.3.0`) | Luau global (`runtime = "luau"`) | Rust SDK (`nvforever_codemod::v03`) |
 | --- | --- | --- |
+| `coop-net` | `coop_net` | `v03::coop_net` |
 | `world-builder` | `world_builder` | `v03::world_builder` |
 | `render-fx` | `render_fx` | `v03::render_fx` |
 | `mod-interop` | `mod_interop` | `v03::mod_interop` |
@@ -75,11 +77,28 @@ API `0.3` adds two guest exports:
 - **Interop RPC (`mod-interop`):** `on_interop_call(caller_mod_id, fn_name, payload)`
   in Luau and `CodeModV03::on_interop_call` in Rust.
 
-## API 0.3 features
+## The eight API 0.3 pillars
 
-### 1. Reserved multiplayer sync
+### 1. Co-op & multiplayer mod sync (`coop-net`, `net.sync`)
 
-Code Mod multiplayer sync is tracked in #6661. The host rejects `net.sync` grants and requirements and callable `coop-net` imports. Luau has no `coop_net` global. The reserved WIT types preserve component compatibility for local `events-v03`, including portals, interop, menus and simulation. Ordinary co-op uses the standard game protocol.
+A network operation requires an approved `net.sync` grant and an installed
+co-op bridge. Without the grant, mutations return `denied`. With the grant but
+without the bridge, mutations return `failed` with a backend diagnostic.
+Lobby and replication queries return their disconnected or empty values in
+either case. Network event subscriptions and delivery also require `events`.
+
+- Inspect peers and deterministic SHA-256 package digests via
+  `get-lobby-status()`.
+- Send bounded binary payloads via `send-to-peer`, `send-to-host`, and
+  `broadcast` (`<= 8192` B reliable, `<= 1200` B unreliable, per-mod rate limit
+  `<= 64` msgs/s and `<= 65_536` B/s).
+- Mutate host-authoritative replicated KV tables (`set-replicated-state`,
+  `delete-replicated-state`, `get-replicated-state`, `list-replicated-keys`) and
+  replicated entities (`register-replicated-entity`, `update-replicated-entity`,
+  `remove-replicated-entity`, `get-replicated-entity`,
+  `list-replicated-entities`). Non-host mutation attempts return `denied`.
+- Subscribe via `events-v03` to `net-message`, `replicated-state-changed`,
+  `replicated-entity-updated`, `peer-joined`, and `peer-left`.
 
 ### 2. World builder (`world-builder`, `world.build`)
 - **Zero-ESP interior cells:** `define-interior-cell` (`<= 16`/mod) creates a

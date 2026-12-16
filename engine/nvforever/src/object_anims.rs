@@ -254,7 +254,10 @@ fn start(
         m.dark = false;
     }
     let clip_start = clip.start;
-    commands.entity(root).insert(p);
+    // `try_insert`: a travel's dropped cell (or a despawned script rig) can take the root
+    // in the same frame; the clip then has nothing to play on (#6178: leaving Freeside by
+    // its east gate logged a stray `anim_play::Playing` insert) [design].
+    commands.entity(root).try_insert(p);
     rig.freq_overridden = overridden;
     rig.current = Some((group, i));
     rig.selected = Some(i);

@@ -83,6 +83,9 @@ struct GorePiece {
     settled: bool,
     /// Where it started (game units), to tell its own flight from the corpse's travel.
     start: Vec3,
+    /// It goes when its actor's body is no longer drawn; false for debris that outlives
+    /// its reference (a blown-up turret's, `nvf_play::combat::ObjectDebris::outlives`).
+    bound: bool,
 }
 
 /// An actor's gore on its way to rest: pieces thrown (less those lost), the distances from
@@ -703,7 +706,7 @@ fn throw_gore(
         // The pieces, at the size the actor is drawn: the reference's scale times a
         // creature's base scale (#1587: giant ants threw pieces at a full ant's size).
         let actor_scale = sim.ref_scale(e.form_id) * rig.map_or(1.0, |r| r.base_scale);
-        let (thrown, farthest, lowest) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, e.form_id, origin, frame, actor_scale, &wanted, &loaded, Vec3::from(e.dir));
+        let (thrown, farthest, lowest) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, e.form_id, origin, frame, actor_scale, &wanted, &loaded, Vec3::from(e.dir), true);
         gore.thrown += thrown;
         gore.landed.entry(e.form_id).or_default().thrown += thrown;
         while gore.pieces.len() > MAX_PIECES {
@@ -748,6 +751,7 @@ fn throw_pieces(
     wanted: &[(String, f32)],
     loaded: &[Option<Arc<PreparedModel>>],
     dir: Vec3,
+    bound: bool,
 ) -> (u32, f32, f32) {
     let mut thrown = 0;
     let mut farthest = 0.0f32;
@@ -777,7 +781,7 @@ fn throw_pieces(
                 angvel: spin.to_array(),
                 mass: PIECE_MASS,
             });
-            let holder = commands.spawn((Transform::from_translation(t).with_rotation(q).with_scale(Vec3::splat(k)), Visibility::Inherited, ChildOf(world_root), GorePiece { id, actor: owner, settled: false, start: t })).id();
+            let holder = commands.spawn((Transform::from_translation(t).with_rotation(q).with_scale(Vec3::splat(k)), Visibility::Inherited, ChildOf(world_root), GorePiece { id, actor: owner, settled: false, start: t, bound })).id();
             farthest = farthest.max(t.distance(origin));
             lowest = lowest.min(t.z);
             for (rel, si) in shapes {
@@ -828,14 +832,18 @@ fn throw_object_debris(
             continue;
         }
         let at = Vec3::from(d.at);
-        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, d.reference.0, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Vec3::ZERO);
+        // Debris that outlives its reference (a blown-up turret's, which is removed) belongs
+        // to nobody: the crosshair names no piece of it and it opens no inventory [design].
+        let owner = if d.outlives { 0 } else { d.reference.0 };
+        let (thrown, farthest, _) = throw_pieces(&mut commands, world_root, &models.meshes, &mut phys, &mut gore, owner, at, Mat3::IDENTITY, 1.0, &wanted, &loaded, Vec3::ZERO, !d.outlives);
         gore.thrown += thrown;
         while gore.pieces.len() > MAX_PIECES {
             let (id, ent) = gore.pieces.remove(0);
             phys.world.remove_gore(id);
             commands.entity(ent).despawn();
         }
-        info!("destroyed: {} throws {thrown} debris pieces of {} (within {farthest:.0} units of ({:.0}, {:.0}, {:.0}))", d.reference, d.debris, at.x, at.y, at.z);
+        let who = if d.outlives { "turret death" } else { "destroyed" };
+        info!("{who}: {} throws {thrown} debris pieces of {} (within {farthest:.0} units of ({:.0}, {:.0}, {:.0}))", d.reference, d.debris, at.x, at.y, at.z);
     }
 }
 
@@ -911,7 +919,7 @@ fn move_pieces(mut commands: Commands, mut pieces: Query<(Entity, &mut GorePiece
     let loaded: HashSet<u32> = rigs.iter().map(|r| r.reference).collect();
     let mut gone = Vec::new();
     for (e, mut p, mut t) in &mut pieces {
-        if !loaded.contains(&p.actor) {
+        if p.bound && !loaded.contains(&p.actor) {
             gone.push((p.id, e));
             continue;
         }

@@ -32,6 +32,9 @@
 //!   [`BLAST_REACH`] of the guest's feet by its last accepted state, and, when the host
 //!   knows its forms, an explosion record. The rate is the
 //!   guard's (a burst of 24, 12 a second).
+//! - **Perks** ([`PerksRule`]): a list that parses, at most [`repl::MAX_PERKS`] forms,
+//!   none 0. The game side keeps the forms that are perks of the load order. The rate is
+//!   the guard's (a burst of 4, one a second).
 //! - **Trap** ([`check_trap`]): a guest's skills and the mine it threw (`Trap::Lay`: the
 //!   pose finite and within [`DROP_REACH`] of the guest's feet) and its disarm requests.
 //!   Only the host can confirm a disarm, return an item or start a fuse.
@@ -114,6 +117,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
+    add(Kind::Item(kind::PERKS), Box::new(PerksRule));
     add(Kind::Item(kind::TRAP), Box::new(TrapRule));
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
     add(Kind::Item(kind::DIGEST), Box::new(DigestRule));
@@ -305,6 +309,19 @@ impl Rule for CarryRule {
     }
 }
 
+/// A guest's perks: a list that parses (at most [`repl::MAX_PERKS`], no form 0). The game
+/// side keeps only the forms that are perks in the load order.
+pub struct PerksRule;
+
+impl Rule for PerksRule {
+    fn check(&self, _: &Ctx, subject: &Subject) -> Verdict {
+        match item(subject, repl::unpack_perks) {
+            Ok(_) => Verdict::Accept,
+            Err(v) => v,
+        }
+    }
+}
+
 /// [`check_blast`] on [`kind::BLAST`] items.
 pub struct BlastRule;
 
@@ -426,7 +443,7 @@ mod tests {
     }
 
     fn hit() -> HitView {
-        HitView { target: 0x00AB_C104, dealt: 25.0, weapon: GUN, location: 1, critical: false, limb: Some(LimbView { condition: 25, health_percent: 50.0, damage: 10.0, points: true }) }
+        HitView { target: 0x00AB_C104, dealt: 25.0, weapon: GUN, location: 1, critical: false, power: false, limb: Some(LimbView { condition: 25, health_percent: 50.0, damage: 10.0, points: true }) }
     }
 
     fn refused(why: &'static str) -> Verdict {
@@ -606,6 +623,23 @@ mod tests {
     }
 
     #[test]
+    fn a_guests_perks_are_a_list_that_parses() {
+        let now = Instant::now();
+        let c = ctx(Kind::Item(kind::PERKS), Some(last(0, now)), now, None);
+        let check = |item: Vec<u8>| PerksRule.check(&c, &Subject::Item(&item));
+        assert_eq!(check(repl::pack_perks(&[0x000E_D568, 0x0001_5A2C])), Verdict::Accept);
+        assert_eq!(check(repl::pack_perks(&[])), Verdict::Accept);
+        assert_eq!(check(repl::pack_perks(&[0x10, 0])), Verdict::Drop(Reason::Bounds));
+        let mut long = repl::pack_perks(&[0x10]);
+        long.push(7);
+        assert_eq!(check(long), Verdict::Drop(Reason::Bounds));
+        let mut many = vec![kind::PERKS];
+        many.extend_from_slice(&((repl::MAX_PERKS + 1) as u16).to_le_bytes());
+        many.extend(std::iter::repeat_n(1u8, 4 * (repl::MAX_PERKS + 1)));
+        assert_eq!(check(many), Verdict::Drop(Reason::Bounds));
+    }
+
+    #[test]
     fn a_guest_sends_only_the_syncing_ask() {
         assert_eq!(check_effects(&[Effect::Sync { serial: 1, done: false }]), Verdict::Accept);
         assert_eq!(check_effects(&[Effect::Sync { serial: 1, done: true }]), Verdict::Drop(Reason::HostOnly));
@@ -613,6 +647,9 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Rules { friendly_fire: true }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
+        // What a host's script shows or plays for one player alone is the host's to send.
+        assert_eq!(check_effects(&[Effect::Shown { message: 0x0017_4AC6 }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::Heard { sound: 0x0016_1FC6, system: false }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[]), refused(why::EFFECTS_ONE));
         assert_eq!(check_effects(&[Effect::Sync { serial: 1, done: false }, Effect::Sync { serial: 2, done: false }]), refused(why::EFFECTS_ONE));
     }

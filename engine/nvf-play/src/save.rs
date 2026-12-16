@@ -822,12 +822,18 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         SaveKind::Manual => r.name.as_str(),
     };
     let path = cfg.path_of(name)?;
-    let (mut game, story, codemods) = world.resource_scope(|world, mut sim: Mut<SimState>| {
+    // SaveGame's handlers reach the world as the frame's scripts do (the ray caster and the
+    // spatial queries too, `crate::script::with_script_world`, #7915).
+    let place = match (world.get_resource::<crate::PlayWorld>(), world.get_resource::<crate::Location>()) {
+        (Some(play), Some(l)) => Some(crate::script::Place { play: play.0, worldspace: l.world }),
+        _ => None,
+    };
+    let take = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;
         // The extender's SaveGame event, with the save's name [documented: NVSE Event
         // Handling], before the state is taken.
-        crate::script::with_world(rt, &mut sim, |rt| {
+        crate::script::with_script_world(rt, &mut sim, crate::script::WorldReach::new(phys, place), |rt| {
             rt.game.dispatch_event("SaveGame", vec![fnv_script::vm::XVal::Str(name.to_string())], None);
             rt.game.code_mod_before_save();
             // The story to undo keeps the unique rewards of claimed quests
@@ -837,7 +843,12 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
                 (g, rt.game.coop_story_to_undo(), codemods)
             })
         })
-    })?;
+    });
+    let (mut game, story, codemods) = if world.contains_resource::<crate::phys::PhysState>() {
+        world.resource_scope(|world, mut phys: Mut<crate::phys::PhysState>| take(world, Some(&mut phys)))
+    } else {
+        take(world, None)
+    }?;
     // Test aid: this save reads as one from a later version (smoke `save-refused-load`).
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
@@ -1911,6 +1922,34 @@ mod tests {
         assert_eq!(body.game.player.xp, 4321.0, "the XP");
         assert_eq!(body.game.player.level, Some(7), "the level");
         assert_eq!(body.game.player.perks.get(&fnv_sim::FormId(0x4242)), Some(&1), "the perk chosen");
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// #7915: SaveGame's handlers reach the world as the frame's scripts do: a ray and
+    /// MenuMode read what they read under `run_scripts`' lending.
+    #[test]
+    fn save_game_handlers_reach_the_world_as_under_run_scripts() {
+        use crate::script::world_reach_tests::{as_run_scripts, scripts, walled};
+        let (mut reference, mut ref_sim) = scripts(&["SaveGame"]);
+        let (phys, place) = walled();
+        let mut ref_phys = walled().0;
+        let expected = as_run_scripts(&mut reference, &mut ref_sim, &mut ref_phys, place, "SaveGame");
+        let (mut world, path, _) = csty_save_world(
+            "reach",
+            "SetModLocalData \"owned.ray\" (GetP2PRayCastRange 0 0 64 1024 0 64)\nSetModLocalData \"owned.menu\" (MenuMode 1008)",
+        );
+        world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.open_menu(fnv_game::game::menus::CONTAINER);
+        world.insert_resource(phys);
+        world.insert_resource(Location { world: place.worldspace, interior: None });
+        save_now(&mut world, &SaveRequest { name: "reach".into(), kind: SaveKind::Manual }).unwrap();
+        let num = |world: &mut World, key: &str| match csty_save_query(world, &format!("GetModLocalData \"{key}\"")) {
+            fnv_script::vm::XVal::Num(n) => n,
+            x => panic!("{key}: {x:?}"),
+        };
+        let got = format!("ray {} menu {}", num(&mut world, "owned.ray"), num(&mut world, "owned.menu"));
+        assert_eq!([got], expected.as_slice());
         drop(world);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(path.parent().unwrap());

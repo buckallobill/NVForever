@@ -833,14 +833,26 @@ fn drop_onto(nodes: &[Iso], top: f32) -> Option<f32> {
 /// saved pose (`stored`: one a designer left, `XRGD`, or where it lay before) is lifted only
 /// when a centre is more than `SANK_NOTE` under: authored against the stored ground, a
 /// joint a few units under the smoothed terrain (#2149) is not a body under the ground.
+/// A pose not under the terrain whose lowest body stands on nothing under a fixed surface
+/// just over it (a road deck the navmesh runs under: Grub n' Gulp's HighwayEndCap01, #6651)
+/// is lifted the same way onto that surface (`PhysState::lift_onto_deck`), with the same
+/// depth for a saved pose.
 /// Returns the pose and whether it was lifted.
 fn out_of_terrain(phys: &mut PhysState, id: u32, c: &Corpse, nodes: Vec<Iso>, stored: bool) -> (Vec<Iso>, bool) {
     use nvf_play::phys::sinking::SANK_NOTE;
     let points: Vec<(usize, [f32; 3])> = nodes.iter().enumerate().map(|(i, n)| (i, n.translation)).collect();
-    let Some(lift) = phys.lift_from_under(&points, if stored { SANK_NOTE } else { 0.0 }) else { return (nodes, false) };
+    let min_depth = if stored { SANK_NOTE } else { 0.0 };
+    let (lift, under) = match phys.lift_from_under(&points, min_depth) {
+        Some(lift) => (lift, "the terrain"),
+        // Or straddling a road deck the navmesh runs under (#6651, `nvf_play::phys::deck`).
+        None => match phys.lift_onto_deck(&points, min_depth) {
+            Some(lift) => (lift, "a deck over it"),
+            None => return (nodes, false),
+        },
+    };
     let i = lift.index;
     let name = c.data.bodies.get(i).and_then(|b| b.object.node.clone()).unwrap_or_else(|| format!("body {i}"));
-    info!("ragdoll: actor {id:08X} starts with bone {name} {:.0} under the terrain: lifted {:.0} units onto {}", lift.under, lift.up, lift.onto);
+    info!("ragdoll: actor {id:08X} starts with bone {name} {:.0} under {under}: lifted {:.0} units onto {}", lift.under, lift.up, lift.onto);
     (nodes.into_iter().map(|mut n| { n.translation[2] += lift.up; n }).collect(), true)
 }
 
@@ -970,7 +982,9 @@ pub(crate) fn pose(
             let from = ragdolls.rest.remove(&id).filter(|r| r.len() == nodes.len()).unwrap_or_else(rest);
             let low = from.iter().flatten().map(|i| i.translation[2]).fold(f32::INFINITY, f32::min);
             let at = from.iter().flatten().next().map_or(first, |i| i.translation);
-            let up = phys.terrain_z(at[0], at[1]).unwrap_or(t) + LIFT_ABOVE - low;
+            // Onto what stands on the terrain there (a rock, a road deck: #6651), not into it.
+            let ground = phys.terrain_z(at[0], at[1]).unwrap_or(t);
+            let up = phys.surface_over(at[0], at[1], ground, None).0 + LIFT_ABOVE - low;
             let lifted: Vec<Option<Iso>> = from.into_iter().map(|i| i.map(|mut i| { i.translation[2] += up; i })).collect();
             phys.world.set_ragdoll_aside(id);
             ragdolls.lifted += 1;

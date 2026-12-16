@@ -369,10 +369,15 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   #1357: the two runs no longer overlap for the whole load]: the old run puts a loading
   screen up (its picture one for the save's place) and holds the game, then starts the
   new run with `--handoff <file>` and its window's place and size (`--window-at`,
-  `--size`, `--window-maximized`), and updates only 20 times a second while it waits. The
-  new run opens its window hidden; as soon as its own loading screen (or the main menu)
-  is up and drawn for 0.25 s, it shows its window over the old one, takes the focus and
-  writes the file, and loads behind its screen alone. The old run sees the file, takes it
+  `--size`, `--window-maximized`), and its mode and the area it covers on the desktop in
+  physical pixels (`--handoff-window`: the window's outer rectangle, in full screen its
+  display's, never divided by the display's scale; #8040), and updates only 20 times a
+  second while it waits. The new run puts the old window's picture over that area (the
+  cover, `handoff/cover.rs`) and opens its window hidden on the same display; as soon as
+  its own loading screen (or the main menu) is up and drawn for 0.25 s and its window is
+  in the old one's mode and place (at most 2 s more; the log line says which), it shows
+  its window over the old one, takes the focus and writes the file, and loads behind its
+  screen alone. The old run sees the file, takes it
   away, writes its exit logs and ends the process at once (not taking its world apart,
   which held its memory about 2 s more). The new run makes its game and puts the save
   back only once the file is gone (or 2 s after writing it, for an old run that died):

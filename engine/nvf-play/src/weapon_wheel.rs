@@ -231,9 +231,13 @@ impl WeaponWheel {
                 out.push(Outcome::Tap(k));
             }
         }
+        // Towards the target and no further: at the target the ease stays put. It used to
+        // fall whenever it was not below the target, so a wheel fully open eased out again
+        // on the next frame by that frame's `dt`, and a long frame (a hitch) put the game
+        // clock back at full speed behind the open wheel (#6015).
         let target = if self.open.is_some() { 1.0 } else { 0.0 };
         let step = f.dt / EASE;
-        self.ease = if target > self.ease { (self.ease + step).min(1.0) } else { (self.ease - step).max(0.0) };
+        self.ease = if target > self.ease { (self.ease + step).min(target) } else { (self.ease - step).max(target) };
         out
     }
 
@@ -1136,6 +1140,31 @@ mod tests {
         w.step(&frame(EASE));
         assert_eq!(w.time_scale(), 1.0);
         assert_eq!(w.blur(), 0.0);
+    }
+
+    /// #6015: once fully open, the wheel's slow clock holds for as long as it is open,
+    /// through ordinary frames and through a long one (a hitch). Before the fix the ease
+    /// fell on every frame it sat at 1, and a frame of `EASE` or longer put the clock back
+    /// at full speed behind the open wheel.
+    #[test]
+    fn the_slow_clock_holds_while_the_wheel_stays_open() {
+        let mut w = WeaponWheel::default();
+        let mut f = down(frame(0.0), 0);
+        f.pressed = Some(0);
+        w.step(&f);
+        assert_eq!(w.step(&down(frame(HOLD), 0)), vec![Outcome::Opened(0)]);
+        w.step(&down(frame(EASE), 0));
+        assert!((w.time_scale() - WHEEL_SCALE).abs() < 1e-6, "fully eased in");
+        for (i, dt) in [1.0 / 60.0, 1.0 / 60.0, 0.05, 0.1, EASE, 0.5, 1.0 / 60.0].into_iter().enumerate() {
+            assert!(w.step(&down(frame(dt), 0)).is_empty(), "frame {i}: nothing happens, the key is still held");
+            assert!(w.is_open());
+            assert!((w.time_scale() - WHEEL_SCALE).abs() < 1e-6, "frame {i} ({dt} s): the clock stays at {WHEEL_SCALE}, not {}", w.time_scale());
+            assert!((w.amount() - 1.0).abs() < 1e-6, "frame {i}: fully eased, as `read` needs to report the slow clock");
+        }
+        // Closed, it eases out and stays out.
+        w.step(&frame(EASE));
+        w.step(&frame(1.0 / 60.0));
+        assert_eq!(w.time_scale(), 1.0);
     }
 
     #[test]

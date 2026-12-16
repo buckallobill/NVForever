@@ -296,6 +296,22 @@ tells them apart is the process's exit code, which only another process can read
   signature, is the loss's whatever panic followed. With no panic the handler Bevy asks
   writes the same report. The player gets a message saying the graphics driver stopped
   responding and what to try (not in unattended runs), as for GPU memory running out.
+- The run then ends within a few seconds (#4926, `engine/nvforever/src/lost_exit.rs`).
+  [observed: #4926, 2026-11-28, Windows 11, RTX 5070 Ti] After a loss with no panic the
+  report was written and `AppExit` posted, yet the process stayed up until killed (288 s
+  in one run); which wait held it is not known [hypothesis: #4926 ranks a parked later
+  panic, render-world teardown and a Vulkan wait on the lost device]. [design] So the
+  order is: the crash report, then a watchdog thread (`nvf-lost-exit`), then the message
+  box, then `AppExit`. The normal shutdown usually ends the run first; if it has not 5 s
+  after the report, the watchdog writes one line (`render: the game had not closed … s
+  after the lost device's crash report; the process is ended now (exit code 1)`) and ends
+  the process with code 1, taking no engine lock beyond the run log's (200 ms at most)
+  and making no GPU call: `TerminateProcess` on itself on Windows (no DLL detach code
+  runs), `_exit` on Linux. A message box the player is reading holds the end: the 5 s
+  start when it is closed, and one left unanswered holds it 120 s at most. The exit
+  watcher records code 1 either way. Should the watchdog thread not start, the process
+  ends as soon as the player has been told. The panic hook's route to the same end arms
+  the watchdog too, before its message box.
 - [design, not built] The summary carries no `exit_code` field yet: the server's schema
   check would have to know it first. Until then the dashboard can split `native` ends by
   the log's line.

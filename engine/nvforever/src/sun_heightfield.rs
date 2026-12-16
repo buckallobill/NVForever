@@ -112,7 +112,7 @@ use fnv_world::land::{load_land, LandParts, SIDE as LAND_SIDE, SPACING};
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Instant;
 
 /// World units per texel [engineering choice: two LAND vertex steps, 16 texels a cell].
@@ -165,9 +165,18 @@ pub const STATICS_MIN_HEIGHT: f32 = 256.0;
 /// ... and at least this wide along one horizontal axis [design: poles, posts, fences and
 /// thin signs would cast a stripe a whole texel wide].
 pub const STATICS_MIN_WIDTH: f32 = 256.0;
-/// The statics' model cache holds at most this many triangles; past it the cache starts over
-/// [design: 1,000,000 triangles of 36 bytes, 36 MiB].
+/// The statics' model cache holds at most this many triangles; past it the least-recently-used
+/// models are evicted [design: 1,000,000 indexed triangles, ~20 MiB].
 pub const STATICS_MODEL_CACHE_TRIS: usize = 1_000_000;
+/// Conservative margin (game units) subtracted from [`STATICS_MIN_HEIGHT`] /
+/// [`STATICS_MIN_WIDTH`] when pre-filtering placed statics against ESM `OBND` bounds before
+/// reading their `.nif` [design: `OBND` stores integer `i16` bounds, so rounding can be a
+/// couple of units below the mesh's exact extent; exact solid mesh bounds are checked once
+/// the mesh is loaded].
+const STATICS_OBND_MARGIN: f32 = 4.0;
+/// Safety bound on parent-chain depth in [`nif_indexed_with`] (matches
+/// `nvf_assets::nif_spawn::shape_props`).
+const NIF_PARENT_CAP: usize = 512;
 /// The statics' model cache holds at most this many models [design: a bound on its entries,
 /// models without triangles included].
 pub const STATICS_MODELS: usize = 16_384;
@@ -194,6 +203,9 @@ pub type Cell = (i32, i32);
 enum CellState {
     /// Asked for, not answered yet: invalid.
     Pending,
+    /// Loaded without near-only statics (valid heights kept in place), awaiting an upgraded
+    /// load with near-only statics included.
+    Upgrading,
     /// No LAND or no heights there (or outside the worldspace): invalid for good.
     Empty,
     /// Its heights are in.
@@ -226,6 +238,8 @@ pub struct HeightGrid {
     objects: Vec<f32>,
     /// Per cell: `objects` differs from `heights` there.
     split: Vec<bool>,
+    /// Per cell: loaded with near-only statics included (`Request::near_statics`).
+    near_loaded: Vec<bool>,
     /// Contents (or the origin) changed since the last [`HeightGrid::mark_published`].
     changed: bool,
     /// The window moves when the camera's cell is more than this many cells from its centre
@@ -257,6 +271,7 @@ impl HeightGrid {
             raised: vec![false; cells * cells],
             objects: Vec::new(),
             split: vec![false; cells * cells],
+            near_loaded: vec![false; cells * cells],
             changed: false,
             recentre: RECENTRE_CELLS,
         }
@@ -358,6 +373,7 @@ impl HeightGrid {
         let mut state = vec![CellState::Pending; self.cells * self.cells];
         let mut raised = vec![false; self.cells * self.cells];
         let mut split = vec![false; self.cells * self.cells];
+        let mut near_loaded = vec![false; self.cells * self.cells];
         let mut objects = if self.objects.is_empty() { Vec::new() } else { vec![INVALID_HEIGHT; n] };
         if let Some(old) = self.origin_cell {
             let per = self.per_cell;
@@ -366,9 +382,12 @@ impl HeightGrid {
                     continue;
                 }
                 let Some(to) = self.slot_in(origin, self.cell_of_slot(old, slot)) else { continue };
-                state[to] = st;
+                // An in-flight upgrade keeps its valid heights; if the cell still needs
+                // near-only statics after the shift, `upgrade_near_statics` re-queues it.
+                state[to] = if st == CellState::Upgrading { CellState::Loaded } else { st };
                 raised[to] = self.raised[slot];
                 split[to] = self.split[slot];
+                near_loaded[to] = self.near_loaded[slot];
                 for (from, dst) in self.rows_of_slot(slot).zip(self.rows_of_slot(to)) {
                     heights[dst..dst + per].copy_from_slice(&self.heights[from..from + per]);
                     land[dst..dst + per].copy_from_slice(&self.land[from..from + per]);
@@ -381,6 +400,7 @@ impl HeightGrid {
         }
         self.objects = objects;
         self.split = split;
+        self.near_loaded = near_loaded;
         self.origin_cell = Some(origin);
         self.heights = heights;
         self.land = land;
@@ -390,10 +410,17 @@ impl HeightGrid {
         self.changed = true;
     }
 
-    /// The window's cells not answered yet, nearest the centre first.
+    /// The window's cells not answered yet (including in-flight near-statics upgrades),
+    /// nearest the centre first.
     pub fn pending_cells(&self) -> Vec<Cell> {
         let (Some(origin), Some(c)) = (self.origin_cell, self.centre()) else { return Vec::new() };
-        let mut out: Vec<Cell> = self.state.iter().enumerate().filter(|(_, &s)| s == CellState::Pending).map(|(i, _)| self.cell_of_slot(origin, i)).collect();
+        let mut out: Vec<Cell> = self
+            .state
+            .iter()
+            .enumerate()
+            .filter(|(_, &s)| matches!(s, CellState::Pending | CellState::Upgrading))
+            .map(|(i, _)| self.cell_of_slot(origin, i))
+            .collect();
         out.sort_by_key(|&(x, y)| {
             let (dx, dy) = (x - c.0, y - c.1);
             (dx.abs().max(dy.abs()), dx * dx + dy * dy, y, x)
@@ -401,9 +428,50 @@ impl HeightGrid {
         out
     }
 
-    /// Cells of the window not answered yet.
+    /// Cells of the window not answered yet (including in-flight near-statics upgrades).
     pub fn pending(&self) -> usize {
-        self.state.iter().filter(|&&s| s == CellState::Pending).count()
+        self.state.iter().filter(|&&s| matches!(s, CellState::Pending | CellState::Upgrading)).count()
+    }
+
+    /// Mark any loaded cell that `rule` publishes with [`Layer::All`] and that has not yet
+    /// loaded its near-only statics as [`CellState::Upgrading`] (keeping its valid heights
+    /// visible until the upgraded tile arrives), returning those cells nearest-first.
+    pub fn upgrade_near_statics(&mut self, rule: ObjectRule) -> Vec<Cell> {
+        let (Some(origin), Some(c)) = (self.origin_cell, self.centre()) else { return Vec::new() };
+        if !rule.wants_near_statics() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        match rule.statics {
+            Some(s) => {
+                for dy in -s.rings..=s.rings {
+                    for dx in -s.rings..=s.rings {
+                        let cell = (s.at.0 + dx, s.at.1 + dy);
+                        let Some(slot) = self.slot_in(origin, cell) else { continue };
+                        if self.state[slot] == CellState::Loaded && !self.near_loaded[slot] && rule.layer(cell) == Layer::All {
+                            self.state[slot] = CellState::Upgrading;
+                            out.push(cell);
+                        }
+                    }
+                }
+            }
+            None => {
+                for slot in 0..self.state.len() {
+                    if self.state[slot] == CellState::Loaded && !self.near_loaded[slot] {
+                        let cell = self.cell_of_slot(origin, slot);
+                        if rule.layer(cell) == Layer::All {
+                            self.state[slot] = CellState::Upgrading;
+                            out.push(cell);
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|&(x, y)| {
+            let (dx, dy) = (x - c.0, y - c.1);
+            (dx.abs().max(dy.abs()), dx * dx + dy * dy, y, x)
+        });
+        out
     }
 
     /// Take a cell's answer: its downsampled tile (`per_cell²` heights, rows south to
@@ -424,12 +492,21 @@ impl HeightGrid {
     /// [`HeightGrid::apply_tiles`] with the cell's tile without its near-only statics beside it
     /// (`objects`, the same size), when those statics raised `tile` ([`CellResult::objects`]).
     pub fn apply_layers(&mut self, cell: Cell, tile: Option<&[f32]>, land: Option<&[f32]>, objects: Option<&[f32]>) -> bool {
+        self.apply_layers_with(cell, tile, land, objects, true)
+    }
+
+    /// [`HeightGrid::apply_layers`], recording whether near-only statics were included in the
+    /// load (`near_statics`). An [`CellState::Upgrading`] slot ignores results without them.
+    pub fn apply_layers_with(&mut self, cell: Cell, tile: Option<&[f32]>, land: Option<&[f32]>, objects: Option<&[f32]>, near_statics: bool) -> bool {
         let Some(slot) = self.slot(cell) else { return false };
-        if self.state[slot] != CellState::Pending {
-            return false;
+        match self.state[slot] {
+            CellState::Pending => {}
+            CellState::Upgrading if near_statics => {}
+            _ => return false,
         }
         let Some(tile) = tile.filter(|t| t.len() == self.per_cell * self.per_cell) else {
             self.state[slot] = CellState::Empty;
+            self.near_loaded[slot] = near_statics;
             return true;
         };
         let land = land.filter(|l| l.len() == tile.len());
@@ -451,6 +528,7 @@ impl HeightGrid {
         self.state[slot] = CellState::Loaded;
         self.raised[slot] = land.is_some();
         self.split[slot] = objects.is_some();
+        self.near_loaded[slot] = near_statics;
         self.changed = true;
         true
     }
@@ -536,6 +614,7 @@ impl HeightGrid {
         self.raised.fill(false);
         self.objects = Vec::new();
         self.split.fill(false);
+        self.near_loaded.fill(false);
         self.changed = false;
     }
 }
@@ -609,6 +688,16 @@ impl ObjectRule {
             Layer::All
         }
     }
+
+    /// Whether any cell can publish [`Layer::All`] (near-only statics visible outside `cut`).
+    /// False when `statics` sits entirely inside `cut` (e.g. default `full_detail = Off` under
+    /// 8,000-unit sun shadows, where `statics_drawn_rings(0) == 2 <= cut_rings == 2`).
+    pub fn wants_near_statics(&self) -> bool {
+        match (self.statics, self.cut) {
+            (Some(s), Some(c)) if s.at == c.at => s.rings > c.rings,
+            _ => true,
+        }
+    }
 }
 
 /// The rings of cells around the camera's cell that hold every point within `reach` units
@@ -645,6 +734,8 @@ pub struct Request {
     pub generation: u64,
     pub world: u32,
     pub cell: Cell,
+    /// Whether to include near-only placed statics (not "visible when distant") in this load.
+    pub near_statics: bool,
 }
 
 /// The loader's answer: the cell's texels, `None` for no LAND.
@@ -658,6 +749,8 @@ pub struct CellResult {
     /// The cell's texels without its near-only statics (not "visible when distant"), when
     /// those raised `tile` above them (docs/design/far-shadows.md §9).
     pub objects: Option<Vec<f32>>,
+    /// Whether this load included near-only placed statics.
+    pub near_statics: bool,
 }
 
 /// Where LAND heights come from (the records; synthetic grids in tests).
@@ -674,10 +767,10 @@ pub trait HeightSource: Send + Sync {
     }
 
     /// Optional placed statics' maximum heights over the cell (docs/design/far-shadows.md §9):
-    /// two `per_cell × per_cell` tiles (rows south to north), the statics drawn at any distance
-    /// ("visible when distant") and those drawn only near the camera. `None`: no statics
-    /// (switched off, the far map, synthetic tests).
-    fn cell_statics_tiles(&self, _world: u32, _cell: Cell, _per_cell: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    /// the "visible when distant" statics' `per_cell × per_cell` tile (rows south to north),
+    /// and when `include_near` is true, optionally the near-only statics' tile beside it.
+    /// `None`: no statics (switched off, the far map, synthetic tests).
+    fn cell_statics_tiles(&self, _world: u32, _cell: Cell, _per_cell: usize, _include_near: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         None
     }
 }
@@ -809,6 +902,15 @@ pub fn rasterize_triangle_max(
     if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() || side == 0 || texel <= 0.0 {
         return;
     }
+    let min_x = v0.x.min(v1.x).min(v2.x);
+    let max_x = v0.x.max(v1.x).max(v2.x);
+    let min_y = v0.y.min(v1.y).min(v2.y);
+    let max_y = v0.y.max(v1.y).max(v2.y);
+    let span = side as f32 * texel;
+    // Reject triangles wholly outside the grid before computing cross products or stamping.
+    if max_x < origin_xy.x || min_x > origin_xy.x + span || max_y < origin_xy.y || min_y > origin_xy.y + span {
+        return;
+    }
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let normal = e1.cross(e2);
@@ -838,17 +940,17 @@ pub fn rasterize_triangle_max(
         }
     }
 
-    let min_x = v0.x.min(v1.x).min(v2.x);
-    let max_x = v0.x.max(v1.x).max(v2.x);
-    let min_y = v0.y.min(v1.y).min(v2.y);
-    let max_y = v0.y.max(v1.y).max(v2.y);
-    let x0 = (((min_x - origin_xy.x) * inv_texel).floor() as i32).clamp(0, max_idx);
-    let x1 = (((max_x - origin_xy.x) * inv_texel).floor() as i32).clamp(0, max_idx);
-    let y0 = (((min_y - origin_xy.y) * inv_texel).floor() as i32).clamp(0, max_idx);
-    let y1 = (((max_y - origin_xy.y) * inv_texel).floor() as i32).clamp(0, max_idx);
-    if x0 > x1 || y0 > y1 {
+    let raw_x0 = ((min_x - origin_xy.x) * inv_texel).floor() as i32;
+    let raw_x1 = ((max_x - origin_xy.x) * inv_texel).floor() as i32;
+    let raw_y0 = ((min_y - origin_xy.y) * inv_texel).floor() as i32;
+    let raw_y1 = ((max_y - origin_xy.y) * inv_texel).floor() as i32;
+    if raw_x1 < 0 || raw_x0 > max_idx || raw_y1 < 0 || raw_y0 > max_idx {
         return;
     }
+    let x0 = raw_x0.max(0);
+    let x1 = raw_x1.min(max_idx);
+    let y0 = raw_y0.max(0);
+    let y1 = raw_y1.min(max_idx);
 
     // Ensure positive orientation for barycentric inside test.
     let (a, b, c, inv_area2) = if area2 > 0.0 {
@@ -896,35 +998,45 @@ pub fn rasterize_lod_block_heights(
     texel: f32,
     side: usize,
 ) -> Option<Vec<f32>> {
-    let tris = nif_triangles(bytes, schema)?;
-    let mut grid = vec![INVALID_HEIGHT; side * side];
-    for [v0, v1, v2] in &tris {
-        rasterize_triangle_max(*v0, *v1, *v2, origin_xy, texel, side, &mut grid);
+    let (verts, indices) = nif_indexed_with(bytes, schema, false)?;
+    if indices.is_empty() {
+        return None;
     }
-    (!tris.is_empty()).then_some(grid)
+    let mut grid = vec![INVALID_HEIGHT; side * side];
+    for &[i0, i1, i2] in &indices {
+        rasterize_triangle_max(verts[i0 as usize], verts[i1 as usize], verts[i2 as usize], origin_xy, texel, side, &mut grid);
+    }
+    Some(grid)
 }
 
-/// A `.nif`'s triangles in the file's own space: every shape's vertices through every node
-/// above it, shapes hidden in the file (flag bit 0 on the shape or a node above it) left out
-/// ([`rasterize_lod_block_heights`]'s rules; also the placed statics' models, §9 of
-/// docs/design/far-shadows.md). `None` when the file does not parse or holds no scene object.
-pub fn nif_triangles(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<Vec<[Vec3; 3]>> {
-    nif_triangles_with(bytes, schema, false)
+/// Walk `start` up through `parent` links, stopping on a cycle or past [`NIF_PARENT_CAP`]
+/// hops (defense-in-depth matching `nvf_assets::nif_spawn::shape_props`).
+fn ancestor_chain(start: usize, parent_of: impl Fn(usize) -> Option<usize>) -> Vec<usize> {
+    let mut chain = Vec::with_capacity(8);
+    let mut cur = Some(start);
+    while let Some(b) = cur {
+        if chain.len() >= NIF_PARENT_CAP || chain.contains(&b) {
+            break;
+        }
+        chain.push(b);
+        cur = parent_of(b);
+    }
+    chain
 }
 
-/// [`nif_triangles`] for a placed static's model (`statics`, docs/design/far-shadows.md §9):
-/// also leaving out the shapes the game shows as no solid caster [design, from the shape data]:
-/// - under a node named `EditorMarker…` [documented: nif.xml BSXFlags bit 5 "EditorMarkers
-///   present"; nvf_assets nif_spawn.rs `is_editor_marker`, observed mostly without the hidden
-///   flag];
-/// - under a `NiBillboardNode` [documented: nif.xml: a node turned to face the camera; a card];
-/// - with a `NiAlphaProperty` whose blending is on [documented: nif.xml AlphaFlags bit 0]: glass,
-///   smoke, mist, light beams and glows are blended, a solid rock or wall is not (an alpha-
-///   tested cut-out, bit 9 alone, is kept).
+/// Extract a `.nif`'s solid shapes as indexed vertices and triangle indices in the file's
+/// own space. `None` when the file does not parse or holds no scene object.
 ///
-/// Particle systems are no scene shapes at all (fnv-nif `scene_objects` lists the triangle
-/// shapes alone), so they cast in neither case.
-pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<Vec<[Vec3; 3]>> {
+/// When `statics` is true (placed static models, docs/design/far-shadows.md §9), also leaves
+/// out shapes that cast nothing solid [design, from the shape data]:
+/// - under a node named `EditorMarker…` [documented: nif.xml BSXFlags bit 5 "EditorMarkers
+///   present"; `nvf_assets::nif_spawn::is_editor_marker`];
+/// - under a `NiBillboardNode` [documented: nif.xml: a camera-facing card];
+/// - whose effective `NiAlphaProperty` (inherited from ancestors down to the shape, matching
+///   `nvf_assets::nif_spawn::shape_props`) resolves through `nvf_assets::nif_spawn::alpha_mode`
+///   to a translucent mode (`Blend`, `Add`, `Multiply`; opaque and alpha-tested `Mask`
+///   cut-outs, including blended+tested shapes above `BLEND_TEST_CUT`, are kept).
+pub fn nif_indexed_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
     let nif = fnv_nif::NifFile::parse(bytes, Some(schema)).ok()?;
     let dec = fnv_nif::scene::Decoded::new(&nif, bytes, schema);
     let objects = fnv_nif::scene::scene_objects(&nif, &dec);
@@ -932,6 +1044,7 @@ pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool)
         return None;
     }
     let by_block: HashMap<usize, &fnv_nif::scene::SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    let parent_of = |b: usize| by_block.get(&b).and_then(|obj| obj.parent);
     let mut world_xforms: HashMap<usize, Affine3A> = HashMap::with_capacity(objects.len());
     for o in &objects {
         let mut chain = Vec::new();
@@ -948,8 +1061,11 @@ pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool)
                 chain.clear();
                 break;
             }
+            if chain.len() >= NIF_PARENT_CAP || chain.contains(&b) {
+                break;
+            }
             chain.push(b);
-            cur = by_block.get(&b).and_then(|obj| obj.parent);
+            cur = parent_of(b);
         }
         if !chain.is_empty() {
             let mut acc = Affine3A::IDENTITY;
@@ -962,38 +1078,47 @@ pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool)
         }
     }
 
-    let mut tris = Vec::new();
-    // Hidden in the file (flags bit 0, on the shape or a node above it): the drawn model
-    // leaves these out (nvf_assets model.rs), so they cast nothing here either.
-    let hidden = |mut b: usize| loop {
-        if dec.get(b as i32).and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0 {
-            break true;
-        }
-        match by_block.get(&b).and_then(|obj| obj.parent) {
-            Some(parent) => b = parent,
-            None => break false,
-        }
-    };
-    // A static's shapes that cast nothing solid (the doc above).
-    let not_solid = |b: usize| {
-        let blended = dec.get(b as i32).and_then(|s| s.refs("properties")).unwrap_or_default().iter().any(|&r| {
-            nif.blocks.get(r as usize).is_some_and(|p| p.type_name == "NiAlphaProperty") && dec.get(r).and_then(|a| a.int("flags")).unwrap_or(0) & 1 != 0
-        });
-        let mut up = Some(b);
-        let mut card = false;
-        while let Some(n) = up {
-            let Some(obj) = by_block.get(&n) else { break };
-            if nvf_assets::nif_spawn::is_editor_marker(obj.name.as_deref()) || dec.is_a(n, "NiBillboardNode") {
-                card = true;
-                break;
-            }
-            up = obj.parent;
-        }
-        blended || card
-    };
+    let mut verts = Vec::new();
+    let mut indices = Vec::new();
     for o in &objects {
-        if o.is_node || hidden(o.block) || (statics && not_solid(o.block)) {
+        if o.is_node {
             continue;
+        }
+        let chain = ancestor_chain(o.block, parent_of);
+        // Hidden in the file (flags bit 0, on the shape or a node above it): the drawn model
+        // leaves these out (nvf_assets model.rs), so they cast nothing here either.
+        if chain.iter().any(|&n| dec.get(n as i32).and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0) {
+            continue;
+        }
+        if statics {
+            let mut non_solid = false;
+            let mut alpha: Option<(i64, i64)> = None;
+            // Walk root-to-shape so child NiAlphaProperty overrides an ancestor's, matching
+            // `nvf_assets::nif_spawn::shape_props`.
+            for &n in chain.iter().rev() {
+                if let Some(obj) = by_block.get(&n) {
+                    if nvf_assets::nif_spawn::is_editor_marker(obj.name.as_deref()) || dec.is_a(n, "NiBillboardNode") {
+                        non_solid = true;
+                        break;
+                    }
+                }
+                if let Some(refs) = dec.get(n as i32).and_then(|s| s.refs("properties")) {
+                    for &r in refs {
+                        if nif.blocks.get(r as usize).is_some_and(|p| p.type_name == "NiAlphaProperty") {
+                            if let Some(a) = dec.get(r) {
+                                alpha = Some((a.int("flags").unwrap_or(0), a.int("threshold").unwrap_or(128)));
+                            }
+                        }
+                    }
+                }
+            }
+            if non_solid
+                || alpha.is_some_and(|(flags, threshold)| {
+                    !matches!(nvf_assets::nif_spawn::alpha_mode(flags, threshold), AlphaMode::Opaque | AlphaMode::Mask(_))
+                })
+            {
+                continue;
+            }
         }
         let Some(shape) = dec.get(o.block as i32) else { continue };
         let Some(data_ref) = shape.int("data") else { continue };
@@ -1002,20 +1127,41 @@ pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool)
         if mesh.positions.is_empty() || mesh.triangles.is_empty() {
             continue;
         }
+        let Ok(base) = u32::try_from(verts.len()) else { continue };
+        let count = mesh.positions.len();
         let xform = world_xforms.get(&o.block).copied().unwrap_or(Affine3A::IDENTITY);
-        let verts: Vec<Vec3> = mesh
-            .positions
-            .iter()
-            .map(|&p| xform.transform_point3(Vec3::from_array(p)))
-            .collect();
+        verts.extend(mesh.positions.iter().map(|&p| xform.transform_point3(Vec3::from_array(p))));
         for [i0, i1, i2] in mesh.triangles {
-            let (Some(&v0), Some(&v1), Some(&v2)) = (verts.get(i0 as usize), verts.get(i1 as usize), verts.get(i2 as usize)) else {
-                continue;
-            };
-            tris.push([v0, v1, v2]);
+            let (u0, u1, u2) = (i0 as usize, i1 as usize, i2 as usize);
+            if u0 < count && u1 < count && u2 < count {
+                indices.push([base + i0, base + i1, base + i2]);
+            }
         }
     }
-    Some(tris)
+    Some((verts, indices))
+}
+
+/// Parse a `.nif` into an indexed [`ModelMesh`] using [`nif_indexed_with`].
+pub fn nif_mesh_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<ModelMesh> {
+    let (verts, indices) = nif_indexed_with(bytes, schema, statics)?;
+    ModelMesh::from_indexed(verts, indices)
+}
+
+/// A `.nif`'s triangles in the file's own space: every shape's vertices through every node
+/// above it, shapes hidden in the file (flag bit 0 on the shape or a node above it) left out
+/// ([`rasterize_lod_block_heights`]'s rules; also the placed statics' models, §9 of
+/// docs/design/far-shadows.md). `None` when the file does not parse or holds no scene object.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn nif_triangles(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<Vec<[Vec3; 3]>> {
+    nif_triangles_with(bytes, schema, false)
+}
+
+/// [`nif_triangles`] for a placed static's model (`statics`, docs/design/far-shadows.md §9),
+/// backed by [`nif_indexed_with`].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<Vec<[Vec3; 3]>> {
+    let (verts, indices) = nif_indexed_with(bytes, schema, statics)?;
+    Some(indices.into_iter().map(|[i0, i1, i2]| [verts[i0 as usize], verts[i1 as usize], verts[i2 as usize]]).collect())
 }
 
 /// LAND heights (and under Physical lighting, cached Level-4 object LOD cliff/structure
@@ -1033,11 +1179,48 @@ pub struct RecordSource {
     statics: Option<StaticsSource>,
 }
 
+/// Validate ESM `OBND` bounds `(min, max)` in model space: finite, ordered (`lo <= hi`),
+/// and non-degenerate (`lo != hi`). Absent or all-zero OBND returns `None`, falling back to
+/// parsed mesh bounds.
+pub fn valid_obnd(bounds: Option<([f32; 3], [f32; 3])>) -> Option<(Vec3, Vec3)> {
+    let (lo, hi) = bounds?;
+    let (lo, hi) = (Vec3::from_array(lo), Vec3::from_array(hi));
+    if !lo.is_finite() || !hi.is_finite() || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z || lo == hi {
+        return None;
+    }
+    Some((lo, hi))
+}
+
+/// Conservative OBND size pre-filter before reading a `.nif`: allows [`STATICS_OBND_MARGIN`]
+/// units for `i16` OBND rounding; exact solid mesh bounds are verified with
+/// [`caster_size_passes`] once the mesh is loaded.
+pub fn obnd_may_pass(lo: Vec3, hi: Vec3) -> bool {
+    hi.z - lo.z >= STATICS_MIN_HEIGHT - STATICS_OBND_MARGIN
+        && (hi.x - lo.x).max(hi.y - lo.y) >= STATICS_MIN_WIDTH - STATICS_OBND_MARGIN
+}
+
+/// Cached static-base metadata resolved from ESM records (and VFS LOD presence check).
+#[derive(Clone, Debug)]
+struct StaticBase {
+    /// Preferred mesh path: `<model>_lod.nif` (or `<model>_lod_0.nif`) when present beside
+    /// the full model, else the full model path [design: #8226].
+    path: String,
+    /// Full model fallback when `path` is a `_lod` mesh (used if the LOD mesh fails to parse
+    /// or has no solid triangles).
+    fallback: Option<String>,
+    /// Model-space bounds `(lo, hi)` from ESM `OBND` (`from_obnd = true`) or from a previous
+    /// mesh parse (`from_obnd = false`), `None` when not yet known.
+    bounds: Option<(Vec3, Vec3)>,
+    from_obnd: bool,
+}
+
 impl RecordSource {
     /// The persistent references of worldspace `world` by the cell they stand in (as
-    /// world.rs `WorldData::set_world` indexes them), made once per worldspace.
+    /// world.rs `WorldData::set_world` indexes them), made once per worldspace. Holds the
+    /// mutex across the one-time scan so concurrent loader threads never duplicate it.
     fn persistent_refs(&self, st: &StaticsSource, world: u32) -> Arc<HashMap<Cell, Vec<u32>>> {
-        if let Some((w, map)) = st.persistent.lock().unwrap_or_else(PoisonError::into_inner).as_ref() {
+        let mut guard = st.persistent.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((w, map)) = guard.as_ref() {
             if *w == world {
                 return map.clone();
             }
@@ -1050,50 +1233,74 @@ impl RecordSource {
             }
         }
         let map = Arc::new(map);
-        *st.persistent.lock().unwrap_or_else(PoisonError::into_inner) = Some((world, map.clone()));
+        *guard = Some((world, map.clone()));
         map
     }
 
-    /// The model a base shows when it may cast as a placed static: a STAT or SCOL (not a
-    /// SpeedTree), with a model that is not a marker or an effect [design: actors, items,
-    /// doors, activators, moveable and havok clutter, lights, trees and grass are other
-    /// records and never cast here; effect meshes by their folder, a hypothesis].
-    fn static_model(&self, st: &StaticsSource, base: u32) -> Option<String> {
-        if let Some(found) = st.bases.lock().unwrap_or_else(PoisonError::into_inner).get(&base) {
-            return found.clone();
+    /// The model and bounds a base shows when it may cast as a placed static: a STAT or SCOL
+    /// (not a SpeedTree), with a model that is not a marker or an effect [design: actors,
+    /// items, doors, activators, moveable and havok clutter, lights, trees and grass are other
+    /// records and never cast here; effect meshes by their folder, a hypothesis]. Prefers
+    /// `<model>_lod.nif` (or `<model>_lod_0.nif`) when present beside the full model [design].
+    fn static_base(&self, st: &StaticsSource, game: &nvf_assets::GameData, base: u32, markers: u64) -> Option<StaticBase> {
+        {
+            let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+            if mc.sync(markers) {
+                if let Some(found) = mc.bases.get(&base) {
+                    return found.clone();
+                }
+            }
         }
-        let path = fnv_world::placed::base_object(self.lo, self.schema, base).and_then(|b| {
+        let entry = fnv_world::placed::base_object(self.lo, self.schema, base).and_then(|b| {
             if !matches!(&b.sig, b"STAT" | b"SCOL") || b.is_speedtree() {
                 return None;
             }
-            let path = b.world_model_path()?;
-            (!crate::world::is_drawn_marker(b.form_id, &path) && !path.starts_with("meshes\\effects\\")).then_some(path)
+            let full = b.world_model_path()?;
+            if crate::world::is_drawn_marker(b.form_id, &full) || full.starts_with("meshes\\effects\\") {
+                return None;
+            }
+            let (path, fallback) = match crate::distant_objects::lod_model(&full, |p| game.vfs.exists(p)) {
+                Some(lod) => (lod, Some(full)),
+                None => (full, None),
+            };
+            let bounds = valid_obnd(b.bounds);
+            Some(StaticBase { path, fallback, from_obnd: bounds.is_some(), bounds })
         });
-        let mut bases = st.bases.lock().unwrap_or_else(PoisonError::into_inner);
-        if bases.len() >= STATICS_BASES {
-            bases.clear();
+        let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+        if mc.sync(markers) {
+            if mc.bases.len() >= STATICS_BASES {
+                mc.bases.clear();
+            }
+            mc.bases.insert(base, entry.clone());
         }
-        bases.insert(base, path.clone());
-        path
+        entry
     }
 
-    /// A model's triangles, parsed once and kept ([`STATICS_MODEL_CACHE_TRIS`]).
+    /// Read and parse a static mesh (trying `path`, then `fallback` if `path` is a LOD model
+    /// that failed to parse or yielded no solid triangles) without touching `ModelCache`.
+    fn parse_static_mesh(game: &nvf_assets::GameData, path: &str, fallback: Option<&str>) -> Option<Arc<ModelMesh>> {
+        let parse = |p: &str| game.read(p).and_then(|bytes| nif_mesh_with(&bytes, &game.schema, true)).map(Arc::new);
+        parse(path).or_else(|| fallback.and_then(parse))
+    }
+
+    /// A model's indexed mesh, parsed once and kept in the LRU cache
+    /// ([`STATICS_MODEL_CACHE_TRIS`]).
     ///
     /// The cache is the only long-lived holder of a mesh (the caster lists keep paths, not
     /// meshes), so its bound is the memory's: at most [`STATICS_MODEL_CACHE_TRIS`] triangles,
     /// plus one model larger than that alone, plus what each loader thread holds while it
     /// rasterises one cell. Two threads that parse the same model at once keep the first one
     /// stored and count it once (review of the far map, finding 2).
-    fn static_mesh(&self, st: &StaticsSource, game: &nvf_assets::GameData, path: &str) -> Option<Arc<ModelMesh>> {
-        if let Some(found) = st.models.lock().unwrap_or_else(PoisonError::into_inner).meshes.get(path) {
-            return found.clone();
+    fn static_mesh(&self, st: &StaticsSource, game: &nvf_assets::GameData, path: &str, fallback: Option<&str>) -> Option<Arc<ModelMesh>> {
+        if let Some(found) = st.models.lock().unwrap_or_else(PoisonError::into_inner).get(path) {
+            return found;
         }
-        let mesh = game.read(path).and_then(|bytes| nif_triangles_with(&bytes, &game.schema, true)).and_then(ModelMesh::new).map(Arc::new);
-        st.stats.models.fetch_add(1, Ordering::Relaxed);
+        let mesh = Self::parse_static_mesh(game, path, fallback);
         let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(stored) = cache.meshes.get(path) {
-            return stored.clone();
+        if let Some(stored) = cache.get(path) {
+            return stored;
         }
+        st.stats.models.fetch_add(1, Ordering::Relaxed);
         cache.store(path, mesh.clone());
         mesh
     }
@@ -1101,38 +1308,95 @@ impl RecordSource {
     /// The casters of cell `cell`: its references and the persistent ones standing in it that
     /// pass the filters (not deleted, drawn with the cell, enabled at the start of a game, a
     /// static's model, at least [`STATICS_MIN_HEIGHT`] tall and [`STATICS_MIN_WIDTH`] wide),
-    /// made once and kept ([`STATICS_LIST_CELLS`]).
-    fn caster_list(&self, st: &StaticsSource, game: &nvf_assets::GameData, world: u32, cell: Cell) -> Arc<Vec<ListedCaster>> {
-        if let Some(found) = st.lists.lock().unwrap_or_else(PoisonError::into_inner).get(&(world, cell)) {
-            return found.clone();
-        }
-        let own = self.index.worldspaces.get(&world).and_then(|w| w.grid.get(&cell)).and_then(|id| self.index.cells.get(id)).map_or(&[][..], |c| &c.refs[..]);
-        let persistent = self.persistent_refs(st, world);
-        let mut out = Vec::new();
-        for &r in own.iter().chain(persistent.get(&cell).into_iter().flatten()) {
-            let Some(p) = self.index.placement(self.lo, self.schema, r) else { continue };
-            if p.deleted() || !crate::world::drawn_with_cell(&p) || !crate::world::enabled(self.lo, self.schema, &p, 0) {
-                continue;
+    /// made once per cell (single-flight across loader threads) and kept
+    /// ([`STATICS_LIST_CELLS`]).
+    fn caster_list(&self, st: &StaticsSource, game: &nvf_assets::GameData, world: u32, cell: Cell, markers: u64) -> Arc<Vec<ListedCaster>> {
+        let slot = {
+            let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+            if mc.sync(markers) {
+                if !mc.lists.contains_key(&(world, cell)) && mc.lists.len() >= STATICS_LIST_CELLS {
+                    mc.lists.clear();
+                }
+                Some(mc.lists.entry((world, cell)).or_insert_with(|| Arc::new(OnceLock::new())).clone())
+            } else {
+                None
             }
-            let Some(path) = p.base.and_then(|b| self.static_model(st, b)) else { continue };
-            let Some(mesh) = self.static_mesh(st, game, &path) else { continue };
-            let xform = crate::world::ref_affine(&p);
-            let (lo, hi) = world_bounds(&mesh, xform);
-            if !caster_size_passes(lo, hi) {
-                continue;
+        };
+        let build = || {
+            let own = self.index.worldspaces.get(&world).and_then(|w| w.grid.get(&cell)).and_then(|id| self.index.cells.get(id)).map_or(&[][..], |c| &c.refs[..]);
+            let persistent = self.persistent_refs(st, world);
+            let mut out = Vec::new();
+            for &r in own.iter().chain(persistent.get(&cell).into_iter().flatten()) {
+                let Some(p) = self.index.placement(self.lo, self.schema, r) else { continue };
+                if p.deleted() || !crate::world::drawn_with_cell(&p) || !crate::world::enabled(self.lo, self.schema, &p, 0) {
+                    continue;
+                }
+                let Some(base_id) = p.base else { continue };
+                let Some(base) = self.static_base(st, game, base_id, markers) else { continue };
+                let xform = crate::world::ref_affine(&p);
+                let (lo, hi, from_obnd) = if let Some((b_lo, b_hi)) = base.bounds {
+                    let (lo, hi) = transform_bounds(b_lo, b_hi, xform);
+                    let passes = if base.from_obnd { obnd_may_pass(lo, hi) } else { caster_size_passes(lo, hi) };
+                    if !passes {
+                        continue;
+                    }
+                    // Pad OBND XY slightly so integer OBND rounding never misses a cell boundary.
+                    let pad = if base.from_obnd { Vec3::new(2.0, 2.0, 0.0) } else { Vec3::ZERO };
+                    (lo - pad, hi + pad, base.from_obnd)
+                } else {
+                    // No valid OBND on this base: parse the mesh once to learn its bounds,
+                    // store the 24-byte bounds on the base, and only insert the mesh into
+                    // `ModelCache` if this placement actually passes the size filter.
+                    let cached = st.models.lock().unwrap_or_else(PoisonError::into_inner).get(&base.path);
+                    let (mesh, from_cache) = match cached {
+                        Some(m) => (m, true),
+                        None => (Self::parse_static_mesh(game, &base.path, base.fallback.as_deref()), false),
+                    };
+                    let Some(mesh) = mesh else {
+                        if !from_cache {
+                            let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
+                            if cache.get(&base.path).is_none() {
+                                st.stats.models.fetch_add(1, Ordering::Relaxed);
+                                cache.store(&base.path, None);
+                            }
+                        }
+                        let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+                        if mc.sync(markers) {
+                            mc.bases.insert(base_id, None);
+                        }
+                        continue;
+                    };
+                    {
+                        let mut mc = st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner);
+                        if mc.sync(markers) {
+                            if let Some(Some(entry)) = mc.bases.get_mut(&base_id) {
+                                entry.bounds = Some((mesh.lo, mesh.hi));
+                                entry.from_obnd = false;
+                            }
+                        }
+                    }
+                    let (lo, hi) = world_bounds(&mesh, xform);
+                    if !caster_size_passes(lo, hi) {
+                        continue;
+                    }
+                    if !from_cache {
+                        let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
+                        if cache.get(&base.path).is_none() {
+                            st.stats.models.fetch_add(1, Ordering::Relaxed);
+                            cache.store(&base.path, Some(mesh));
+                        }
+                    }
+                    (lo, hi, false)
+                };
+                let distant = fnv_world::placed::placement_visible_when_distant(self.lo, &p);
+                out.push(ListedCaster { xform, path: base.path, fallback: base.fallback, lo, hi, distant, from_obnd });
             }
-            let distant = fnv_world::placed::placement_visible_when_distant(self.lo, &p);
-            out.push(ListedCaster { xform, path, lo, hi, distant });
+            Arc::new(out)
+        };
+        match slot {
+            Some(slot) => slot.get_or_init(build).clone(),
+            None => build(),
         }
-        st.stats.casters.fetch_add(out.len() as u64, Ordering::Relaxed);
-        st.stats.distant.fetch_add(out.iter().filter(|c| c.distant).count() as u64, Ordering::Relaxed);
-        let out = Arc::new(out);
-        let mut lists = st.lists.lock().unwrap_or_else(PoisonError::into_inner);
-        if lists.len() >= STATICS_LIST_CELLS {
-            lists.clear();
-        }
-        lists.insert((world, cell), out.clone());
-        out
     }
     fn lod_meta(&self, world: u32) -> Option<LodWorldMeta> {
         let game = self.game.as_ref()?;
@@ -1157,28 +1421,50 @@ impl HeightSource for RecordSource {
         load_land(self.lo, self.schema, land, LandParts::HEIGHTS)?.heights
     }
 
-    fn cell_statics_tiles(&self, world: u32, cell: Cell, per_cell: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    fn cell_statics_tiles(&self, world: u32, cell: Cell, per_cell: usize, include_near: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
         let (st, game) = (self.statics.as_ref()?, self.game.as_ref()?);
         let started = Instant::now();
         // The cell's own casters and its eight neighbours': a static standing in the next cell
         // can reach into this one (each is rasterised only where its bounds meet the cell).
-        // A script's SetInternalMarker changes which bases are markers: the bases' answers and
-        // the lists made from them start over (cells already in the map keep theirs until they
-        // are loaded again).
+        // A script's SetInternalMarker changes which bases are markers: sync generation under
+        // the marker-caches lock so bases and lists clear atomically and stale in-flight
+        // threads never poison the cleared maps.
         let markers = crate::world::script_markers_generation();
-        if st.markers.swap(markers, Ordering::AcqRel) != markers {
-            st.bases.lock().unwrap_or_else(PoisonError::into_inner).clear();
-            st.lists.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        st.marker_caches.lock().unwrap_or_else(PoisonError::into_inner).sync(markers);
+        let lists: Vec<Arc<Vec<ListedCaster>>> =
+            (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (cell.0 + dx, cell.1 + dy))).map(|c| self.caster_list(st, game, world, c, markers)).collect();
+        // Only the casters that are needed (`include_near || c.distant`) and whose bounds meet
+        // the cell fetch their mesh from the LRU cache.
+        let mut casters = Vec::new();
+        let (mut own_casters, mut own_distant) = (0u64, 0u64);
+        for (list_idx, list) in lists.iter().enumerate() {
+            let own_cell = list_idx == 4;
+            for c in list.iter() {
+                if (!include_near && !c.distant) || !c.meets(cell) {
+                    continue;
+                }
+                let Some(mesh) = self.static_mesh(st, game, &c.path, c.fallback.as_deref()) else { continue };
+                let (lo, hi) = if c.from_obnd {
+                    let (lo, hi) = world_bounds(&mesh, c.xform);
+                    if !caster_size_passes(lo, hi) || !bounds_meet_cell(lo, hi, cell) {
+                        continue;
+                    }
+                    (lo, hi)
+                } else {
+                    (c.lo, c.hi)
+                };
+                if own_cell {
+                    own_casters += 1;
+                    if c.distant {
+                        own_distant += 1;
+                    }
+                }
+                casters.push(Caster { xform: c.xform, mesh, lo, hi, distant: c.distant });
+            }
         }
-        let lists: Vec<Arc<Vec<ListedCaster>>> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (cell.0 + dx, cell.1 + dy))).map(|c| self.caster_list(st, game, world, c)).collect();
-        // Only the casters whose bounds meet the cell fetch their mesh (from the model cache).
-        let casters: Vec<Caster> = lists
-            .iter()
-            .flat_map(|l| l.iter())
-            .filter(|c| c.meets(cell))
-            .filter_map(|c| Some(Caster { xform: c.xform, mesh: self.static_mesh(st, game, &c.path)?, lo: c.lo, hi: c.hi, distant: c.distant }))
-            .collect();
-        let tiles = rasterize_casters(casters.iter(), cell, per_cell);
+        st.stats.casters.fetch_add(own_casters, Ordering::Relaxed);
+        st.stats.distant.fetch_add(own_distant, Ordering::Relaxed);
+        let tiles = rasterize_casters_with(casters.iter(), cell, per_cell, include_near);
         st.stats.nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         tiles
     }
@@ -1247,12 +1533,14 @@ pub fn run_request(source: &dyn HeightSource, step: usize, req: Request) -> Cell
         if let Some(occ) = source.cell_occluder_tile(req.world, req.cell, per) {
             raised |= max_into(&mut t, &occ);
         }
-        if let Some((distant, near)) = source.cell_statics_tiles(req.world, req.cell, per) {
+        if let Some((distant, near)) = source.cell_statics_tiles(req.world, req.cell, per, req.near_statics) {
             raised |= max_into(&mut t, &distant);
-            let before = t.clone();
-            if max_into(&mut t, &near) {
-                raised = true;
-                objects = Some(before);
+            if let Some(near) = near {
+                let before = t.clone();
+                if max_into(&mut t, &near) {
+                    raised = true;
+                    objects = Some(before);
+                }
             }
         }
         if raised {
@@ -1260,24 +1548,61 @@ pub fn run_request(source: &dyn HeightSource, step: usize, req: Request) -> Cell
         }
         t
     });
-    CellResult { generation: req.generation, cell: req.cell, tile, land, objects }
+    CellResult { generation: req.generation, cell: req.cell, tile, land, objects, near_statics: req.near_statics }
 }
 
-/// A model's triangles in its own space ([`nif_triangles`]) and their bounds.
+/// A model's indexed geometry in its own space ([`nif_indexed_with`]) and its bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelMesh {
-    pub tris: Vec<[Vec3; 3]>,
+    pub verts: Vec<Vec3>,
+    pub indices: Vec<[u32; 3]>,
     pub lo: Vec3,
     pub hi: Vec3,
 }
 
 impl ModelMesh {
-    /// The mesh of `tris` with their bounds; `None` without a finite triangle.
+    /// Build an indexed mesh from `verts` and `indices`, dropping out-of-bounds or non-finite
+    /// triangles and computing bounds over referenced vertices. `None` without a valid triangle.
+    pub fn from_indexed(verts: Vec<Vec3>, indices: Vec<[u32; 3]>) -> Option<ModelMesh> {
+        let mut clean = Vec::with_capacity(indices.len());
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for tri in indices {
+            let (Some(&v0), Some(&v1), Some(&v2)) = (verts.get(tri[0] as usize), verts.get(tri[1] as usize), verts.get(tri[2] as usize)) else {
+                continue;
+            };
+            if !v0.is_finite() || !v1.is_finite() || !v2.is_finite() {
+                continue;
+            }
+            lo = lo.min(v0).min(v1).min(v2);
+            hi = hi.max(v0).max(v1).max(v2);
+            clean.push(tri);
+        }
+        if clean.is_empty() {
+            return None;
+        }
+        Some(ModelMesh { verts, indices: clean, lo, hi })
+    }
+
+    /// The mesh of unindexed `tris` with their bounds; `None` without a finite triangle.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(tris: Vec<[Vec3; 3]>) -> Option<ModelMesh> {
-        let tris: Vec<[Vec3; 3]> = tris.into_iter().filter(|t| t.iter().all(|v| v.is_finite())).collect();
-        let first = tris.first()?[0];
-        let (lo, hi) = tris.iter().flatten().fold((first, first), |(lo, hi), v| (lo.min(*v), hi.max(*v)));
-        Some(ModelMesh { tris, lo, hi })
+        let mut verts = Vec::with_capacity(tris.len() * 3);
+        let mut indices = Vec::with_capacity(tris.len());
+        for [a, b, c] in tris {
+            if !a.is_finite() || !b.is_finite() || !c.is_finite() {
+                continue;
+            }
+            let base = u32::try_from(verts.len()).ok()?;
+            verts.extend([a, b, c]);
+            indices.push([base, base + 1, base + 2]);
+        }
+        ModelMesh::from_indexed(verts, indices)
+    }
+
+    /// Triangle count (for [`ModelCache`] accounting).
+    pub fn tri_count(&self) -> usize {
+        self.indices.len()
     }
 }
 
@@ -1301,28 +1626,37 @@ pub struct Caster {
 pub struct ListedCaster {
     pub xform: Affine3A,
     pub path: String,
+    pub fallback: Option<String>,
     pub lo: Vec3,
     pub hi: Vec3,
     pub distant: bool,
+    /// True when `(lo, hi)` came from ESM `OBND` pre-filtering; exact solid mesh bounds are
+    /// re-checked once the mesh is loaded.
+    pub from_obnd: bool,
+}
+
+/// Whether game-space bounds `lo..hi` meet cell `cell`'s square.
+pub fn bounds_meet_cell(lo: Vec3, hi: Vec3, cell: Cell) -> bool {
+    let origin = Vec2::new(cell.0 as f32 * CELL_SIZE, cell.1 as f32 * CELL_SIZE);
+    !(hi.x < origin.x || hi.y < origin.y || lo.x > origin.x + CELL_SIZE || lo.y > origin.y + CELL_SIZE)
 }
 
 impl ListedCaster {
     /// Whether its bounds meet cell `cell`'s square.
     pub fn meets(&self, cell: Cell) -> bool {
-        let origin = Vec2::new(cell.0 as f32 * CELL_SIZE, cell.1 as f32 * CELL_SIZE);
-        !(self.hi.x < origin.x || self.hi.y < origin.y || self.lo.x > origin.x + CELL_SIZE || self.lo.y > origin.y + CELL_SIZE)
+        bounds_meet_cell(self.lo, self.hi, cell)
     }
 }
 
-/// The game-space bounds of `mesh` placed by `xform` (its bounds' eight corners).
-pub fn world_bounds(mesh: &ModelMesh, xform: Affine3A) -> (Vec3, Vec3) {
+/// Transform model-space bounds `lo..hi` into game space through `xform` (all eight corners).
+pub fn transform_bounds(lo_in: Vec3, hi_in: Vec3, xform: Affine3A) -> (Vec3, Vec3) {
     let mut lo = Vec3::splat(f32::INFINITY);
     let mut hi = Vec3::splat(f32::NEG_INFINITY);
     for i in 0..8 {
         let c = Vec3::new(
-            if i & 1 == 0 { mesh.lo.x } else { mesh.hi.x },
-            if i & 2 == 0 { mesh.lo.y } else { mesh.hi.y },
-            if i & 4 == 0 { mesh.lo.z } else { mesh.hi.z },
+            if i & 1 == 0 { lo_in.x } else { hi_in.x },
+            if i & 2 == 0 { lo_in.y } else { hi_in.y },
+            if i & 4 == 0 { lo_in.z } else { hi_in.z },
         );
         let w = xform.transform_point3(c);
         lo = lo.min(w);
@@ -1331,88 +1665,269 @@ pub fn world_bounds(mesh: &ModelMesh, xform: Affine3A) -> (Vec3, Vec3) {
     (lo, hi)
 }
 
+/// The game-space bounds of `mesh` placed by `xform` (its bounds' eight corners).
+pub fn world_bounds(mesh: &ModelMesh, xform: Affine3A) -> (Vec3, Vec3) {
+    transform_bounds(mesh.lo, mesh.hi, xform)
+}
+
 /// Whether a static with game-space bounds `lo..hi` casts into the maps: at least
 /// [`STATICS_MIN_HEIGHT`] tall and [`STATICS_MIN_WIDTH`] wide along x or y.
 pub fn caster_size_passes(lo: Vec3, hi: Vec3) -> bool {
     hi.z - lo.z >= STATICS_MIN_HEIGHT && (hi.x - lo.x).max(hi.y - lo.y) >= STATICS_MIN_WIDTH
 }
 
-/// Rasterise `casters` into cell `cell`'s two tiles (`per_cell × per_cell`, rows south to
-/// north, [`INVALID_HEIGHT`] where nothing stands): the "visible when distant" statics and
-/// the others, each triangle placed in game space and stamped by [`rasterize_triangle_max`]
-/// (its rules: nearly vertical and tiny triangles skipped, each vertex's own texel stamped).
-/// A caster whose bounds miss the cell is skipped. `None` when nothing rose above invalid.
-pub fn rasterize_casters<'a>(casters: impl Iterator<Item = &'a Caster>, cell: Cell, per_cell: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+/// Rasterise `casters` into cell `cell`'s tile(s) (`per_cell × per_cell`, rows south to
+/// north, [`INVALID_HEIGHT`] where nothing stands): the "visible when distant" statics and,
+/// when `include_near` is true, optionally the near-only statics. Each mesh's shared vertices
+/// are transformed once per caster before triangle rasterisation. `None` when nothing rose
+/// above [`INVALID_HEIGHT`].
+pub fn rasterize_casters_with<'a>(
+    casters: impl Iterator<Item = &'a Caster>,
+    cell: Cell,
+    per_cell: usize,
+    include_near: bool,
+) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
     let origin = Vec2::new(cell.0 as f32 * CELL_SIZE, cell.1 as f32 * CELL_SIZE);
     let texel = CELL_SIZE / per_cell as f32;
-    let mut distant = vec![INVALID_HEIGHT; per_cell * per_cell];
-    let mut near = vec![INVALID_HEIGHT; per_cell * per_cell];
-    let mut any = false;
+    let tile_len = per_cell * per_cell;
+    let mut distant: Option<Vec<f32>> = None;
+    let mut near: Option<Vec<f32>> = None;
+    let mut xformed = Vec::new();
     for c in casters {
-        let listed = ListedCaster { xform: c.xform, path: String::new(), lo: c.lo, hi: c.hi, distant: c.distant };
-        if !listed.meets(cell) {
+        if (!include_near && !c.distant) || !bounds_meet_cell(c.lo, c.hi, cell) {
             continue;
         }
-        let out = if c.distant { &mut distant } else { &mut near };
-        for [a, b, d] in &c.mesh.tris {
-            let (a, b, d) = (c.xform.transform_point3(*a), c.xform.transform_point3(*b), c.xform.transform_point3(*d));
-            rasterize_triangle_max(a, b, d, origin, texel, per_cell, out);
+        xformed.clear();
+        xformed.extend(c.mesh.verts.iter().map(|&v| c.xform.transform_point3(v)));
+        let out = if c.distant {
+            distant.get_or_insert_with(|| vec![INVALID_HEIGHT; tile_len])
+        } else {
+            near.get_or_insert_with(|| vec![INVALID_HEIGHT; tile_len])
+        };
+        for &[i0, i1, i2] in &c.mesh.indices {
+            rasterize_triangle_max(xformed[i0 as usize], xformed[i1 as usize], xformed[i2 as usize], origin, texel, per_cell, out);
         }
-        any = true;
     }
-    any.then_some((distant, near))
+    let has_distant = distant.as_ref().is_some_and(|v| v.iter().any(|&h| h > INVALID_HEIGHT));
+    let has_near = near.as_ref().is_some_and(|v| v.iter().any(|&h| h > INVALID_HEIGHT));
+    if !has_distant && !has_near {
+        return None;
+    }
+    let distant_tile = if has_distant { distant.unwrap() } else { vec![INVALID_HEIGHT; tile_len] };
+    let near_tile = has_near.then(|| near.unwrap());
+    Some((distant_tile, near_tile))
+}
+
+/// [`rasterize_casters_with`] with `include_near = true`, returning both tiles.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn rasterize_casters<'a>(casters: impl Iterator<Item = &'a Caster>, cell: Cell, per_cell: usize) -> Option<(Vec<f32>, Vec<f32>)> {
+    let (distant, near) = rasterize_casters_with(casters, cell, per_cell, true)?;
+    Some((distant, near.unwrap_or_else(|| vec![INVALID_HEIGHT; per_cell * per_cell])))
 }
 
 /// What the statics' loading did since it was last read (the build line).
 #[derive(Default)]
 pub struct StaticsStats {
-    /// Casters found (each cell's list counted once), and those "visible when distant".
+    /// Casters rasterised (each cell's own casters counted once), and those "visible when
+    /// distant".
     pub casters: AtomicU64,
     pub distant: AtomicU64,
-    /// Models read and parsed.
+    /// Models read and parsed (each distinct model counted once when stored).
     pub models: AtomicU64,
     /// Time in the statics' loading, summed over the loader threads (nanoseconds).
     pub nanos: AtomicU64,
 }
 
-/// The statics' model cache.
-#[derive(Default)]
-struct ModelCache {
-    meshes: HashMap<String, Option<Arc<ModelMesh>>>,
+/// One node in [`ModelCache`]'s intrusive LRU doubly-linked list.
+struct ModelNode {
+    path: String,
+    mesh: Option<Arc<ModelMesh>>,
     tris: usize,
+    prev: Option<usize>,
+    next: Option<usize>,
+}
+
+/// LRU cache for parsed static [`ModelMesh`]es bounded by both entry count (`max_models`) and
+/// total triangle count (`max_tris`). Evicts the least-recently-used entries one by one
+/// instead of clearing the whole cache on overflow.
+struct ModelCache {
+    index: HashMap<String, usize>,
+    nodes: Vec<Option<ModelNode>>,
+    free: Vec<usize>,
+    head: Option<usize>,
+    tail: Option<usize>,
+    tris: usize,
+    max_models: usize,
+    max_tris: usize,
+}
+
+impl Default for ModelCache {
+    fn default() -> ModelCache {
+        ModelCache::with_caps(STATICS_MODELS, STATICS_MODEL_CACHE_TRIS)
+    }
 }
 
 impl ModelCache {
-    /// Keep `mesh` for `path` (not stored yet), starting over first when it would pass
-    /// [`STATICS_MODEL_CACHE_TRIS`]: a model larger than the cap alone is stored alone.
-    fn store(&mut self, path: &str, mesh: Option<Arc<ModelMesh>>) {
-        let tris = mesh.as_ref().map_or(0, |m| m.tris.len());
-        if self.tris + tris > STATICS_MODEL_CACHE_TRIS || self.meshes.len() >= STATICS_MODELS {
-            self.meshes.clear();
-            self.tris = 0;
+    fn with_caps(max_models: usize, max_tris: usize) -> ModelCache {
+        ModelCache {
+            index: HashMap::new(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: None,
+            tail: None,
+            tris: 0,
+            max_models: max_models.max(1),
+            max_tris,
         }
+    }
+
+    fn detach(&mut self, id: usize) {
+        let (prev, next) = {
+            let n = self.nodes[id].as_ref().unwrap();
+            (n.prev, n.next)
+        };
+        if let Some(p) = prev {
+            self.nodes[p].as_mut().unwrap().next = next;
+        } else {
+            self.head = next;
+        }
+        if let Some(nx) = next {
+            self.nodes[nx].as_mut().unwrap().prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        let n = self.nodes[id].as_mut().unwrap();
+        n.prev = None;
+        n.next = None;
+    }
+
+    fn push_front(&mut self, id: usize) {
+        let old_head = self.head;
+        {
+            let n = self.nodes[id].as_mut().unwrap();
+            n.prev = None;
+            n.next = old_head;
+        }
+        if let Some(h) = old_head {
+            self.nodes[h].as_mut().unwrap().prev = Some(id);
+        } else {
+            self.tail = Some(id);
+        }
+        self.head = Some(id);
+    }
+
+    fn evict_lru(&mut self) -> bool {
+        let Some(id) = self.tail else { return false };
+        self.detach(id);
+        if let Some(node) = self.nodes[id].take() {
+            self.index.remove(&node.path);
+            self.tris = self.tris.saturating_sub(node.tris);
+            self.free.push(id);
+        }
+        true
+    }
+
+    /// Look up `path`, promoting it to most-recently-used on hit.
+    fn get(&mut self, path: &str) -> Option<Option<Arc<ModelMesh>>> {
+        let &id = self.index.get(path)?;
+        if self.head != Some(id) {
+            self.detach(id);
+            self.push_front(id);
+        }
+        Some(self.nodes[id].as_ref().unwrap().mesh.clone())
+    }
+
+    /// Store `mesh` for `path`, evicting least-recently-used entries until within `max_tris`
+    /// and `max_models`. A single model larger than `max_tris` is stored alone.
+    fn store(&mut self, path: &str, mesh: Option<Arc<ModelMesh>>) {
+        let tris = mesh.as_ref().map_or(0, |m| m.tri_count());
+        if let Some(&id) = self.index.get(path) {
+            let old_tris = self.nodes[id].as_ref().unwrap().tris;
+            self.tris = self.tris.saturating_sub(old_tris);
+            {
+                let n = self.nodes[id].as_mut().unwrap();
+                n.mesh = mesh;
+                n.tris = tris;
+            }
+            self.tris += tris;
+            if self.head != Some(id) {
+                self.detach(id);
+                self.push_front(id);
+            }
+            while self.index.len() > 1 && self.tris > self.max_tris {
+                if self.tail == Some(id) {
+                    break;
+                }
+                self.evict_lru();
+            }
+            return;
+        }
+        while !self.index.is_empty() && (self.tris + tris > self.max_tris || self.index.len() >= self.max_models) {
+            self.evict_lru();
+        }
+        let key = path.to_string();
+        let node = ModelNode { path: key.clone(), mesh, tris, prev: None, next: None };
+        let id = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = Some(node);
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(Some(node));
+            slot
+        };
+        self.index.insert(key, id);
         self.tris += tris;
-        self.meshes.insert(path.to_string(), mesh);
+        self.push_front(id);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, path: &str) -> bool {
+        self.index.contains_key(path)
+    }
+}
+
+/// Marker-generation-scoped caches (`bases` and single-flight per-cell `lists`). Kept under
+/// one lock so a `SetInternalMarker` generation bump clears both atomically and stale threads
+/// cannot insert outdated entries after a clear.
+#[derive(Default)]
+struct MarkerCaches {
+    generation: u64,
+    bases: HashMap<u32, Option<StaticBase>>,
+    lists: CasterLists,
+}
+
+impl MarkerCaches {
+    /// Advance to `markers` if newer (clearing `bases` and `lists` atomically). Returns true
+    /// iff `markers` is still the current generation.
+    fn sync(&mut self, markers: u64) -> bool {
+        if markers > self.generation {
+            self.generation = markers;
+            self.bases.clear();
+            self.lists.clear();
+        }
+        self.generation == markers
     }
 }
 
 /// The placed statics' caches behind [`RecordSource::cell_statics_tiles`] [design]: the
-/// bases' models, the models' triangles, each cell's casters and the worldspace's persistent
-/// references by cell. Locks are taken to look up and to store, never across a read or a parse.
+/// bases' models, the models' indexed meshes, each cell's casters and the worldspace's
+/// persistent references by cell. Locks are taken to look up and to store, never across a
+/// NIF read or parse.
 #[derive(Default)]
 struct StaticsSource {
-    bases: Mutex<HashMap<u32, Option<String>>>,
+    marker_caches: Mutex<MarkerCaches>,
     models: Mutex<ModelCache>,
-    lists: Mutex<CasterLists>,
     persistent: Mutex<Option<PersistentRefs>>,
     stats: Arc<StaticsStats>,
-    /// The scripts' marker generation the bases and lists were made under
-    /// (`world::script_markers_generation`).
-    markers: AtomicU64,
 }
 
-/// Each cell's casters, by worldspace and cell.
-type CasterLists = HashMap<(u32, Cell), Arc<Vec<ListedCaster>>>;
+/// Each cell's casters, by worldspace and cell, single-flight via [`OnceLock`].
+type CasterLists = HashMap<(u32, Cell), Arc<OnceLock<Arc<Vec<ListedCaster>>>>>;
 /// A worldspace's persistent references by the cell they stand in.
 type PersistentRefs = (u32, Arc<HashMap<Cell, Vec<u32>>>);
 
@@ -1462,18 +1977,43 @@ impl HeightTracker {
 
     /// Follow the camera's cell; when the window was placed or moved, the requests for all
     /// its pending cells, nearest first (they replace the loader's queue).
+    #[cfg_attr(not(test), allow(dead_code))] // production callers use `follow_for_rule`
     pub fn follow(&mut self, at: Cell) -> Option<Vec<Request>> {
+        self.follow_for_rule(at, ObjectRule::default())
+    }
+
+    /// [`HeightTracker::follow`], marking each request `near_statics = true` only when `rule`
+    /// publishes that cell with [`Layer::All`].
+    pub fn follow_for_rule(&mut self, at: Cell, rule: ObjectRule) -> Option<Vec<Request>> {
         let world = self.world?;
         if !self.grid.follow(at) {
             return None;
         }
         let generation = self.generation;
-        Some(self.grid.pending_cells().into_iter().map(|cell| Request { generation, world, cell }).collect())
+        Some(
+            self.grid
+                .pending_cells()
+                .into_iter()
+                .map(|cell| Request { generation, world, cell, near_statics: rule.layer(cell) == Layer::All })
+                .collect(),
+        )
+    }
+
+    /// Request upgraded loads (with near-only statics) for any already-loaded cell that `rule`
+    /// now publishes with [`Layer::All`] and that was previously loaded without them.
+    pub fn upgrade_near_statics(&mut self, rule: ObjectRule) -> Option<Vec<Request>> {
+        let world = self.world?;
+        let cells = self.grid.upgrade_near_statics(rule);
+        if cells.is_empty() {
+            return None;
+        }
+        let generation = self.generation;
+        Some(cells.into_iter().map(|cell| Request { generation, world, cell, near_statics: true }).collect())
     }
 
     /// Take a loader result; false when it is of an earlier generation or no longer wanted.
     pub fn accept(&mut self, r: CellResult) -> bool {
-        r.generation == self.generation && self.grid.apply_layers(r.cell, r.tile.as_deref(), r.land.as_deref(), r.objects.as_deref())
+        r.generation == self.generation && self.grid.apply_layers_with(r.cell, r.tile.as_deref(), r.land.as_deref(), r.objects.as_deref(), r.near_statics)
     }
 }
 
@@ -1516,6 +2056,19 @@ impl Loader {
     /// Make `want` (the first to load first) the waiting requests.
     pub fn schedule(&self, want: Vec<Request>) {
         self.shared.queue().waiting = want.into();
+        self.shared.wake.notify_all();
+    }
+
+    /// Push `want` ahead of any waiting requests (preserving `want`'s own priority order).
+    pub fn prepend(&self, want: Vec<Request>) {
+        if want.is_empty() {
+            return;
+        }
+        let mut q = self.shared.queue();
+        for req in want.into_iter().rev() {
+            q.waiting.push_front(req);
+        }
+        drop(q);
         self.shared.wake.notify_all();
     }
 
@@ -1934,10 +2487,24 @@ fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Asset
         field.clear();
         info!("{tag}: worldspace {:08X}, generation {}", f.world.world, w.tracker.generation());
     }
-    if let Some(requests) = f.at.and_then(|at| w.tracker.follow(at)) {
+    // The object occluders stay out of the cells the sun's cascades reach (#6482): the
+    // last cascade's far bound, while the sun casts shadow maps. The far map keeps them only
+    // within the object blocks' drawn reach.
+    let cut = f.at.zip(f.reach.and_then(object_cut_rings)).map(|(at, rings)| ObjectCut { at, rings });
+    let reach = if w.spec.far { f.at.zip(far_object_rings()).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
+    // The statics drawn only near the camera stay within their drawn reach (§9 of
+    // docs/design/far-shadows.md); without statics loaded there are none to leave out.
+    let statics_reach = if w.statics { f.at.zip(f.statics_rings).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
+    let rule = ObjectRule { cut, reach, statics: statics_reach };
+    if let Some(requests) = f.at.and_then(|at| w.tracker.follow_for_rule(at, rule)) {
         w.placed = Instant::now();
         w.built_told = false;
         w.loader.schedule(requests);
+    }
+    if w.statics {
+        if let Some(upgrades) = w.tracker.upgrade_near_statics(rule) {
+            w.loader.prepend(upgrades);
+        }
     }
     let mut taken = 0;
     for _ in 0..RESULTS_SCANNED_PER_FRAME {
@@ -1950,15 +2517,6 @@ fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Asset
             taken += 1;
         }
     }
-    // The object occluders stay out of the cells the sun's cascades reach (#6482): the
-    // last cascade's far bound, while the sun casts shadow maps. The far map keeps them only
-    // within the object blocks' drawn reach.
-    let cut = f.at.zip(f.reach.and_then(object_cut_rings)).map(|(at, rings)| ObjectCut { at, rings });
-    let reach = if w.spec.far { f.at.zip(far_object_rings()).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
-    // The statics drawn only near the camera stay within their drawn reach (§9 of
-    // docs/design/far-shadows.md); without statics loaded there are none to leave out.
-    let statics_reach = if w.statics { f.at.zip(f.statics_rings).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
-    let rule = ObjectRule { cut, reach, statics: statics_reach };
     let pending = w.tracker.grid.pending();
     let due = pending == 0 || w.last_publish.is_none_or(|t| t.elapsed().as_secs_f32() >= PUBLISH_INTERVAL_SECS);
     if (w.tracker.grid.changed() || w.tracker.grid.rule_differs(w.rule, rule)) && due && !f.hold {
@@ -2396,7 +2954,7 @@ mod tests {
     fn height_loader_threads_return_every_request() {
         let src: Arc<dyn HeightSource> = Arc::new(Synthetic(|_, (x, _)| (x != 3).then_some(5.0)));
         let loader = Loader::new(src, 2, 1);
-        let reqs: Vec<Request> = (0..8).map(|x| Request { generation: 4, world: 1, cell: (x, -1) }).collect();
+        let reqs: Vec<Request> = (0..8).map(|x| Request { generation: 4, world: 1, cell: (x, -1), near_statics: true }).collect();
         loader.schedule(reqs);
         let mut got = Vec::new();
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
@@ -2651,7 +3209,7 @@ mod tests {
 
     #[test]
     fn run_request_max_merges_occluders() {
-        let req = Request { generation: 3, world: 1, cell: (-2, 5) };
+        let req = Request { generation: 3, world: 1, cell: (-2, 5), near_statics: true };
         let step = 2;
         let per = (LAND_SIDE - 1) / step;
         // Raises above LAND, lower ones and invalid texels leave LAND alone.
@@ -3047,8 +3605,8 @@ mod tests {
             self.occ.clone()
         }
 
-        fn cell_statics_tiles(&self, _: u32, _: Cell, _: usize) -> Option<(Vec<f32>, Vec<f32>)> {
-            Some((self.distant.clone(), self.near.clone()))
+        fn cell_statics_tiles(&self, _: u32, _: Cell, _: usize, include_near: bool) -> Option<(Vec<f32>, Option<Vec<f32>>)> {
+            Some((self.distant.clone(), include_near.then(|| self.near.clone())))
         }
     }
 
@@ -3057,7 +3615,7 @@ mod tests {
     /// rise above that and keep the tile without them beside it.
     #[test]
     fn statics_and_blocks_do_not_double() {
-        let req = Request { generation: 1, world: 1, cell: (0, 0) };
+        let req = Request { generation: 1, world: 1, cell: (0, 0), near_statics: true };
         let step = 1;
         let per = (LAND_SIDE - 1) / step;
         let none = vec![INVALID_HEIGHT; per * per];
@@ -3129,7 +3687,7 @@ mod tests {
     fn worldspace_change_drops_finished_answers() {
         let src: Arc<dyn HeightSource> = Arc::new(Synthetic(|_, _| None));
         let loader = Loader::new(src, 2, 1);
-        loader.schedule((0..64).map(|x| Request { generation: 1, world: 1, cell: (x, 0) }).collect());
+        loader.schedule((0..64).map(|x| Request { generation: 1, world: 1, cell: (x, 0), near_statics: true }).collect());
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
         while loader.shared.queue().done.len() < 64 && Instant::now() < deadline {
             std::thread::yield_now();
@@ -3137,6 +3695,409 @@ mod tests {
         assert_eq!(loader.shared.queue().done.len(), 64);
         loader.clear_done();
         assert!(loader.try_recv().is_none());
+    }
+
+    #[test]
+    fn rasterize_triangle_max_culls_off_grid_triangles_before_clamping() {
+        let (side, texel) = (4, 128.0);
+        let span = side as f32 * texel;
+        let origin = Vec2::new(1024.0, 2048.0);
+        // Triangles outside each of the four grid edges, including right past the edge:
+        // none may touch any texel.
+        let outside = [
+            [Vec3::new(origin.x - 300.0, origin.y + 50.0, 500.0), Vec3::new(origin.x - 10.0, origin.y + 50.0, 500.0), Vec3::new(origin.x - 10.0, origin.y + 300.0, 500.0)],
+            [Vec3::new(origin.x + span + 1.0, origin.y + 50.0, 500.0), Vec3::new(origin.x + span + 300.0, origin.y + 50.0, 500.0), Vec3::new(origin.x + span + 1.0, origin.y + 300.0, 500.0)],
+            [Vec3::new(origin.x + 50.0, origin.y - 300.0, 500.0), Vec3::new(origin.x + 300.0, origin.y - 300.0, 500.0), Vec3::new(origin.x + 50.0, origin.y - 1.0, 500.0)],
+            [Vec3::new(origin.x + 50.0, origin.y + span + 1.0, 500.0), Vec3::new(origin.x + 300.0, origin.y + span + 1.0, 500.0), Vec3::new(origin.x + 50.0, origin.y + span + 300.0, 500.0)],
+            // Touching `origin.x + span` exactly: `floor(span / texel) == side > max_idx`, outside.
+            [Vec3::new(origin.x + span, origin.y + 50.0, 500.0), Vec3::new(origin.x + span + 300.0, origin.y + 50.0, 500.0), Vec3::new(origin.x + span, origin.y + 300.0, 500.0)],
+        ];
+        let mut grid = vec![INVALID_HEIGHT; side * side];
+        for [a, b, c] in outside {
+            rasterize_triangle_max(a, b, c, origin, texel, side, &mut grid);
+        }
+        assert!(grid.iter().all(|&h| h == INVALID_HEIGHT), "off-grid triangles must not stamp any texel");
+
+        // A triangle whose corner touches `origin` itself still stamps texel (0, 0).
+        rasterize_triangle_max(
+            Vec3::new(origin.x - 200.0, origin.y - 200.0, 300.0),
+            Vec3::new(origin.x, origin.y - 200.0, 300.0),
+            Vec3::new(origin.x, origin.y, 450.0),
+            origin,
+            texel,
+            side,
+            &mut grid,
+        );
+        assert_eq!(grid[0], 450.0);
+        assert!(grid[1..].iter().all(|&h| h == INVALID_HEIGHT));
+    }
+
+    #[test]
+    fn model_mesh_indexed_matches_unindexed_rasterization() {
+        let lo = Vec3::new(200.0, 300.0, 0.0);
+        let hi = Vec3::new(700.0, 800.0, 650.0);
+        let unindexed = box_mesh(lo, hi);
+        let verts = vec![
+            Vec3::new(lo.x, lo.y, lo.z),
+            Vec3::new(hi.x, lo.y, lo.z),
+            Vec3::new(hi.x, hi.y, lo.z),
+            Vec3::new(lo.x, hi.y, lo.z),
+            Vec3::new(lo.x, lo.y, hi.z),
+            Vec3::new(hi.x, lo.y, hi.z),
+            Vec3::new(hi.x, hi.y, hi.z),
+            Vec3::new(lo.x, hi.y, hi.z),
+        ];
+        let indices = vec![
+            [4, 5, 6], [4, 6, 7],
+            [0, 1, 5], [0, 5, 4],
+            [1, 2, 6], [1, 6, 5],
+            [2, 3, 7], [2, 7, 6],
+            [3, 0, 4], [3, 4, 7],
+            // Bad triangles (out-of-bounds index) are silently filtered out.
+            [0, 1, 99],
+        ];
+        let indexed = ModelMesh::from_indexed(verts, indices).unwrap();
+        assert_eq!(indexed.verts.len(), 8);
+        assert_eq!(indexed.tri_count(), 10);
+        assert_eq!((indexed.lo, indexed.hi), (unindexed.lo, unindexed.hi));
+
+        let xform = Affine3A::from_rotation_z(0.4) * Affine3A::from_translation(Vec3::new(1000.0, 1000.0, 0.0));
+        let (blo, bhi) = world_bounds(&indexed, xform);
+        assert_eq!((blo, bhi), world_bounds(&unindexed, xform));
+        let c_idx = Caster { xform, mesh: Arc::new(indexed), lo: blo, hi: bhi, distant: true };
+        let c_uni = Caster { xform, mesh: Arc::new(unindexed), lo: blo, hi: bhi, distant: true };
+        assert_eq!(
+            rasterize_casters([&c_idx].into_iter(), (0, 0), 32),
+            rasterize_casters([&c_uni].into_iter(), (0, 0), 32),
+        );
+        // With `include_near = false`, near-only casters are skipped and return None.
+        let near_only = Caster { distant: false, ..c_idx };
+        assert!(rasterize_casters_with([&near_only].into_iter(), (0, 0), 32, false).is_none());
+    }
+
+    #[test]
+    fn model_cache_lru_evicts_least_recently_used_and_respects_caps() {
+        let mk = |n: usize| {
+            let tri = [Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 100.0, 100.0)];
+            Arc::new(ModelMesh::new(vec![tri; n]).unwrap())
+        };
+        let mut cache = ModelCache::with_caps(3, 10);
+        cache.store("a.nif", Some(mk(4)));
+        cache.store("b.nif", Some(mk(4)));
+        assert_eq!((cache.len(), cache.tris), (2, 8));
+        // Touching "a.nif" promotes it to MRU so "b.nif" becomes the LRU victim.
+        assert!(cache.get("a.nif").is_some());
+        cache.store("c.nif", Some(mk(4)));
+        assert!(cache.contains("a.nif") && cache.contains("c.nif") && !cache.contains("b.nif"));
+        assert_eq!((cache.len(), cache.tris), (2, 8));
+
+        // Entry-count cap: three 1-tri models fill cap=3; a 4th evicts the LRU only.
+        let mut by_count = ModelCache::with_caps(3, 100);
+        by_count.store("1.nif", Some(mk(1)));
+        by_count.store("2.nif", Some(mk(1)));
+        by_count.store("3.nif", Some(mk(1)));
+        assert!(by_count.get("1.nif").is_some()); // LRU order: 2 (oldest), 3, 1 (newest)
+        by_count.store("4.nif", Some(mk(1)));
+        assert_eq!(by_count.len(), 3);
+        assert!(!by_count.contains("2.nif") && by_count.contains("1.nif") && by_count.contains("3.nif") && by_count.contains("4.nif"));
+
+        // Re-storing an existing key does not double-count triangles.
+        by_count.store("4.nif", Some(mk(5)));
+        assert_eq!((by_count.len(), by_count.tris), (3, 7));
+
+        // A single model larger than `max_tris` evicts everything else and is stored alone.
+        cache.store("huge.nif", Some(mk(25)));
+        assert_eq!((cache.len(), cache.tris), (1, 25));
+        assert!(cache.contains("huge.nif") && !cache.contains("a.nif") && !cache.contains("c.nif"));
+    }
+
+    #[test]
+    fn obnd_pre_filter_and_fallback_rules() {
+        assert_eq!(valid_obnd(None), None);
+        assert_eq!(valid_obnd(Some(([0.0; 3], [0.0; 3]))), None, "all-zero unset OBND falls back");
+        assert_eq!(valid_obnd(Some(([5.0; 3], [5.0; 3]))), None, "zero-volume point OBND falls back");
+        assert_eq!(valid_obnd(Some(([10.0, 0.0, 0.0], [5.0, 10.0, 10.0]))), None, "inverted OBND falls back");
+        assert_eq!(valid_obnd(Some(([f32::NAN, 0.0, 0.0], [10.0; 3]))), None);
+        let ok = valid_obnd(Some(([-100.0, -100.0, 0.0], [200.0, 200.0, 300.0]))).unwrap();
+        assert_eq!(ok, (Vec3::new(-100.0, -100.0, 0.0), Vec3::new(200.0, 200.0, 300.0)));
+
+        // Small clutter / poles rejected without reading NIF; borderline 253 passes margin.
+        assert!(!obnd_may_pass(Vec3::ZERO, Vec3::new(80.0, 80.0, 80.0)));
+        assert!(!obnd_may_pass(Vec3::ZERO, Vec3::new(40.0, 40.0, 500.0)), "thin pole");
+        assert!(!obnd_may_pass(Vec3::ZERO, Vec3::new(500.0, 500.0, 40.0)), "flat slab");
+        assert!(obnd_may_pass(Vec3::ZERO, Vec3::new(253.0, 100.0, 253.0)), "within 4-unit OBND rounding margin");
+        let (slo, shi) = transform_bounds(Vec3::ZERO, Vec3::new(100.0, 100.0, 100.0), Affine3A::from_scale(Vec3::splat(3.0)));
+        assert!(obnd_may_pass(slo, shi), "3x scaled static passes");
+    }
+
+    #[test]
+    fn near_statics_skipped_when_inside_cut_and_upgraded_on_demand() {
+        let default_day = ObjectRule {
+            cut: Some(ObjectCut { at: (0, 0), rings: 2 }),
+            reach: None,
+            statics: Some(ObjectCut { at: (0, 0), rings: 2 }),
+        };
+        assert!(!default_day.wants_near_statics(), "default full_detail=Off sits inside 8,000-unit cut");
+        let full_detail = ObjectRule {
+            cut: Some(ObjectCut { at: (0, 0), rings: 2 }),
+            reach: None,
+            statics: Some(ObjectCut { at: (0, 0), rings: 4 }),
+        };
+        assert!(full_detail.wants_near_statics());
+        let no_sun_shadows = ObjectRule { cut: None, reach: None, statics: Some(ObjectCut { at: (0, 0), rings: 2 }) };
+        assert!(no_sun_shadows.wants_near_statics());
+
+        let mut t = HeightTracker::new(PHYSICAL_TEXEL, PHYSICAL_SIDE);
+        t.begin(1);
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        let none = vec![INVALID_HEIGHT; per * per];
+        let (mut rock, mut house) = (none.clone(), none.clone());
+        rock[0] = 900.0;
+        house[1] = 600.0;
+        let src = WithStatics { occ: None, distant: rock, near: house };
+
+        // Under default daytime rule, no cell asks for near-only statics and `objects` is never allocated.
+        let reqs = t.follow_for_rule((0, 0), default_day).unwrap();
+        assert!(reqs.iter().all(|r| !r.near_statics));
+        for r in reqs {
+            assert!(t.accept(run_request(&src, step, r)));
+        }
+        assert!(t.grid.objects.is_empty(), "HeightGrid::objects stays unallocated when near statics are skipped");
+        assert!(t.upgrade_near_statics(default_day).is_none());
+
+        // Switching to full_detail = 9x9 upgrades only the 9x9 - 5x5 = 56 cells in rings 3..=4,
+        // keeping their valid heights in place while Upgrading.
+        let upgrades = t.upgrade_near_statics(full_detail).unwrap();
+        assert_eq!(upgrades.len(), 9 * 9 - 5 * 5);
+        assert!(upgrades.iter().all(|r| r.near_statics));
+        let sample = upgrades[0];
+        let idx_rock = t.grid.texel_index(sample.cell.0 as f32 * CELL_SIZE + 1.0, sample.cell.1 as f32 * CELL_SIZE + 1.0).unwrap();
+        assert_eq!((t.grid.valid()[idx_rock], t.grid.heights()[idx_rock]), (1, 900.0), "valid heights stay visible during upgrade");
+        // A stale non-near result arriving during Upgrading is ignored.
+        assert!(!t.accept(run_request(&src, step, Request { near_statics: false, ..sample })));
+        for r in upgrades {
+            assert!(t.accept(run_request(&src, step, r)));
+        }
+        assert!(!t.grid.objects.is_empty());
+        let mut out = Vec::new();
+        t.grid.heights_rule(full_detail, &mut out);
+        let idx_house = t.grid.texel_index(sample.cell.0 as f32 * CELL_SIZE + 1.0 + PHYSICAL_TEXEL, sample.cell.1 as f32 * CELL_SIZE + 1.0).unwrap();
+        assert_eq!((out[idx_rock], out[idx_house]), (900.0, 600.0));
+        // Second call has nothing left to upgrade.
+        assert!(t.upgrade_near_statics(full_detail).is_none());
+    }
+
+    #[test]
+    fn marker_generation_guards_stale_cache_inserts() {
+        let mut mc = MarkerCaches::default();
+        assert!(mc.sync(0));
+        mc.bases.insert(1, None);
+        mc.lists.insert((1, (0, 0)), Arc::new(OnceLock::new()));
+        // Bumping generation clears both maps atomically.
+        assert!(mc.sync(2));
+        assert!(mc.bases.is_empty() && mc.lists.is_empty());
+        // A stale thread from generation 1 sees `sync(1) == false` and cannot poison gen 2.
+        assert!(!mc.sync(1));
+        assert_eq!(mc.generation, 2);
+    }
+
+    #[test]
+    fn ancestor_chain_stops_on_cycle_and_depth_cap() {
+        // Explicit 2-node cycle: 1 -> 2 -> 1.
+        let cycle = |b: usize| match b {
+            1 => Some(2),
+            2 => Some(1),
+            _ => None,
+        };
+        assert_eq!(ancestor_chain(1, cycle), vec![1, 2]);
+        // Deep acyclic chain capped at NIF_PARENT_CAP.
+        let deep = |b: usize| (b < 10_000).then_some(b + 1);
+        assert_eq!(ancestor_chain(0, deep).len(), NIF_PARENT_CAP);
+    }
+
+    // Minimal synthetic NIF 20.2.0.7 (BS version 34) builder for testing `nif_triangles_with`
+    // without game data, following `crates/fnv-nif/tests/synthetic.rs`.
+    mod syn_nif {
+        fn w32(out: &mut Vec<u8>, vals: &[u32]) {
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        fn f32s(out: &mut Vec<u8>, vals: &[f32]) {
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        pub fn av_object(name: u32, flags: u32, properties: &[u32]) -> Vec<u8> {
+            let mut out = Vec::new();
+            w32(&mut out, &[name, 0, u32::MAX, flags]);
+            f32s(&mut out, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
+            w32(&mut out, &[properties.len() as u32]);
+            w32(&mut out, properties);
+            w32(&mut out, &[u32::MAX]);
+            out
+        }
+        pub fn node(name: u32, flags: u32, properties: &[u32], children: &[u32]) -> Vec<u8> {
+            let mut out = av_object(name, flags, properties);
+            w32(&mut out, &[children.len() as u32]);
+            w32(&mut out, children);
+            w32(&mut out, &[0]); // effects
+            out
+        }
+        pub fn billboard(name: u32, children: &[u32]) -> Vec<u8> {
+            let mut out = node(name, 14, &[], children);
+            out.extend_from_slice(&0u16.to_le_bytes()); // billboard_mode
+            out
+        }
+        pub fn strips(name: u32, flags: u32, properties: &[u32], data: u32) -> Vec<u8> {
+            let mut out = av_object(name, flags, properties);
+            w32(&mut out, &[data, u32::MAX, 0, u32::MAX]);
+            out.push(0);
+            out
+        }
+        pub fn alpha(flags: u16, threshold: u8) -> Vec<u8> {
+            let mut out = Vec::new();
+            w32(&mut out, &[u32::MAX, 0, u32::MAX]);
+            out.extend_from_slice(&flags.to_le_bytes());
+            out.push(threshold);
+            out
+        }
+        pub fn square(z: f32) -> Vec<u8> {
+            let mut out = Vec::new();
+            w32(&mut out, &[0]);
+            out.extend_from_slice(&4u16.to_le_bytes());
+            out.extend_from_slice(&[0, 0, 1]);
+            f32s(&mut out, &[0.0, 0.0, z, 300.0, 0.0, z, 0.0, 300.0, z, 300.0, 300.0, z]);
+            out.extend_from_slice(&1u16.to_le_bytes());
+            out.push(0);
+            f32s(&mut out, &[150.0, 150.0, z, 213.0]);
+            out.push(0);
+            f32s(&mut out, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+            out.extend_from_slice(&0u16.to_le_bytes());
+            w32(&mut out, &[u32::MAX]);
+            for v in [2u16, 1, 4] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out.push(1);
+            for v in [0u16, 1, 2, 3] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+        pub fn build(blocks: &[(&str, Vec<u8>)], strings: &[&str]) -> Vec<u8> {
+            let mut types: Vec<&str> = Vec::new();
+            for (t, _) in blocks {
+                if !types.contains(t) {
+                    types.push(t);
+                }
+            }
+            let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
+            w32(&mut out, &[0x1402_0007]);
+            out.push(1);
+            w32(&mut out, &[11, blocks.len() as u32, 34]);
+            for s in ["test", "test", "test"] {
+                out.push(s.len() as u8 + 1);
+                out.extend_from_slice(s.as_bytes());
+                out.push(0);
+            }
+            out.extend_from_slice(&(types.len() as u16).to_le_bytes());
+            for t in &types {
+                w32(&mut out, &[t.len() as u32]);
+                out.extend_from_slice(t.as_bytes());
+            }
+            for (t, _) in blocks {
+                let idx = types.iter().position(|x| x == t).unwrap() as u16;
+                out.extend_from_slice(&idx.to_le_bytes());
+            }
+            for (_, b) in blocks {
+                w32(&mut out, &[b.len() as u32]);
+            }
+            let max_str = strings.iter().map(|s| s.len()).max().unwrap_or(0) as u32;
+            w32(&mut out, &[strings.len() as u32, max_str]);
+            for s in strings {
+                w32(&mut out, &[s.len() as u32]);
+                out.extend_from_slice(s.as_bytes());
+            }
+            w32(&mut out, &[0]); // groups
+            for (_, b) in blocks {
+                out.extend_from_slice(b);
+            }
+            w32(&mut out, &[1, 0]); // one root: block 0
+            out
+        }
+    }
+
+    #[test]
+    fn nif_triangles_with_filters_shapes_and_inherits_alpha() {
+        let schema = fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap();
+        let strings = [
+            "Root",              // 0
+            "Solid",             // 1
+            "Hidden",            // 2
+            "EditorMarkerBox",   // 3
+            "Card",              // 4
+            "GlassDirect",       // 5
+            "GlassParent",       // 6
+            "GlassChild",        // 7
+            "MaskCutout",        // 8
+            "BlendAndMask",      // 9
+            "OverrideOpaque",    // 10
+        ];
+        // Blend flags: 0x00ED (SRC_ALPHA / INV_SRC_ALPHA, blend bit 0 on, test off) -> AlphaMode::Blend.
+        // Mask flags: 0x0200 (test bit 9 on, blend off), threshold 128 -> AlphaMode::Mask.
+        // Blend+Test flags: 0x12ED (blend + test, threshold 128 >= BLEND_TEST_CUT) -> AlphaMode::Mask (kept!).
+        // Opaque flags: 0x0000 -> AlphaMode::Opaque.
+        let bytes = syn_nif::build(
+            &[
+                ("BSFadeNode", syn_nif::node(0, 14, &[], &[1, 2, 3, 5, 7, 8, 12, 14])), // 0
+                ("NiTriStrips", syn_nif::strips(1, 14, &[], 18)),                        // 1: solid (z=10)
+                ("NiTriStrips", syn_nif::strips(2, 15, &[], 19)),                        // 2: hidden (flags bit 0, z=20)
+                ("NiNode", syn_nif::node(3, 14, &[], &[4])),                             // 3: EditorMarker ancestor
+                ("NiTriStrips", syn_nif::strips(1, 14, &[], 20)),                        // 4: under EditorMarker (z=30)
+                ("NiBillboardNode", syn_nif::billboard(4, &[6])),                        // 5: NiBillboardNode
+                ("NiTriStrips", syn_nif::strips(1, 14, &[], 21)),                        // 6: under Billboard (z=40)
+                ("NiTriStrips", syn_nif::strips(5, 14, &[16], 22)),                      // 7: direct Blend (z=50)
+                ("NiNode", syn_nif::node(6, 14, &[16], &[9, 10])),                       // 8: Blend ancestor
+                ("NiTriStrips", syn_nif::strips(7, 14, &[], 23)),                        // 9: inherits Blend (z=60)
+                ("NiTriStrips", syn_nif::strips(10, 14, &[11], 24)),                     // 10: overrides ancestor Blend with Opaque (z=70)
+                ("NiAlphaProperty", syn_nif::alpha(0x0000, 0)),                          // 11: Opaque
+                ("NiTriStrips", syn_nif::strips(8, 14, &[13], 25)),                      // 12: pure Mask (z=80)
+                ("NiAlphaProperty", syn_nif::alpha(0x0200, 128)),                        // 13: Mask
+                ("NiTriStrips", syn_nif::strips(9, 14, &[15], 26)),                      // 14: Blend+Mask above cut (z=90)
+                ("NiAlphaProperty", syn_nif::alpha(0x12ED, 128)),                        // 15: Blend+Mask -> Mask
+                ("NiAlphaProperty", syn_nif::alpha(0x00ED, 0)),                          // 16: pure Blend
+                ("NiNode", syn_nif::node(0, 14, &[], &[17])),                            // 17: self-cyclic orphan node (must not hang)
+                ("NiTriStripsData", syn_nif::square(10.0)),                              // 18
+                ("NiTriStripsData", syn_nif::square(20.0)),                              // 19
+                ("NiTriStripsData", syn_nif::square(30.0)),                              // 20
+                ("NiTriStripsData", syn_nif::square(40.0)),                              // 21
+                ("NiTriStripsData", syn_nif::square(50.0)),                              // 22
+                ("NiTriStripsData", syn_nif::square(60.0)),                              // 23
+                ("NiTriStripsData", syn_nif::square(70.0)),                              // 24
+                ("NiTriStripsData", syn_nif::square(80.0)),                              // 25
+                ("NiTriStripsData", syn_nif::square(90.0)),                              // 26
+            ],
+            &strings,
+        );
+        let zs = |statics: bool| -> Vec<i32> {
+            let tris = nif_triangles_with(&bytes, &schema, statics).expect("valid synthetic NIF");
+            let mut out: Vec<i32> = tris.iter().map(|t| t[0].z.round() as i32).collect();
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+        // Non-statics (LOD blocks): excludes only hidden (z=20).
+        assert_eq!(zs(false), vec![10, 30, 40, 50, 60, 70, 80, 90]);
+        assert_eq!(nif_triangles(&bytes, &schema), nif_triangles_with(&bytes, &schema, false));
+        // Statics: keeps solid (10), child-opaque override (70), pure Mask (80), and
+        // Blend+Mask cutout (90); excludes hidden (20), EditorMarker (30), Billboard (40),
+        // direct Blend (50), and inherited Blend (60).
+        assert_eq!(zs(true), vec![10, 70, 80, 90]);
+        // Indexed mesh extraction agrees on bounds.
+        let mesh = nif_mesh_with(&bytes, &schema, true).expect("indexed mesh");
+        assert_eq!((mesh.lo.z, mesh.hi.z), (10.0, 90.0));
+        assert_eq!(mesh.tri_count(), 4 * 2);
     }
 }
 

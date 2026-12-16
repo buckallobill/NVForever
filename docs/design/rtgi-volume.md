@@ -207,19 +207,21 @@ DLSS has it drawn as a mask and not while it is blended.
 
 ## The hook
 
-`lights.rs` patches bevy_pbr's `pbr_functions` once, at its load: the display-value sum, the sun
-visibility, the ambient occlusion, this hook (an import and the diffuse line, `rtgi_volume/hook.rs`),
-the reflection gate. It is always put in, and reported as installed only once the patched shader is
-stored. When a line is missing or there twice, the source stays as it was and one error is logged
-(`HookState::Failed`): then no view may get a volume.
+Since #6219 the hooks are written in the vendored `bevy_pbr/src/render/pbr_functions.wesl`
+itself, each under `@if(...)` (engine/vendor/README.md, "Light loop hooks"): the display-value
+sum, the sun visibility, the ambient occlusion, this hook (an import and the diffuse line, under
+`NVF_LIGHTS_DISPLAY` or `NVF_LIGHTS_PHYSICAL`, then `NVF_RTGI_VOLUME`), the reflection gate.
+`lights.rs` sets the run's `NVF_LIGHTS_*` defs on the shader once, at its load, and reports the
+hook installed once that is done. When the shader is not WESL the defs are not set and one error
+is logged (`HookState::Failed`): then no view may get a volume.
 
 ## Under Physical lighting
 
 [design] Under the Physical lighting row the light loop is another text
-(`lights/display_shader.rs` `PHYSICAL_EDITS`): there is no display-value sum, and the indirect
+(`@if(NVF_LIGHTS_PHYSICAL)` in the vendored `pbr_functions.wesl`): there is no display-value sum, and the indirect
 diffuse light is the environment cube's (`physical_ibl.rs`, the sky's or the interior's) or,
 where the fragment does not read a cube, the loop's flat ambient. The physical hook
-(`rtgi_volume/hook.rs`) replaces each line that adds such a stand-in for the room's ambient,
+(`@if(NVF_LIGHTS_PHYSICAL)`, then `NVF_RTGI_VOLUME`, in the vendored `pbr_functions.wesl`) replaces each line that adds such a stand-in for the room's ambient,
 kept word for word without the def, with `nvf_rtgi_physical` (`rtgi_volume.wesl`). It needs no
 ambient occlusion's names; the cube's specular line, on which the reflection gate anchors, and
 the rest of the reflections (the room fill, the metal gain) are not touched. With cube C (Bevy's,
@@ -255,10 +257,10 @@ exactly the line's; the occlusion and the weight ride in a instead, so the bounc
 is the same `a occ gain E / X` as on the cube's line. F8's bounce view shows `gain E` there.
 
 Which line adds a world view's indirect diffuse light (the loop's `nvf_display` branch; the
-display-value ambient's alpha marks every world view) [design, from the patched text,
-`display_shader.rs`]. Since main's #5367 no reflection gate goes into the physical loop: the sky's
+display-value ambient's alpha marks every world view) [design, from the hooked text,
+the vendored `pbr_functions.wesl`]. Since main's #5367 no reflection gate goes into the physical loop: the sky's
 diffuse cube stays on every surface, and a run with the reflection cube gets the reflection
-pairing (`reflection_gate.rs` `PHYSICAL_PAIR_EDITS`), which edits only the specular line. So one
+pairing (`@if(NVF_LIGHTS_PAIRING)` in the vendored `pbr_functions.wesl`), which edits only the specular line. So one
 hook serves every Physical lighting run:
 
 | Fragment's view | Line | Hooked |
@@ -267,7 +269,7 @@ hook serves every Physical lighting run:
 | cube defined, none bound (`view_cubemap_index` -1) | the cube's (reads 0), then the cubeless flat ambient | the cube's only |
 | no environment map | the flat ambient (`nvf_physical_fallback_ambient`) | yes |
 
-The cubeless line is left as it is (`PHYSICAL_HOOK_EDITS`: the import, the cube's line, the flat
+The cubeless line is left as it is (the physical `NVF_RTGI_VOLUME` hooks: the import, the cube's line, the flat
 ambient's, F8's views): the cube's line runs in the same fragment before it, and the bounce would
 be added twice. Bevy's `ambient_light`, which the loop still calls for its specular part in world
 views (the diffuse colour zeroed there) and whole in views with an ambient of their own (the
@@ -429,7 +431,7 @@ edge(p) = clamp(min over x, y, z of min(u, dims - 1 - u) / 6, 0, 1)   u = (p - o
 ```
 
 [design] Sky shadowing removes only the ambient's own linear light, `P(A) - P(q A)`.
-`DIFFUSE_LINE_HOOKED` in `rtgi_volume/hook.rs` passes the same weighted, occluded ambient A
+The display diffuse line's `NVF_RTGI_VOLUME` hook in the vendored `pbr_functions.wesl` passes the same weighted, occluded ambient A
 that enters the display sum S. A lamp's stock increment is therefore `P(S) - P(A)`. Under a
 roof the wall keeps that increment over its shaded ambient, and an unlit wall gets `P(q A)`.
 The shader keeps the base within black and stock per channel through rounding.

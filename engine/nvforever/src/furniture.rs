@@ -37,8 +37,13 @@
 //! Fidgets while on furniture (state 3 of the IDLE tree) are `idles.rs`'s: they play over
 //! the loop and fade out when getting off starts (furniture.md §8).
 //!
-//! Not done: work spots without getting-on clips (marker 22), checking the entry point
-//! against the navmesh, and sandboxing actors choosing furniture themselves (residents
+//! Work spots (marker ID 22: bars, stoves, workbenches, terminals) the IDLE tree gives no
+//! getting-on clip are got onto by their loop, or, with none, stepped onto: the last steps
+//! to the entry point and on at once in the standing pose, no clip at all
+//! (`fnv_actor::furniture::get_on_by`, furniture.md §7, #5550). Scripts read GetSitting 4
+//! there (`fnv_game`'s `shown_state`).
+//!
+//! Not done: checking the entry point against the navmesh, and sandboxing actors choosing furniture themselves (residents
 //! use the furniture their package names, a bed for Sleep and a seat for Eat packages:
 //! `residents.rs`).
 
@@ -48,7 +53,7 @@ use crate::locomotion::Locomotion;
 use crate::nav::NavState;
 use crate::world::WorldData;
 use bevy::prelude::*;
-use fnv_actor::furniture::{self as furn, state, BodyAt, ClipEnds, EntryPoint, Frame, Furniture, Marker, Phase, Use, UseEvent, UseFrames, UseIdles, User};
+use fnv_actor::furniture::{self as furn, state, BodyAt, ClipEnds, EntryPoint, Frame, Furniture, GetOn, Marker, Phase, Use, UseEvent, UseFrames, UseIdles, User};
 use fnv_actor::furniture_facts::{missing_body_nodes, AssetFacts};
 use fnv_actor::furniture_retry::{worth_logging, Refusal};
 use fnv_actor::idle::Idles;
@@ -146,9 +151,11 @@ struct Plan {
     furniture: u32,
     base: u32,
     entry: EntryPoint,
-    get_on: Arc<Clip>,
+    /// The clip that gets the actor on; `None` for a work spot stepped onto
+    /// (`furn::GetOn::Step`): no clip, the standing pose.
+    get_on: Option<Arc<Clip>>,
     /// Its VFS path.
-    get_on_path: String,
+    get_on_path: Option<String>,
     /// The loop on the furniture, when the IDLE tree names one, and its VFS path.
     stay: Option<Arc<Clip>>,
     stay_path: Option<String>,
@@ -160,6 +167,17 @@ struct Plan {
 }
 
 impl Plan {
+    /// The getting-on clip's name for the log.
+    fn get_on_name(&self) -> &str {
+        self.get_on.as_ref().map_or("none (steps on)", |c| c.name.as_str())
+    }
+
+    /// Where the getting-on clip starts and stops the body: at the entry point, standing,
+    /// for a work spot stepped onto.
+    fn get_on_ends(&self) -> ClipEnds {
+        self.get_on.as_deref().map(clip_ends).unwrap_or_default()
+    }
+
     fn seated_frame(&self) -> Frame {
         if self.stay.is_some() {
             self.frames.on
@@ -374,15 +392,21 @@ impl Furnishings {
             }
         })?;
         let pick = |tree: &UseIdles, s: u8| tree.pick_in(&Self::user(&entry, furniture, base, who, s), game);
-        let on = pick(&self.tree, state::GETTING_ON).ok_or_else(|| refused(Refusal::NoClip, format!("no clip for getting onto marker {}", entry.marker_id)))?;
-        let get_on = ctx.clip(&on.clip).ok_or_else(|| missing(&format!("{} does not load", on.clip)))?;
-        let (stay, stay_path) = pick(&self.tree, state::LOOP).and_then(|p| Some((ctx.clip(&p.clip)?, p.clip))).unzip();
-        let ends = clip_ends(&get_on);
+        let stay_pick = pick(&self.tree, state::LOOP);
+        // A work spot with no getting-on clip: its loop gets it on, or it steps on (#5550).
+        let by = furn::get_on_by(entry.marker_id, pick(&self.tree, state::GETTING_ON), stay_pick.as_ref())
+            .ok_or_else(|| refused(Refusal::NoClip, format!("no clip for getting onto marker {}", entry.marker_id)))?;
+        let (get_on, get_on_path) = match by {
+            GetOn::Clip(on) => (Some(ctx.clip(&on.clip).ok_or_else(|| missing(&format!("{} does not load", on.clip)))?), Some(on.clip)),
+            GetOn::Step => (None, None),
+        };
+        let (stay, stay_path) = stay_pick.and_then(|p| Some((ctx.clip(&p.clip)?, p.clip))).unzip();
+        let ends = get_on.as_deref().map(clip_ends).unwrap_or_default();
         let standing_yaw = ends.start.yaw;
         let loop_yaw = stay.as_ref().map_or(standing_yaw, |c| clip_body(c, c.start).yaw);
         let frames = UseFrames::new(&entry, &ends, loop_yaw);
         let travel = Vec3::from_array(ends.stop.bip01) - Vec3::from_array(ends.start.bip01);
-        Ok(Plan { furniture, base, entry, get_on, get_on_path: on.clip, stay, stay_path, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw })
+        Ok(Plan { furniture, base, entry, get_on, get_on_path, stay, stay_path, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw })
     }
 
     /// The clip that gets `who` off again, and its VFS path.
@@ -627,9 +651,11 @@ pub struct OnFurniture {
     who: Who,
     stage: Stage,
     /// What the skeleton plays now and where in it (0–1); read by `locomotion::drive`.
-    /// `None` while the actor still walks.
+    /// `None` while the actor still walks, and on a work spot it stepped onto (its
+    /// standing pose, #5550).
     pub pose: Option<(Arc<BoundClip>, f32)>,
-    get_on: Arc<BoundClip>,
+    /// `None`: a work spot stepped onto ([`Plan::get_on`]).
+    get_on: Option<Arc<BoundClip>>,
     stay: Option<Arc<BoundClip>>,
     get_off: Option<(Arc<BoundClip>, ClipEnds)>,
     /// The frame the getting-off clip plays in: placed so that its first `Bip01`
@@ -763,7 +789,8 @@ pub fn drive_actors(
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
             let stay = p.stay.as_deref().zip(p.stay_path.as_deref());
-            if let Some(why) = misfit(rig, &p.get_on_path, &p.get_on).or_else(|| stay.and_then(|(c, path)| misfit(rig, path, c))) {
+            let get_on = p.get_on.as_deref().zip(p.get_on_path.as_deref());
+            if let Some(why) = get_on.and_then(|(c, path)| misfit(rig, path, c)).or_else(|| stay.and_then(|(c, path)| misfit(rig, path, c))) {
                 return Err(refused(Refusal::IncompatibleClip, why));
             }
             let d = Vec3::from_array(p.entry.pos).distance(at);
@@ -787,11 +814,11 @@ pub fn drive_actors(
                     plan.furniture,
                     plan.entry.index,
                     plan.entry.marker_id,
-                    plan.get_on.name,
+                    plan.get_on_name(),
                     plan.stay.as_ref().map_or("none", |c| c.name.as_str())
                 );
                 f.take(&plan, rig.reference);
-                let get_on = Arc::new(bind_clip(&rig.skel, plan.get_on.clone()));
+                let get_on = plan.get_on.clone().map(|c| Arc::new(bind_clip(&rig.skel, c)));
                 let stay = plan.stay.clone().map(|c| Arc::new(bind_clip(&rig.skel, c)));
                 let from = Frame { pos: at.to_array(), heading: heading_of(&t) };
                 let origin = at - t.translation;
@@ -800,7 +827,7 @@ pub fn drive_actors(
                 let (stage, pose) = if at_once {
                     tell_scripts(&mut script, rig.reference, Some((&plan, state::GETTING_ON)));
                     place_actor(&mut script, &mut sim, &mut residents, rig.reference, &mut t, origin, plan.seated_frame());
-                    (Stage::Using(Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, 0.0)), Some((get_on.clone(), 0.999)))
+                    (Stage::Using(Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, 0.0)), get_on.clone().map(|c| (c, 0.999)))
                 } else {
                     (Stage::Approach(Approach::new(from, Frame { pos: plan.entry.pos, heading: plan.entry.heading })), None)
                 };
@@ -808,7 +835,7 @@ pub fn drive_actors(
                 // drawn on like furniture together do not lean in step (#7148): put on at
                 // once, the stay loop; walked up to a getting-on clip that is the loop
                 // itself, that clip.
-                let get_on_is_loop = plan.stay.as_ref().is_some_and(|c| c.name.eq_ignore_ascii_case(&plan.get_on.name));
+                let get_on_is_loop = plan.stay.as_ref().zip(plan.get_on.as_ref()).is_some_and(|(s, c)| s.name.eq_ignore_ascii_case(&c.name));
                 let start = furn::loop_start(rig.reference, at_once, get_on_is_loop);
                 if let Some(c) = &plan.stay {
                     if at_once {
@@ -886,9 +913,16 @@ pub fn drive_actors(
                 if a.t >= a.len() {
                     // From the actor's place in it when the clip is the loop (`loop_start`).
                     let from = on.start.get_on_from;
-                    let len = on.get_on.clip.length() * (1.0 - from);
+                    let len = on.get_on.as_ref().map_or(0.0, |c| c.clip.length() * (1.0 - from));
                     on.stage = Stage::Using(Use::begin(FormId(on.plan.furniture), FormId(on.plan.base), on.plan.entry, len));
-                    on.pose = Some((on.get_on.clone(), from));
+                    on.pose = on.get_on.clone().map(|c| (c, from));
+                    if on.get_on.is_none() {
+                        // Stepped onto a work spot: it stands there, still (#5550).
+                        if let Some(lo) = lo.as_deref_mut() {
+                            lo.velocity = [0.0; 2];
+                            lo.turn = 0.0;
+                        }
+                    }
                     place(clip_frame);
                     tell_scripts(&mut script, on.who.reference, Some((&on.plan, state::GETTING_ON)));
                 }
@@ -941,14 +975,15 @@ pub fn drive_actors(
                         // their enter clips stop, a special one (Doc Mitchell's
                         // SpecialIdle_NVDocChairFrontExit, whose Bip01 starts 52 units to
                         // the side) would otherwise jump there first.
-                        let on_stop = clip_ends(&on.plan.get_on).stop.bip01;
+                        let on_ends = on.plan.get_on_ends();
+                        let on_stop = on_ends.stop.bip01;
                         if let Some((ends, b)) = &bound {
                             let off = (ends.start.bip01[0] - on_stop[0]).hypot(ends.start.bip01[1] - on_stop[1]);
                             if off > 10.0 {
                                 info!("furniture: {:08X}: {} starts {off:.0} units from where the body sits: played from the seat", on.who.reference, b.clip.name);
                             }
                         }
-                        on.exit_frame = bound.as_ref().map(|(ends, _)| exit_frame(clip_frame, &clip_ends(&on.plan.get_on), ends));
+                        on.exit_frame = bound.as_ref().map(|(ends, _)| exit_frame(clip_frame, &on_ends, ends));
                         on.get_off = bound.map(|(ends, b)| (b, ends));
                         tell_scripts(&mut script, on.who.reference, Some((&on.plan, state::GETTING_OFF)));
                     }
@@ -957,15 +992,16 @@ pub fn drive_actors(
                 match usage.phase {
                     Phase::GettingOn => {
                         let from = on.start.get_on_from;
-                        on.pose = Some((on.get_on.clone(), from + (1.0 - from) * phase));
+                        on.pose = on.get_on.clone().map(|c| (c, from + (1.0 - from) * phase));
                         place(Frame { pos: clip_frame.point((on.plan.travel * phase).to_array()), heading: clip_frame.heading });
                     }
                     Phase::On => {
-                        on.pose = Some(match &on.stay {
-                            Some(stay) => (stay.clone(), furn::stay_phase(usage.t, stay.clip.length(), on.start.stay_offset)),
-                            // No loop for this furniture: the getting-on clip's last pose.
-                            None => (on.get_on.clone(), 0.999),
-                        });
+                        on.pose = match &on.stay {
+                            Some(stay) => Some((stay.clone(), furn::stay_phase(usage.t, stay.clip.length(), on.start.stay_offset))),
+                            // No loop for this furniture: the getting-on clip's last pose;
+                            // stepped onto a work spot, the standing pose (no clip).
+                            None => on.get_on.clone().map(|c| (c, 0.999)),
+                        };
                         place(on.plan.seated_frame());
                     }
                     Phase::GettingOff if ev != Some(UseEvent::GotOff) => {
@@ -1039,6 +1075,8 @@ pub struct BodyOverride(pub Option<BodyClip>);
 
 struct PlayerUsing {
     plan: Plan,
+    /// [`Plan::get_on`], which the player always has.
+    get_on: Arc<Clip>,
     usage: Use,
     get_off: Option<(Arc<Clip>, ClipEnds)>,
 }
@@ -1097,25 +1135,30 @@ pub fn drive_player(
             // Doesn't Stand Up tweak, docs/design/tweaks.md).
             Some(u) if u.plan.furniture == reference => seat.leave |= !nvf_play::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed),
             Some(_) => {}
-            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
+            // A work spot with no clip is not the player's: its body plays furniture through
+            // clips only (`BodyClip`) [design, #5550].
+            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)).and_then(|p| match p.get_on.clone() {
+                Some(c) => Ok((p, c)),
+                None => Err(refused(Refusal::NoClip, format!("no clip for getting onto marker {}", p.entry.marker_id))),
+            }) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).
-                Ok(plan) => {
+                Ok((plan, get_on)) => {
                     info!(
                         "furniture: the player {} {reference:08X} by marker {} (ID {}); clips {} / {}",
                         if furn::is_bed(plan.entry.marker_id) { "lies down on" } else { "uses" },
                         plan.entry.index,
                         plan.entry.marker_id,
-                        plan.get_on.name,
+                        get_on.name,
                         plan.stay.as_ref().map_or("none", |c| c.name.as_str())
                     );
                     f.take(&plan, who.reference);
                     // Sitting puts the weapon away [design].
                     control.weapon_out = false;
-                    let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, plan.get_on.length());
+                    let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), plan.entry, get_on.length());
                     tell_scripts(&mut script, who.reference, Some((&plan, state::GETTING_ON)));
                     st.serial += 1;
-                    st.using = Some(PlayerUsing { plan, usage, get_off: None });
+                    st.using = Some(PlayerUsing { plan, get_on, usage, get_off: None });
                     seat.leave = false;
                 }
                 Err(why) => {
@@ -1179,10 +1222,10 @@ pub fn drive_player(
     let lying = u.usage.is_bed();
     let shown = match u.usage.phase {
         Phase::GettingOn => Some(BodyClip {
-            clip: u.plan.get_on.clone(),
+            clip: u.get_on.clone(),
             looped: false,
             serial: st.serial,
-            pos: root_at(&frames.clip, &u.plan.get_on, u.usage.t),
+            pos: root_at(&frames.clip, &u.get_on, u.usage.t),
             heading: frames.clip.heading,
             lying,
             over: None,
@@ -1191,10 +1234,10 @@ pub fn drive_player(
         Phase::On => Some(match &u.plan.stay {
             Some(stay) => BodyClip { clip: stay.clone(), looped: true, serial: st.serial, pos: frames.on.pos, heading: frames.on.heading, lying, over: None, under: None },
             None => BodyClip {
-                clip: u.plan.get_on.clone(),
+                clip: u.get_on.clone(),
                 looped: false,
                 serial: st.serial,
-                pos: root_at(&frames.clip, &u.plan.get_on, f32::MAX),
+                pos: root_at(&frames.clip, &u.get_on, f32::MAX),
                 heading: frames.clip.heading,
                 lying,
                 over: None,
@@ -1355,7 +1398,7 @@ mod tests {
             }).unwrap();
             let bound = Arc::new(bind_clip(&rig.skel, clip.clone()));
             let plan = Plan {
-                furniture: 0x405, base: 0x406, entry: ENTRY, get_on: clip.clone(), get_on_path: CLIP.into(),
+                furniture: 0x405, base: 0x406, entry: ENTRY, get_on: Some(clip.clone()), get_on_path: Some(CLIP.into()),
                 stay: Some(clip), stay_path: Some(CLIP.into()),
                 frames: UseFrames { clip: Frame { pos: ENTRY.pos, heading: ENTRY.heading }, on: SEAT },
                 travel: Vec3::ZERO, standing_yaw: 0.0,
@@ -1364,7 +1407,7 @@ mod tests {
             let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), ENTRY, 0.0);
             let on = OnFurniture {
                 plan, who: Who { reference: ACTOR.0, base: rig.base, female: false }, stage: Stage::Using(usage),
-                pose: None, get_on: bound.clone(), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
+                pose: None, get_on: Some(bound.clone()), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
             };
             let parent = app.world_mut().spawn(Transform::from_translation(ORIGIN)).id();
             let entity = app.world_mut().spawn((rig, Transform::default(), ChildOf(parent), on)).id();
@@ -1417,7 +1460,7 @@ mod tests {
                 }).unwrap();
                 let bound = Arc::new(bind_clip(&rig.skel, clip.clone()));
                 let plan = Plan {
-                    furniture: 0x405, base: 0x406, entry: ENTRY, get_on: clip.clone(), get_on_path: CLIP.into(),
+                    furniture: 0x405, base: 0x406, entry: ENTRY, get_on: Some(clip.clone()), get_on_path: Some(CLIP.into()),
                     stay: Some(clip), stay_path: Some(CLIP.into()),
                     frames: UseFrames { clip: Frame { pos: ENTRY.pos, heading: ENTRY.heading }, on: SEAT },
                     travel: Vec3::ZERO, standing_yaw: 0.0,
@@ -1425,7 +1468,7 @@ mod tests {
                 let usage = Use::begin(FormId(plan.furniture), FormId(plan.base), ENTRY, 0.0);
                 let on = OnFurniture {
                     plan, who: Who { reference: ACTOR.0, base: rig.base, female: false }, stage: Stage::Using(usage),
-                    pose: None, get_on: bound.clone(), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
+                    pose: None, get_on: Some(bound.clone()), stay: Some(bound), get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, true, true),
                 };
                 let entity = app.world_mut().spawn((rig, Transform::default(), on, crate::dialogue_look::BodyHeld)).id();
                 if corpse {
@@ -1441,6 +1484,67 @@ mod tests {
                 assert_eq!(*world.get::<Transform>(entity).unwrap(), Transform::default(), "not put on the seat: corpse {corpse}");
                 assert_eq!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.furniture_use(ACTOR), None, "corpse {corpse}");
             }
+        }
+
+        /// A work spot (marker 22) with no clip at all (#5550): the actor steps on, is on
+        /// with no clip (its standing pose), scripts read it getting on, then on, and it is
+        /// off at once, at the entry point, with no clip either.
+        #[test]
+        fn a_work_spot_with_no_clip_is_stepped_onto_and_off() {
+            const SPOT: EntryPoint = EntryPoint { index: 0, marker_id: 22, pos: [100.0, 200.0, 30.0], heading: 0.5 };
+            let (mut app, _files) = crate::outfits::tests::asset_fixture();
+            app.insert_resource(ScriptState::over_plugins(&[])).init_resource::<Time>().insert_resource(crate::outfits::tests::empty_world_data()).insert_resource(Furnishings {
+                bases: HashMap::new(), tree: UseIdles::default(), markers: HashMap::new(), orders: Vec::new(),
+                users: HashMap::from([(0x405, vec![(SPOT.index, ACTOR.0)])]), stats: Stats::default(), startup: Vec::new(),
+            });
+            let rig = app.world_mut().run_system_once(|mut cache: ResMut<ActorParts>, mut models: ModelCtx| {
+                let mut ctx = ActorCtx { cache: &mut cache, models: &mut models };
+                let skel = ctx.skeleton(SKELETON).expect("authored furniture test skeleton");
+                ActorRig { reference: ACTOR.0, base: 0x404, body: 0x404, skeleton: SKELETON.into(), skel, nodes: Vec::new(), base_scale: 1.0 }
+            }).unwrap();
+            let at_spot = Frame { pos: SPOT.pos, heading: SPOT.heading };
+            let plan = Plan {
+                furniture: 0x405, base: 0x406, entry: SPOT, get_on: None, get_on_path: None, stay: None, stay_path: None,
+                frames: UseFrames::new(&SPOT, &ClipEnds::default(), 0.0), travel: Vec3::ZERO, standing_yaw: 0.0,
+            };
+            assert_eq!(plan.seated_frame(), at_spot);
+            assert_eq!(plan.get_on_name(), "none (steps on)");
+            let on = OnFurniture {
+                plan, who: Who { reference: ACTOR.0, base: rig.base, female: false }, stage: Stage::Approach(Approach::new(at_spot, at_spot)),
+                pose: None, get_on: None, stay: None, get_off: None, exit_frame: None, origin: ORIGIN, stay_left: None, start: furn::loop_start(ACTOR.0, false, false),
+            };
+            let entity = app.world_mut().spawn((rig, Transform::default(), on)).id();
+            let seen = |app: &App| {
+                let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+                game.furniture_use(ACTOR).map(|u| (u.marker_id, u.state))
+            };
+            let pose = |app: &App| app.world().get::<OnFurniture>(entity).map(|o| o.pose.is_some());
+            let stands_at_spot = |app: &App| {
+                let t = app.world().get::<Transform>(entity).unwrap();
+                assert_eq!(t.translation + ORIGIN, Vec3::from_array(SPOT.pos));
+                assert!((heading_of(t) - SPOT.heading).abs() < 1e-5);
+            };
+            // At the entry point: getting on, with no clip.
+            app.world_mut().run_system_once(drive_actors).unwrap();
+            assert_eq!(seen(&app), Some((22, state::GETTING_ON)));
+            assert_eq!(pose(&app), Some(false));
+            stands_at_spot(&app);
+            // On at once, still no clip: the standing pose, at the spot.
+            app.world_mut().run_system_once(drive_actors).unwrap();
+            assert_eq!(seen(&app), Some((22, state::ON)));
+            assert!(app.world().get::<OnFurniture>(entity).unwrap().on());
+            assert_eq!(pose(&app), Some(false));
+            stands_at_spot(&app);
+            assert_eq!(app.world().resource::<Furnishings>().stats.sat, 1);
+            // Asked up: no getting-off clip, off at the entry point.
+            app.world_mut().entity_mut(entity).insert(GetUp);
+            app.world_mut().run_system_once(drive_actors).unwrap();
+            assert_eq!(seen(&app), Some((22, state::GETTING_OFF)));
+            app.world_mut().run_system_once(drive_actors).unwrap();
+            assert!(app.world().get::<OnFurniture>(entity).is_none());
+            assert_eq!(seen(&app), None);
+            assert!(app.world().resource::<Furnishings>().users.is_empty());
+            stands_at_spot(&app);
         }
 
         fn assert_pose(app: &App, entity: Entity, expected: Frame) {

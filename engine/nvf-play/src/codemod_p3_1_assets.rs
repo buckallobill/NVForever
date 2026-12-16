@@ -54,11 +54,17 @@ pub struct AssetDiagnosticsSnapshot {
     pub budget_denials: u64,
 }
 
+#[derive(Clone, Debug)]
+struct PendingAssetEvent {
+    owner: OwnerScope,
+    event: ExtensionEvent,
+}
+
 struct AssetsState {
     next_ticket: u64,
     tickets: BTreeMap<u64, AssetTicketRecord>,
     queued_jobs: VecDeque<u64>,
-    pending_events: VecDeque<ExtensionEvent>,
+    pending_events: VecDeque<PendingAssetEvent>,
     retired_mods: VecDeque<String>,
 
     cpu_staging_cap_bytes: u64,
@@ -145,12 +151,14 @@ impl AssetsState {
             rec.state = state;
             rec.cpu_bytes = cpu_bytes;
             rec.completed_at = Some(now);
-            self.pending_events
-                .push_back(ExtensionEvent::AssetFinished {
+            self.pending_events.push_back(PendingAssetEvent {
+                owner: rec.owner.clone(),
+                event: ExtensionEvent::AssetFinished {
                     owner_mod_id: rec.owner.mod_id.to_string(),
                     ticket,
                     state,
-                });
+                },
+            });
         }
     }
 }
@@ -483,7 +491,7 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
             }
             true
         });
-        s.pending_events.retain(|ev| !matches!(ev, ExtensionEvent::AssetFinished { ticket, .. } if retired.contains(ticket)));
+        s.pending_events.retain(|ev| &ev.owner != owner);
         s.queued_jobs.retain(|tid| !retired.contains(tid));
         if s.tickets
             .values()
@@ -500,7 +508,11 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
     }
 
     fn drain_events(&self) -> Vec<ExtensionEvent> {
-        self.lock().pending_events.drain(..).collect()
+        self.lock()
+            .pending_events
+            .drain(..)
+            .map(|ev| ev.event)
+            .collect()
     }
 }
 
@@ -696,5 +708,161 @@ mod tests {
         assert_eq!(bridge.budget_snapshot(&mod_a).cache_hits, 0);
         assert_eq!(bridge.budget_snapshot(&mod_a).budget_denials, 0);
         assert_eq!(bridge.take_retired_mods(), vec!["mod.alpha".to_owned()]);
+    }
+
+    #[test]
+    fn cancel_release_and_same_id_reload_before_drain_drops_stale_event() {
+        let bridge = Phase3_1AssetsBridge::new();
+        let old = test_owner("mod.alpha");
+        let new = OwnerScope::new(
+            SessionEpoch(1),
+            "mod.alpha",
+            InstanceGeneration(2),
+            TierKind::Gameplay,
+        );
+        let req = AssetRequest {
+            path: "assets/prop.glb".into(),
+            kind: AssetKind::StaticGltf,
+        };
+
+        let stale_ticket = bridge.preload(&old, req.clone()).unwrap();
+        assert!(bridge.cancel(&old, stale_ticket).unwrap());
+        bridge.release(&old, stale_ticket).unwrap();
+
+        bridge.retire_owner(&old);
+        let fresh_ticket = bridge.preload(&new, req).unwrap();
+        assert_eq!(bridge.get_status(&new, fresh_ticket).unwrap(), AssetState::Queued);
+        assert!(bridge.drain_events().is_empty());
+
+        // Replacement owner's own completion still delivers cleanly.
+        assert!(bridge.cancel(&new, fresh_ticket).unwrap());
+        assert_eq!(
+            bridge.drain_events(),
+            vec![ExtensionEvent::AssetFinished {
+                owner_mod_id: "mod.alpha".into(),
+                ticket: fresh_ticket,
+                state: AssetState::Cancelled,
+            }]
+        );
+    }
+
+    #[test]
+    fn cancel_without_reload_delivers_cancelled_event_to_original_owner() {
+        let bridge = Phase3_1AssetsBridge::new();
+        let owner = test_owner("mod.alpha");
+        let t_kept = bridge
+            .preload(
+                &owner,
+                AssetRequest {
+                    path: "assets/kept.glb".into(),
+                    kind: AssetKind::StaticGltf,
+                },
+            )
+            .unwrap();
+        let t_released = bridge
+            .preload(
+                &owner,
+                AssetRequest {
+                    path: "assets/released.glb".into(),
+                    kind: AssetKind::StaticGltf,
+                },
+            )
+            .unwrap();
+
+        assert!(bridge.cancel(&owner, t_kept).unwrap());
+        assert!(bridge.cancel(&owner, t_released).unwrap());
+        bridge.release(&owner, t_released).unwrap();
+
+        assert_eq!(
+            bridge.drain_events(),
+            vec![
+                ExtensionEvent::AssetFinished {
+                    owner_mod_id: "mod.alpha".into(),
+                    ticket: t_kept,
+                    state: AssetState::Cancelled,
+                },
+                ExtensionEvent::AssetFinished {
+                    owner_mod_id: "mod.alpha".into(),
+                    ticket: t_released,
+                    state: AssetState::Cancelled,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn retiring_owner_leaves_unrelated_owner_queued_events_intact() {
+        let bridge = Phase3_1AssetsBridge::new();
+        let mod_a = test_owner("mod.alpha");
+        let mod_b = test_owner("mod.beta");
+
+        let ta = bridge
+            .preload(
+                &mod_a,
+                AssetRequest {
+                    path: "assets/a.glb".into(),
+                    kind: AssetKind::StaticGltf,
+                },
+            )
+            .unwrap();
+        let tb = bridge
+            .preload(
+                &mod_b,
+                AssetRequest {
+                    path: "assets/b.glb".into(),
+                    kind: AssetKind::StaticGltf,
+                },
+            )
+            .unwrap();
+
+        assert!(bridge.cancel(&mod_a, ta).unwrap());
+        bridge.release(&mod_a, ta).unwrap();
+        assert!(bridge.cancel(&mod_b, tb).unwrap());
+
+        bridge.retire_owner(&mod_a);
+
+        assert_eq!(
+            bridge.drain_events(),
+            vec![ExtensionEvent::AssetFinished {
+                owner_mod_id: "mod.beta".into(),
+                ticket: tb,
+                state: AssetState::Cancelled,
+            }]
+        );
+    }
+
+    #[test]
+    fn completed_and_failed_queued_events_are_purged_when_owner_retires_after_release() {
+        let bridge = Phase3_1AssetsBridge::new();
+        let old = test_owner("mod.alpha");
+        let t_ready = bridge
+            .preload(
+                &old,
+                AssetRequest {
+                    path: "assets/ready.glb".into(),
+                    kind: AssetKind::StaticGltf,
+                },
+            )
+            .unwrap();
+        let t_failed = bridge
+            .preload(
+                &old,
+                AssetRequest {
+                    path: "assets/failed.glb".into(),
+                    kind: AssetKind::StaticGltf,
+                },
+            )
+            .unwrap();
+
+        let jobs = bridge.take_queued_jobs(2);
+        assert_eq!(jobs.len(), 2);
+        bridge.mark_ready(t_ready, false);
+        bridge.mark_failed(t_failed, FailureReason::InvalidAsset);
+
+        bridge.release(&old, t_ready).unwrap();
+        bridge.release(&old, t_failed).unwrap();
+        bridge.retire_owner(&old);
+
+        assert!(bridge.drain_events().is_empty());
     }
 }

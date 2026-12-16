@@ -153,8 +153,8 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
     v03(
         "net.sync",
-        "Reserved: Code Mod multiplayer sync is unavailable",
-        &[],
+        "Sync code-mod messages and state in co-op",
+        &["coop-net"],
     ),
     v03(
         "world.build",
@@ -317,6 +317,7 @@ const V02_GATED: &[&str] = &[
 
 /// Gated interfaces in `nvforever:api@0.3.0`.
 const V03_GATED: &[&str] = &[
+    "coop-net",
     "world-builder",
     "render-fx",
     "mod-interop",
@@ -362,8 +363,6 @@ pub(crate) enum ImportRule {
     Ungated,
     /// Linkable; callable members are checked against [`import_permission`].
     Gated,
-    /// Reserved ABI types may link, but callable imports are refused.
-    TypesOnly,
 }
 
 /// Classify an import by its package line. `line` is `(major, minor, patch)` of a
@@ -394,7 +393,6 @@ pub(crate) fn import_rule(
             "nvforever:api/{interface}@0.3 requires api = \"0.3\" (manifest declares api = \"{}\")",
             api.as_str()
         ),
-        (0, 3, 0) if interface == "coop-net" => Ok(ImportRule::TypesOnly),
         (0, 3, 0) if V03_GATED.contains(&interface) => Ok(ImportRule::Gated),
         (0, 3, 0) => bail!(
             "interface {interface} is unavailable in code-mod API {}",
@@ -538,6 +536,7 @@ mod tests {
         assert_eq!(
             added_v03,
             [
+                "net.sync",
                 "world.build",
                 "render.rtt",
                 "render.material",
@@ -549,13 +548,16 @@ mod tests {
             ]
         );
         let v03: Vec<_> = tokens(ApiVersion::V03).collect();
-        assert_eq!(v03.len(), 31);
+        assert_eq!(v03.len(), 32);
         assert!(tokens(ApiVersion::V031).take(v03.len()).eq(v03.iter().copied()));
         for token in v03 {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
-        assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader", "assets.preload", "audio.control"]);
-        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(34).collect();
+        assert_eq!(
+            tokens(ApiVersion::V031).skip(32).collect::<Vec<_>>(),
+            ["render.shader", "assets.preload", "audio.control"]
+        );
+        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(35).collect();
         assert_eq!(
             added_v04,
             ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"]
@@ -580,8 +582,7 @@ mod tests {
         assert!(error.to_string().contains("requires api = \"0.2\""));
         let v03_err = validate_permission(ApiVersion::V02, "net.sync").unwrap_err();
         assert!(v03_err.to_string().contains("requires api = \"0.3\""));
-        assert!(validate_permission(ApiVersion::V03, "net.sync")
-            .unwrap_err().to_string().contains("reserved"));
+        validate_permission(ApiVersion::V03, "net.sync").unwrap();
         let wb_err = validate_permission(ApiVersion::V02, "world.build").unwrap_err();
         assert!(wb_err.to_string().contains("requires api = \"0.3\""));
         validate_permission(ApiVersion::V03, "world.build").unwrap();
@@ -646,10 +647,6 @@ mod tests {
         assert!(import_rule(ApiVersion::V02, (0, 2, 0), "forms").is_err());
         assert!(import_rule(ApiVersion::V02, (0, 3, 0), "mod-scope").is_err());
         assert!(import_rule(ApiVersion::V02, (0, 3, 0), "coop-net").is_err());
-        assert_eq!(
-            import_rule(ApiVersion::V03, (0, 3, 0), "coop-net").unwrap(),
-            ImportRule::TypesOnly
-        );
         for interface in V03_GATED {
             assert_eq!(
                 import_rule(ApiVersion::V03, (0, 3, 0), interface).unwrap(),

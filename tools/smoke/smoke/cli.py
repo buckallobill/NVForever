@@ -35,6 +35,11 @@ the ones that write what it reads (`with_home_writers`); the
 longest start first, so a long launch does not start last and hold up the end of the
 run (the report stays in plan order). --fail-fast starts no launch after the first FAIL.
 --exclusive takes both game locks per launch, one game on the machine at a time.
+Before a run with game launches, whatever the selection, the nvforever it runs must be a
+build of this checkout as it is now: the commit its stamp records (the first line of every
+game log says it too) is HEAD, and no uncommitted source that goes into the build is newer
+than the executable (`runner.exe_freshness`, #7894). Otherwise the run stops before any
+launch; --allow-stale runs it anyway with a warning. The summary line names the commit.
 `run`/`plan --size WxH` (e.g. 3840x2160) starts every nvforever launch with that window
 size: it replaces a scenario's `--size X` / `--size=X`, or is added. `--extra-args ARGS`
 (split like a shell, repeatable; `--extra-args=--no-music` for one flag alone) adds
@@ -67,7 +72,7 @@ from pathlib import Path
 from . import choose, front, integrity, migrate, slots
 from .expect import ScenarioError
 from .plan import Launch, plan, split_args, window_size
-from .runner import (Env, Locks, Verdict, default_lock_paths, exe_is_stale, judge, missing_data_files,
+from .runner import (Env, Locks, Verdict, default_lock_paths, exe_freshness, judge, missing_data_files,
                      missing_requirements, read_lines, report, run_launch, unmet_platforms)
 from .scenarios import GAME, NAME, Suite, load, scenario_files
 
@@ -121,6 +126,10 @@ def parser() -> argparse.ArgumentParser:
             q.add_argument("--data", default=None, help="game Data folder (default NVF_DATA or FNVLAB_DATA_DIR)")
             q.add_argument("--fnvtool", type=Path, default=None,
                            help="fnvtool (default NVF_FNVTOOL, or the newer of <repo>/target/release and release-quick)")
+            q.add_argument("--allow-stale", action="store_true",
+                           help="run an nvforever that is not a build of this checkout as it is now (its "
+                                "recorded commit is not HEAD, or uncommitted sources are newer): a warning "
+                                "instead of a stop")
             q.add_argument("--lock-poll", type=float, default=30.0)
             q.add_argument("--no-locks", action="store_true", help="for machines where nobody else runs the game")
             q.add_argument("--slots", type=int, default=None,
@@ -422,19 +431,25 @@ def cmd_run(a, suite: Suite, say) -> int:
     if a.audible:
         say("audible: each game plays its sound out loud (not muted)")
     games = [x for x in launches if x.kind == GAME]
+    built = None
     if games:
         if not env.data:
             raise SystemExit("no game data: pass --data or set NVF_DATA")
         if not env.exe.exists():
             raise SystemExit(f"no nvforever at {env.exe}: build it (engine workspace) or pass --exe / NVF_EXE")
-        stale = exe_is_stale(env.exe, a.repo, files or [])
-        if stale:
-            say(f"warning: {env.exe.name} is older than {len(stale)} changed sources (e.g. {stale[0]}); rebuild first")
+        # The exe must be a build of this checkout as it is now, whatever the selection (#7894).
+        fresh = exe_freshness(env.exe, a.repo)
+        for p in fresh.problems:
+            say(f"{'warning' if a.allow_stale else 'stale build'}: {p}")
+        if fresh.problems and not a.allow_stale:
+            raise SystemExit(f"{env.exe} is not a build of {a.repo} as it is now: rebuild it (`cargo quick` in "
+                             "engine/), or pass --allow-stale to run it anyway")
+        built = fresh.label() + (" (stale, allowed)" if fresh.problems else "")
     if any(x.kind != GAME for x in launches) and not env.fnvtool.exists():
         say(f"warning: no fnvtool at {env.fnvtool}; tool scenarios will fail (build it or pass --fnvtool)")
     say(f"{len(chosen)} scenarios in {len(games)} game launches and {len(launches) - len(games)} tool runs; logs in {env.out}")
     if games:
-        say(f"nvforever: {env.exe}")
+        say(f"nvforever: {env.exe} (built from {built})")
         if window_line(opts):
             say(window_line(opts))
     # `front = true` launches need the screen to themselves: run after the others, one at a
@@ -465,7 +480,8 @@ def cmd_run(a, suite: Suite, say) -> int:
             say(f"  {x.name}: {line or 'front: no record (not on Windows, or the launch did not start)'}")
     checks_ok = run_checks(checks, env, say) if (a.checks and checks) else True
     in_games = {s.name for x in games for s in x.scenarios}
-    return finish(verdicts, env, time.monotonic() - started, checks_ok, say, opts if games else {}, in_games)
+    return finish(verdicts, env, time.monotonic() - started, checks_ok, say, opts if games else {}, in_games,
+                  built)
 
 
 def game_gate(a, say, groups: int | None = None):
@@ -602,9 +618,11 @@ def cmd_check(a, suite: Suite, say) -> int:
 
 
 def finish(verdicts: list[Verdict], env: Env, secs, checks_ok: bool, say,
-           opts: dict | None = None, in_games: set[str] = frozenset()) -> int:
+           opts: dict | None = None, in_games: set[str] = frozenset(), built: str | None = None) -> int:
     """The summary line and summary.json (one row per scenario; a game scenario's row
-    also holds the run's `size` and `extra_args` when it had them, `window_options`)."""
+    also holds the run's `size` and `extra_args` when it had them, `window_options`).
+    `built`: the commit the run's nvforever was built from (`Freshness.label`), named on the
+    summary line of a run with game launches."""
     opts = opts or {}
     n = {k: sum(1 for v in verdicts if v.status == k) for k in ("PASS", "FAIL", "KNOWN", "SKIP")}
     t = f" in {secs / 60:.1f} min" if secs is not None else ""
@@ -612,7 +630,8 @@ def finish(verdicts: list[Verdict], env: Env, secs, checks_ok: bool, say,
     if opts:
         w = (f" at {opts['size']}" if "size" in opts else "") + (
             f" with {subprocess.list2cmdline(opts['extra_args'])}" if "extra_args" in opts else "")
-    say(f"smoke: {n['PASS']} passed, {n['FAIL']} failed, {n['KNOWN']} known failing, {n['SKIP']} skipped{t}{w}")
+    b = f"; nvforever built from {built}" if built else ""
+    say(f"smoke: {n['PASS']} passed, {n['FAIL']} failed, {n['KNOWN']} known failing, {n['SKIP']} skipped{t}{w}{b}")
     (env.out / "summary.json").write_text(json.dumps(
         [{"scenario": v.scenario, "status": v.status,
           "failures": [{"what": o.what, "label": o.label, "detail": o.detail, "known": o.known} for o in v.failures],

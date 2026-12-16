@@ -2279,6 +2279,15 @@ fn animation_state_told_by_the_engine() {
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 0.0);
     g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 11, state: 3 }));
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 1.0);
+    // On a work spot (marker 22), GetSitting reads 4, as Gomorrah's bartenders did on
+    // their BarKeep spots (#5550); getting on still reads 2, and a seat 3.
+    assert_eq!(call(&mut g, 0x109F, Some(ADULT_REF), &[]), 3.0);
+    g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 22, state: 2 }));
+    assert_eq!(call(&mut g, 0x109F, Some(ADULT_REF), &[]), 2.0);
+    g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 22, state: 3 }));
+    assert_eq!(call(&mut g, 0x109F, Some(ADULT_REF), &[]), 4.0);
+    assert_eq!(call(&mut g, 0x10A0, Some(ADULT_REF), &[]), 22.0);
+    assert_eq!(call(&mut g, 0x1031, Some(ADULT_REF), &[]), 0.0);
     // An idle the engine reports playing is the SpecialIdle group (#7636: Montgomery's
     // vent jump in Operation Anchorage); the body's own group still answers for itself.
     g.set_furniture_use(adult, None);

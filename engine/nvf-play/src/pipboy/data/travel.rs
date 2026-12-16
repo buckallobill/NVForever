@@ -3,7 +3,7 @@
 //! - A click on a marker of the World Map, or the controller's A on one (or the test
 //!   aid's `travel=`) is a [`FastTravelAsk`]; [`answer`] tries the refusals (§2,
 //!   [`refusal`]) and puts up the
-//!   question box ([`Popup`]): "Travel to …?" with Yes and No, or the
+//!   question box ([`Popup`]): "Do you want to travel to …?" with Yes and No, or the
 //!   refusal's text with OK. The DATA page draws the box over the map and takes its keys
 //!   and clicks (`super::take_input`); Yes is a [`FastTravelConfirmed`].
 //! - [`go`] puts the Pip-Boy away and keeps the trip; once the game runs again
@@ -77,11 +77,14 @@ impl Refusal {
 
     /// NVForever's own text where no plugin sets the setting [design: our own words,
     /// #2984]; the script one stands in for `sNoFastTravelScriptBlock`, which FalloutNV.esm sets [observed].
+    /// The place one is the original's, seen on a click on a World Map marker from inside
+    /// the Goodsprings store [observed: screen-strings-observed.md, o40k_travel.050] (the
+    /// original shows it as a HUD notice, not a box).
     fn own_text(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "That place has not been found yet.",
             Refusal::Script => "Fast travel is blocked here for now.",
-            Refusal::Place => "Fast travel cannot start from here.",
+            Refusal::Place => "You cannot fast travel from this location.",
             Refusal::InAir => "Fast travel needs ground under your feet.",
             Refusal::Combat => "Fast travel waits until the fight is over.",
             Refusal::HostilesNear => "Fast travel cannot start with enemies close by.",
@@ -149,9 +152,11 @@ fn travel_bottle(sim: &mut SimState) -> Option<FormId> {
     bottles.into_iter().find(|&b| sim.world.item_count(FormId::PLAYER_REF, b).is_ok_and(|n| n > 0))
 }
 
-/// The question [design: NVForever's own words, #2984]; a plugin's `sTravelQuestion` with `%s` takes the name there, one
+/// The question, the original's as a click on a World Map marker showed it ("Do you want
+/// to travel to Goodsprings Cemetery?" over Yes and No) [observed: screen-strings-observed.md,
+/// o40n_travel_out.041]; a plugin's `sTravelQuestion` with `%s` takes the name there, one
 /// without it is followed by the name [design].
-pub const OWN_QUESTION: &str = "Travel to %s?";
+pub const OWN_QUESTION: &str = "Do you want to travel to %s?";
 
 pub fn question(template: &str, name: &str) -> String {
     if template.contains("%s") {
@@ -190,7 +195,7 @@ const OWN_TIME_SCALE: f64 = 30.0;
 /// What the question box asks.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
-    /// "Travel to …?": the marker.
+    /// "Do you want to travel to …?": the marker.
     Travel(u32),
     /// A refusal: OK only.
     Refused,
@@ -603,7 +608,7 @@ mod tests {
 
     #[test]
     fn the_question_names_the_marker() {
-        assert_eq!(question(OWN_QUESTION, "Goodsprings"), "Travel to Goodsprings?");
+        assert_eq!(question(OWN_QUESTION, "Goodsprings Cemetery"), "Do you want to travel to Goodsprings Cemetery?");
         assert_eq!(question("Travel to", "Primm"), "Travel to Primm?");
     }
 

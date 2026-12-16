@@ -49,6 +49,12 @@ struct Params {
 }
 
 const NO_SHADOW: f32 = -1.0e30;
+// Finite Rgba16Float storage sentinel for "no shadow / invalid" (f16 max finite is 65504).
+const NO_SHADOW_F16: f32 = -65000.0;
+const REL_MIN_F16: f32 = -59000.0;
+const MAX_F16: f32 = 65000.0;
+// Horizontal caster distance scale for Rgba16Float G channel (dist / 32.0 fits up to 2.08M units).
+const INV_DIST_SCALE: f32 = 1.0 / 32.0;
 // Small advance past a super-cell exit boundary to enter the next cell cleanly.
 const CELL_EPS: f32 = 1.0e-4;
 // Upper bound on hierarchical DDA iterations (Tevs 2008 visits ~25-80 cells on typical Mojave rays).
@@ -58,8 +64,19 @@ const MAX_ITERS: u32 = 384u;
 const SKIP_ALL_BORDER: f32 = 2.0;
 
 @group(0) @binding(0) var heights: texture_2d<f32>;
-@group(0) @binding(1) var shadow_out: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(1) var shadow_out: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(2) var<uniform> params: Params;
+
+fn encode_height(h: f32, base_y: f32) -> f32 {
+    if h <= NO_SHADOW * 0.5 {
+        return NO_SHADOW_F16;
+    }
+    return clamp(h - base_y, REL_MIN_F16, MAX_F16);
+}
+
+fn encode_dist(d: f32) -> f32 {
+    return clamp(d * INV_DIST_SCALE, 0.0, MAX_F16);
+}
 
 // Where the ray from p along d enters and exits the square [cell_min, cell_min + cell_size]
 // (texel units): x = entry (>= 0), y = exit.
@@ -283,5 +300,12 @@ fn produce(@builtin(global_invocation_id) id: vec3<u32>) {
             result.w = NO_SHADOW;
         }
     }
-    textureStore(shadow_out, own + vec2<i32>(0, i32(params.out_row)), result);
+    let base_y = 0.5 * (params.bottom + params.top);
+    let encoded = vec4<f32>(
+        encode_height(result.x, base_y),
+        encode_dist(result.y),
+        min(result.z, MAX_F16),
+        encode_height(result.w, base_y),
+    );
+    textureStore(shadow_out, own + vec2<i32>(0, i32(params.out_row)), encoded);
 }

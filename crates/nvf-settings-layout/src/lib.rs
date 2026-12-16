@@ -191,7 +191,7 @@ pub const SECTIONS: &[Section] = &[
     section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync", "dialogue-subtitles", "general-subtitles"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
-    section("Gameplay", Some("Menus"), &["quantity-select-short-keys"]),
+    section("Gameplay", Some("Menus"), &["quantity-select-short-keys", "restart-prompt"]),
     section("Gameplay", Some("Bug Reports"), &["send-reports", "reports-delete"]),
     // Co-op: its switch, its networking (docs/design/coop-networking.md §10), then what only
     // a co-op game uses: the name tags (their switch first, its two distances right after),
@@ -1349,79 +1349,14 @@ pub fn controller_only(key: &str) -> bool {
 /// `[Controls] Input Device`, not in `[Settings]`.
 pub const DEVICE_ROW: &str = "controls:device";
 
-/// The Settings View row (#7674): whether the settings page has its Simple and Advanced
-/// views and which it opens in. The launcher shows every row whatever it says (owner
-/// 2026-12-12); only the game's page reads it.
+/// The Settings View row (#7674): which of the settings page's views it opens in, Simple
+/// (the single list beside the pause column) or Advanced (the rows in columns, the pause
+/// column slimmed); both list every row. The launcher's page is not changed by it; only
+/// the game's page reads it.
 pub const SETTINGS_VIEW_KEY: &str = "settings-view";
 
-/// The Settings View row's choices, the default first: the switch shown, opening in Simple;
-/// the switch shown, opening in Advanced; no switch, every row (the page before #7674).
-pub const SETTINGS_VIEW_CHOICES: [&str; 3] = ["Simple and Advanced", "Advanced first", "Off"];
-
-/// The rows the settings page's Simple view lists (#7674) [design proposal: the rows most
-/// players change, picked by the session on the owner's word, 2026-12-12]. A tab with none
-/// (Tweaks, Debug, Code Mods) is left off the rail in Simple. Search and the Changed list
-/// always reach every row. A colour's channels are here with their colour: they show only
-/// while it is Custom, as in Advanced. [`check_simple`] holds every key to the table.
-pub const SIMPLE: &[&str] = &[
-    // Gameplay.
-    "difficulty",
-    "difficulty-player-damage",
-    "difficulty-npc-damage",
-    "difficulty-kill-xp",
-    "hardcore", "kill-camera", "true-iron-sights", "first-person-body", "field-of-view",
-    "dialogue-zoom", "autosave-travel", "autosave-fast-travel", "send-reports", "coop",
-    // Display.
-    "monitor", "resolution", "borderless", "display-sync", "frame-cap", "upscaler", "upscaler-quality",
-    "frame-generation", "language", SETTINGS_VIEW_KEY, "ui-scale", "menu-scale", "dynamic-crosshair",
-    "crosshair-style", "hud-colour", "hud-red", "hud-green", "hud-blue", "pipboy-colour", "pipboy-red",
-    "pipboy-green", "pipboy-blue", "fps-counter",
-    // Audio.
-    "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "music",
-    // Controls: the device, the look, aim assist and every binding of the game's own controls.
-    "controls:device", "controls:invert", "controls:sensitivity", "controls:aim-sensitivity", "controls:rumble",
-    "aim-assist",
-    "controls:bind:Forward", "controls:bind:Back", "controls:bind:Slide Left", "controls:bind:Slide Right",
-    "controls:bind:Jump", "controls:bind:Crouch/Sneak", "controls:bind:Run", "controls:bind:Always Run",
-    "controls:bind:Auto Move", "controls:bind:Sprint",
-    "controls:bind:Use", "controls:bind:Block", "controls:bind:Ready Item", "controls:padbind:Holster Weapon",
-    "controls:bind:Vats", "controls:bind:Ammo Swap", "controls:bind:Lower Weapon",
-    "controls:bind:Activate", "controls:padbind:Activate Grab", "controls:bind:Grab", "controls:bind:Menu Mode",
-    "controls:padbind:Toggle Light", "controls:bind:Rest", "controls:bind:Toggle POV", "controls:padbind:Orbit Camera",
-    "controls:bind:Vanity Camera", "controls:bind:QuickSave", "controls:bind:QuickLoad", "controls:bind:Photo Mode",
-    "controls:bind:Hotkey1", "controls:bind:Hotkey3", "controls:bind:Hotkey4", "controls:bind:Hotkey5",
-    "controls:bind:Hotkey6", "controls:bind:Hotkey7", "controls:bind:Hotkey8", "controls:padbind:Weapon Wheel",
-    // Graphics: the preset and the rows with the most effect on the picture and the frame
-    // time (#5521's open headings, shorter).
-    "quality", "sun-shadows", "shadow-resolution", "shadow-distance", "ambient-occlusion", "light-shafts",
-    "bloom", "water-reflections", "distant-lod", "grass", "anisotropic", "object-distance", "actor-distance",
-    "grass-distance",
-    // NVF Features: each feature's own switch.
-    "advanced-movement", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "PipBoyGlance",
-    "weapon-inertia", "camera-motion", "third-person-motion", "grass-fire", "light-campfires", "seamless-doors",
-    "quick-loot",
-];
-
-/// Whether row `key` (a registered row's key, or a Controls row's table name with its
-/// [`CONTROL_PREFIX`]) is in the Simple view ([`SIMPLE`]).
-pub fn simple(key: &str) -> bool {
-    SIMPLE.contains(&key)
-}
-
-/// [`SIMPLE`]'s faults: a key named twice or one the table does not place.
-pub fn check_simple(sections: &[Section]) -> Result<(), String> {
-    let mut seen: Vec<&str> = Vec::new();
-    for k in SIMPLE {
-        if seen.contains(k) {
-            return Err(format!("{k}: named twice in SIMPLE"));
-        }
-        if !sections.iter().any(|s| s.keys.contains(k)) {
-            return Err(format!("{k}: in SIMPLE but not placed in SECTIONS"));
-        }
-        seen.push(k);
-    }
-    Ok(())
-}
+/// The Settings View row's choices, the default first.
+pub const SETTINGS_VIEW_CHOICES: [&str; 2] = ["Simple", "Advanced"];
 
 /// The input device [`CONTROLLER_KEYS`] need, by the name `[Controls] Input Device` keeps.
 pub const CONTROLLER_DEVICE: &str = "Controller";
@@ -1644,13 +1579,6 @@ pub fn check(sections: &[Section]) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn the_simple_view_names_placed_rows_once() {
-        super::check_simple(super::SECTIONS).unwrap();
-        assert!(super::simple(super::SETTINGS_VIEW_KEY), "the row that turns the views off is in Simple");
-        assert!(!super::SIMPLE.iter().any(|k| k.starts_with("tweak-")), "the Tweaks tab stays out of Simple");
-    }
-
     #[test]
     fn a_switch_reads_as_the_ini_may_hold_it() {
         for v in ["1", "true", "On", " YES "] {
