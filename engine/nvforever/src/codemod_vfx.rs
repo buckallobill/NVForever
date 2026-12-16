@@ -1104,6 +1104,8 @@ pub fn drive_vfx(
                                                 steer: named.get("steer").map(|n| n.0),
                                                 grip_l: named.get("grip_l").map(|n| n.0),
                                                 grip_r: named.get("grip_r").map(|n| n.0),
+                                                peg_l: named.get("peg_l").map(|n| n.0),
+                                                peg_r: named.get("peg_r").map(|n| n.0),
                                                 wheel_f: named.get("wheel_f").map(|n| n.0),
                                                 wheel_r: named.get("wheel_r").map(|n| n.0),
                                             });

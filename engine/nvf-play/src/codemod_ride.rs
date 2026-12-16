@@ -34,6 +34,8 @@ pub struct RideMesh {
     pub steer: Option<Entity>,
     pub grip_l: Option<Entity>,
     pub grip_r: Option<Entity>,
+    pub peg_l: Option<Entity>,
+    pub peg_r: Option<Entity>,
     pub wheel_f: Option<Entity>,
     pub wheel_r: Option<Entity>,
 }
@@ -51,7 +53,9 @@ pub struct RidePose {
     pub eye: Vec3,
     pub heading: f32,
     pub lean: f32,
+    pub pitch: f32,
     pub grips: [Option<Vec3>; 2],
+    pub pegs: [Option<Vec3>; 2],
 }
 
 #[derive(Default)]
@@ -97,7 +101,9 @@ struct Mount {
     chase: Option<(Vec3, f32)>,
     steering: Option<(Entity, Quat)>,
     angle: f32,
-    wheels: [Option<(Entity, Quat)>; 2],
+    wheels: [Option<(Entity, Transform)>; 2],
+    suspension: Suspension,
+    flight_yaw: Option<f32>,
     spin: f32,
     previous_pitch: f32,
     previous_weapon: bool,
@@ -187,9 +193,10 @@ impl RideToggle {
             Sweep::Hit(d, hit) => format!("hit {d:.3} {:?} n={:.2?}", hit.owner, hit.normal),
         };
         let spin = m.spin.to_degrees().rem_euclid(360.0);
-        info!("mod ride: pos={:.2?} yaw={:.3} speed={:.2} throttle={:.2} sweep={} rider={:.2?} eye={:.2?} rig={} grips={:.2?} hands={:.2?} lean_deg={:.2} wheel_f_angle={spin:.2} wheel_r_angle={spin:.2} wheel_f_found={} wheel_r_found={}",
+        info!("mod ride: pos={:.2?} yaw={:.3} speed={:.2} throttle={:.2} sweep={} rider={:.2?} eye={:.2?} rig={} grips={:.2?} hands={:.2?} lean_deg={:.2} wheel_f_angle={spin:.2} wheel_r_angle={spin:.2} wheel_f_found={} wheel_r_found={} pitch_deg={:.2} vz={:.2} comp_f={:.3} comp_r={:.3} airborne={}",
             m.pos, m.yaw, m.speed, m.controls.throttle, sweep, m.pose.rider, m.pose.eye, rig, m.pose.grips, hands,
-            m.pose.lean.to_degrees(), m.wheels[0].is_some(), m.wheels[1].is_some());
+            m.pose.lean.to_degrees(), m.wheels[0].is_some(), m.wheels[1].is_some(),
+            m.suspension.pitch.to_degrees(), m.suspension.vz, m.suspension.comp[0], m.suspension.comp[1], m.suspension.airborne());
     }
 
     pub fn pose(&self) -> Option<RidePose> {
@@ -307,6 +314,13 @@ fn turn_rate(v: f32, top: f32) -> f32 {
     }
 }
 
+fn airborne_motion(speed: f32, controls: RideControls, top: f32, dt: f32) -> (f32, f32) {
+    (
+        speed * dt,
+        0.15 * controls.steer * turn_rate(speed.abs(), top) * dt,
+    )
+}
+
 fn integrate(
     pos: &mut Vec3,
     yaw: &mut f32,
@@ -373,7 +387,7 @@ fn sync_chassis(
         if *vis == Visibility::Hidden {
             continue;
         }
-        let position = space::to_game(tf.translation + Vec3::Y * HALF[2]);
+        let position = space::to_game(tf.translation + tf.rotation * Vec3::Y * HALF[2]);
         let id = if let Some(&id) = ride.chassis.get(&root) {
             id
         } else {
@@ -388,11 +402,11 @@ fn sync_chassis(
             ON.call_once(|| info!("mod ride: collision on"));
             id
         };
-        let f = tf.rotation * Vec3::X;
+        let basis = |axis| Vec3::from_array(space::to_game(tf.rotation * axis));
         let pose = fnv_phys::RefPose {
             form_id: id,
             position,
-            rotation: Mat3::from_rotation_z((-f.z).atan2(f.x))
+            rotation: Mat3::from_cols(basis(Vec3::X), basis(Vec3::NEG_Z), basis(Vec3::Y))
                 .transpose()
                 .to_cols_array(),
             scale: 1.0,
@@ -411,10 +425,88 @@ fn sync_chassis(
     }
 }
 
-fn ground_height(z: f32, hit: Option<f32>) -> f32 {
-    hit.filter(|h| h.is_finite())
-        .unwrap_or(z)
-        .max(z - STEP_HEIGHT)
+// Authored wheel centres are at loaded ride height, in game units (70/m).
+const TRAVEL: [f32; 2] = [8.4, 7.0];
+const SAG: [f32; 2] = [0.3 * TRAVEL[0], 0.3 * TRAVEL[1]];
+const PITCH_LIMIT: f32 = 6_f32.to_radians();
+type Road = [Option<f32>; 2];
+
+#[derive(Default)]
+struct Suspension {
+    vz: f32,
+    pitch: f32,
+    grade: f32,
+    comp: [f32; 2],
+}
+
+impl Suspension {
+    fn airborne(&self) -> bool {
+        self.comp == [0.0; 2]
+    }
+
+    fn compression(&self, road: Road, z: f32, up: f32) -> [f32; 2] {
+        let rise = AXLE_OFFSET * self.pitch.sin();
+        std::array::from_fn(|i| {
+            let axle = z + if i == 0 { rise } else { -rise };
+            road[i].map_or(0.0, |h| (SAG[i] + (h - axle) / up).clamp(0.0, TRAVEL[i]))
+        })
+    }
+
+    fn step(&mut self, z: &mut f32, road: Road, lean: f32, gravity: f32, dt: f32) {
+        let min_z = *z - STEP_HEIGHT;
+        let span = 2.0 * AXLE_OFFSET * self.pitch.cos();
+        let up = (self.pitch.cos() * lean.cos()).max(0.25);
+        self.comp = self.compression(road, *z, up);
+        if !self.airborne() {
+            if let [Some(f), Some(r)] = road {
+                let grade = (f - r).atan2(span);
+                // A ledge is not a ramp. Keep the last supported grade across a gap.
+                if grade.abs() <= MAX_GRADE_ANGLE {
+                    self.grade = grade;
+                }
+            }
+            let flex = ((self.comp[0] - SAG[0]) - (self.comp[1] - SAG[1])).atan2(span);
+            let target = self.grade + flex.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+            self.pitch += (target - self.pitch) * (1.0 - (-14.0 * dt).exp());
+            self.pitch = self
+                .pitch
+                .clamp(self.grade - PITCH_LIMIT, self.grade + PITCH_LIMIT);
+        }
+
+        let up = (self.pitch.cos() * lean.cos()).max(0.25);
+        let rise = AXLE_OFFSET * self.pitch.sin();
+        // The hard stops cap penetration even on a high-speed landing.
+        let mut floor = f32::NEG_INFINITY;
+        for (i, h) in road.into_iter().enumerate() {
+            if let Some(h) = h {
+                let offset = if i == 0 { rise } else { -rise };
+                floor = floor.max(h - offset - up * (TRAVEL[i] - SAG[i]));
+            }
+        }
+        // Each spring supports 125 kg of a 250 kg bike + rider. Dividing by
+        // total mass gives k/m = g/(2*sag), 2.63/2.88 Hz, damping ratio 0.4.
+        let steps = (dt * 240.0).ceil().max(1.0) as usize;
+        let h = dt / steps as f32;
+        for _ in 0..steps {
+            let comp = self.compression(road, *z, up);
+            let mut accel = -gravity;
+            for i in 0..2 {
+                if comp[i] > 0.0 {
+                    let k = gravity / SAG[i];
+                    let force = k * comp[i] - 0.8 * k.sqrt() * self.vz * up;
+                    accel += 0.5 * up * force.max(0.0);
+                }
+            }
+            self.vz += accel * h;
+            *z += self.vz * h;
+            if *z < floor {
+                *z = floor;
+                self.vz = self.vz.max(0.0);
+            }
+        }
+        *z = z.max(min_z).max(floor);
+        self.comp = self.compression(road, *z, up);
+    }
 }
 
 fn road_filter(phys: &PhysState, bike: Option<u32>) -> fnv_phys::Filter {
@@ -554,13 +646,7 @@ fn constrain(
     }
 }
 
-fn follow_ground(
-    phys: &mut PhysState,
-    start: Vec3,
-    pos: &mut Vec3,
-    yaw: f32,
-    bike: Option<u32>,
-) -> bool {
+fn axle_road(phys: &mut PhysState, pos: Vec3, yaw: f32, pitch: f32, bike: Option<u32>) -> Road {
     let filter = road_filter(phys, bike);
     let queries = phys.world.queries_no_hitvol();
     let ground = |at: Vec3| {
@@ -576,20 +662,28 @@ fn follow_ground(
         down(60.0)
             .or_else(|| down(140.0).filter(|h| matches!(h.owner, fnv_phys::Owner::Terrain { .. })))
             .map(|h| h.point[2])
+            .filter(|z| z.is_finite())
     };
-    let axle = Quat::from_rotation_z(yaw) * Vec3::X * AXLE_OFFSET;
-    let front = ground(*pos + axle);
-    let rear = ground(*pos - axle);
+    let axle = Quat::from_rotation_z(yaw) * Vec3::X * AXLE_OFFSET * pitch.cos();
+    [ground(pos + axle), ground(pos - axle)]
+}
+
+fn passable(start: Vec3, pos: &mut Vec3, yaw: f32, pitch: f32, [front, rear]: Road) -> bool {
+    let axle = Quat::from_rotation_z(yaw) * Vec3::X;
+    let rise = AXLE_OFFSET * pitch.sin();
     let delta = *pos - start;
     let distance = delta.truncate().length();
-    let leading = if delta.dot(axle) < 0.0 { rear } else { front };
+    let leading = if delta.dot(axle) < 0.0 {
+        rear.map(|h| h + rise)
+    } else {
+        front.map(|h| h - rise)
+    };
     if distance > 0.0
         && leading.is_some_and(|z| z - start.z > STEP_HEIGHT + distance * MAX_GRADE_ANGLE.tan())
     {
         *pos = start;
         return false;
     }
-    pos.z = ground_height(start.z, front.zip(rear).map(|(a, b)| a.max(b)));
     true
 }
 
@@ -604,9 +698,9 @@ fn lean_angle(angle: f32, yaw_rate: f32, speed: f32, dt: f32) -> f32 {
     angle + (target - angle) * (1.0 - (-9.0 * dt).exp())
 }
 
-fn bike_rotation(yaw: f32, lean: f32) -> Quat {
+fn bike_rotation(yaw: f32, pitch: f32, lean: f32) -> Quat {
     // Local +X joins the tyre contacts. Positive yaw turns toward Bevy -Z.
-    Quat::from_rotation_y(yaw) * Quat::from_rotation_x(-lean)
+    Quat::from_rotation_y(yaw) * Quat::from_rotation_z(pitch) * Quat::from_rotation_x(-lean)
 }
 
 fn drive(
@@ -632,14 +726,25 @@ fn drive(
         return;
     };
     let (start, old) = (m.pos, m.yaw);
-    integrate(
-        &mut m.pos,
-        &mut m.yaw,
-        &mut m.speed,
-        m.controls,
-        top,
-        time.delta_secs(),
-    );
+    let dt = time.delta_secs().min(MAX_DT);
+    let pitch = m.suspension.pitch;
+    let initial = phys
+        .as_deref_mut()
+        .map(|p| axle_road(p, start, old, pitch, bike))
+        .unwrap_or([None; 2]);
+    m.suspension.comp = m
+        .suspension
+        .compression(initial, start.z, pitch.cos() * m.pose.lean.cos());
+    if m.suspension.airborne() {
+        // No tyre forces in flight, including drag and braking.
+        let (distance, turn) = airborne_motion(m.speed, m.controls, top, dt);
+        m.yaw += turn;
+        let heading = *m.flight_yaw.get_or_insert(old);
+        m.pos += Vec3::new(heading.cos(), heading.sin(), 0.0) * distance;
+    } else {
+        m.flight_yaw = None;
+        integrate(&mut m.pos, &mut m.yaw, &mut m.speed, m.controls, top, dt);
+    }
     let direction = m.speed.signum();
     if m.speed != 0.0 {
         static ON: std::sync::Once = std::sync::Once::new();
@@ -647,27 +752,50 @@ fn drive(
     }
     if let Some(p) = phys.as_deref_mut() {
         m.sweep = constrain(p, start, old, &mut m.pos, &mut m.yaw, &mut m.speed, bike);
-        if !follow_ground(p, start, &mut m.pos, m.yaw, bike) {
+        let mut road = if m.pos == start && m.yaw == old {
+            initial
+        } else {
+            axle_road(p, m.pos, m.yaw, pitch, bike)
+        };
+        if !passable(start, &mut m.pos, m.yaw, pitch, road) {
+            road = initial;
             m.yaw = old;
             m.speed = 0.0;
             m.sweep = Sweep::Steep;
         }
+        static ON: std::sync::Once = std::sync::Once::new();
+        ON.call_once(|| {
+            info!("mod ride: suspension on");
+            info!("mod ride: gravity on");
+        });
+        m.pose.lean = lean_angle(
+            m.pose.lean,
+            (m.yaw - old) / dt.max(f32::EPSILON),
+            m.speed,
+            dt,
+        );
+        m.suspension
+            .step(&mut m.pos.z, road, m.pose.lean, p.world.params.gravity, dt);
     } else {
         m.pos = start;
         m.yaw = old;
         m.speed = 0.0;
         m.sweep = Sweep::Error;
     }
-    let dt = time.delta_secs().min(MAX_DT);
     let travel = (m.pos - start).truncate().length();
     if travel > 0.0 {
         static ON: std::sync::Once = std::sync::Once::new();
         ON.call_once(|| info!("mod ride: animation on"));
     }
     m.spin = wheel_angle(m.spin, direction * travel);
-    for (node, rest) in m.wheels.into_iter().flatten() {
+    for (i, wheel) in m.wheels.iter().enumerate() {
+        let Some(&(node, rest)) = wheel.as_ref() else {
+            continue;
+        };
         if let Ok(mut tf) = bars.get_mut(node) {
-            tf.rotation = rest * Quat::from_rotation_z(m.spin);
+            tf.rotation = rest.rotation * Quat::from_rotation_z(m.spin);
+            tf.translation = rest.translation
+                + Vec3::Y * (m.suspension.comp[i] - SAG[i]) / root.scale.y.max(f32::EPSILON);
         }
     }
     m.angle = steer_angle(
@@ -684,14 +812,8 @@ fn drive(
             tf.rotation = rest * Quat::from_rotation_y(m.angle);
         }
     }
-    m.pose.lean = lean_angle(
-        m.pose.lean,
-        (m.yaw - old) / dt.max(f32::EPSILON),
-        m.speed,
-        dt,
-    );
     root.translation = space::to_bevy(m.pos.to_array());
-    root.rotation = bike_rotation(m.yaw, m.pose.lean);
+    root.rotation = bike_rotation(m.yaw, m.suspension.pitch, m.pose.lean);
 }
 
 // Ignore chassis proxies for picking. Use the normal activation ray and the
@@ -805,15 +927,18 @@ impl Bikes<'_, '_> {
         player.feet = space::to_game(at);
         let heading = (FRAC_PI_2 - m.yaw).rem_euclid(std::f32::consts::TAU);
         let rider = Vec3::from_array(player.feet);
+        let target = |node: Option<Entity>| {
+            let world = self.marker(root, node?, tf)?;
+            Some(Vec3::from_array(space::to_game(world)))
+        };
         m.pose = RidePose {
             rider,
             heading,
             lean: m.pose.lean,
+            pitch: m.suspension.pitch,
             eye: rider + Vec3::from_array(space::to_game(tf.rotation * Vec3::Y * 49.0)),
-            grips: [mesh.grip_l, mesh.grip_r].map(|node| {
-                let world = self.marker(root, node?, tf)?;
-                Some(Vec3::from_array(space::to_game(world)))
-            }),
+            grips: [mesh.grip_l, mesh.grip_r].map(target),
+            pegs: [mesh.peg_l, mesh.peg_r].map(target),
         };
         if !view.third_person_view() {
             (player.heading, player.pitch) =
@@ -854,9 +979,16 @@ impl Rider<'_, '_> {
         let (root, yaw) = (m.root, m.yaw);
         self.commands.queue(move |world: &mut World| {
             if let Some(mut tf) = world.get_mut::<Transform>(root) {
-                tf.rotation = bike_rotation(yaw, 0.0);
+                tf.rotation = bike_rotation(yaw, m.suspension.pitch, 0.0);
             }
         });
+        for (node, rest) in m.wheels.into_iter().flatten() {
+            self.commands.queue(move |world: &mut World| {
+                if let Some(mut tf) = world.get_mut::<Transform>(node) {
+                    *tf = rest;
+                }
+            });
+        }
         if let Some((node, rest)) = m.steering {
             self.commands.queue(move |world: &mut World| {
                 if let Some(mut tf) = world.get_mut::<Transform>(node) {
@@ -1017,8 +1149,14 @@ fn mount(
         angle: 0.0,
         wheels: [mesh.wheel_f, mesh.wheel_r].map(|node| {
             let node = node?;
-            Some((node, bikes.nodes.get(node).ok()?.0.rotation))
+            Some((node, *bikes.nodes.get(node).ok()?.0))
         }),
+        flight_yaw: None,
+        suspension: Suspension {
+            pitch: forward.y.clamp(-1.0, 1.0).asin(),
+            grade: forward.y.clamp(-1.0, 1.0).asin(),
+            ..default()
+        },
         spin: 0.0,
         root,
         previous_view: rider.view.pov,
@@ -1198,9 +1336,81 @@ mod tests {
         assert!((eye.x + 92.0).abs() < 0.01);
     }
     #[test]
-    fn ground_miss_holds_and_drop_is_bounded() {
-        assert_eq!(ground_height(90.0, None), 90.0);
-        assert_eq!(ground_height(90.0, Some(-100.0)), 90.0 - STEP_HEIGHT);
+    fn suspension_settles_on_flat_and_grade() {
+        for degrees in [0_f32, 15.0, -15.0] {
+            let mut s = Suspension::default();
+            let mut z = 1.5;
+            for _ in 0..240 {
+                let rise = AXLE_OFFSET * s.pitch.cos() * degrees.to_radians().tan();
+                s.step(&mut z, [Some(rise), Some(-rise)], 0.0, 686.7, 1.0 / 60.0);
+            }
+            assert!((s.pitch.to_degrees() - degrees).abs() < 0.1);
+            assert!(s.comp.iter().all(|&c| c > 0.0));
+            if degrees == 0.0 {
+                assert!(z.abs() < 0.01);
+                for i in 0..2 {
+                    assert!((s.comp[i] - SAG[i]).abs() < 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ledge_droops_falls_and_lands_within_travel() {
+        let mut s = Suspension::default();
+        let mut z = 140.0;
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            s.step(&mut z, [None, Some(140.0)], 0.0, 686.7, dt);
+            assert_eq!(s.comp[0], 0.0);
+            assert!(s.comp[1] > 0.0);
+        }
+        let v = s.vz;
+        s.step(&mut z, [None; 2], 0.0, 686.7, dt);
+        assert!(s.airborne());
+        assert!((s.vz - v + 686.7 * dt).abs() < 0.001);
+        let mut landed = false;
+        for frame in 0..240 {
+            let before = z;
+            s.step(&mut z, [Some(0.0); 2], 0.0, 686.7, dt);
+            assert!(before - z <= STEP_HEIGHT + 0.001);
+            if frame < 24 {
+                assert!(s.airborne());
+            }
+            for i in 0..2 {
+                let rise = AXLE_OFFSET * s.pitch.sin();
+                let contact =
+                    z + if i == 0 { rise } else { -rise } + (s.comp[i] - SAG[i]) * s.pitch.cos();
+                assert!(contact >= -0.001);
+                assert!((0.0..=TRAVEL[i]).contains(&s.comp[i]));
+                landed |= s.comp[i] > SAG[i] + 1.0;
+            }
+        }
+        assert!(landed && z.abs() < 0.01 && s.vz.abs() < 0.01);
+    }
+
+    #[test]
+    fn free_fall_drop_is_bounded_and_controls_have_no_traction() {
+        let mut s = Suspension {
+            vz: -2000.0,
+            ..Suspension::default()
+        };
+        let mut z = 90.0;
+        s.step(&mut z, [None; 2], 0.0, 686.7, MAX_DT);
+        assert_eq!(z, 90.0 - STEP_HEIGHT);
+        for throttle in [-1.0, 0.0, 1.0] {
+            let (travel, turn) = airborne_motion(
+                300.0,
+                RideControls {
+                    throttle,
+                    steer: 1.0,
+                },
+                MAX_SPEED,
+                MAX_DT,
+            );
+            assert_eq!(travel, 300.0 * MAX_DT);
+            assert!(turn > 0.0 && turn < turn_rate(300.0, MAX_SPEED) * MAX_DT);
+        }
     }
 
     #[test]
@@ -1218,10 +1428,11 @@ mod tests {
             let (mut yaw, mut speed) = (0.0, MAX_SPEED);
             let sweep = constrain(&mut phys, start, yaw, &mut pos, &mut yaw, &mut speed, None);
             assert!(matches!(sweep, Sweep::Clear(_)), "{sweep:?}");
-            let moved = follow_ground(&mut phys, start, &mut pos, yaw, None);
+            let road = axle_road(&mut phys, pos, yaw, 0.0, None);
+            let moved = passable(start, &mut pos, yaw, 0.0, road);
             if degrees == 20.0 {
                 assert!(moved);
-                assert!((pos.z - 35.0 * grade).abs() < 0.01);
+                assert!((road[0].unwrap() - 35.0 * grade).abs() < 0.01);
             } else {
                 assert!(!moved);
                 assert_eq!(pos, start);
@@ -1505,7 +1716,7 @@ mod tests {
                 lean = lean_angle(lean, rate, 650.0, 1.0 / 60.0);
             }
             assert!((lean.to_degrees() - sign * 15.0).abs() < 0.001);
-            let rotation = bike_rotation(FRAC_PI_2, lean);
+            let rotation = bike_rotation(FRAC_PI_2, 0.0, lean);
             assert!((rotation * Vec3::X).distance(Vec3::NEG_Z) < 1e-5);
             assert!(((rotation * Vec3::Y).x + lean.sin()).abs() < 1e-5);
         }
@@ -1674,6 +1885,8 @@ mod tests {
                 steer: None,
                 grip_l: None,
                 grip_r: None,
+                peg_l: None,
+                peg_r: None,
                 wheel_f: None,
                 wheel_r: None,
             });
@@ -1751,11 +1964,16 @@ mod tests {
         let grip = world
             .spawn((Transform::from_xyz(0.0, 0.0, -25.0), ChildOf(steer)))
             .id();
+        let peg = world
+            .spawn((Transform::from_xyz(6.0, 2.0, -15.0), ChildOf(root)))
+            .id();
         world.entity_mut(root).insert(RideMesh {
             rider,
             steer: Some(steer),
             grip_l: Some(grip),
             grip_r: None,
+            peg_l: Some(peg),
+            peg_r: None,
             wheel_f: None,
             wheel_r: None,
         });
@@ -1818,6 +2036,7 @@ mod tests {
         let pose = app.world().resource::<RideToggle>().pose().unwrap();
         assert!(pose.grips[0].unwrap().distance(Vec3::new(0.0, 105.0, 0.0)) < 1e-4);
         assert!(pose.grips[1].is_none());
+        assert_eq!(pose.pegs, [Some(Vec3::new(6.0, 95.0, 2.0)), None]);
         app.world_mut()
             .get_mut::<Transform>(steer)
             .unwrap()
