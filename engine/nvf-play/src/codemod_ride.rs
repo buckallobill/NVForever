@@ -17,6 +17,9 @@ use std::f32::consts::FRAC_PI_2;
 
 // [design] Game units and seconds. Top speed about 10 m/s, with gentler steering at speed.
 const MAX_SPEED: f32 = 700.0;
+const REVERSE_SPEED: f32 = 70.0;
+const REVERSE_ACCEL: f32 = 210.0;
+const TURN_CREEP: f32 = 40f32.to_radians();
 const TURN_LOW: f32 = 120f32.to_radians();
 const TURN_HIGH: f32 = 45f32.to_radians();
 const ACCEL: f32 = 1400.0;
@@ -266,6 +269,17 @@ impl RideControls {
 }
 
 fn next_speed(v: f32, throttle: f32, top: f32, dt: f32) -> f32 {
+    if v <= 0.0 && throttle < 0.0 {
+        return (v + throttle * REVERSE_ACCEL * dt).max(-REVERSE_SPEED.min(top));
+    }
+    if v < 0.0 {
+        let decel = if throttle > 0.0 {
+            BRAKE_DECEL
+        } else {
+            COAST_DECEL
+        };
+        return (v + decel * dt).min(0.0);
+    }
     let v = v.min(top);
     let a = if throttle > 0.0 {
         throttle * ACCEL * (1.0 - (v / top).powi(2))
@@ -292,8 +306,14 @@ fn integrate(
     dt: f32,
 ) {
     let dt = dt.clamp(0.0, MAX_DT);
+    let walking = *speed <= 0.0 && controls.throttle != 0.0;
     *speed = next_speed(*speed, controls.throttle, top, dt);
-    *yaw += controls.steer * turn_rate(*speed, top) * dt;
+    let rate = if walking || *speed < 0.0 {
+        TURN_CREEP
+    } else {
+        turn_rate(*speed, top)
+    };
+    *yaw += controls.steer * rate * dt;
     let (s, c) = yaw.sin_cos();
     *pos += Vec3::new(c, s, 0.0) * (*speed * dt);
 }
@@ -414,8 +434,8 @@ fn constrain(
     let shape = fnv_collide::Shape::Box {
         half_extents: [length, width, height],
     };
-    let pose = |angle| fnv_collide::Iso {
-        translation: (start + Vec3::Z * (STEP_HEIGHT + height)).to_array(),
+    let pose = |at: Vec3, angle| fnv_collide::Iso {
+        translation: (at + Vec3::Z * (STEP_HEIGHT + height)).to_array(),
         rotation: Mat3::from_rotation_z(angle).transpose().to_cols_array(),
     };
     let filter = road_filter(phys, bike);
@@ -431,7 +451,7 @@ fn constrain(
         half_extents: [length + width * margin, width + length * margin, height],
     };
     for i in 0..steps {
-        let at = pose(old + step * (i as f32 + 0.5));
+        let at = pose(start, old + step * (i as f32 + 0.5));
         if !queries
             .overlap(&turning, &at, &filter)
             .is_ok_and(|hits| hits.is_empty())
@@ -445,13 +465,43 @@ fn constrain(
         return Sweep::Idle;
     }
     let forward = Quat::from_rotation_z(*yaw) * Vec3::X;
-    let motion = forward * distance;
+    let dir = forward * speed.signum();
+    let motion = dir * distance;
     *pos = start + motion;
-    match queries.sweep_blocking(&shape, &pose(*yaw), motion.to_array(), &filter) {
+    // Ignore separating contacts on both casts, including when backing out.
+    let cast = |at, delta: Vec3| {
+        queries.sweep_blocking(&shape, &pose(at, *yaw), delta.to_array(), &filter)
+    };
+    match cast(start, motion) {
         Ok(Some(hit)) => {
             let travel = distance * hit.fraction;
-            *pos = start + forward * (travel - 1.0).max(0.0);
-            *speed = 0.0;
+            let advance = (travel - 1.0).max(0.0);
+            *pos = start + dir * advance;
+            let tangent = Vec3::Z
+                .cross(Vec3::from_array(hit.normal))
+                .normalize_or_zero();
+            let along = dir.dot(tangent);
+            // Treat numerical noise in a head-on normal as a full stop.
+            if along.abs() < 1e-4 {
+                *speed = 0.0;
+                return Sweep::Hit(travel, hit);
+            }
+            *speed *= along.abs();
+            let slide = tangent * (along * (distance - advance));
+            if slide.length_squared() > 0.0 {
+                match cast(*pos, slide) {
+                    Ok(None) => *pos += slide,
+                    Ok(Some(block)) => {
+                        let free = (slide.length() * block.fraction - 1.0).max(0.0);
+                        *pos += slide.normalize() * free;
+                        *speed = 0.0;
+                    }
+                    Err(_) => {
+                        *speed = 0.0;
+                        return Sweep::Error;
+                    }
+                }
+            }
             Sweep::Hit(travel, hit)
         }
         Ok(None) => Sweep::Clear(distance),
@@ -506,7 +556,8 @@ fn drive(
         top,
         time.delta_secs(),
     );
-    if m.speed > 0.0 {
+    let direction = m.speed.signum();
+    if m.speed != 0.0 {
         static ON: std::sync::Once = std::sync::Once::new();
         ON.call_once(|| info!("mod ride: movement on"));
     }
@@ -533,7 +584,7 @@ fn drive(
         static ON: std::sync::Once = std::sync::Once::new();
         ON.call_once(|| info!("mod ride: animation on"));
     }
-    m.spin = wheel_angle(m.spin, travel);
+    m.spin = wheel_angle(m.spin, direction * travel);
     for (node, rest) in m.wheels.into_iter().flatten() {
         if let Ok(mut tf) = bars.get_mut(node) {
             tf.rotation = rest * Quat::from_rotation_z(m.spin);
@@ -541,7 +592,11 @@ fn drive(
     }
     m.angle = steer_angle(
         m.angle,
-        if m.speed > 0.0 { m.controls.steer } else { 0.0 },
+        if m.speed != 0.0 {
+            m.controls.steer
+        } else {
+            0.0
+        },
         dt,
     );
     if let Some((node, rest)) = m.steering {
@@ -967,7 +1022,7 @@ fn bike_command(
             }
             ride.speed_limit = Some(top);
             if let Some(m) = ride.mounted.as_mut() {
-                m.speed = m.speed.min(top);
+                m.speed = m.speed.clamp(-top, top);
             }
             format!("bike: top {top} u/s")
         }
@@ -1089,6 +1144,72 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_hit_slides_along_wall() {
+        let mut phys = PhysState::default();
+        assert!(phys
+            .world
+            .add_static_box(500, [85.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+        let mut yaw = std::f32::consts::FRAC_PI_4;
+        let mut pos = Vec3::new(20.0, 20.0, 0.0);
+        let mut speed = MAX_SPEED;
+        let result = constrain(
+            &mut phys,
+            Vec3::ZERO,
+            yaw,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
+        assert!(matches!(result, Sweep::Hit(..)));
+        assert!(pos.x < 7.0 && (pos.y - 20.0).abs() < 0.1);
+        assert!((speed - MAX_SPEED * yaw.sin()).abs() < 1.0);
+    }
+
+    #[test]
+    fn reverse_backs_out_of_contact_and_caps() {
+        let mut phys = PhysState::default();
+        assert!(phys
+            .world
+            .add_static_box(500, [HALF[0] + 2.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
+        let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
+        let brake = RideControls {
+            throttle: -1.0,
+            steer: 0.0,
+        };
+        integrate(&mut pos, &mut yaw, &mut speed, brake, MAX_SPEED, MAX_DT);
+        let result = constrain(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            None,
+        );
+        assert!(matches!(result, Sweep::Clear(_)));
+        assert!(pos.x < 0.0 && speed < 0.0 && speed > -REVERSE_SPEED);
+        for _ in 0..20 {
+            speed = next_speed(speed, -1.0, MAX_SPEED, MAX_DT);
+            assert!(speed >= -REVERSE_SPEED);
+        }
+        assert_eq!(speed, -REVERSE_SPEED);
+    }
+
+    #[test]
+    fn steer_from_rest_with_throttle_or_brake() {
+        for throttle in [1.0, -1.0] {
+            let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
+            let controls = RideControls {
+                throttle,
+                steer: 1.0,
+            };
+            integrate(&mut pos, &mut yaw, &mut speed, controls, MAX_SPEED, MAX_DT);
+            assert_eq!(yaw, TURN_CREEP * MAX_DT);
+        }
+    }
+
+    #[test]
     fn sweep_stops_one_unit_before_wall_and_excludes_rider() {
         let mut phys = PhysState::default();
         phys.player = Some(phys.world.add_character(
@@ -1198,7 +1319,7 @@ mod tests {
         assert!((turn_rate(MAX_SPEED, MAX_SPEED) - TURN_HIGH).abs() < 1e-6);
     }
     #[test]
-    fn idle_stays_put_and_braking_stops_without_reversing() {
+    fn idle_stays_put_and_braking_reaches_zero_before_reverse() {
         let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
         integrate(
             &mut pos,
@@ -1223,6 +1344,9 @@ mod tests {
                 MAX_DT,
             );
             assert!(speed >= 0.0);
+            if speed == 0.0 {
+                break;
+            }
         }
         assert_eq!(speed, 0.0);
     }

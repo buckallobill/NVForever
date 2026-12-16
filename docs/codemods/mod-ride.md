@@ -38,9 +38,13 @@ Motion is kinematic at 70 game units per metre. The solid chassis measures
 2.3 × 0.8 × 1.1 m and stays in place when parked. The movement sweep extends
 from 25 to 77 units above the root. It checks static world geometry and
 allows motion out of an initial overlap. A blocked turn
-keeps the previous heading. A forward hit stops the bike one unit short,
-without sliding or bouncing. A missed ground ray holds the current height.
-A hit changes it by at most 25 units per tick. There is no reverse or suspension.
+keeps the previous heading. A head-on hit stops the bike one unit short.
+At an angle, the bike sweeps the remaining movement along the wall once
+and keeps the speed parallel to it. This also applies in reverse.
+Hold S through a stop to back up at up to 70 units/s. From rest, hold W
+or S with A/D to turn at 40 degrees/s if there is room.
+A missed ground ray holds the current height. A hit changes it by at most
+25 units per tick. There is no suspension.
 
 ## Console
 
@@ -72,3 +76,11 @@ A hit changes it by at most 25 units per tick. There is no reverse or suspension
    with no argument and with zero. Check the nearer bike is chosen and its ID
    survives dismount. Turn off `tmr` mounted and check walking and Phase 2D
    vehicle controls still work.
+7. Ride straight into a fence. Check that speed reaches zero. Hold S and
+   verify the bike backs away, the wheels roll backward and `bike status`
+   levels off at -70 u/s with the default limit. Release S and check it stops.
+8. From rest in open space, try A alone, then W+A and S+D separately.
+   Only the last two should turn the bike. Repeat against a fence, backing
+   up first if the bars need clearance. Turn away and ride off.
+9. Approach a wall at 45 degrees in forward and reverse. Check that the
+   bike slows and slides along it, then stops at a corner without clipping.
