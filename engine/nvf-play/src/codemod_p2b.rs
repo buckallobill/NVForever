@@ -488,13 +488,27 @@ fn snapshot_dynamic_input(
     // Optional: an app without the gamepad plugin (tests, tools) has no such messages.
     raw_pad: Option<MessageReader<RawGamepadEvent>>,
     mut raw_sticks: Local<RawStickState>,
+    (unattended, hands_on): (
+        Option<Res<crate::test_aid::Unattended>>,
+        Option<Res<crate::test_aid::HandsOn>>,
+    ),
 ) {
-    if !registry.focus_initialized {
-        let focused = windows.single().map_or(true, |w| w.focused);
-        registry.set_window_focused(focused);
-    }
-    for ev in focus_events.read() {
-        registry.set_window_focused(ev.focused);
+    // In unattended test runs (without NVF_PLAY_HANDS_ON), desktop keys/mouse/pads are
+    // already stripped by `test_aid::leave_out_desktop_input`; keep scripted test-aid
+    // inputs (`NVF_PLAY_TEST_KEYS`, `NVF_PLAY_TEST_MOVE`) active even if the window
+    // does not hold OS focus, matching vanilla `ControlInput`.
+    let test_driven = unattended.is_some_and(|u| u.0) && !hands_on.is_some_and(|h| h.0);
+    if test_driven {
+        for _ in focus_events.read() {}
+        registry.set_window_focused(true);
+    } else {
+        if !registry.focus_initialized {
+            let focused = windows.single().map_or(true, |w| w.focused);
+            registry.set_window_focused(focused);
+        }
+        for ev in focus_events.read() {
+            registry.set_window_focused(ev.focused);
+        }
     }
     let allowed = *state.get() == PlayState::Playing && !control_input.suppressed();
     let (look_x, look_y) = if bindings.device == InputDevice::Controller {
@@ -4766,5 +4780,91 @@ mod tests {
         reg.set_pad_snapshot(true, pad.clone());
         bridge.publish_input_snapshot(reg.snapshot_action_states(), reg.axes(), reg.pad().clone());
         assert_eq!(bridge.pad_snapshot(), pad, "the host reads what the frame published");
+    }
+
+    #[test]
+    fn unattended_test_keys_reach_dynamic_actions_when_window_is_unfocused() {
+        use fnv_codemod::phase2b::Phase2bHost;
+
+        let make_app = |unattended: bool| {
+            let mut app = App::new();
+            app.add_plugins(bevy::state::app::StatesPlugin)
+                .insert_state(PlayState::Playing)
+                .insert_resource(DynamicInputRegistry::new())
+                .init_resource::<Phase2bBridge>()
+                .init_resource::<Phase2bEventQueue>()
+                .init_resource::<ButtonInput<KeyCode>>()
+                .init_resource::<ButtonInput<MouseButton>>()
+                .init_resource::<AccumulatedMouseMotion>()
+                .insert_resource(MoveIntent::default())
+                .init_resource::<Bindings>()
+                .init_resource::<ControlConsumeState>()
+                .insert_resource(crate::test_aid::Unattended(unattended))
+                .insert_resource(crate::test_aid::HandsOn(false))
+                .add_message::<WindowFocused>()
+                .add_systems(
+                    Update,
+                    (snapshot_dynamic_input, sync_phase2b_inputs_and_events).chain(),
+                );
+            let vanilla = app.world().resource::<Bindings>().clone();
+            app.world_mut()
+                .resource_mut::<DynamicInputRegistry>()
+                .register_action("moto-test", "car.enter_kb", DynamicBind::key(KeyCode::KeyE), &vanilla)
+                .expect("register car.enter_kb");
+            app
+        };
+
+        // Unattended run: even after WindowFocused(false), test-injected KeyE and W reach mod actions/axes.
+        let mut unattended_app = make_app(true);
+        unattended_app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: false,
+        });
+        {
+            let mut keys = unattended_app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyE);
+            keys.press(KeyCode::KeyW);
+        }
+        unattended_app.update();
+        let events = unattended_app.world().resource::<Phase2bBridge>().drain_events();
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                EventV02::InputAction {
+                    owner_mod_id: Some(m),
+                    name,
+                    pressed: true,
+                } if m == "moto-test" && name == "car.enter_kb"
+            )),
+            "expected KeyE InputAction in unattended unfocused window, got {events:?}"
+        );
+        let reg = unattended_app.world().resource::<DynamicInputRegistry>();
+        assert!(
+            (reg.axis(InputAxis::MoveY) - 1.0).abs() < 1e-4,
+            "expected move-y == 1.0 in unattended unfocused window, got {}",
+            reg.axis(InputAxis::MoveY)
+        );
+
+        // Attended run: WindowFocused(false) still suppresses dynamic mod actions and axes.
+        let mut attended_app = make_app(false);
+        attended_app.world_mut().write_message(WindowFocused {
+            window: Entity::PLACEHOLDER,
+            focused: false,
+        });
+        {
+            let mut keys = attended_app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::KeyE);
+            keys.press(KeyCode::KeyW);
+        }
+        attended_app.update();
+        let events = attended_app.world().resource::<Phase2bBridge>().drain_events();
+        assert!(
+            events.is_empty(),
+            "attended unfocused window must suppress dynamic InputAction events, got {events:?}"
+        );
+        assert_eq!(
+            attended_app.world().resource::<DynamicInputRegistry>().axis(InputAxis::MoveY),
+            0.0
+        );
     }
 }

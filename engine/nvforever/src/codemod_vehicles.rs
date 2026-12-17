@@ -239,6 +239,13 @@ pub fn drive_vehicles(
                             "codemod[vehicles]: failed to load glTF {} for mod {}: {e}",
                             item.asset, item.mod_id
                         );
+                        info!(
+                            "mod car: spawned {} pos=({:.0},{:.0},{:.0}) mesh=missing err={e}",
+                            item.vehicle_key,
+                            item.pos[0],
+                            item.pos[1],
+                            item.pos[2],
+                        );
                         bridge2d.report_load_failed(item.token);
                         continue;
                     }
@@ -263,6 +270,15 @@ pub fn drive_vehicles(
                 let adjusted_tf = chassis_transform(item.pos, item.rot, model_rot, model_scale);
                 commands.entity(root).insert(adjusted_tf);
             }
+            info!(
+                "mod car: spawned {} pos=({:.0},{:.0},{:.0}) mesh=ok scale={:.1} parts={}",
+                item.vehicle_key,
+                item.pos[0],
+                item.pos[1],
+                item.pos[2],
+                model_scale,
+                parts.len(),
+            );
             state.vehicles.insert(
                 item.token,
                 RenderedVehicle {
@@ -288,5 +304,77 @@ pub fn drive_vehicles(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_model_convention_scales_metre_blender_exports_and_preserves_legacy_units() {
+        // Metre-scale +X-forward Blender export (matching truck.glb wheel hubs).
+        let mut blender_parts = BTreeMap::new();
+        blender_parts.insert(
+            "wheel_fl".to_owned(),
+            (Entity::PLACEHOLDER, Transform::from_xyz(1.78, 0.41, -0.94)),
+        );
+        blender_parts.insert(
+            "wheel_rl".to_owned(),
+            (Entity::PLACEHOLDER, Transform::from_xyz(-1.29, 0.41, -0.94)),
+        );
+        let (rot, scale) = detect_model_convention(&blender_parts);
+        assert!((scale - 70.0).abs() < 1e-4, "expected 70.0 scale, got {scale}");
+        let fwd = rot * Vec3::X;
+        assert!(
+            (fwd - Vec3::NEG_Z).length() < 1e-4,
+            "expected +X glTF forward to map to Bevy -Z (engine +Y), got {fwd:?}"
+        );
+
+        // Legacy game-unit -Z-forward export (wheelbase ~180 units).
+        let mut legacy_parts = BTreeMap::new();
+        legacy_parts.insert(
+            "wheel_fl".to_owned(),
+            (Entity::PLACEHOLDER, Transform::from_xyz(-50.0, 20.0, -90.0)),
+        );
+        legacy_parts.insert(
+            "wheel_rl".to_owned(),
+            (Entity::PLACEHOLDER, Transform::from_xyz(-50.0, 20.0, 90.0)),
+        );
+        let (rot_legacy, scale_legacy) = detect_model_convention(&legacy_parts);
+        assert_eq!(rot_legacy, Quat::IDENTITY);
+        assert!((scale_legacy - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn chassis_transform_and_part_override_map_yaw_and_suspension_cleanly() {
+        let model_rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let model_scale = 70.0;
+        let pos = [-73480.0, 3300.0, 8800.0];
+        // yaw = +90 deg around game +Z maps engine +Y (forward) to engine -X (West).
+        let yaw90 = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        let tf = chassis_transform(pos, yaw90.to_array(), model_rot, model_scale);
+        assert_eq!(tf.translation, Vec3::new(-73480.0, 8800.0, -3300.0));
+        assert_eq!(tf.scale, Vec3::splat(70.0));
+        let front_bumper_bevy = tf.transform_point(Vec3::new(2.0, 0.0, 0.0));
+        let front_bumper_game = nvf_play::space::to_game(front_bumper_bevy);
+        assert!(
+            (front_bumper_game[0] - (-73480.0 - 140.0)).abs() < 1e-2
+                && (front_bumper_game[1] - 3300.0).abs() < 1e-2,
+            "expected +2m front bumper at (-73620, 3300), got {front_bumper_game:?}"
+        );
+
+        let base = Transform::from_xyz(1.78, 0.41, -0.94);
+        let ov = PartTransform {
+            local_pos: [0.0, 0.0, 14.0], // +0.2 m suspension compression in game +Z
+            local_rot: [0.0, 0.0, 0.0, 1.0],
+            local_scale: [1.0, 1.0, 1.0],
+        };
+        let out = apply_part_override(base, ov, model_rot, model_scale);
+        assert!(
+            (out.translation - Vec3::new(1.78, 0.61, -0.94)).length() < 1e-4,
+            "expected +0.2m Bevy Y wheel travel, got {:?}",
+            out.translation
+        );
     }
 }
