@@ -31,7 +31,7 @@ pub(super) fn lock_rendered_seat(
         return;
     }
     let a = &rig.animator;
-    let (Some(root), Some(&hip), Ok(mesh), Ok(tf)) = (
+    let (Some(root), Some(&hip), Ok(mesh), Ok(&tf)) = (
         rig.posed_root, a.skel.by_name.get("Bip01 Pelvis"), bikes.get(bike), transforms.get(bike),
     ) else { return };
     let relative = |mut node: Entity, parent: Entity| -> Option<Vec3> {
@@ -47,7 +47,7 @@ pub(super) fn lock_rendered_seat(
     // Preserve the solved lift/back clearance in mesh coordinates. The bike is
     // in Bevy space, the rig under WorldRoot is in game coordinates.
     let gap = pose.bike_frame.inverse() * (root.transform_point(point(a, hip)) - pose.rider);
-    let target = rendered_pelvis_target(tf, marker, gap);
+    let target = rendered_pelvis_target(&tf, marker, gap);
     if let Ok(mut actual) = transforms.get_mut(rig.root) {
         let before = actual.transform_point(pelvis);
         let error = target - before;
