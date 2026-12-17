@@ -424,6 +424,7 @@ pub struct AssetCacheKey {
 pub struct CachedGltfPrimitive {
     pub mesh: Handle<Mesh>,
     pub morphs: Option<std::sync::Arc<crate::codemod_gltf::MorphSpec>>,
+    pub material_name: Option<String>,
     pub base_material: StandardMaterial,
     pub standard_handle: Option<Handle<StandardMaterial>>,
     pub pbr_ext: Option<CodemodPbrExt>,

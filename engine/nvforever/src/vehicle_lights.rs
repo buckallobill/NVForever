@@ -1,0 +1,1306 @@
+//! Working, co-op synced lights for mod vehicles (`truck.glb`, `highwayman.glb`,
+//! and the motorcycle `moto.glb`).
+//!
+//! Reuses the Pip-Boy flashlight's light construction (`crate::flashlight`),
+//! toggle input (`nvf_play::flashlight::VehicleLightToggle`), and co-op
+//! `PlayerState` sync channel (`nvf_coop::net::VehicleLightSync`) so every
+//! client and late joiner sees host-authoritative headlights, tail/brake
+//! lights, reverse lights, and glowing lens meshes.
+
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use nvf_coop::net::{vehicle_light_mask, VehicleLightSync, MAX_VEHICLE_LIGHTS};
+use nvf_play::codemod_p2d::Phase2dBridge;
+use nvf_play::codemod_ride::{RideMesh, RideToggle};
+use nvf_play::flashlight::VehicleLightToggle;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::codemod_gltf::GltfMaterialName;
+use crate::codemod_gltf_pbr::CodemodPbrMaterial;
+use crate::codemod_vehicles::CodemodVehiclesRenderState;
+use crate::flashlight::{
+    vehicle_point_light, vehicle_spot_light, BRIGHTNESS, COLOUR_RGB, RANGE, UNITS_PER_METRE,
+};
+
+/// Asset path attached to a spawned `RideMesh` root (e.g. `assets/meshes/moto.glb`)
+/// so vehicle lights can derive a stable label and co-op `vehicle_id`.
+#[derive(Component, Clone, Debug)]
+pub struct VehicleAssetName(pub String);
+
+/// Identifies which light slot on a vehicle an entity represents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VehicleLightSlot {
+    HeadLeft,
+    HeadRight,
+    HeadCenter,
+    TailLeft,
+    TailRight,
+    TailCenter,
+    Reverse,
+}
+
+/// Marker component on Bevy light entities owned by [`VehicleLightsState`].
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehicleLightEntity {
+    pub vehicle_id: u32,
+    pub slot: VehicleLightSlot,
+}
+
+/// Headlight beam mode cycled by the driver's flashlight key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeadlightMode {
+    #[default]
+    Off,
+    Low,
+    High,
+}
+
+impl HeadlightMode {
+    /// Cycle `Off -> Low -> High -> Off`.
+    pub fn toggle(self) -> Self {
+        match self {
+            HeadlightMode::Off => HeadlightMode::Low,
+            HeadlightMode::Low => HeadlightMode::High,
+            HeadlightMode::High => HeadlightMode::Off,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HeadlightMode::Off => "off",
+            HeadlightMode::Low => "low",
+            HeadlightMode::High => "high",
+        }
+    }
+
+    pub fn from_mask(mask: u8) -> Self {
+        if mask & vehicle_light_mask::HEAD_HIGH != 0 {
+            HeadlightMode::High
+        } else if mask & vehicle_light_mask::HEAD_LOW != 0 {
+            HeadlightMode::Low
+        } else {
+            HeadlightMode::Off
+        }
+    }
+
+    pub fn mask_bits(self) -> u8 {
+        match self {
+            HeadlightMode::Off => 0,
+            HeadlightMode::Low => vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL,
+            HeadlightMode::High => vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL,
+        }
+    }
+}
+
+/// Compute the synced light bitmask from headlight mode and live driver inputs.
+///
+/// Headlights (and their companion tail lights) persist if left on when nobody
+/// drives; brake and reverse lights are only active while a driver is seated.
+pub fn compute_vehicle_light_mask(
+    headlights: HeadlightMode,
+    has_driver: bool,
+    braking: bool,
+    reversing: bool,
+) -> u8 {
+    let mut mask = headlights.mask_bits();
+    if has_driver {
+        if braking {
+            mask |= vehicle_light_mask::BRAKE;
+        }
+        if reversing {
+            mask |= vehicle_light_mask::REVERSE;
+        }
+    }
+    mask
+}
+
+/// Extract a clean vehicle label from an asset path (e.g. `assets/meshes/truck.glb` -> `truck`).
+pub fn vehicle_label_from_asset(asset: &str, fallback: &str) -> String {
+    let file = asset.rsplit(['/', '\\']).next().unwrap_or(asset);
+    let stem = file
+        .strip_suffix(".glb")
+        .or_else(|| file.strip_suffix(".GLB"))
+        .or_else(|| file.strip_suffix(".gltf"))
+        .or_else(|| file.strip_suffix(".GLTF"))
+        .unwrap_or(file)
+        .trim();
+    if !stem.is_empty() {
+        stem.to_owned()
+    } else if !fallback.trim().is_empty() {
+        fallback.trim().to_owned()
+    } else {
+        "vehicle".to_owned()
+    }
+}
+
+/// Stable non-zero FNV-1a 32-bit vehicle ID shared identically across host,
+/// guests, and late joiners for a `(label, ordinal)` pair.
+pub fn vehicle_id_for(label: &str, ordinal: usize) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in label.bytes().map(|c| c.to_ascii_lowercase()) {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    if ordinal > 0 {
+        h ^= u32::from(b'#');
+        h = h.wrapping_mul(0x0100_0193);
+        for b in (ordinal as u32).to_le_bytes() {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(0x0100_0193);
+        }
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// Recognized glTF vehicle lens material roles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LensKind {
+    Headlight,
+    Taillight,
+    Brakelight,
+    Reverselight,
+}
+
+impl LensKind {
+    pub fn from_material_name(name: &str) -> Option<Self> {
+        if name.eq_ignore_ascii_case("headlight_glass") {
+            Some(LensKind::Headlight)
+        } else if name.eq_ignore_ascii_case("taillight_glass") {
+            Some(LensKind::Taillight)
+        } else if name.eq_ignore_ascii_case("brakelight_glass") {
+            Some(LensKind::Brakelight)
+        } else if name.eq_ignore_ascii_case("reverselight_glass") {
+            Some(LensKind::Reverselight)
+        } else {
+            None
+        }
+    }
+}
+
+/// HDR emissive color applied to a vehicle lens mesh for the current light mask.
+pub fn lens_emissive(kind: LensKind, mask: u8) -> LinearRgba {
+    match kind {
+        LensKind::Headlight => match HeadlightMode::from_mask(mask) {
+            HeadlightMode::Off => LinearRgba::BLACK,
+            HeadlightMode::Low => LinearRgba::rgb(6.0, 5.4, 4.2),
+            HeadlightMode::High => LinearRgba::rgb(14.0, 13.0, 10.5),
+        },
+        LensKind::Taillight => {
+            if mask & vehicle_light_mask::BRAKE != 0 {
+                LinearRgba::rgb(10.0, 0.25, 0.10)
+            } else if mask & vehicle_light_mask::TAIL != 0 {
+                LinearRgba::rgb(2.2, 0.08, 0.04)
+            } else {
+                LinearRgba::BLACK
+            }
+        }
+        LensKind::Brakelight => {
+            if mask & vehicle_light_mask::BRAKE != 0 {
+                LinearRgba::rgb(10.0, 0.25, 0.10)
+            } else {
+                LinearRgba::BLACK
+            }
+        }
+        LensKind::Reverselight => {
+            if mask & vehicle_light_mask::REVERSE != 0 {
+                LinearRgba::rgb(5.0, 5.0, 5.5)
+            } else {
+                LinearRgba::BLACK
+            }
+        }
+    }
+}
+
+// --- Photometric tuning (reusing flashlight display units & warm incandescent RGB) ---
+const HEADLIGHT_COLOUR: [f32; 3] = [
+    COLOUR_RGB[0] as f32 / 255.0,
+    COLOUR_RGB[1] as f32 / 255.0,
+    COLOUR_RGB[2] as f32 / 255.0,
+];
+const TAIL_COLOUR: [f32; 3] = [1.0, 0.08, 0.04];
+const BRAKE_COLOUR: [f32; 3] = [1.0, 0.05, 0.02];
+const REVERSE_COLOUR: [f32; 3] = [0.95, 0.96, 1.0];
+
+const HEAD_LOW_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 1.1;
+const HEAD_HIGH_BRIGHTNESS_CAR: f32 = BRIGHTNESS * 1.8;
+const HEAD_LOW_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 1.4;
+const HEAD_HIGH_BRIGHTNESS_BIKE: f32 = BRIGHTNESS * 2.2;
+const HEAD_LOW_RANGE: f32 = RANGE;
+const HEAD_HIGH_RANGE: f32 = RANGE * 1.75;
+const HEAD_LOW_OUTER_DEG: f32 = 32.0;
+const HEAD_LOW_INNER_DEG: f32 = 16.0;
+const HEAD_HIGH_OUTER_DEG: f32 = 26.0;
+const HEAD_HIGH_INNER_DEG: f32 = 14.0;
+const HEAD_LOW_PITCH_RAD: f32 = -5.0_f32.to_radians();
+const HEAD_HIGH_PITCH_RAD: f32 = -1.0_f32.to_radians();
+
+const TAIL_BRIGHTNESS: f32 = 0.25;
+const TAIL_RANGE: f32 = 350.0;
+const BRAKE_BRIGHTNESS: f32 = 1.15;
+const BRAKE_RANGE: f32 = 750.0;
+const REVERSE_BRIGHTNESS: f32 = 0.45;
+const REVERSE_RANGE: f32 = 520.0;
+
+// --- World-space offsets (metres * UNITS_PER_METRE) ---
+const CAR_HEAD_FWD_OFFSET: f32 = 0.16 * UNITS_PER_METRE;
+const CAR_TAIL_BACK_OFFSET: f32 = 0.14 * UNITS_PER_METRE;
+const CAR_REVERSE_BACK_OFFSET: f32 = 0.18 * UNITS_PER_METRE;
+
+/// Bike headlight offset from `moto.glb`'s `steer` marker: 0.22 m forward along the
+/// horizontal fork direction and 0.12 m down (placing the spot at the headlamp nacelle).
+pub const BIKE_HEAD_FROM_STEER_FWD_M: f32 = 0.22;
+pub const BIKE_HEAD_FROM_STEER_DOWN_M: f32 = 0.12;
+/// Bike tail/brake light offset from `moto.glb`'s `wheel_r` marker: 0.24 m behind and
+/// 0.44 m above the rear axle (rear fender tail lamp).
+pub const BIKE_TAIL_FROM_WHEEL_R_BACK_M: f32 = 0.24;
+pub const BIKE_TAIL_FROM_WHEEL_R_UP_M: f32 = 0.44;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LightSpec {
+    Spot {
+        colour: [f32; 3],
+        range: f32,
+        brightness: f32,
+        inner_deg: f32,
+        outer_deg: f32,
+        shadows: bool,
+    },
+    Point {
+        colour: [f32; 3],
+        range: f32,
+        brightness: f32,
+        shadows: bool,
+    },
+}
+
+/// Co-op + local state for all mod vehicle lights.
+#[derive(Resource, Default)]
+pub struct VehicleLightsState {
+    local_headlights: BTreeMap<u32, HeadlightMode>,
+    local_masks: BTreeMap<u32, u8>,
+    active_driver_vehicle: Option<u32>,
+    guest_pending_handoff: BTreeMap<u32, u8>,
+    coop_connected: bool,
+    coop_is_host: bool,
+    host_authoritative: BTreeMap<u32, u8>,
+    last_logged: BTreeMap<u32, u8>,
+    spawned_lights: BTreeMap<(u32, VehicleLightSlot), (Entity, LightSpec)>,
+    applied_lens_masks: BTreeMap<Entity, u8>,
+}
+
+impl VehicleLightsState {
+    /// Update whether this client is offline, co-op host, or co-op guest.
+    pub fn set_coop_role(&mut self, connected: bool, is_host: bool) {
+        if !connected && self.coop_connected {
+            self.host_authoritative.clear();
+            self.guest_pending_handoff.clear();
+        } else if connected && is_host && (!self.coop_connected || !self.coop_is_host) {
+            // Seed host-authoritative lights from any vehicles already lit before hosting.
+            for (&vid, &mask) in &self.local_masks {
+                if mask != 0 {
+                    self.host_authoritative.insert(vid, mask);
+                }
+            }
+        }
+        self.coop_connected = connected;
+        self.coop_is_host = is_host;
+    }
+
+    /// Toggle the headlights on `vehicle_id` (`Off -> Low -> High -> Off`) and return
+    /// the new [`HeadlightMode`].
+    pub fn toggle_headlights(&mut self, vehicle_id: u32) -> HeadlightMode {
+        let next = self
+            .local_headlights
+            .get(&vehicle_id)
+            .copied()
+            .unwrap_or_default()
+            .toggle();
+        self.local_headlights.insert(vehicle_id, next);
+        next
+    }
+
+    /// Effective light bitmask to render for `vehicle_id`.
+    /// On a co-op guest, the host's authoritative state wins; on host or solo,
+    /// the host/local state applies directly.
+    pub fn effective_mask(&self, vehicle_id: u32) -> u8 {
+        if self.coop_connected && !self.coop_is_host {
+            self.host_authoritative.get(&vehicle_id).copied().unwrap_or(0)
+        } else if self.coop_connected && self.coop_is_host {
+            self.host_authoritative.get(&vehicle_id).copied().unwrap_or(0)
+        } else {
+            self.local_masks.get(&vehicle_id).copied().unwrap_or(0)
+        }
+    }
+
+    /// Entries to pack into `PlayerState::set_vehicle_lights(...)` for outbound co-op sync.
+    pub fn wire_entries(&self, is_host: bool) -> Vec<VehicleLightSync> {
+        let mut out = Vec::new();
+        if is_host {
+            for (&vehicle_id, &mask) in &self.host_authoritative {
+                if mask != 0 && out.len() < MAX_VEHICLE_LIGHTS {
+                    out.push(VehicleLightSync { vehicle_id, mask });
+                }
+            }
+        } else {
+            let mut seen = BTreeSet::new();
+            if let Some(vid) = self.active_driver_vehicle {
+                let mask = self.local_masks.get(&vid).copied().unwrap_or(0);
+                out.push(VehicleLightSync {
+                    vehicle_id: vid,
+                    mask,
+                });
+                seen.insert(vid);
+            }
+            for (&vid, &mask) in &self.guest_pending_handoff {
+                if out.len() >= MAX_VEHICLE_LIGHTS {
+                    break;
+                }
+                if seen.insert(vid) {
+                    out.push(VehicleLightSync {
+                        vehicle_id: vid,
+                        mask,
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Host-side merge of guest drivers' reported vehicle light states into the
+    /// host-authoritative table. The host's own currently driven vehicle takes
+    /// precedence over any conflicting guest report.
+    pub fn host_merge_peer_lights(&mut self, peer_entries: &[&[VehicleLightSync]]) {
+        let local_driven = self.active_driver_vehicle;
+        for slice in peer_entries {
+            for entry in *slice {
+                if entry.vehicle_id == 0 || Some(entry.vehicle_id) == local_driven {
+                    continue;
+                }
+                let clean_mask = entry.mask & vehicle_light_mask::KNOWN;
+                if clean_mask == 0 {
+                    self.host_authoritative.remove(&entry.vehicle_id);
+                } else {
+                    self.host_authoritative.insert(entry.vehicle_id, clean_mask);
+                }
+                // Keep local headlight memory aligned in case the host later drives this vehicle.
+                self.local_headlights
+                    .insert(entry.vehicle_id, HeadlightMode::from_mask(clean_mask));
+            }
+        }
+    }
+
+    /// Guest-side application of the host's (peer 0) authoritative vehicle light
+    /// snapshot. Every active/lit vehicle from the host is mirrored, including for
+    /// late joiners on their very first `PlayerState` packet.
+    pub fn guest_apply_host_snapshot(&mut self, host_entries: &[VehicleLightSync]) {
+        self.host_authoritative.clear();
+        for entry in host_entries {
+            if entry.vehicle_id == 0 {
+                continue;
+            }
+            let clean_mask = entry.mask & vehicle_light_mask::KNOWN;
+            if clean_mask != 0 {
+                self.host_authoritative.insert(entry.vehicle_id, clean_mask);
+            }
+        }
+        // Clear any completed exit handoffs once the host snapshot matches.
+        let host_auth = &self.host_authoritative;
+        self.guest_pending_handoff
+            .retain(|vid, want| host_auth.get(vid).copied().unwrap_or(0) != *want);
+
+        // Keep non-driven vehicles' headlight mode aligned with host authority so
+        // entering a vehicle with lights left on toggles cleanly from its live state.
+        let driven = self.active_driver_vehicle;
+        let known_ids: Vec<u32> = self
+            .local_headlights
+            .keys()
+            .chain(self.host_authoritative.keys())
+            .copied()
+            .collect();
+        for vid in known_ids {
+            if Some(vid) == driven || self.guest_pending_handoff.contains_key(&vid) {
+                continue;
+            }
+            let mask = self.host_authoritative.get(&vid).copied().unwrap_or(0);
+            self.local_headlights
+                .insert(vid, HeadlightMode::from_mask(mask));
+        }
+    }
+
+    /// Record a vehicle's local driver/input update and return the newly computed local mask.
+    fn update_local_vehicle(
+        &mut self,
+        vehicle_id: u32,
+        driver_is_player: bool,
+        has_driver: bool,
+        braking: bool,
+        reversing: bool,
+        pending_toggles: u32,
+    ) -> u8 {
+        if driver_is_player {
+            for _ in 0..pending_toggles {
+                self.toggle_headlights(vehicle_id);
+            }
+        }
+        let headlights = self
+            .local_headlights
+            .get(&vehicle_id)
+            .copied()
+            .unwrap_or_default();
+        let mask = compute_vehicle_light_mask(headlights, has_driver, braking, reversing);
+        self.local_masks.insert(vehicle_id, mask);
+
+        if self.coop_connected && self.coop_is_host {
+            if driver_is_player {
+                if mask == 0 {
+                    self.host_authoritative.remove(&vehicle_id);
+                } else {
+                    self.host_authoritative.insert(vehicle_id, mask);
+                }
+            } else if !has_driver {
+                // If this vehicle was driven by the host and just vacated, keep any
+                // left-on headlights/tail lights while clearing brake/reverse.
+                if let Some(prev) = self.host_authoritative.get(&vehicle_id).copied() {
+                    let parked = prev & !(vehicle_light_mask::BRAKE | vehicle_light_mask::REVERSE);
+                    if parked == 0 {
+                        self.host_authoritative.remove(&vehicle_id);
+                    } else {
+                        self.host_authoritative.insert(vehicle_id, parked);
+                    }
+                }
+            }
+        }
+        mask
+    }
+}
+
+/// Compute bike headlight world transform from its `steer` marker (or root fallback)
+/// using `+0.22 m` forward along the horizontal fork direction and `-0.12 m` down.
+pub fn bike_headlight_transform(
+    root_pos: Vec3,
+    root_rot: Quat,
+    steer_gt: Option<&GlobalTransform>,
+    pitch_rad: f32,
+) -> Transform {
+    let bike_fwd = (root_rot * Vec3::X).normalize_or(Vec3::NEG_Z);
+    let bike_up = (root_rot * Vec3::Y).normalize_or(Vec3::Y);
+    let (base_pos, aim_fwd) = if let Some(sgt) = steer_gt {
+        let (_, steer_rot, steer_pos) = sgt.to_scale_rotation_translation();
+        let steer_x = steer_rot * Vec3::X;
+        let horiz = (steer_x - bike_up * steer_x.dot(bike_up)).normalize_or(bike_fwd);
+        let pos = steer_pos
+            + horiz * (BIKE_HEAD_FROM_STEER_FWD_M * UNITS_PER_METRE)
+            - bike_up * (BIKE_HEAD_FROM_STEER_DOWN_M * UNITS_PER_METRE);
+        (pos, horiz)
+    } else {
+        let pos = root_pos + bike_fwd * (0.68 * UNITS_PER_METRE) + bike_up * (0.94 * UNITS_PER_METRE);
+        (pos, bike_fwd)
+    };
+    let dir = (aim_fwd * pitch_rad.cos() + bike_up * pitch_rad.sin()).normalize_or(aim_fwd);
+    Transform::from_translation(base_pos).looking_to(dir, bike_up)
+}
+
+/// Compute bike rear tail/brake light world position from its `wheel_r` marker (or root fallback).
+pub fn bike_taillight_position(
+    root_pos: Vec3,
+    root_rot: Quat,
+    wheel_r_gt: Option<&GlobalTransform>,
+) -> Vec3 {
+    let bike_fwd = (root_rot * Vec3::X).normalize_or(Vec3::NEG_Z);
+    let bike_up = (root_rot * Vec3::Y).normalize_or(Vec3::Y);
+    if let Some(wgt) = wheel_r_gt {
+        wgt.translation()
+            - bike_fwd * (BIKE_TAIL_FROM_WHEEL_R_BACK_M * UNITS_PER_METRE)
+            + bike_up * (BIKE_TAIL_FROM_WHEEL_R_UP_M * UNITS_PER_METRE)
+    } else {
+        root_pos - bike_fwd * (1.0 * UNITS_PER_METRE) + bike_up * (0.78 * UNITS_PER_METRE)
+    }
+}
+
+fn headlight_spec(mode: HeadlightMode, is_bike: bool) -> Option<(LightSpec, f32)> {
+    match mode {
+        HeadlightMode::Off => None,
+        HeadlightMode::Low => Some((
+            LightSpec::Spot {
+                colour: HEADLIGHT_COLOUR,
+                range: HEAD_LOW_RANGE,
+                brightness: if is_bike {
+                    HEAD_LOW_BRIGHTNESS_BIKE
+                } else {
+                    HEAD_LOW_BRIGHTNESS_CAR
+                },
+                inner_deg: HEAD_LOW_INNER_DEG,
+                outer_deg: HEAD_LOW_OUTER_DEG,
+                shadows: true,
+            },
+            HEAD_LOW_PITCH_RAD,
+        )),
+        HeadlightMode::High => Some((
+            LightSpec::Spot {
+                colour: HEADLIGHT_COLOUR,
+                range: HEAD_HIGH_RANGE,
+                brightness: if is_bike {
+                    HEAD_HIGH_BRIGHTNESS_BIKE
+                } else {
+                    HEAD_HIGH_BRIGHTNESS_CAR
+                },
+                inner_deg: HEAD_HIGH_INNER_DEG,
+                outer_deg: HEAD_HIGH_OUTER_DEG,
+                shadows: true,
+            },
+            HEAD_HIGH_PITCH_RAD,
+        )),
+    }
+}
+
+fn tail_spec(mask: u8) -> Option<LightSpec> {
+    if mask & vehicle_light_mask::BRAKE != 0 {
+        Some(LightSpec::Point {
+            colour: BRAKE_COLOUR,
+            range: BRAKE_RANGE,
+            brightness: BRAKE_BRIGHTNESS,
+            shadows: false,
+        })
+    } else if mask & vehicle_light_mask::TAIL != 0 {
+        Some(LightSpec::Point {
+            colour: TAIL_COLOUR,
+            range: TAIL_RANGE,
+            brightness: TAIL_BRIGHTNESS,
+            shadows: false,
+        })
+    } else {
+        None
+    }
+}
+
+fn reverse_spec(mask: u8) -> Option<LightSpec> {
+    if mask & vehicle_light_mask::REVERSE != 0 {
+        Some(LightSpec::Point {
+            colour: REVERSE_COLOUR,
+            range: REVERSE_RANGE,
+            brightness: REVERSE_BRIGHTNESS,
+            shadows: false,
+        })
+    } else {
+        None
+    }
+}
+
+#[derive(SystemParam)]
+pub struct VehicleLightInputs<'w, 's> {
+    bridge2d: Option<Res<'w, Phase2dBridge>>,
+    vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
+    ride: Option<Res<'w, RideToggle>>,
+    toggle: Option<ResMut<'w, VehicleLightToggle>>,
+    ride_meshes: Query<'w, 's, (Entity, &'static RideMesh, Option<&'static VehicleAssetName>)>,
+}
+
+#[derive(SystemParam)]
+pub struct VehicleLightRenderQueries<'w, 's> {
+    globals: Query<'w, 's, &'static GlobalTransform>,
+    children: Query<'w, 's, &'static Children>,
+    lens_prims: Query<
+        'w,
+        's,
+        (
+            &'static GltfMaterialName,
+            Option<&'static MeshMaterial3d<StandardMaterial>>,
+            Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
+        ),
+    >,
+    light_entities: Query<
+        'w,
+        's,
+        (
+            &'static mut Transform,
+            Option<&'static mut SpotLight>,
+            Option<&'static mut PointLight>,
+        ),
+        With<VehicleLightEntity>,
+    >,
+}
+
+struct ActiveVehicleDesc {
+    vehicle_id: u32,
+    label: String,
+    root: Entity,
+    is_bike: bool,
+    driver_is_player: bool,
+    has_driver: bool,
+    braking: bool,
+    reversing: bool,
+    fwd: Vec3,
+    up: Vec3,
+    head_l: Option<Vec3>,
+    head_r: Option<Vec3>,
+    tail_l: Option<Vec3>,
+    tail_r: Option<Vec3>,
+    bike_steer: Option<Entity>,
+    bike_wheel_r: Option<Entity>,
+    root_pos: Vec3,
+    root_rot: Quat,
+}
+
+/// Synchronize all mod vehicle lights (cars & motorcycles), lens emissive glow,
+/// change logs, and co-op light state.
+pub fn sync_vehicle_lights(
+    mut commands: Commands,
+    mut state: ResMut<VehicleLightsState>,
+    mut inputs: VehicleLightInputs,
+    mut queries: VehicleLightRenderQueries,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+    mut pbr_materials: Option<ResMut<Assets<CodemodPbrMaterial>>>,
+) {
+    let pending_toggles = inputs.toggle.as_deref_mut().map_or(0, VehicleLightToggle::take);
+    let mut active: Vec<ActiveVehicleDesc> = Vec::new();
+    let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+    // 1. Collect Phase 2D vehicles (`truck.glb`, `highwayman.glb`, etc.).
+    if let (Some(bridge2d), Some(vehicles2d)) =
+        (inputs.bridge2d.as_deref(), inputs.vehicles2d.as_deref())
+    {
+        let mut snapshot = bridge2d.render_snapshot();
+        snapshot.sort_by_key(|v| v.token);
+        for item in snapshot {
+            let Some(rv) = vehicles2d.get_rendered(item.token) else {
+                continue;
+            };
+            let Ok(root_gt) = queries.globals.get(rv.root) else {
+                continue;
+            };
+            let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
+            let (fwd, up) = if rv.model_rot != Quat::IDENTITY {
+                (
+                    (root_rot * Vec3::X).normalize_or(Vec3::NEG_Z),
+                    (root_rot * Vec3::Y).normalize_or(Vec3::Y),
+                )
+            } else {
+                (
+                    (root_rot * Vec3::NEG_Z).normalize_or(Vec3::NEG_Z),
+                    (root_rot * Vec3::Y).normalize_or(Vec3::Y),
+                )
+            };
+            let marker = |name: &str| -> Option<Vec3> {
+                let &(e, _) = rv.parts.get(name)?;
+                queries.globals.get(e).ok().map(GlobalTransform::translation)
+            };
+            let label = vehicle_label_from_asset(&item.asset, &item.vehicle_key);
+            let ord = {
+                let c = label_counts.entry(label.to_ascii_lowercase()).or_insert(0);
+                let cur = *c;
+                *c += 1;
+                cur
+            };
+            let vehicle_id = vehicle_id_for(&label, ord);
+            active.push(ActiveVehicleDesc {
+                vehicle_id,
+                label,
+                root: rv.root,
+                is_bike: false,
+                driver_is_player: item.driver_is_player,
+                has_driver: item.has_driver,
+                braking: item.braking,
+                reversing: item.reversing,
+                fwd,
+                up,
+                head_l: marker("light_head_l"),
+                head_r: marker("light_head_r"),
+                tail_l: marker("light_tail_l"),
+                tail_r: marker("light_tail_r"),
+                bike_steer: None,
+                bike_wheel_r: None,
+                root_pos,
+                root_rot,
+            });
+        }
+    }
+
+    // 2. Collect motorcycles (`moto.glb` spawned with `RideMesh`).
+    let mounted_bike = inputs.ride.as_deref().and_then(RideToggle::mounted_root);
+    let bike_braking = inputs.ride.as_deref().is_some_and(RideToggle::is_braking);
+    let bike_reversing = inputs.ride.as_deref().is_some_and(RideToggle::is_reversing);
+    let mut bikes: Vec<(Entity, &RideMesh, Option<&VehicleAssetName>)> =
+        inputs.ride_meshes.iter().collect();
+    bikes.sort_by_key(|(e, _, _)| *e);
+    for (root, ride_mesh, asset_name) in bikes {
+        let Ok(root_gt) = queries.globals.get(root) else {
+            continue;
+        };
+        let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
+        let fwd = (root_rot * Vec3::X).normalize_or(Vec3::NEG_Z);
+        let up = (root_rot * Vec3::Y).normalize_or(Vec3::Y);
+        let label = vehicle_label_from_asset(
+            asset_name.map_or("moto.glb", |a| a.0.as_str()),
+            "moto",
+        );
+        let ord = {
+            let c = label_counts.entry(label.to_ascii_lowercase()).or_insert(0);
+            let cur = *c;
+            *c += 1;
+            cur
+        };
+        let vehicle_id = vehicle_id_for(&label, ord);
+        let is_mounted = mounted_bike == Some(root);
+        active.push(ActiveVehicleDesc {
+            vehicle_id,
+            label,
+            root,
+            is_bike: true,
+            driver_is_player: is_mounted,
+            has_driver: is_mounted,
+            braking: is_mounted && bike_braking,
+            reversing: is_mounted && bike_reversing,
+            fwd,
+            up,
+            head_l: None,
+            head_r: None,
+            tail_l: None,
+            tail_r: None,
+            bike_steer: ride_mesh.steer,
+            bike_wheel_r: ride_mesh.wheel_r,
+            root_pos,
+            root_rot,
+        });
+    }
+
+    // Track driver exit handoff on co-op guests so brake/reverse clear cleanly on the host.
+    let prev_driver_vehicle = state.active_driver_vehicle;
+    let now_driver_vehicle = active
+        .iter()
+        .find(|v| v.driver_is_player)
+        .map(|v| v.vehicle_id);
+    if state.coop_connected && !state.coop_is_host {
+        if let Some(prev_vid) = prev_driver_vehicle {
+            if now_driver_vehicle != Some(prev_vid) {
+                let parked = state
+                    .local_headlights
+                    .get(&prev_vid)
+                    .copied()
+                    .unwrap_or_default()
+                    .mask_bits();
+                state.guest_pending_handoff.insert(prev_vid, parked);
+            }
+        }
+    }
+    state.active_driver_vehicle = now_driver_vehicle;
+
+    // 3. Update local masks, compute effective masks, log changes, and build desired light set.
+    let mut active_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut active_roots: BTreeSet<Entity> = BTreeSet::new();
+    let mut desired_lights: BTreeMap<(u32, VehicleLightSlot), (Transform, LightSpec)> =
+        BTreeMap::new();
+
+    for v in &active {
+        active_ids.insert(v.vehicle_id);
+        active_roots.insert(v.root);
+
+        state.update_local_vehicle(
+            v.vehicle_id,
+            v.driver_is_player,
+            v.has_driver,
+            v.braking,
+            v.reversing,
+            if v.driver_is_player {
+                pending_toggles
+            } else {
+                0
+            },
+        );
+        let mask = state.effective_mask(v.vehicle_id);
+
+        // Log on change: "mod vehicle lights: <vehicle> head=<off|low|high> brake=<0|1>".
+        let log_key = mask
+            & (vehicle_light_mask::HEAD_LOW
+                | vehicle_light_mask::HEAD_HIGH
+                | vehicle_light_mask::BRAKE);
+        let prev_logged = state.last_logged.get(&v.vehicle_id).copied().unwrap_or(0);
+        if log_key != prev_logged {
+            state.last_logged.insert(v.vehicle_id, log_key);
+            let head = HeadlightMode::from_mask(mask);
+            let brake = (mask & vehicle_light_mask::BRAKE) != 0;
+            info!(
+                "mod vehicle lights: {} head={} brake={}",
+                v.label,
+                head.as_str(),
+                u8::from(brake),
+            );
+        }
+
+        // Update emissive lens materials when mask changed (or first visit).
+        let needs_lens_update = state.applied_lens_masks.get(&v.root).copied() != Some(mask);
+        if needs_lens_update {
+            apply_lens_emissive(
+                v.root,
+                mask,
+                &queries.children,
+                &queries.lens_prims,
+                materials.as_deref_mut(),
+                pbr_materials.as_deref_mut(),
+            );
+            state.applied_lens_masks.insert(v.root, mask);
+        }
+
+        // Place light entities for this vehicle.
+        let head_mode = HeadlightMode::from_mask(mask);
+        if let Some((spec, pitch)) = headlight_spec(head_mode, v.is_bike) {
+            if v.is_bike {
+                let steer_gt = v.bike_steer.and_then(|e| queries.globals.get(e).ok());
+                let tf = bike_headlight_transform(v.root_pos, v.root_rot, steer_gt, pitch);
+                desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadCenter), (tf, spec));
+            } else {
+                let dir = (v.fwd * pitch.cos() + v.up * pitch.sin()).normalize_or(v.fwd);
+                if let Some(pos) = v.head_l {
+                    let tf = Transform::from_translation(pos + v.fwd * CAR_HEAD_FWD_OFFSET)
+                        .looking_to(dir, v.up);
+                    desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadLeft), (tf, spec));
+                }
+                if let Some(pos) = v.head_r {
+                    let tf = Transform::from_translation(pos + v.fwd * CAR_HEAD_FWD_OFFSET)
+                        .looking_to(dir, v.up);
+                    desired_lights.insert((v.vehicle_id, VehicleLightSlot::HeadRight), (tf, spec));
+                }
+                // Fallback if a custom car glTF lacks light_head_l/r markers.
+                if v.head_l.is_none() && v.head_r.is_none() {
+                    let pos = v.root_pos
+                        + v.fwd * (2.2 * UNITS_PER_METRE)
+                        + v.up * (0.9 * UNITS_PER_METRE);
+                    let tf = Transform::from_translation(pos).looking_to(dir, v.up);
+                    desired_lights
+                        .insert((v.vehicle_id, VehicleLightSlot::HeadCenter), (tf, spec));
+                }
+            }
+        }
+
+        if let Some(spec) = tail_spec(mask) {
+            if v.is_bike {
+                let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
+                let pos = bike_taillight_position(v.root_pos, v.root_rot, wheel_gt);
+                desired_lights.insert(
+                    (v.vehicle_id, VehicleLightSlot::TailCenter),
+                    (Transform::from_translation(pos), spec),
+                );
+            } else {
+                if let Some(pos) = v.tail_l {
+                    desired_lights.insert(
+                        (v.vehicle_id, VehicleLightSlot::TailLeft),
+                        (Transform::from_translation(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
+                    );
+                }
+                if let Some(pos) = v.tail_r {
+                    desired_lights.insert(
+                        (v.vehicle_id, VehicleLightSlot::TailRight),
+                        (Transform::from_translation(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
+                    );
+                }
+                if v.tail_l.is_none() && v.tail_r.is_none() {
+                    let pos = v.root_pos
+                        - v.fwd * (2.2 * UNITS_PER_METRE)
+                        + v.up * (0.8 * UNITS_PER_METRE);
+                    desired_lights.insert(
+                        (v.vehicle_id, VehicleLightSlot::TailCenter),
+                        (Transform::from_translation(pos), spec),
+                    );
+                }
+            }
+        }
+
+        if let Some(spec) = reverse_spec(mask) {
+            let rev_pos = if v.is_bike {
+                let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
+                bike_taillight_position(v.root_pos, v.root_rot, wheel_gt)
+                    - v.up * (0.04 * UNITS_PER_METRE)
+            } else {
+                match (v.tail_l, v.tail_r) {
+                    (Some(l), Some(r)) => (l + r) * 0.5 - v.fwd * CAR_REVERSE_BACK_OFFSET,
+                    (Some(p), None) | (None, Some(p)) => p - v.fwd * CAR_REVERSE_BACK_OFFSET,
+                    (None, None) => {
+                        v.root_pos
+                            - v.fwd * (2.3 * UNITS_PER_METRE)
+                            + v.up * (0.75 * UNITS_PER_METRE)
+                    }
+                }
+            };
+            desired_lights.insert(
+                (v.vehicle_id, VehicleLightSlot::Reverse),
+                (Transform::from_translation(rev_pos), spec),
+            );
+        }
+    }
+
+    // Clean up lens/log state for despawned vehicles.
+    state.applied_lens_masks.retain(|root, _| active_roots.contains(root));
+    state.last_logged.retain(|vid, _| active_ids.contains(vid));
+    if state.coop_is_host {
+        state.host_authoritative.retain(|vid, _| active_ids.contains(vid));
+    }
+
+    // 4. Reconcile spawned light entities: despawn stale, update in place, or spawn new.
+    let stale_keys: Vec<(u32, VehicleLightSlot)> = state
+        .spawned_lights
+        .keys()
+        .copied()
+        .filter(|k| !desired_lights.contains_key(k))
+        .collect();
+    for key in stale_keys {
+        if let Some((entity, _)) = state.spawned_lights.remove(&key) {
+            commands.entity(entity).try_despawn();
+        }
+    }
+
+    for (key, (tf, spec)) in desired_lights {
+        if let Some((entity, existing_spec)) = state.spawned_lights.get_mut(&key) {
+            let same_kind = matches!(
+                (*existing_spec, spec),
+                (LightSpec::Spot { .. }, LightSpec::Spot { .. })
+                    | (LightSpec::Point { .. }, LightSpec::Point { .. })
+            );
+            if same_kind {
+                if let Ok((mut t, spot, point)) = queries.light_entities.get_mut(*entity) {
+                    *t = tf;
+                    if *existing_spec != spec {
+                        *existing_spec = spec;
+                        match (spec, spot, point) {
+                            (
+                                LightSpec::Spot {
+                                    colour,
+                                    range,
+                                    brightness,
+                                    inner_deg,
+                                    outer_deg,
+                                    shadows,
+                                },
+                                Some(mut s),
+                                _,
+                            ) => {
+                                *s = vehicle_spot_light(
+                                    colour, range, brightness, inner_deg, outer_deg, shadows,
+                                );
+                            }
+                            (
+                                LightSpec::Point {
+                                    colour,
+                                    range,
+                                    brightness,
+                                    shadows,
+                                },
+                                _,
+                                Some(mut p),
+                            ) => {
+                                *p = vehicle_point_light(colour, range, brightness, shadows);
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
+            }
+            // Kind changed or entity disappeared: despawn and respawn cleanly below.
+            commands.entity(*entity).try_despawn();
+            state.spawned_lights.remove(&key);
+        }
+
+        let (vehicle_id, slot) = key;
+        let mut e = commands.spawn((
+            Name::new(format!("VehicleLight({vehicle_id:#x},{slot:?})")),
+            VehicleLightEntity { vehicle_id, slot },
+            tf,
+            crate::place_layers::SlotAware,
+        ));
+        match spec {
+            LightSpec::Spot {
+                colour,
+                range,
+                brightness,
+                inner_deg,
+                outer_deg,
+                shadows,
+            } => {
+                e.insert(vehicle_spot_light(
+                    colour, range, brightness, inner_deg, outer_deg, shadows,
+                ));
+            }
+            LightSpec::Point {
+                colour,
+                range,
+                brightness,
+                shadows,
+            } => {
+                e.insert(vehicle_point_light(colour, range, brightness, shadows));
+            }
+        }
+        state.spawned_lights.insert(key, (e.id(), spec));
+    }
+}
+
+fn apply_lens_emissive(
+    root: Entity,
+    mask: u8,
+    children: &Query<&Children>,
+    lens_prims: &Query<(
+        &GltfMaterialName,
+        Option<&MeshMaterial3d<StandardMaterial>>,
+        Option<&MeshMaterial3d<CodemodPbrMaterial>>,
+    )>,
+    mut materials: Option<&mut Assets<StandardMaterial>>,
+    mut pbr_materials: Option<&mut Assets<CodemodPbrMaterial>>,
+) {
+    let mut visit = |entity: Entity| {
+        let Ok((mat_name, std_h, pbr_h)) = lens_prims.get(entity) else {
+            return;
+        };
+        let Some(kind) = LensKind::from_material_name(&mat_name.0) else {
+            return;
+        };
+        let emissive = lens_emissive(kind, mask);
+        if let (Some(MeshMaterial3d(h)), Some(mats)) = (std_h, materials.as_deref_mut()) {
+            if let Some(mut mat) = mats.get_mut(h) {
+                mat.emissive = emissive;
+            }
+        }
+        if let (Some(MeshMaterial3d(h)), Some(pbr_mats)) = (pbr_h, pbr_materials.as_deref_mut()) {
+            if let Some(mut mat) = pbr_mats.get_mut(h) {
+                mat.base.emissive = emissive;
+            }
+        }
+    };
+    visit(root);
+    for desc in children.iter_descendants(root) {
+        visit(desc);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggling_headlights_cycles_off_low_high_off_and_sets_mask() {
+        let mut st = VehicleLightsState::default();
+        let vid = vehicle_id_for("truck", 0);
+        assert_eq!(st.effective_mask(vid), 0);
+
+        // First toggle -> Low beam + tail lights.
+        let m1 = st.update_local_vehicle(vid, true, true, false, false, 1);
+        assert_eq!(m1, vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL);
+        assert_eq!(HeadlightMode::from_mask(m1), HeadlightMode::Low);
+
+        // Second toggle -> High beam + tail lights.
+        let m2 = st.update_local_vehicle(vid, true, true, false, false, 1);
+        assert_eq!(m2, vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL);
+        assert_eq!(HeadlightMode::from_mask(m2), HeadlightMode::High);
+
+        // Third toggle -> Off.
+        let m3 = st.update_local_vehicle(vid, true, true, false, false, 1);
+        assert_eq!(m3, 0);
+        assert_eq!(HeadlightMode::from_mask(m3), HeadlightMode::Off);
+    }
+
+    #[test]
+    fn brake_and_reverse_follow_driver_inputs_and_turn_off_when_unoccupied() {
+        let mut st = VehicleLightsState::default();
+        let vid = vehicle_id_for("highwayman", 0);
+
+        // Parked vehicle with brake held by physics parking clamp: lights stay off.
+        let parked_off = st.update_local_vehicle(vid, false, false, true, false, 0);
+        assert_eq!(parked_off, 0);
+
+        // Driver enters and brakes with headlights off -> brake lights light up.
+        let braking = st.update_local_vehicle(vid, true, true, true, false, 0);
+        assert_eq!(braking, vehicle_light_mask::BRAKE);
+
+        // Driver reverses -> reverse light turns on.
+        let reversing = st.update_local_vehicle(vid, true, true, false, true, 0);
+        assert_eq!(reversing, vehicle_light_mask::REVERSE);
+
+        // Driver turns headlights on, brakes, then exits -> brake turns off, headlights stay left on.
+        let lit_braking = st.update_local_vehicle(vid, true, true, true, false, 1);
+        assert_eq!(
+            lit_braking,
+            vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE
+        );
+        let left_on = st.update_local_vehicle(vid, false, false, true, true, 0);
+        assert_eq!(
+            left_on,
+            vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL
+        );
+    }
+
+    #[test]
+    fn lens_materials_glow_for_off_low_high_and_brake() {
+        assert_eq!(lens_emissive(LensKind::Headlight, 0), LinearRgba::BLACK);
+        let low = lens_emissive(LensKind::Headlight, vehicle_light_mask::HEAD_LOW);
+        let high = lens_emissive(LensKind::Headlight, vehicle_light_mask::HEAD_HIGH);
+        assert!(low.red > 1.0 && high.red > low.red);
+
+        assert_eq!(lens_emissive(LensKind::Taillight, 0), LinearRgba::BLACK);
+        let tail = lens_emissive(LensKind::Taillight, vehicle_light_mask::TAIL);
+        let brake = lens_emissive(
+            LensKind::Taillight,
+            vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
+        );
+        assert!(tail.red > 1.0 && brake.red > tail.red);
+
+        assert_eq!(
+            lens_emissive(LensKind::Brakelight, vehicle_light_mask::TAIL),
+            LinearRgba::BLACK
+        );
+        assert!(lens_emissive(LensKind::Brakelight, vehicle_light_mask::BRAKE).red > 5.0);
+    }
+
+    #[test]
+    fn coop_host_authoritative_sync_reaches_clients_and_late_joiners() {
+        let truck = vehicle_id_for("truck", 0);
+        let moto = vehicle_id_for("moto", 0);
+
+        // Guest 1 drives truck and turns on low beams + brakes.
+        let mut guest1 = VehicleLightsState::default();
+        guest1.set_coop_role(true, false);
+        guest1.active_driver_vehicle = Some(truck);
+        guest1.update_local_vehicle(truck, true, true, true, false, 1);
+        let guest1_wire = guest1.wire_entries(false);
+        assert_eq!(
+            guest1_wire,
+            vec![VehicleLightSync {
+                vehicle_id: truck,
+                mask: vehicle_light_mask::HEAD_LOW
+                    | vehicle_light_mask::TAIL
+                    | vehicle_light_mask::BRAKE,
+            }]
+        );
+
+        // Host drives moto on high beams, merges guest1's state, and publishes authoritative list.
+        let mut host = VehicleLightsState::default();
+        host.set_coop_role(true, true);
+        host.active_driver_vehicle = Some(moto);
+        host.update_local_vehicle(moto, true, true, false, false, 2);
+        host.host_merge_peer_lights(&[guest1_wire.as_slice()]);
+        let host_wire = host.wire_entries(true);
+        assert_eq!(host_wire.len(), 2);
+
+        // Round-trip through nvf-coop PlayerState wire format and deliver to a late joiner.
+        let mut ps = nvf_coop::net::PlayerState::at(
+            nvf_coop::net::Place::Exterior(0xA001),
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        ps.set_vehicle_lights(&host_wire);
+        assert_eq!(ps.vehicle_lights(), host_wire.as_slice());
+
+        let mut late_joiner = VehicleLightsState::default();
+        late_joiner.set_coop_role(true, false);
+        late_joiner.guest_apply_host_snapshot(ps.vehicle_lights());
+        assert_eq!(
+            late_joiner.effective_mask(truck),
+            vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE
+        );
+        assert_eq!(
+            late_joiner.effective_mask(moto),
+            vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL
+        );
+    }
+
+    #[test]
+    fn bike_headlight_uses_steer_marker_with_forward_offset() {
+        let steer_gt = GlobalTransform::from_translation(Vec3::new(32.0, 74.0, 0.0));
+        let tf = bike_headlight_transform(Vec3::ZERO, Quat::IDENTITY, Some(&steer_gt), 0.0);
+        // Bike local +X is forward, +Y is up.
+        let expected_x = 32.0 + BIKE_HEAD_FROM_STEER_FWD_M * UNITS_PER_METRE;
+        let expected_y = 74.0 - BIKE_HEAD_FROM_STEER_DOWN_M * UNITS_PER_METRE;
+        assert!((tf.translation.x - expected_x).abs() < 1e-3);
+        assert!((tf.translation.y - expected_y).abs() < 1e-3);
+        // SpotLight looks down local -Z -> should point along +X (bike forward).
+        assert!(tf.forward().as_vec3().x > 0.99);
+    }
+
+    #[test]
+    fn sync_system_spawns_lights_and_updates_lens_emissive_on_bike() {
+        let mut app = App::new();
+        app.init_resource::<VehicleLightsState>()
+            .init_resource::<VehicleLightToggle>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .add_systems(Update, sync_vehicle_lights);
+
+        let head_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+        let tail_mat = app
+            .world_mut()
+            .resource_mut::<Assets<StandardMaterial>>()
+            .add(StandardMaterial::default());
+
+        let rider = app.world_mut().spawn(GlobalTransform::IDENTITY).id();
+        let steer = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(Vec3::new(32.0, 74.0, 0.0)))
+            .id();
+        let wheel_r = app
+            .world_mut()
+            .spawn(GlobalTransform::from_translation(Vec3::new(-53.0, 24.0, 0.0)))
+            .id();
+        let root = app
+            .world_mut()
+            .spawn((
+                GlobalTransform::IDENTITY,
+                RideMesh {
+                    rider,
+                    steer: Some(steer),
+                    grip_l: None,
+                    grip_r: None,
+                    peg_l: None,
+                    peg_r: None,
+                    wheel_f: None,
+                    wheel_r: Some(wheel_r),
+                },
+                VehicleAssetName("assets/meshes/moto.glb".into()),
+            ))
+            .id();
+        app.world_mut().spawn((
+            GltfMaterialName("headlight_glass".into()),
+            MeshMaterial3d(head_mat.clone()),
+            ChildOf(root),
+        ));
+        app.world_mut().spawn((
+            GltfMaterialName("taillight_glass".into()),
+            MeshMaterial3d(tail_mat.clone()),
+            ChildOf(root),
+        ));
+
+        // Simulate host-synced low beam + brake on the bike.
+        let vid = vehicle_id_for("moto", 0);
+        app.world_mut()
+            .resource_mut::<VehicleLightsState>()
+            .set_coop_role(true, false);
+        app.world_mut()
+            .resource_mut::<VehicleLightsState>()
+            .guest_apply_host_snapshot(&[VehicleLightSync {
+                vehicle_id: vid,
+                mask: vehicle_light_mask::HEAD_LOW
+                    | vehicle_light_mask::TAIL
+                    | vehicle_light_mask::BRAKE,
+            }]);
+
+        app.update();
+
+        let spots = app
+            .world_mut()
+            .query_filtered::<&SpotLight, With<VehicleLightEntity>>()
+            .iter(app.world())
+            .count();
+        let points = app
+            .world_mut()
+            .query_filtered::<&PointLight, With<VehicleLightEntity>>()
+            .iter(app.world())
+            .count();
+        assert_eq!(spots, 1, "bike spawns one front headlight SpotLight");
+        assert_eq!(points, 1, "bike spawns one rear tail/brake PointLight");
+
+        let mats = app.world().resource::<Assets<StandardMaterial>>();
+        assert!(mats.get(&head_mat).unwrap().emissive.red > 1.0);
+        assert!(mats.get(&tail_mat).unwrap().emissive.red > 5.0);
+    }
+}

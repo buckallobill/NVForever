@@ -76,6 +76,7 @@ mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
+mod vehicle_lights;
 mod codemod_visual;
 mod codemod_weather;
 mod codemod_world_builder;
@@ -1680,6 +1681,12 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .after(nvf_play::PlaySet::Scripts)
             .run_if(nvf_play::codemods::host_active),
     );
+    app.add_systems(
+        Update,
+        vehicle_lights::sync_vehicle_lights
+            .after(codemod_vehicles::drive_vehicles)
+            .after(nvf_play::PlaySet::Sync),
+    );
 }
 
 fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
@@ -2951,6 +2958,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_weather::CodemodWeather>()
     .init_resource::<codemod_vfx::CodemodVfxState>()
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
+    .init_resource::<vehicle_lights::VehicleLightsState>()
     .init_resource::<codemod_hud::CodemodHudState>()
     .init_resource::<codemod_projectiles::CodemodProjectileState>()
     .init_resource::<codemod_content::CodemodContentState>()

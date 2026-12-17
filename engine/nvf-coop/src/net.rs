@@ -562,6 +562,39 @@ pub mod attack {
     pub const POWER_RIGHT: u8 = 6;
 }
 
+/// Maximum synced vehicle light entries carried in one [`PlayerState`].
+pub const MAX_VEHICLE_LIGHTS: usize = 8;
+
+/// Trailing tag byte marking optional vehicle light state at the end of `Msg::State`.
+const VEHICLE_LIGHTS_TAG: u8 = 0x56;
+
+/// [`VehicleLightSync::mask`] bits.
+pub mod vehicle_light_mask {
+    /// Headlights on, low beam.
+    pub const HEAD_LOW: u8 = 1 << 0;
+    /// Headlights on, high beam.
+    pub const HEAD_HIGH: u8 = 1 << 1;
+    /// Rear tail lights on (dim red).
+    pub const TAIL: u8 = 1 << 2;
+    /// Rear brake lights on (bright red).
+    pub const BRAKE: u8 = 1 << 3;
+    /// Rear reverse light on (dim white).
+    pub const REVERSE: u8 = 1 << 4;
+    /// All defined vehicle light bits.
+    pub const KNOWN: u8 = HEAD_LOW | HEAD_HIGH | TAIL | BRAKE | REVERSE;
+}
+
+/// Synced light state for one mod vehicle (`vehicle_id` + light mask), carried on
+/// [`PlayerState`] alongside [`PlayerState::light`] so every client and late joiner
+/// receives it over the existing player-state channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleLightSync {
+    /// Stable non-zero vehicle identifier.
+    pub vehicle_id: u32,
+    /// Bitmask of [`vehicle_light_mask`] flags.
+    pub mask: u8,
+}
+
 /// One player's state, as its own game sees it.
 ///
 /// Attacks and reloads are counters, not events: a lost packet loses nothing, the next
@@ -605,6 +638,12 @@ pub struct PlayerState {
     /// [`flag::LIGHT`] is set, so a change and a player who joins have it with the next
     /// state; not sent (and [`LightLook::default`] when read) while the light is off.
     pub light: LightLook,
+    /// Synced mod vehicle light states (first `vehicle_lights_len` entries). Carried on the
+    /// same state message as `light`: guests send the vehicle they drive; the host broadcasts
+    /// the host-authoritative state of all active/lit vehicles so every client and late joiner
+    /// sees the current state. Omitted on the wire when `vehicle_lights_len == 0`.
+    pub vehicle_lights: [VehicleLightSync; MAX_VEHICLE_LIGHTS],
+    pub vehicle_lights_len: u8,
 }
 
 /// A player's flashlight as it goes to the others: the light the sender's own game draws
@@ -693,7 +732,47 @@ pub mod more_flag {
 impl PlayerState {
     /// A state with nothing in hand and nothing worn.
     pub fn at(place: Place, feet: [f32; 3], yaw: f32) -> Self {
-        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, blocks: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
+        Self {
+            place,
+            feet,
+            yaw,
+            pitch: 0.0,
+            flags: 0,
+            weapon: 0,
+            attacks: 0,
+            attack_kind: 0,
+            reloads: 0,
+            blocks: 0,
+            worn: [0; MAX_WORN],
+            worn_len: 0,
+            pipboy: 0,
+            furniture: 0,
+            more: 0,
+            emote: EmoteState::default(),
+            light: LightLook::default(),
+            vehicle_lights: [VehicleLightSync::default(); MAX_VEHICLE_LIGHTS],
+            vehicle_lights_len: 0,
+        }
+    }
+
+    pub fn vehicle_lights(&self) -> &[VehicleLightSync] {
+        &self.vehicle_lights[..(self.vehicle_lights_len as usize).min(MAX_VEHICLE_LIGHTS)]
+    }
+
+    pub fn set_vehicle_lights(&mut self, entries: &[VehicleLightSync]) {
+        self.vehicle_lights = [VehicleLightSync::default(); MAX_VEHICLE_LIGHTS];
+        let mut n = 0usize;
+        for &entry in entries {
+            if entry.vehicle_id == 0 || n >= MAX_VEHICLE_LIGHTS {
+                continue;
+            }
+            self.vehicle_lights[n] = VehicleLightSync {
+                vehicle_id: entry.vehicle_id,
+                mask: entry.mask & vehicle_light_mask::KNOWN,
+            };
+            n += 1;
+        }
+        self.vehicle_lights_len = n as u8;
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -3090,6 +3169,15 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
             }
+            let vlights = state.vehicle_lights();
+            if !vlights.is_empty() {
+                b.push(VEHICLE_LIGHTS_TAG);
+                b.push(vlights.len() as u8);
+                for vl in vlights {
+                    b.extend_from_slice(&vl.vehicle_id.to_le_bytes());
+                    b.push(vl.mask);
+                }
+            }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
         // An empty body on the host-restart lane (#5908).
@@ -3350,6 +3438,24 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                     return None;
                 }
                 state.light = LightLook { kind, shadows: shadows == 1, rgb, range, brightness, outer_deg, softness };
+            }
+            if !r.0.is_empty() {
+                if r.u8()? != VEHICLE_LIGHTS_TAG {
+                    return None;
+                }
+                let vn = r.u8()? as usize;
+                if vn == 0 || vn > MAX_VEHICLE_LIGHTS {
+                    return None;
+                }
+                for vl in &mut state.vehicle_lights[..vn] {
+                    let vehicle_id = r.u32()?;
+                    let mask = r.u8()?;
+                    if vehicle_id == 0 || mask & !vehicle_light_mask::KNOWN != 0 {
+                        return None;
+                    }
+                    *vl = VehicleLightSync { vehicle_id, mask };
+                }
+                state.vehicle_lights_len = vn as u8;
             }
             Msg::State { id, seq, state }
         }
@@ -4535,6 +4641,56 @@ mod tests {
         let nan = encode(&Msg::State { id: 1, seq: 1, state: PlayerState { flags: flag::LIGHT, light: LightLook { range: f32::NAN, ..YELLOW_SPOT }, ..state(1.0) } });
         assert!(decode(&nan).is_none(), "not finite");
         assert!(decode(&on[..on.len() - 1]).is_none(), "short");
+    }
+
+    #[test]
+    fn vehicle_lights_round_trip_on_player_state() {
+        let mut s = state(1.0);
+        let truck = VehicleLightSync {
+            vehicle_id: 0x1122_3344,
+            mask: vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
+        };
+        let moto = VehicleLightSync {
+            vehicle_id: 0x5566_7788,
+            mask: vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL,
+        };
+        s.set_vehicle_lights(&[truck, moto]);
+        let msg = Msg::State { id: 0, seq: 11, state: s };
+        let encoded = encode(&msg);
+        let decoded = decode(&encoded).expect("vehicle lights state decodes");
+        assert_eq!(decoded, msg);
+
+        // Also round-trips when paired with Pip-Boy flashlight on.
+        let mut both = PlayerState { flags: flag::LIGHT, light: YELLOW_SPOT, ..state(2.0) };
+        both.set_vehicle_lights(&[truck]);
+        let both_msg = Msg::State { id: 1, seq: 12, state: both };
+        assert_eq!(decode(&encode(&both_msg)), Some(both_msg));
+
+        // Rejects unknown mask bits, zero vehicle id, or truncated vehicle light trailer.
+        let mut bad_mask = encoded.clone();
+        *bad_mask.last_mut().unwrap() = 0x80;
+        assert!(decode(&bad_mask).is_none(), "unknown mask bit rejected");
+        assert!(decode(&encoded[..encoded.len() - 1]).is_none(), "truncated trailer rejected");
+
+        let bad_id = encode(&Msg::State {
+            id: 0,
+            seq: 13,
+            state: PlayerState {
+                vehicle_lights: [
+                    VehicleLightSync { vehicle_id: 0, mask: vehicle_light_mask::TAIL },
+                    VehicleLightSync::default(),
+                    VehicleLightSync::default(),
+                    VehicleLightSync::default(),
+                    VehicleLightSync::default(),
+                    VehicleLightSync::default(),
+                    VehicleLightSync::default(),
+                    VehicleLightSync::default(),
+                ],
+                vehicle_lights_len: 1,
+                ..state(1.0)
+            },
+        });
+        assert!(decode(&bad_id).is_none(), "zero vehicle id rejected");
     }
 
     #[test]

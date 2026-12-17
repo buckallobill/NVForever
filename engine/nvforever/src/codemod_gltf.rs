@@ -324,6 +324,8 @@ struct GltfPrimitive {
 #[serde(rename_all = "camelCase")]
 struct GltfMaterial {
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     pbr_metallic_roughness: Option<GltfPbr>,
     #[serde(default)]
     normal_texture: Option<GltfNormalTextureInfo>,
@@ -521,6 +523,20 @@ struct GltfAnimSampler {
     output: usize,
 }
 
+/// Original glTF material name attached to a spawned primitive entity (e.g.
+/// `headlight_glass`, `taillight_glass`, `brakelight_glass`) so runtime vehicle
+/// lights can locate and update lens emissive materials per instance.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct GltfMaterialName(pub String);
+
+fn is_dynamic_lens_material(name: Option<&str>) -> bool {
+    let Some(name) = name else { return false };
+    name.eq_ignore_ascii_case("headlight_glass")
+        || name.eq_ignore_ascii_case("taillight_glass")
+        || name.eq_ignore_ascii_case("brakelight_glass")
+        || name.eq_ignore_ascii_case("reverselight_glass")
+}
+
 /// Ready-to-spawn parsed glTF primitive with its local transform relative to its
 /// parent node and decoded Bevy `Mesh` + `StandardMaterial` (plus optional
 /// `CodemodPbrExt` for per-slot `KHR_texture_transform`, `normalTexture.scale`,
@@ -528,6 +544,7 @@ struct GltfAnimSampler {
 pub struct ParsedGltfPrimitive {
     pub mesh: Mesh,
     pub morphs: Option<std::sync::Arc<MorphSpec>>,
+    pub material_name: Option<String>,
     pub material: StandardMaterial,
     pub pbr_ext: Option<CodemodPbrExt>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -696,6 +713,7 @@ fn spawn_prim_entity(
     let is_skinned = prim.mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_INDEX)
         && prim.mesh.contains_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT);
     let mesh_h = meshes.add(prim.mesh);
+    let mat_name = prim.material_name.take();
     let mat_component_inserted = if let (Some(ext), Some(pbr_mats)) = (prim.pbr_ext, pbr_materials) {
         let mat_h = pbr_mats.add(CodemodPbrMaterial {
             base: prim.material,
@@ -722,6 +740,11 @@ fn spawn_prim_entity(
             ))
             .id()
     };
+    if let Some(name) = mat_name {
+        commands
+            .entity(mat_component_inserted)
+            .insert(GltfMaterialName(name));
+    }
     (mat_component_inserted, is_skinned)
 }
 
@@ -1143,6 +1166,7 @@ fn upload_parsed_to_cache_entry(
             prims.push(CachedGltfPrimitive {
                 morphs: prim.morphs,
                 mesh: mesh_h,
+                material_name: prim.material_name,
                 base_material,
                 standard_handle,
                 pbr_ext,
@@ -1285,12 +1309,18 @@ pub fn spawn_cached_gltf_named(
             }
         }
         for prim in &node.primitives {
-            if let Some(ext) = &prim.pbr_ext {
+            let unique_instance = is_dynamic_lens_material(prim.material_name.as_deref());
+            let prim_entity = if let Some(ext) = &prim.pbr_ext {
                 let mat_h = if let Some(rgb) = tint {
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     pbr_materials.add(CodemodPbrMaterial {
                         base: mat,
+                        extension: ext.clone(),
+                    })
+                } else if unique_instance {
+                    pbr_materials.add(CodemodPbrMaterial {
+                        base: prim.base_material.clone(),
                         extension: ext.clone(),
                     })
                 } else {
@@ -1301,30 +1331,41 @@ pub fn spawn_cached_gltf_named(
                         })
                     })
                 };
-                commands.spawn((
-                    Mesh3d(prim.mesh.clone()),
-                    MeshMaterial3d(mat_h),
-                    Transform::IDENTITY,
-                    Visibility::Inherited,
-                    ChildOf(entity),
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(prim.mesh.clone()),
+                        MeshMaterial3d(mat_h),
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        ChildOf(entity),
+                    ))
+                    .id()
             } else {
                 let mat_h = if let Some(rgb) = tint {
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     materials.add(mat)
+                } else if unique_instance {
+                    materials.add(prim.base_material.clone())
                 } else {
                     prim.standard_handle
                         .clone()
                         .unwrap_or_else(|| materials.add(prim.base_material.clone()))
                 };
-                commands.spawn((
-                    Mesh3d(prim.mesh.clone()),
-                    MeshMaterial3d(mat_h),
-                    Transform::IDENTITY,
-                    Visibility::Inherited,
-                    ChildOf(entity),
-                ));
+                commands
+                    .spawn((
+                        Mesh3d(prim.mesh.clone()),
+                        MeshMaterial3d(mat_h),
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        ChildOf(entity),
+                    ))
+                    .id()
+            };
+            if let Some(name) = &prim.material_name {
+                commands
+                    .entity(prim_entity)
+                    .insert(GltfMaterialName(name.clone()));
             }
         }
         for child in &node.children {
@@ -1410,12 +1451,18 @@ pub fn spawn_cached_gltf_skinned(
             }
         }
         for prim in &node.primitives {
+            let unique_instance = is_dynamic_lens_material(prim.material_name.as_deref());
             let prim_entity = if let Some(ext) = &prim.pbr_ext {
                 let mat_h = if let Some(rgb) = tint {
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     pbr_materials.add(CodemodPbrMaterial {
                         base: mat,
+                        extension: ext.clone(),
+                    })
+                } else if unique_instance {
+                    pbr_materials.add(CodemodPbrMaterial {
+                        base: prim.base_material.clone(),
                         extension: ext.clone(),
                     })
                 } else {
@@ -1440,6 +1487,8 @@ pub fn spawn_cached_gltf_skinned(
                     let mut mat = prim.base_material.clone();
                     apply_rgb_tint(&mut mat, rgb);
                     materials.add(mat)
+                } else if unique_instance {
+                    materials.add(prim.base_material.clone())
                 } else {
                     prim.standard_handle
                         .clone()
@@ -1455,6 +1504,11 @@ pub fn spawn_cached_gltf_skinned(
                     ))
                     .id()
             };
+            if let Some(name) = &prim.material_name {
+                commands
+                    .entity(prim_entity)
+                    .insert(GltfMaterialName(name.clone()));
+            }
             if let Some(spec) = &prim.morphs {
                 attach_morph(commands, prim_entity, node.node_index, spec.clone(), morphs);
             }
@@ -2490,6 +2544,7 @@ where
         out.push(ParsedGltfPrimitive {
             morphs,
             mesh,
+            material_name: built.material_name,
             material: built.material,
             pbr_ext: built.pbr_ext,
             base_color_image_idx: built.base_color_image.map(|k| k.image_idx),
@@ -2511,6 +2566,7 @@ struct ResolvedTexSlot {
 }
 
 struct BuiltGltfMaterial {
+    material_name: Option<String>,
     material: StandardMaterial,
     pbr_ext: Option<CodemodPbrExt>,
     base_color_image: Option<ImageRoleKey>,
@@ -2936,6 +2992,7 @@ where
     };
 
     Ok(BuiltGltfMaterial {
+        material_name: gltf_mat.and_then(|m| m.name.clone()),
         material: mat,
         pbr_ext,
         base_color_image: base_slot.as_ref().map(|s| s.key),

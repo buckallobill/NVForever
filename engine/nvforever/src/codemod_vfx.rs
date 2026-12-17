@@ -1102,16 +1102,19 @@ pub fn drive_vfx(
                                             if let Some(clip) = crate::player_body::ride::BasePose::load(bridge, &owner.mod_id) {
                                                 commands.entity(root).insert(clip);
                                             }
-                                            commands.entity(root).insert(nvf_play::codemod_ride::RideMesh {
-                                                rider,
-                                                steer: named.get("steer").map(|n| n.0),
-                                                grip_l: named.get("grip_l").map(|n| n.0),
-                                                grip_r: named.get("grip_r").map(|n| n.0),
-                                                peg_l: named.get("peg_l").map(|n| n.0),
-                                                peg_r: named.get("peg_r").map(|n| n.0),
-                                                wheel_f: named.get("wheel_f").map(|n| n.0),
-                                                wheel_r: named.get("wheel_r").map(|n| n.0),
-                                            });
+                                            commands.entity(root).insert((
+                                                nvf_play::codemod_ride::RideMesh {
+                                                    rider,
+                                                    steer: named.get("steer").map(|n| n.0),
+                                                    grip_l: named.get("grip_l").map(|n| n.0),
+                                                    grip_r: named.get("grip_r").map(|n| n.0),
+                                                    peg_l: named.get("peg_l").map(|n| n.0),
+                                                    peg_r: named.get("peg_r").map(|n| n.0),
+                                                    wheel_f: named.get("wheel_f").map(|n| n.0),
+                                                    wheel_r: named.get("wheel_r").map(|n| n.0),
+                                                },
+                                                crate::vehicle_lights::VehicleAssetName(spec.asset.clone()),
+                                            ));
                                         }
                                         root
                                     }

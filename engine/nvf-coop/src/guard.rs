@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -655,6 +655,14 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
         // Not sent while the light is off: whatever a sender put there reads as the default.
         s.light = LightLook::default();
     }
+    if s.vehicle_lights_len as usize > MAX_VEHICLE_LIGHTS {
+        return Err(Reason::Bounds);
+    }
+    for vl in s.vehicle_lights() {
+        if vl.vehicle_id == 0 || vl.mask & !vehicle_light_mask::KNOWN != 0 {
+            return Err(Reason::Bounds);
+        }
+    }
     s.yaw = s.yaw.rem_euclid(TAU);
     // rem_euclid can round up to TAU itself.
     if s.yaw >= TAU {
@@ -852,6 +860,29 @@ mod tests {
         assert_eq!(check(&mut g, &mut msg, now), Verdict::Accept);
         let Msg::State { state, .. } = msg else { panic!() };
         assert_eq!(state.light, LightLook::default());
+    }
+
+    #[test]
+    fn vehicle_light_bounds_accept_valid_and_reject_invalid() {
+        use crate::net::VehicleLightSync;
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let mut good = at(0.0, 0.0);
+        good.set_vehicle_lights(&[VehicleLightSync {
+            vehicle_id: 42,
+            mask: vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
+        }]);
+        assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+
+        let mut bad_mask = at(0.0, 0.0);
+        bad_mask.vehicle_lights[0] = VehicleLightSync { vehicle_id: 42, mask: 0x80 };
+        bad_mask.vehicle_lights_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_mask), now), refused(Reason::Bounds));
+
+        let mut bad_id = at(0.0, 0.0);
+        bad_id.vehicle_lights[0] = VehicleLightSync { vehicle_id: 0, mask: vehicle_light_mask::TAIL };
+        bad_id.vehicle_lights_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_id), now), refused(Reason::Bounds));
     }
 
     #[test]

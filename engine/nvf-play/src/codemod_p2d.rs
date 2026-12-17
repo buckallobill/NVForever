@@ -45,10 +45,15 @@ pub struct PartTransform {
 pub struct VehicleRenderItem {
     pub token: HandleToken,
     pub mod_id: String,
+    pub vehicle_key: String,
     pub asset: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
     pub part_transforms: BTreeMap<String, PartTransform>,
+    pub driver_is_player: bool,
+    pub has_driver: bool,
+    pub braking: bool,
+    pub reversing: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -461,17 +466,53 @@ impl Phase2dBridge {
         None
     }
 
+    /// Whether the local player is currently seated in the driver's seat of a live vehicle.
+    pub fn player_is_driver(&self) -> bool {
+        let st = self.lock();
+        for v in st.vehicles.values() {
+            for (idx, occ) in v.seats.iter().enumerate() {
+                if *occ == Some(PLAYER_REF) {
+                    let is_driver = v.spec.seats.get(idx).map_or(idx == 0, |s| {
+                        matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver)
+                    });
+                    if is_driver {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn render_snapshot(&self) -> Vec<VehicleRenderItem> {
         let st = self.lock();
         st.vehicles
             .values()
-            .map(|v| VehicleRenderItem {
-                token: v.token,
-                mod_id: v.owner.mod_id.to_string(),
-                asset: v.spec.asset.clone(),
-                pos: v.last_state.pos,
-                rot: v.last_state.rot,
-                part_transforms: v.part_transforms.clone(),
+            .map(|v| {
+                let driver_seat_idx = v
+                    .spec
+                    .seats
+                    .iter()
+                    .position(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver))
+                    .unwrap_or(0);
+                let driver_actor = v.seats.get(driver_seat_idx).copied().flatten();
+                let has_driver = driver_actor.is_some();
+                let driver_is_player = driver_actor == Some(PLAYER_REF);
+                let braking = has_driver && v.controls.brake > 0.05;
+                let reversing = has_driver && (v.last_gear < 0 || v.controls.throttle < -0.05);
+                VehicleRenderItem {
+                    token: v.token,
+                    mod_id: v.owner.mod_id.to_string(),
+                    vehicle_key: v.vehicle_key.clone(),
+                    asset: v.spec.asset.clone(),
+                    pos: v.last_state.pos,
+                    rot: v.last_state.rot,
+                    part_transforms: v.part_transforms.clone(),
+                    driver_is_player,
+                    has_driver,
+                    braking,
+                    reversing,
+                }
             })
             .collect()
     }

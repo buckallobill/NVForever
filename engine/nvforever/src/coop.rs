@@ -754,7 +754,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
             .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
             // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
-            .add_systems(Update, (leave::guest_leaves.before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended))
+            .add_systems(Update, (leave::guest_leaves.before(crate::handoff::leave).run_if(coop_runs), leave::tell_ended, vehicle_lights_offline))
             // Skipped before a lobby, their readers may see the last frame's main menu or quit
             // request on the frame one opens: the game is leaving then anyway.
             .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
@@ -2151,7 +2151,7 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>)) {
+fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, vehicle_lights: Option<Res<crate::vehicle_lights::VehicleLightsState>>, (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>)) {
     // No link (none yet, or the session ended): no state of an earlier session is kept to send.
     if coop.link.is_none() {
         *last = None;
@@ -2215,6 +2215,10 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if light {
         flags |= flag::LIGHT;
         s.light = doing.flashlight_look.as_deref().copied().unwrap_or_default().wire(nvf_play::interface::pipboy_rgb());
+    }
+    if let Some(vl) = vehicle_lights.as_deref() {
+        let entries = vl.wire_entries(coop.is_host());
+        s.set_vehicle_lights(&entries);
     }
     s.flags = flags;
     s.pipboy = if doing.pipboy.as_deref().is_some_and(|p| p.open()) { PIPBOY_UP } else { 0 };
@@ -4913,9 +4917,19 @@ fn peer_emotes(coop: Res<Coop>, loc: Option<Res<Location>>, out: Option<ResMut<c
     }
 }
 
+/// Keep [`crate::vehicle_lights::VehicleLightsState`] in solo mode whenever no co-op link is active.
+fn vehicle_lights_offline(coop: Res<Coop>, mut vl: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>) {
+    if coop.link.is_none() {
+        if let Some(vl) = vl.as_deref_mut() {
+            vl.set_coop_role(false, false);
+        }
+    }
+}
+
 /// Each other player's flashlight, on their puppet where its eyes are (`flashlight.rs`),
 /// while it is on and the player is in this place, with their own look
-/// (`PlayerState::light`; made again when it changes).
+/// (`PlayerState::light`; made again when it changes). Also syncs mod vehicle lights
+/// carried on the same `PlayerState` message (host-authoritative).
 fn peer_lights(
     mut commands: Commands,
     time: Res<Time>,
@@ -4924,7 +4938,29 @@ fn peer_lights(
     mut lights: Query<(&mut Transform, &crate::flashlight::PeerFlashlight)>,
     mut lit: Local<HashMap<u8, Entity>>,
     mut puppets: ResMut<LitPuppets>,
+    mut vehicle_lights: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
 ) {
+    if let Some(vl) = vehicle_lights.as_deref_mut() {
+        let connected = coop.link.is_some();
+        let is_host = coop.is_host();
+        vl.set_coop_role(connected, is_host);
+        if connected {
+            if is_host {
+                let peer_slices: Vec<&[net::VehicleLightSync]> = coop
+                    .peers
+                    .values()
+                    .filter(|p| !p.lost)
+                    .filter_map(|p| p.samples.back().map(|(_, s)| s.vehicle_lights()))
+                    .filter(|slice| !slice.is_empty())
+                    .collect();
+                vl.host_merge_peer_lights(&peer_slices);
+            } else if let Some(host_peer) = coop.peers.get(&0).filter(|p| !p.lost) {
+                if let Some((_, host_state)) = host_peer.samples.back() {
+                    vl.guest_apply_host_snapshot(host_state.vehicle_lights());
+                }
+            }
+        }
+    }
     let here = loc.as_deref().map(place_of);
     let now = time.elapsed_secs();
     let mut want = HashMap::new();

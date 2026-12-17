@@ -1065,6 +1065,27 @@ impl RideToggle {
         self.mounted.as_ref().filter(|_| self.enabled).map(|m| m.root)
     }
 
+    /// Whether the local player is actively riding a motorcycle.
+    pub fn is_mounted(&self) -> bool {
+        self.enabled && self.mounted.is_some()
+    }
+
+    /// Whether the mounted motorcycle's brake input is currently active.
+    pub fn is_braking(&self) -> bool {
+        self.mounted
+            .as_ref()
+            .filter(|_| self.enabled)
+            .is_some_and(|m| m.controls.brake > 0.05 || m.controls.handbrake)
+    }
+
+    /// Whether the mounted motorcycle is currently reversing.
+    pub fn is_reversing(&self) -> bool {
+        self.mounted
+            .as_ref()
+            .filter(|_| self.enabled)
+            .is_some_and(|m| m.speed < -5.0)
+    }
+
     pub fn pose(&self) -> Option<RidePose> {
         self.mounted
             .as_ref()

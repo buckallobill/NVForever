@@ -90,7 +90,22 @@ fn apply_part_override(
     }
 }
 
+pub(crate) struct RenderedVehicleRef<'a> {
+    pub root: Entity,
+    pub parts: &'a BTreeMap<String, (Entity, Transform)>,
+    pub model_rot: Quat,
+}
+
 impl CodemodVehiclesRenderState {
+    pub(crate) fn get_rendered(&self, token: HandleToken) -> Option<RenderedVehicleRef<'_>> {
+        let rv = self.vehicles.get(&token)?;
+        Some(RenderedVehicleRef {
+            root: rv.root,
+            parts: &rv.parts,
+            model_rot: rv.model_rot,
+        })
+    }
+
     /// Build a seated `RidePose` when the player occupies a Phase 2D vehicle that provides
     /// seat/grip/pedal markers (`seat_driver`, `grip_l`/`grip_r`, `pedal_l`/`pedal_r`), reusing
     /// the bike's seated IK pose pipeline cleanly.

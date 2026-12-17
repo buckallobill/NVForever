@@ -992,6 +992,11 @@ fn keys_and_controls(
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
     (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
+    (phase2d, ride, mut vehicle_toggle): (
+        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+        Option<Res<crate::codemod_ride::RideToggle>>,
+        Option<ResMut<crate::flashlight::VehicleLightToggle>>,
+    ),
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
@@ -1024,7 +1029,17 @@ fn keys_and_controls(
             Press::Reload => control.reload = true,
             Press::Lower => control.lowered = !control.lowered,
             Press::Swap => control.ammo_swap = true,
-            Press::Flashlight => flashlight.toggle(),
+            Press::Flashlight => {
+                let driving_vehicle = phase2d.as_deref().is_some_and(|b| b.player_is_driver())
+                    || ride.as_deref().is_some_and(|r| r.is_mounted());
+                if driving_vehicle {
+                    if let Some(vt) = vehicle_toggle.as_deref_mut() {
+                        vt.trigger();
+                    }
+                } else {
+                    flashlight.toggle();
+                }
+            }
             Press::AimActor => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |_| true, None),
             Press::AimFlat => {
                 aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |_| true, None);
