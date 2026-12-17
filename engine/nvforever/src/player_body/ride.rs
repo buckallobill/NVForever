@@ -10,6 +10,16 @@ pub(crate) struct BasePose {
     tracks: Vec<(String, Vec<Quat>)>,
 }
 
+// [design] Keep the driving clip for subtle motion only; the posture layer
+// owns the motorcycle lean, curve, and head level.
+const CLIP_WEIGHT: f32 = 0.35;
+
+fn is_digit(name: &str) -> bool {
+    name.strip_prefix("Bip01 L ")
+        .or_else(|| name.strip_prefix("Bip01 R "))
+        .is_some_and(|tail| tail.starts_with("Thumb") || tail.starts_with("Finger"))
+}
+
 impl BasePose {
     pub(crate) fn load(bridge: &nvf_play::codemod_p2a::Phase2aBridge, id: &str) -> Option<Self> {
         let clip = bridge
@@ -68,10 +78,14 @@ impl BasePose {
             let Some(&bone) = a.skel.by_name.get(name.as_str()) else {
                 continue;
             };
-            let model = a.model_space(bone).to_scale_rotation_translation().1;
-            let delta = keys[i]
+            let model = model_rot(a, bone);
+            let raw = keys[i]
                 .slerp(keys[(i + 1) % self.frames], time.fract())
                 .slerp(keys[0], freeze);
+            // Keep full finger curl so authored grips stay closed on the bars;
+            // blend body bones at CLIP_WEIGHT for subtle base motion only.
+            let weight = if is_digit(name) { 1.0 } else { CLIP_WEIGHT };
+            let delta = Quat::IDENTITY.slerp(raw, weight);
             updates.push((
                 bone,
                 retarget(a.locals[bone].rotation, bind.inverse() * model, delta),
@@ -114,12 +128,30 @@ const FAST_BREATH_HZ: f32 = 0.45;
 const BREATH_PITCH: f32 = 0.6;
 const SHOULDER_RISE: f32 = 0.004 * 70.0;
 const TUCK_START: f32 = 0.6;
-const TUCK_PITCH: f32 = 8.0;
 const SACCADE: f32 = 3.0;
 const GLANCE: f32 = 35.0;
 const WRIST_ROLL: f32 = 25.0;
 const BRAKE_CURL: f32 = 6.0;
 const WIND: f32 = 0.3;
+
+// [design] Standard/naked motorcycle rider triangle posture (degrees, forward from vertical).
+const PELVIS_PITCH_REST: f32 = 16.0;
+const PELVIS_PITCH_TUCK: f32 = 24.0;
+const TORSO_PITCH_REST: f32 = 22.5;
+const TORSO_PITCH_TUCK: f32 = 32.5;
+// Gentle thoracic curve across Spine -> Spine1 -> Spine2 so the back arcs naturally.
+const SPINE_CURVE: [f32; 3] = [-2.0, 0.5, 1.5];
+// Relaxed, slightly rounded shoulders (forward protraction and downward drop).
+const CLAVICLE_FORWARD: f32 = 10.0;
+const CLAVICLE_DROP: f32 = 6.0;
+// Share of head pitch/roll/yaw compensation taken by the neck before the head finishes.
+const NECK_SHARE: f32 = 0.55;
+// [design] Knees tucked near the tank at rest; inside knee opens during hang-off.
+const KNEE_OPENING: f32 = 5.0;
+const KNEE_HANG_OPENING: f32 = 14.0;
+// [design] Hang off through the spine, then cancel the full roll at the neck/head.
+const HANG_ROLL: f32 = 6.0;
+const TURN_LOOK: f32 = 10.0;
 
 fn ease(x: f32) -> f32 {
     let x = x.clamp(0.0, 1.0);
@@ -181,10 +213,37 @@ fn point(a: &Animator, bone: usize) -> Vec3 {
     a.model_space(bone).translation.into()
 }
 
+fn model_rot(a: &Animator, bone: usize) -> Quat {
+    a.model_space(bone).to_scale_rotation_translation().1
+}
+
+fn is_ancestor(skel: &PreparedSkeleton, ancestor: usize, mut node: usize) -> bool {
+    while let Some(parent) = skel.parents.get(node).copied().flatten() {
+        if parent == ancestor {
+            return true;
+        }
+        node = parent;
+    }
+    false
+}
+
+fn pitch_from_bind(a: &Animator, bone: usize, bind_rot: Quat, bike: Quat) -> f32 {
+    let delta = model_rot(a, bone) * bind_rot.inverse();
+    let up = bike.inverse() * delta * bike * Vec3::Z;
+    up.y.atan2(up.z)
+}
+
+fn set_pitch(a: &mut Animator, bone: usize, bind_rot: Quat, bike: Quat, target_pitch: f32) {
+    let current = pitch_from_bind(a, bone, bind_rot, bike);
+    turn(
+        a,
+        bone,
+        Quat::from_axis_angle(bike * Vec3::X, -(target_pitch - current)),
+    );
+}
+
 fn turn(a: &mut Animator, bone: usize, delta: Quat) {
-    let parent = a.skel.parents[bone].map_or(Quat::IDENTITY, |i| {
-        a.model_space(i).to_scale_rotation_translation().1
-    });
+    let parent = a.skel.parents[bone].map_or(Quat::IDENTITY, |i| model_rot(a, i));
     let local = &mut a.locals[bone].rotation;
     *local = (parent.inverse() * delta * parent * *local).normalize();
 }
@@ -218,191 +277,174 @@ pub(super) fn hands(rig: &Rig) -> [Option<Vec3>; 2] {
     })
 }
 
-pub(super) fn pose(
-    rig: &mut Rig,
-    pose: RidePose,
-    clip: Option<&BasePose>,
-    scale: f32,
-    ctx: &mut ActorCtx,
-    transforms: &mut Query<&mut Transform>,
-) -> bool {
-    static ON: std::sync::Once = std::sync::Once::new();
-    ON.call_once(|| info!("mod ride: rider life on"));
-    let motion = life(pose);
-    let hold = rig.clip(ctx, ClipKey::Aim(Stance::Stand, "2hr", Aim::Level, false));
-    let a = &mut rig.animator;
-    // Start fresh each frame without advancing or replacing the on-foot layers.
-    a.locals[..a.skel.locals.len()].copy_from_slice(&a.skel.locals);
-    if let Some(&i) = a.skel.by_name.get("Bip01") {
-        a.locals[i] = Transform::IDENTITY;
+struct BindPosture {
+    pelvis: Quat,
+    spine: [Option<(usize, Quat)>; 3],
+    neck: Option<(usize, Quat)>,
+    neck1: Option<(usize, Quat)>,
+    head: Option<(usize, Quat)>,
+    soles: [Option<Quat>; 2],
+}
+
+impl BindPosture {
+    fn capture(a: &Animator, pelvis: usize) -> Self {
+        let get = |name| {
+            let &i = a.skel.by_name.get(name)?;
+            Some((i, model_rot(a, i)))
+        };
+        Self {
+            pelvis: model_rot(a, pelvis),
+            spine: [get("Bip01 Spine"), get("Bip01 Spine1"), get("Bip01 Spine2")],
+            neck: get("Bip01 Neck"),
+            neck1: get("Bip01 Neck1"),
+            head: get("Bip01 Head"),
+            soles: ["Bip01 L Foot", "Bip01 R Foot"]
+                .map(|name| a.skel.by_name.get(name).map(|&i| model_rot(a, i))),
+        }
     }
-    let arms = [
-        chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
-        chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
-    ];
-    let facing = Quat::from_rotation_z(-pose.heading) * Quat::from_rotation_x(pose.pitch);
-    let banked = pose.bike_frame;
-    let mut root = Transform {
-        rotation: banked,
-        scale: Vec3::splat(scale),
-        ..default()
-    };
-    if rig.view == View::Third {
-        let Some(&pelvis) = a.skel.by_name.get("Bip01 Pelvis") else {
-            return false;
-        };
-        let hip = point(a, pelvis);
-        // Resolve the full bind frame, including any yaw baked into Bip01.
-        let [Some(left), Some(right)] = arms else {
-            return false;
-        };
-        let l = point(a, left[0]);
-        let r = point(a, right[0]);
-        let across = (r - l).normalize_or(Vec3::X);
-        let up = ((l + r) * 0.5 - hip)
-            .reject_from_normalized(across)
-            .normalize_or(Vec3::Z);
-        let bind = Quat::from_mat3(&Mat3::from_cols(across, up.cross(across), up));
-        // The markers already roll about the tyre contact line.
-        root.rotation = banked * bind.inverse();
-        root.translation = seat_target(pose) - root.rotation * (hip * scale);
-        let inverse = affine(root).inverse();
-        let bike = root.rotation.inverse() * banked;
-        // The peg solver needs the standing sole, even when the source
-        // animation has its toes pointed down at a pedal.
-        let soles = ["Bip01 L Foot", "Bip01 R Foot"].map(|name| {
-            let i = *a.skel.by_name.get(name)?;
-            Some(a.model_space(i).to_scale_rotation_translation().1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_posture(
+    a: &mut Animator,
+    pelvis: usize,
+    arms: [[usize; 3]; 2],
+    bind_posture: &BindPosture,
+    bike: Quat,
+    root_rotation: Quat,
+    facing: Quat,
+    scale: f32,
+    pose: RidePose,
+    motion: Life,
+) {
+    let pelvis_pitch =
+        (PELVIS_PITCH_REST + (PELVIS_PITCH_TUCK - PELVIS_PITCH_REST) * motion.tuck).to_radians();
+    let torso_deg = TORSO_PITCH_REST + (TORSO_PITCH_TUCK - TORSO_PITCH_REST) * motion.tuck;
+    set_pitch(a, pelvis, bind_posture.pelvis, bike, pelvis_pitch);
+
+    let mut spine_bones = [(0usize, Quat::IDENTITY); 3];
+    let mut count = 0usize;
+    for entry in bind_posture.spine.into_iter().flatten() {
+        spine_bones[count] = entry;
+        count += 1;
+    }
+    let mut top_pitch = torso_deg.to_radians();
+    if count > 0 {
+        let base_spine = spine_bones[0].0;
+        // Lift only the upper body in the spine parent's coordinates. On skeletons
+        // where Pelvis and Spine are siblings under NonAccum, also swing the lumbar
+        // base around the pelvis so forward pelvis tilt carries the torso.
+        let mut shift = bike * Vec3::Z * (SHOULDER_RISE * motion.breath / scale);
+        if !is_ancestor(&a.skel, pelvis, base_spine) {
+            let offset = point(a, base_spine) - point(a, pelvis);
+            shift += Quat::from_axis_angle(bike * Vec3::X, -pelvis_pitch) * offset - offset;
+        }
+        let local = a.skel.parents[base_spine].map_or(shift, |parent| {
+            a.model_space(parent).inverse().transform_vector3(shift)
         });
-        if let Some(clip) = clip {
-            clip.apply(a, bind, pose);
-        }
-        if let Some(&spine) = a.skel.by_name.get("Bip01 Spine") {
-            let origin = point(a, spine);
-            let mut pitch = if clip.is_some() {
-                0.0
-            } else {
-                10_f32.to_radians()
+        a.locals[base_spine].translation += local;
+
+        let roll_step = HANG_ROLL.to_radians() * pose.hang_off / count as f32;
+        for (idx, &(bone, bind_rot)) in spine_bones[..count].iter().enumerate() {
+            let (curve, breath_share) = match count {
+                1 => (0.0, 1.0),
+                2 => (
+                    if idx == 0 { -1.5 } else { 1.5 },
+                    if idx == 0 { 0.4 } else { 1.0 },
+                ),
+                _ => (SPINE_CURVE[idx], [0.0, 0.4, 1.0][idx]),
             };
-            for ((arm, grip), side) in [left, right].into_iter().zip(pose.grips).zip([-1.0, 1.0]) {
-                let Some(grip) = grip else { continue };
-                let (wrist, _) = palm_target(a, arm[2], inverse.transform_point3(grip), bike, side);
-                let [s, e, h] = arm.map(|i| point(a, i));
-                let span = arm_span(s, e, h, 25.0);
-                while pitch < 20_f32.to_radians() {
-                    let shoulder =
-                        origin + Quat::from_axis_angle(bike * Vec3::X, -pitch) * (s - origin);
-                    if shoulder.distance(wrist) <= span {
-                        break;
-                    }
-                    pitch = (pitch + 0.5_f32.to_radians()).min(20_f32.to_radians());
-                }
+            let target =
+                (torso_deg + curve - breath_share * BREATH_PITCH * motion.breath).to_radians();
+            set_pitch(a, bone, bind_rot, bike, target);
+            if roll_step != 0.0 {
+                turn(a, bone, Quat::from_axis_angle(bike * Vec3::Y, roll_step));
             }
-            // [design] Hang off through the spine, then cancel the full roll at the neck.
-            const HANG: f32 = 6_f32.to_radians();
-            const LOOK: f32 = 10_f32.to_radians();
-            pitch += (TUCK_PITCH * motion.tuck - BREATH_PITCH * motion.breath).to_radians();
-            let torso = Quat::from_axis_angle(bike * Vec3::Y, HANG * pose.hang_off)
-                * Quat::from_axis_angle(bike * Vec3::X, -pitch);
-            turn(a, spine, torso);
-            // Lift only the upper body, in the spine parent's coordinates.
-            let lift = bike * Vec3::Z * (SHOULDER_RISE * motion.breath / scale);
-            let local = a.skel.parents[spine].map_or(lift, |parent| {
-                a.model_space(parent).inverse().transform_vector3(lift)
-            });
-            a.locals[spine].translation += local;
-            if let Some(&neck) = a
-                .skel
-                .by_name
-                .get("Bip01 Neck")
-                .or_else(|| a.skel.by_name.get("Bip01 Head"))
-            {
-                // Some rigs skin both eyes directly to the head. Preserve the
-                // same total gaze angle when separate eye nodes are available.
-                let eyes = [
-                    ["Bip01 L Eye", "Bip01 R Eye"],
-                    ["EyeLeft", "EyeRight"],
-                    ["LeftEye", "RightEye"],
-                ]
-                .into_iter()
-                .find_map(|[l, r]| Some([*a.skel.by_name.get(l)?, *a.skel.by_name.get(r)?]));
-                let eye_yaw = if eyes.is_some() {
-                    (motion.gaze * 0.65).clamp(-SACCADE.to_radians(), SACCADE.to_radians())
-                } else {
-                    0.0
-                };
-                let gaze = -LOOK * pose.hang_off + motion.gaze - eye_yaw;
-                let level = root.rotation.inverse()
-                    * facing
-                    * Quat::from_rotation_z(gaze)
-                    * Quat::from_rotation_x(motion.wind)
-                    * bike.inverse();
-                turn(a, neck, level * torso.inverse());
-                if let Some(eyes) = eyes {
-                    let axis = root.rotation.inverse() * facing * Vec3::Z;
-                    for eye in eyes {
-                        turn(a, eye, Quat::from_axis_angle(axis, eye_yaw));
-                    }
-                }
-            }
+            top_pitch = target;
         }
-        for ((side, names, toe), (peg, sole)) in [
-            (
-                -1.0,
-                ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"],
-                "Bip01 L Toe0",
-            ),
-            (
-                1.0,
-                ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"],
-                "Bip01 R Toe0",
-            ),
+    }
+
+    // On human FNV skeletons Bip01 Neck carries the clavicles; align it with the
+    // upper chest so the clip's backward neck tilt never pulls the shoulders back.
+    let neck_carries_arms = bind_posture.neck.is_some_and(|(n, _)| {
+        is_ancestor(&a.skel, n, arms[0][0]) || is_ancestor(&a.skel, n, arms[1][0])
+    });
+    if let Some((neck, bind_rot)) = bind_posture.neck.filter(|_| neck_carries_arms) {
+        set_pitch(a, neck, bind_rot, bike, top_pitch);
+    }
+
+    // Relaxed, slightly rounded shoulders.
+    for (name, side) in [("Bip01 L Clavicle", -1.0), ("Bip01 R Clavicle", 1.0)] {
+        if let Some(&clavicle) = a.skel.by_name.get(name) {
+            let round =
+                Quat::from_axis_angle(bike * Vec3::Z, side * CLAVICLE_FORWARD.to_radians())
+                    * Quat::from_axis_angle(bike * Vec3::Y, side * CLAVICLE_DROP.to_radians());
+            turn(a, clavicle, round);
+        }
+    }
+
+    // Extend the neck back and keep the head level, cancelling torso pitch,
+    // hang-off roll, and bike bank.
+    let neck_bone = bind_posture
+        .neck1
+        .or_else(|| bind_posture.neck.filter(|_| !neck_carries_arms));
+    let head_bone = bind_posture.head;
+    if neck_bone.is_some() || head_bone.is_some() {
+        // Some rigs skin both eyes directly to the head. Preserve the
+        // same total gaze angle when separate eye nodes are available.
+        let eyes = [
+            ["Bip01 L Eye", "Bip01 R Eye"],
+            ["EyeLeft", "EyeRight"],
+            ["LeftEye", "RightEye"],
         ]
         .into_iter()
-        .zip(pose.pegs.into_iter().zip(soles))
-        {
-            if let Some(leg) = chain(a, names) {
-                let peg = peg.unwrap_or_else(|| {
-                    pose.rider + banked * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0
-                });
-                let peg = if side < 0.0 {
-                    pose.left_ground
-                        .map_or(peg, |(ground, weight)| peg.lerp(ground, weight))
-                } else {
-                    peg
-                };
-                if let (Some(_), Some(sole)) = (clip, sole) {
-                    let current = a.model_space(leg[2]).to_scale_rotation_translation().1;
-                    turn(a, leg[2], sole * current.inverse());
-                }
-                plant_foot(
-                    a,
-                    leg,
-                    toe,
-                    inverse.transform_point3(peg),
-                    bike,
-                    side,
-                    pose.hang_off,
-                );
+        .find_map(|[l, r]| Some([*a.skel.by_name.get(l)?, *a.skel.by_name.get(r)?]));
+        let eye_yaw = if eyes.is_some() {
+            (motion.gaze * 0.65).clamp(-SACCADE.to_radians(), SACCADE.to_radians())
+        } else {
+            0.0
+        };
+        let gaze = -TURN_LOOK.to_radians() * pose.hang_off + motion.gaze - eye_yaw;
+        let desired = root_rotation.inverse()
+            * facing
+            * Quat::from_rotation_z(gaze)
+            * Quat::from_rotation_x(motion.wind)
+            * bike.inverse();
+        match (neck_bone, head_bone) {
+            (Some((neck, _)), Some((head, bind_head))) => {
+                let cur_delta = model_rot(a, head) * bind_head.inverse();
+                let needed = desired * cur_delta.inverse();
+                turn(a, neck, Quat::IDENTITY.slerp(needed, NECK_SHARE));
+                let cur_delta = model_rot(a, head) * bind_head.inverse();
+                turn(a, head, desired * cur_delta.inverse());
+            }
+            (None, Some((bone, bind_rot))) | (Some((bone, bind_rot)), None) => {
+                let cur_delta = model_rot(a, bone) * bind_rot.inverse();
+                turn(a, bone, desired * cur_delta.inverse());
+            }
+            (None, None) => {}
+        }
+        if let Some(eyes) = eyes {
+            let axis = root_rotation.inverse() * facing * Vec3::Z;
+            for eye in eyes {
+                turn(a, eye, Quat::from_axis_angle(axis, eye_yaw));
             }
         }
-    } else {
-        let [Some(left), Some(right)] = arms else {
-            return false;
-        };
-        // Keep the shirt behind the eye. Align the bind shoulder line with
-        // bike right even when the first-person skeleton has a rotated bind.
-        let across = point(a, right[0]) - point(a, left[0]);
-        root.rotation *= Quat::from_rotation_z(-across.y.atan2(across.x));
-        if let Some(clip) = clip {
-            clip.apply(a, root.rotation.inverse() * banked, pose);
-        }
-        let shoulders = (point(a, left[0]) + point(a, right[0])) * 0.5;
-        root.translation =
-            pose.eye + banked * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
     }
-    let inverse = affine(root).inverse();
-    let bike = root.rotation.inverse() * banked;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_arms(
+    a: &mut Animator,
+    arms: [Option<[usize; 3]>; 2],
+    pose: RidePose,
+    clip: Option<&BasePose>,
+    hold: Option<&ClipInfo>,
+    inverse: Affine3A,
+    bike: Quat,
+    first: bool,
+    motion: Life,
+) {
     let bar = match pose.grips {
         [Some(l), Some(r)] => inverse
             .transform_vector3(r - l)
@@ -421,19 +463,193 @@ pub(super) fn pose(
                 bike,
                 hand_frame,
                 side,
-                rig.view == View::First,
+                first,
                 clip.is_some(),
                 motion,
             );
-            curl(a, hold.as_deref(), clip, hand_frame, side, motion.brake);
+            curl(a, hold, clip, hand_frame, side, motion.brake);
         } else {
             let target = point(a, arm[0]) - inverse.transform_vector3(Vec3::Z * 50.0);
             reach(a, arm, target, elbow_pole(bike, side));
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pose_third_body(
+    a: &mut Animator,
+    root: &mut Transform,
+    pose: RidePose,
+    clip: Option<&BasePose>,
+    hold: Option<&ClipInfo>,
+    scale: f32,
+    facing: Quat,
+    motion: Life,
+) -> bool {
+    let Some(&pelvis) = a.skel.by_name.get("Bip01 Pelvis") else {
+        return false;
+    };
+    let arms = [
+        chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
+        chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
+    ];
+    let [Some(left), Some(right)] = arms else {
+        return false;
+    };
+    let hip = point(a, pelvis);
+    // Resolve the full bind frame, including any yaw baked into Bip01.
+    let l = point(a, left[0]);
+    let r = point(a, right[0]);
+    let across = (r - l).normalize_or(Vec3::X);
+    let up = ((l + r) * 0.5 - hip)
+        .reject_from_normalized(across)
+        .normalize_or(Vec3::Z);
+    let bind = Quat::from_mat3(&Mat3::from_cols(across, up.cross(across), up));
+    let banked = pose.bike_frame;
+    // The markers already roll about the tyre contact line.
+    root.rotation = banked * bind.inverse();
+    root.translation = seat_target(pose) - root.rotation * (hip * scale);
+    let inverse = affine(*root).inverse();
+    let bike = root.rotation.inverse() * banked;
+    let bind_posture = BindPosture::capture(a, pelvis);
+
+    // 1. Subtle base motion from the clip (35% on body, full curl on fingers).
+    if let Some(clip) = clip {
+        clip.apply(a, bind, pose);
+    }
+    // 2. Motorcycle posture layer before IK so the forward torso drives the shoulders.
+    apply_posture(
+        a,
+        pelvis,
+        [left, right],
+        &bind_posture,
+        bike,
+        root.rotation,
+        facing,
+        scale,
+        pose,
+        motion,
+    );
+    // 3. Leg / peg IK (after pelvis tilt, preserving standing sole and stopped foot-down).
+    for ((side, names, toe), (peg, sole)) in [
+        (
+            -1.0,
+            ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"],
+            "Bip01 L Toe0",
+        ),
+        (
+            1.0,
+            ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"],
+            "Bip01 R Toe0",
+        ),
+    ]
+    .into_iter()
+    .zip(pose.pegs.into_iter().zip(bind_posture.soles))
+    {
+        if let Some(leg) = chain(a, names) {
+            let peg = peg.unwrap_or_else(|| {
+                pose.rider + banked * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0
+            });
+            let peg = if side < 0.0 {
+                pose.left_ground
+                    .map_or(peg, |(ground, weight)| peg.lerp(ground, weight))
+            } else {
+                peg
+            };
+            // The peg solver needs the standing sole, even after forward pelvis tilt
+            // or a clip whose toes point down at a pedal.
+            if let Some(sole) = sole {
+                let current = model_rot(a, leg[2]);
+                turn(a, leg[2], sole * current.inverse());
+            }
+            plant_foot(
+                a,
+                leg,
+                toe,
+                inverse.transform_point3(peg),
+                bike,
+                side,
+                pose.hang_off,
+            );
+        }
+    }
+    // 4. Arm / grip IK (shoulders positioned by forward torso and rounded clavicles).
+    solve_arms(
+        a,
+        [Some(left), Some(right)],
+        pose,
+        clip,
+        hold,
+        inverse,
+        bike,
+        false,
+        motion,
+    );
+    // 5. Final pelvis clamp on the seat.
+    clamp_seat(root, point(a, pelvis), pose);
+    true
+}
+
+pub(super) fn pose(
+    rig: &mut Rig,
+    pose: RidePose,
+    clip: Option<&BasePose>,
+    scale: f32,
+    ctx: &mut ActorCtx,
+    transforms: &mut Query<&mut Transform>,
+) -> bool {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| info!("mod ride: rider life on"));
+    let motion = life(pose);
+    let hold = rig.clip(ctx, ClipKey::Aim(Stance::Stand, "2hr", Aim::Level, false));
+    let a = &mut rig.animator;
+    // Start fresh each frame without advancing or replacing the on-foot layers.
+    a.locals[..a.skel.locals.len()].copy_from_slice(&a.skel.locals);
+    if let Some(&i) = a.skel.by_name.get("Bip01") {
+        a.locals[i] = Transform::IDENTITY;
+    }
+    let facing = Quat::from_rotation_z(-pose.heading) * Quat::from_rotation_x(pose.pitch);
+    let banked = pose.bike_frame;
+    let mut root = Transform {
+        rotation: banked,
+        scale: Vec3::splat(scale),
+        ..default()
+    };
     if rig.view == View::Third {
-        let pelvis = a.skel.by_name["Bip01 Pelvis"];
-        clamp_seat(&mut root, point(a, pelvis), pose);
+        if !pose_third_body(a, &mut root, pose, clip, hold.as_deref(), scale, facing, motion) {
+            return false;
+        }
+    } else {
+        let arms = [
+            chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
+            chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
+        ];
+        let [Some(left), Some(right)] = arms else {
+            return false;
+        };
+        // Keep the shirt behind the eye. Align the bind shoulder line with
+        // bike right even when the first-person skeleton has a rotated bind.
+        let across = point(a, right[0]) - point(a, left[0]);
+        root.rotation *= Quat::from_rotation_z(-across.y.atan2(across.x));
+        if let Some(clip) = clip {
+            clip.apply(a, root.rotation.inverse() * banked, pose);
+        }
+        let shoulders = (point(a, left[0]) + point(a, right[0])) * 0.5;
+        root.translation =
+            pose.eye + banked * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
+        let inverse = affine(root).inverse();
+        let bike = root.rotation.inverse() * banked;
+        solve_arms(
+            a,
+            [Some(left), Some(right)],
+            pose,
+            clip,
+            hold.as_deref(),
+            inverse,
+            bike,
+            true,
+            motion,
+        );
     }
     a.apply(transforms);
     if let Ok(mut t) = transforms.get_mut(rig.root) {
@@ -474,6 +690,11 @@ fn clamp_seat(root: &mut Transform, hip: Vec3, pose: RidePose) {
     root.translation += pose.bike_frame * correction;
 }
 
+fn knee_pole(bike: Quat, side: f32, hang_off: f32) -> Vec3 {
+    let opening = (KNEE_OPENING + KNEE_HANG_OPENING * (side * hang_off).max(0.0)).to_radians();
+    bike * Vec3::new(side * opening.tan(), 1.0, 0.0)
+}
+
 fn plant_foot(
     a: &mut Animator,
     leg: [usize; 3],
@@ -483,10 +704,9 @@ fn plant_foot(
     side: f32,
     hang_off: f32,
 ) {
-    let opening = (15.0 + 10.0 * (side * hang_off).max(0.0)).to_radians();
     let foot = leg[2];
     // Preserve the standing sole orientation. Toe0 pivots at the ball of the foot.
-    let rest = a.model_space(foot).to_scale_rotation_translation().1;
+    let rest = model_rot(a, foot);
     let offset = a
         .skel
         .by_name
@@ -501,9 +721,9 @@ fn plant_foot(
         a,
         leg,
         peg - straighten * offset,
-        bike * Vec3::new(side * opening.tan(), 1.0, 0.0),
+        knee_pole(bike, side, hang_off),
     );
-    let current = a.model_space(foot).to_scale_rotation_translation().1;
+    let current = model_rot(a, foot);
     turn(a, foot, straighten * rest * current.inverse());
 }
 
@@ -513,19 +733,16 @@ fn arm_span(s: Vec3, e: Vec3, h: Vec3, degrees: f32) -> f32 {
 }
 
 fn elbow_pole(bike: Quat, side: f32) -> Vec3 {
-    bike * Vec3::new(side, 0.0, -0.65)
+    // [design] Elbows point down and moderately out, not flared horizontally.
+    bike * Vec3::new(side * 0.7, -0.15, -1.0)
 }
 
-fn palm_target(
-    a: &Animator,
-    hand: usize,
-    grip: Vec3,
-    bike: Quat,
-    side: f32,
-) -> (Vec3, Option<Quat>) {
+fn hand_basis(along: Vec3, palm: Vec3) -> Quat {
+    Quat::from_mat3(&Mat3::from_cols(along, palm.cross(along), palm))
+}
+
+fn hand_geometry(a: &Animator, hand: usize, side: f32) -> (f32, Option<Quat>) {
     let h = point(a, hand);
-    let forward = bike * Vec3::Y;
-    let down = bike * Vec3::new(-0.12 * side, 0.0, -1.0).normalize();
     // Measure the wrist-to-knuckle line before IK. Index to little finger
     // points outwards on both hands, so undo handedness before taking the cross.
     let names = if side < 0.0 {
@@ -533,23 +750,17 @@ fn palm_target(
     } else {
         ["Bip01 R Finger1", "Bip01 R Finger4"]
     };
-    let frame =
-        |along: Vec3, palm: Vec3| Quat::from_mat3(&Mat3::from_cols(along, palm.cross(along), palm));
     let [index, little] = names.map(|n| a.skel.by_name.get(n).map(|&i| point(a, i)));
     let measured = index.zip(little).and_then(|(i, l)| {
         let line = (i + l) * 0.5 - h;
         let along = line.try_normalize()?;
         let palm = along.cross((l - i) * side).try_normalize()?;
-        let current = a.model_space(hand).to_scale_rotation_translation().1;
-        Some((
-            line.length(),
-            frame(forward, down) * frame(along, palm).inverse() * current,
-        ))
+        let current = model_rot(a, hand);
+        Some((line.length(), hand_basis(along, palm).inverse() * current))
     });
     // Same palm midpoint and skin depth as armwrestle_free_arm.
     let length = measured.map_or(7.0, |m| m.0);
-    let wrist = grip - forward * (0.6 * length) - down * 3.0;
-    (wrist, measured.map(|m| m.1))
+    (length, measured.map(|m| m.1))
 }
 
 fn wrist_frame(bike: Quat, bar: Vec3, side: f32, roll: f32) -> Quat {
@@ -560,6 +771,7 @@ fn wrist_frame(bike: Quat, bar: Vec3, side: f32, roll: f32) -> Quat {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn grip_arm(
     a: &mut Animator,
     arm: [usize; 3],
@@ -573,38 +785,65 @@ fn grip_arm(
 ) {
     let [s, e, h] = arm.map(|i| point(a, i));
     let hand = arm[2];
-    let (wrist, desired) = palm_target(a, hand, grip, hand_frame, side);
+    let (length, local_basis_inv) = hand_geometry(a, hand, side);
     let forward = bike * Vec3::Y;
-    // The torso brings the shoulders closer as it tucks. At steering lock
-    // move only the shoulder by any remaining reach deficit.
+    let roll = hand_frame * bike.inverse();
+    let down = hand_frame * Vec3::new(-0.12 * side, 0.0, -1.0).normalize();
+    let wrist_for = |along: Vec3| {
+        let palm = down
+            .reject_from_normalized(along)
+            .normalize_or(hand_frame * Vec3::Y);
+        (grip - along * (0.6 * length) - palm * 3.0, palm)
+    };
+    let (mut wrist, _) = wrist_for((hand_frame * Vec3::Y).normalize_or(forward));
+    // The forward torso drives where the shoulders are. Move only the
+    // shoulder by any remaining reach deficit (e.g. at steering lock).
     let span = if first {
         arm_span(s, e, h, 35.0 + motion.tuck * 12.0)
     } else {
-        arm_span(s, e, h, 16.0 + motion.tuck * 12.0)
+        arm_span(s, e, h, 25.0 + motion.tuck * 12.0)
     };
-    if first || wrist.distance(s) > span {
-        let shift = wrist - s - (wrist - s).normalize_or(forward) * span;
-        if let Some(parent) = a.skel.parents[arm[0]] {
-            let local = a.model_space(parent).inverse().transform_vector3(shift);
-            a.locals[arm[0]].translation += local;
+    let clamp_shoulder = |a: &mut Animator, target: Vec3| {
+        let cur_s = point(a, arm[0]);
+        if first || target.distance(cur_s) > span {
+            let shift = target - cur_s - (target - cur_s).normalize_or(forward) * span;
+            if let Some(parent) = a.skel.parents[arm[0]] {
+                let local = a.model_space(parent).inverse().transform_vector3(shift);
+                a.locals[arm[0]].translation += local;
+            }
         }
-    }
+    };
+    clamp_shoulder(a, wrist);
     // Move the elbow around the shoulder-wrist line without shaking the grip.
     let axis = (wrist - point(a, arm[0])).normalize_or(forward);
     let mut pole = elbow_pole(bike, side);
     if authored {
-        // Project the animated elbow off its shoulder-wrist line. Keep an
-        // outward bias when the handlebars turn across the rider.
+        // Keep a subtle elbow bias from the 35% clip while letting the
+        // down-out motorcycle pole dominate.
         let line = (h - s).normalize_or(forward);
         let bend = (e - s).reject_from_normalized(line);
         if let Some(dir) = bend.try_normalize() {
-            pole = pole.normalize().lerp(dir, 0.45);
+            pole = pole.normalize().lerp(dir, 0.2);
         }
     }
     let pole = Quat::from_axis_angle(axis, side * motion.wind) * pole;
     reach(a, arm, wrist, pole);
-    if let Some(desired) = desired {
-        let current = a.model_space(hand).to_scale_rotation_translation().1;
+
+    // Align the wrist straight in line with the solved forearm (plus right-hand
+    // throttle roll) and refine the wrist target so the palm stays pinned to the grip.
+    let forearm = (point(a, hand) - point(a, arm[1])).normalize_or(forward);
+    let along = (roll * forearm).normalize_or(forearm);
+    let (refined, _) = wrist_for(along);
+    wrist = refined;
+    clamp_shoulder(a, wrist);
+    reach(a, arm, wrist, pole);
+
+    if let Some(local_basis_inv) = local_basis_inv {
+        let forearm = (point(a, hand) - point(a, arm[1])).normalize_or(along);
+        let along = (roll * forearm).normalize_or(forearm);
+        let (_, palm) = wrist_for(along);
+        let desired = hand_basis(along, palm) * local_basis_inv;
+        let current = model_rot(a, hand);
         turn(a, hand, desired * current.inverse());
     }
 }
@@ -730,7 +969,7 @@ fn palms_reach_both_grips_with_elbows_out() {
             ..default()
         };
         let mut a = Animator::new(Arc::new(skel), vec![Entity::PLACEHOLDER; 6], None);
-        let grip = bike * Vec3::new(side * 24.0, 38.0, -14.0);
+        let grip = bike * Vec3::new(side * 24.0, 32.0, -14.0);
         grip_arm(
             &mut a,
             [1, 2, 3],
@@ -745,15 +984,20 @@ fn palms_reach_both_grips_with_elbows_out() {
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
         assert!(palm.distance(grip) < 1.0, "{palm:?} missed {grip:?}");
         let outward = bike * Vec3::X * side;
+        let down = bike * Vec3::NEG_Z;
         assert!(elbow_pole(bike, side).dot(outward) > 0.0);
+        assert!(elbow_pole(bike, side).dot(down) > 0.0);
         let [s, e, h] = [1, 2, 3].map(|i| point(&a, i));
+        let bend = (e - s).reject_from_normalized((h - s).normalize());
+        assert!(bend.dot(outward) > 0.0 && bend.dot(down) > 0.0);
+        let elbow_angle = (s - e).angle_between(h - e).to_degrees();
+        assert!((100.0..=120.0).contains(&elbow_angle), "{elbow_angle}");
+        let hand_dir = ((point(&a, 4) + point(&a, 5)) * 0.5 - h).normalize();
+        let forearm = (h - e).normalize();
         assert!(
-            (e - s)
-                .reject_from_normalized((h - s).normalize())
-                .dot(outward)
-                > 0.0
+            hand_dir.angle_between(forearm).to_degrees() < 1.0,
+            "wrist not aligned with forearm"
         );
-        assert!((15.0..=35.0).contains(&(e - s).angle_between(h - e).to_degrees()));
 
         let motion = life(RidePose {
             throttle: 1.0,
@@ -790,9 +1034,10 @@ fn palms_reach_both_grips_with_elbows_out() {
 fn feet_follow_exported_pegs_with_knees_forward() {
     let bike = Quat::from_rotation_z(0.7) * Quat::from_rotation_y(-0.24);
     for (side, lateral) in [(-1.0, -0.213), (1.0, 0.222)] {
-        // Centred on the new rider marker, in right/forward/up coordinates.
-        let peg = Vec3::new(lateral - 0.005, 0.087, -0.542) * 70.0;
-        for hang_off in [-1.0, 0.0, 1.0] {
+        // Centred on the rider marker (moto.glb), in right/forward/up coordinates.
+        let peg = Vec3::new(lateral - 0.005, 0.0725, -0.5423) * 70.0;
+        let mut neutral_knee_x = 0.0;
+        for hang_off in [0.0, -1.0, 1.0] {
             let hip = Vec3::new(side * 7.0 + MAX_SLIDE * hang_off, 0.0, PELVIS_HEIGHT);
             let skel = PreparedSkeleton {
                 names: ["root", "hip", "knee", "ankle", "toe"]
@@ -804,8 +1049,8 @@ fn feet_follow_exported_pegs_with_knees_forward() {
                 locals: vec![
                     Transform::IDENTITY,
                     Transform::from_translation(bike * hip).with_rotation(bike),
-                    Transform::from_xyz(0.0, 0.0, -25.0),
-                    Transform::from_xyz(0.0, 0.0, -25.0),
+                    Transform::from_xyz(0.0, 0.0, -29.0),
+                    Transform::from_xyz(0.0, 0.0, -29.0),
                     Transform::from_xyz(side * 2.0, 9.0, -5.0),
                 ],
                 ..default()
@@ -818,9 +1063,223 @@ fn feet_follow_exported_pegs_with_knees_forward() {
             assert!(knee.y > hip.y && knee.y > ankle.y && knee.z > peg.z && knee.z < hip.z);
             let angle = (hip - knee).angle_between(ankle - knee).to_degrees();
             if hang_off == 0.0 {
-                assert!((95.0..=120.0).contains(&angle), "{angle}");
+                assert!((90.0..=100.0).contains(&angle), "{angle}");
+                assert!(knee.x.abs() < peg.x.abs(), "knee flared past peg: {knee:?}");
+                neutral_knee_x = knee.x * side;
+            } else if hang_off * side > 0.0 {
+                assert!(knee.x * side > neutral_knee_x);
             }
         }
+    }
+}
+
+#[test]
+fn posture_sets_rider_triangle_at_rest_and_tuck() {
+    let nodes: [(&str, Option<usize>, Vec3); 29] = [
+        ("Bip01", None, Vec3::ZERO),
+        ("Bip01 NonAccum", Some(0), Vec3::ZERO),
+        ("Bip01 Pelvis", Some(1), Vec3::new(0.0, 0.0, 70.0)),
+        ("Bip01 Spine", Some(1), Vec3::new(0.0, 0.0, 78.0)),
+        ("Bip01 Spine1", Some(3), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Spine2", Some(4), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Neck", Some(5), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Neck1", Some(6), Vec3::new(0.0, 0.0, 3.0)),
+        ("Bip01 Head", Some(7), Vec3::new(0.0, 0.0, 4.0)),
+        ("Bip01 L Clavicle", Some(6), Vec3::new(-2.0, 0.0, -2.0)),
+        ("Bip01 L UpperArm", Some(9), Vec3::new(-12.0, 0.0, -2.0)),
+        ("Bip01 L Forearm", Some(10), Vec3::new(0.0, 0.0, -24.0)),
+        ("Bip01 L Hand", Some(11), Vec3::new(0.0, 0.0, -22.0)),
+        ("Bip01 L Finger1", Some(12), Vec3::new(0.0, 2.0, -8.0)),
+        ("Bip01 L Finger4", Some(12), Vec3::new(0.0, -2.0, -8.0)),
+        ("Bip01 R Clavicle", Some(6), Vec3::new(2.0, 0.0, -2.0)),
+        ("Bip01 R UpperArm", Some(15), Vec3::new(12.0, 0.0, -2.0)),
+        ("Bip01 R Forearm", Some(16), Vec3::new(0.0, 0.0, -24.0)),
+        ("Bip01 R Hand", Some(17), Vec3::new(0.0, 0.0, -22.0)),
+        ("Bip01 R Finger1", Some(18), Vec3::new(0.0, 2.0, -8.0)),
+        ("Bip01 R Finger4", Some(18), Vec3::new(0.0, -2.0, -8.0)),
+        ("Bip01 L Thigh", Some(2), Vec3::new(-7.0, 0.0, 0.0)),
+        ("Bip01 L Calf", Some(21), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 L Foot", Some(22), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 L Toe0", Some(23), Vec3::new(-2.0, 9.0, -5.0)),
+        ("Bip01 R Thigh", Some(2), Vec3::new(7.0, 0.0, 0.0)),
+        ("Bip01 R Calf", Some(25), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 R Foot", Some(26), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 R Toe0", Some(27), Vec3::new(2.0, 9.0, -5.0)),
+    ];
+    let skel = Arc::new(PreparedSkeleton {
+        names: nodes.iter().map(|(n, _, _)| Some((*n).to_string())).collect(),
+        by_name: nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| ((*n).to_string(), i))
+            .collect(),
+        parents: nodes.iter().map(|(_, p, _)| *p).collect(),
+        locals: nodes
+            .iter()
+            .map(|(_, _, t)| Transform::from_translation(*t))
+            .collect(),
+        ..default()
+    });
+    // Upright car-driving clip (matching Quaternius Driving_Loop): reclined pelvis, upright torso.
+    let car_clip = BasePose {
+        frames: 1,
+        tracks: vec![
+            (
+                "Bip01 Head".into(),
+                vec![Quat::from_rotation_z(11.0_f32.to_radians())],
+            ),
+            (
+                "Bip01 L Finger1".into(),
+                vec![Quat::from_rotation_y(-78.0_f32.to_radians())],
+            ),
+            (
+                "Bip01 Neck".into(),
+                vec![Quat::from_rotation_x(12.86_f32.to_radians())],
+            ),
+            (
+                "Bip01 Pelvis".into(),
+                vec![Quat::from_rotation_x(17.72_f32.to_radians())],
+            ),
+            ("Bip01 Spine".into(), vec![Quat::IDENTITY]),
+            (
+                "Bip01 Spine1".into(),
+                vec![Quat::from_rotation_x(-12.86_f32.to_radians())],
+            ),
+            (
+                "Bip01 Spine2".into(),
+                vec![Quat::from_rotation_x(-12.86_f32.to_radians())],
+            ),
+        ],
+    };
+
+    // Confirm body tracks blend at 35% while finger curl stays full strength.
+    let mut blend_check = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; nodes.len()], None);
+    car_clip.apply(&mut blend_check, Quat::IDENTITY, RidePose::default());
+    let pelvis_blend = Quat::IDENTITY
+        .angle_between(model_rot(&blend_check, 2))
+        .to_degrees();
+    assert!(
+        (pelvis_blend - 17.72 * CLIP_WEIGHT).abs() < 0.05,
+        "pelvis blend={pelvis_blend}"
+    );
+    let finger_blend = Quat::IDENTITY
+        .angle_between(blend_check.locals[13].rotation)
+        .to_degrees();
+    assert!((finger_blend - 78.0).abs() < 0.05, "finger={finger_blend}");
+
+    let rider = Vec3::new(10.0, -20.0, 62.0);
+    let grip_l = rider + Vec3::new(-25.98, 49.13, 13.80);
+    let grip_r = rider + Vec3::new(25.98, 49.13, 13.80);
+    let peg_l = rider + Vec3::new(-15.225, 5.075, -37.961);
+    let peg_r = rider + Vec3::new(15.225, 5.075, -37.961);
+
+    for clip in [None, Some(&car_clip)] {
+        let run = |speed_fraction, left_ground| {
+            let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; nodes.len()], None);
+            let mut root = Transform::IDENTITY;
+            let pose = RidePose {
+                seconds: 0.0,
+                speed_fraction,
+                rider,
+                bike_frame: Quat::IDENTITY,
+                grips: [Some(grip_l), Some(grip_r)],
+                pegs: [Some(peg_l), Some(peg_r)],
+                left_ground,
+                ..default()
+            };
+            assert!(pose_third_body(
+                &mut a,
+                &mut root,
+                pose,
+                clip,
+                None,
+                1.0,
+                Quat::IDENTITY,
+                life(pose),
+            ));
+            (a, root)
+        };
+
+        // Rest posture: torso 20-25 deg, curved spine, level head, elbows 100-120, knees 90-100.
+        let (a_rest, root_rest) = run(0.0, None);
+        let pelvis_pitch = pitch_from_bind(&a_rest, 2, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let spine_pitch = pitch_from_bind(&a_rest, 3, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let spine1_pitch = pitch_from_bind(&a_rest, 4, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let spine2_pitch = pitch_from_bind(&a_rest, 5, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let head_pitch = pitch_from_bind(&a_rest, 8, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let torso_chord = {
+            let v = point(&a_rest, 6) - point(&a_rest, 2);
+            v.y.atan2(v.z).to_degrees()
+        };
+        assert!(pelvis_pitch > 10.0, "pelvis_pitch={pelvis_pitch}");
+        assert!((20.0..=25.0).contains(&spine_pitch), "{spine_pitch}");
+        assert!((20.0..=25.0).contains(&spine1_pitch), "{spine1_pitch}");
+        assert!((20.0..=25.0).contains(&spine2_pitch), "{spine2_pitch}");
+        assert!((20.0..=25.0).contains(&torso_chord), "{torso_chord}");
+        assert!(spine2_pitch > spine1_pitch && spine1_pitch > spine_pitch);
+        assert!(head_pitch.abs() < 1.0, "head_pitch={head_pitch}");
+
+        let mut rest_elbow = 0.0_f32;
+        for ([s, e, h, f1, f4], grip, side) in [
+            ([10, 11, 12, 13, 14], grip_l, -1.0_f32),
+            ([16, 17, 18, 19, 20], grip_r, 1.0_f32),
+        ] {
+            let [ps, pe, ph] = [s, e, h].map(|i| root_rest.transform_point(point(&a_rest, i)));
+            let elbow = (ps - pe).angle_between(ph - pe).to_degrees();
+            assert!((100.0..=120.0).contains(&elbow), "rest elbow={elbow}");
+            let bend = (pe - ps).reject_from_normalized((ph - ps).normalize());
+            assert!(bend.x * side > 0.0 && bend.z < 0.0);
+            let hand_dir = ((point(&a_rest, f1) + point(&a_rest, f4)) * 0.5 - point(&a_rest, h))
+                .normalize();
+            let forearm = (point(&a_rest, h) - point(&a_rest, e)).normalize();
+            assert!(hand_dir.angle_between(forearm).to_degrees() < 1.0);
+            let palm_world = root_rest.transform_point(
+                point(&a_rest, h)
+                    + hand_dir * 4.8
+                    + hand_dir
+                        .cross((point(&a_rest, f4) - point(&a_rest, f1)) * side)
+                        .normalize()
+                        * 3.0,
+            );
+            assert!(palm_world.distance(grip) < 1.0, "{palm_world:?} vs {grip:?}");
+            rest_elbow = elbow;
+        }
+        for ([hip, knee, ankle, toe], peg) in [
+            ([21, 22, 23, 24], peg_l),
+            ([25, 26, 27, 28], peg_r),
+        ] {
+            let [ph, pk, pa, pt] =
+                [hip, knee, ankle, toe].map(|i| root_rest.transform_point(point(&a_rest, i)));
+            let knee_angle = (ph - pk).angle_between(pa - pk).to_degrees();
+            assert!((90.0..=100.0).contains(&knee_angle), "knee={knee_angle}");
+            assert!(pt.distance(peg) < 1.0, "{pt:?} vs {peg:?}");
+            assert!((pk.x - rider.x).abs() < (peg.x - rider.x).abs());
+        }
+        let pelvis_rel = (root_rest.transform_point(point(&a_rest, 2)) - rider) / 70.0;
+        assert!(pelvis_rel.z >= 0.12 - 1e-5 && pelvis_rel.x.abs() <= 0.10 + 1e-5);
+
+        // Speed tuck: torso 30-35 deg, head still level, elbows bend deeper on grips.
+        let (a_tuck, root_tuck) = run(1.0, None);
+        let tuck_spine = pitch_from_bind(&a_tuck, 3, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let tuck_spine2 = pitch_from_bind(&a_tuck, 5, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let tuck_head = pitch_from_bind(&a_tuck, 8, Quat::IDENTITY, Quat::IDENTITY).to_degrees();
+        let tuck_chord = {
+            let v = point(&a_tuck, 6) - point(&a_tuck, 2);
+            v.y.atan2(v.z).to_degrees()
+        };
+        assert!((30.0..=35.0).contains(&tuck_spine), "{tuck_spine}");
+        assert!((30.0..=35.0).contains(&tuck_spine2), "{tuck_spine2}");
+        assert!((30.0..=35.0).contains(&tuck_chord), "{tuck_chord}");
+        assert!(tuck_head.abs() < 1.0, "tuck_head={tuck_head}");
+        let [ps, pe, ph] = [16, 17, 18].map(|i| root_tuck.transform_point(point(&a_tuck, i)));
+        let tuck_elbow = (ps - pe).angle_between(ph - pe).to_degrees();
+        assert!(tuck_elbow < rest_elbow, "{tuck_elbow} vs {rest_elbow}");
+
+        // Stopped foot down: left foot reaches ground while right stays on peg.
+        let ground = rider + Vec3::new(-24.0, 5.0, -45.0);
+        let (a_stop, root_stop) = run(0.0, Some((ground, 1.0)));
+        assert!(root_stop.transform_point(point(&a_stop, 24)).distance(ground) < 1.0);
+        assert!(root_stop.transform_point(point(&a_stop, 28)).distance(peg_r) < 1.0);
     }
 }
 
