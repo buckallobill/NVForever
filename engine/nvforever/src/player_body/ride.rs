@@ -1,6 +1,16 @@
 //! Bike pose in the player skeleton's native Z-up game coordinates.
 use super::*;
-use nvf_play::codemod_ride::RidePose;
+use nvf_play::codemod_ride::{BikeSurface, RidePose};
+
+/// Per-frame clearance readout (metres) of the posed rider against the bike mesh.
+/// Negative values indicate the skinned body is inside the bike.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct BodyCheck {
+    pub pelvis_up: f32,
+    pub belly_gap: f32,
+    pub knee_gap_l: f32,
+    pub knee_gap_r: f32,
+}
 
 // Owned by the mesh entity, so switching bikes or unloading the mod cannot
 // leave the previous package's pose active.
@@ -476,6 +486,53 @@ fn solve_arms(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn solve_legs(
+    a: &mut Animator,
+    legs: [Option<[usize; 3]>; 2],
+    pose: RidePose,
+    bind_posture: &BindPosture,
+    inverse: Affine3A,
+    bike: Quat,
+    root: &Transform,
+    surface: Option<&BikeSurface>,
+) {
+    let banked = pose.bike_frame;
+    for (((side, toe), leg), (peg, sole)) in [(-1.0, "Bip01 L Toe0"), (1.0, "Bip01 R Toe0")]
+        .into_iter()
+        .zip(legs)
+        .zip(pose.pegs.into_iter().zip(bind_posture.soles))
+    {
+        let Some(leg) = leg else { continue };
+        let peg = peg.unwrap_or_else(|| {
+            pose.rider + banked * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0
+        });
+        let peg = if side < 0.0 {
+            pose.left_ground
+                .map_or(peg, |(ground, weight)| peg.lerp(ground, weight))
+        } else {
+            peg
+        };
+        // The peg solver needs the standing sole, even after forward pelvis tilt
+        // or a clip whose toes point down at a pedal.
+        if let Some(sole) = sole {
+            let current = model_rot(a, leg[2]);
+            turn(a, leg[2], sole * current.inverse());
+        }
+        plant_foot_with_clearance(
+            a,
+            leg,
+            toe,
+            inverse.transform_point3(peg),
+            bike,
+            side,
+            pose,
+            root,
+            surface,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn pose_third_body(
     a: &mut Animator,
     root: &mut Transform,
@@ -485,16 +542,17 @@ fn pose_third_body(
     scale: f32,
     facing: Quat,
     motion: Life,
-) -> bool {
+    surface: Option<&BikeSurface>,
+) -> (bool, Option<BodyCheck>) {
     let Some(&pelvis) = a.skel.by_name.get("Bip01 Pelvis") else {
-        return false;
+        return (false, None);
     };
     let arms = [
         chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
         chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
     ];
     let [Some(left), Some(right)] = arms else {
-        return false;
+        return (false, None);
     };
     let hip = point(a, pelvis);
     // Resolve the full bind frame, including any yaw baked into Bip01.
@@ -530,49 +588,13 @@ fn pose_third_body(
         pose,
         motion,
     );
+    let pre_ik = a.locals.clone();
+    let legs = [
+        chain(a, ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"]),
+        chain(a, ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"]),
+    ];
     // 3. Leg / peg IK (after pelvis tilt, preserving standing sole and stopped foot-down).
-    for ((side, names, toe), (peg, sole)) in [
-        (
-            -1.0,
-            ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"],
-            "Bip01 L Toe0",
-        ),
-        (
-            1.0,
-            ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"],
-            "Bip01 R Toe0",
-        ),
-    ]
-    .into_iter()
-    .zip(pose.pegs.into_iter().zip(bind_posture.soles))
-    {
-        if let Some(leg) = chain(a, names) {
-            let peg = peg.unwrap_or_else(|| {
-                pose.rider + banked * Vec3::new(side * 0.18, 0.30, -0.35) * 70.0
-            });
-            let peg = if side < 0.0 {
-                pose.left_ground
-                    .map_or(peg, |(ground, weight)| peg.lerp(ground, weight))
-            } else {
-                peg
-            };
-            // The peg solver needs the standing sole, even after forward pelvis tilt
-            // or a clip whose toes point down at a pedal.
-            if let Some(sole) = sole {
-                let current = model_rot(a, leg[2]);
-                turn(a, leg[2], sole * current.inverse());
-            }
-            plant_foot(
-                a,
-                leg,
-                toe,
-                inverse.transform_point3(peg),
-                bike,
-                side,
-                pose.hang_off,
-            );
-        }
-    }
+    solve_legs(a, legs, pose, &bind_posture, inverse, bike, root, None);
     // 4. Arm / grip IK (shoulders positioned by forward torso and rounded clavicles).
     solve_arms(
         a,
@@ -585,19 +607,72 @@ fn pose_third_body(
         false,
         motion,
     );
-    // 5. Final pelvis clamp on the seat.
-    clamp_seat(root, point(a, pelvis), pose);
-    true
+    // 5. Push the rider's skinned body out of the real bike mesh (pelvis/spine up/back
+    //    first, then re-solve leg IK with lateral clearance and arm IK to the grips).
+    let check = if let Some(surface) = surface {
+        let spine_info = bind_posture.spine[0].map(|(bone, bind_rot)| {
+            let pitch = pitch_from_bind(a, bone, bind_rot, bike);
+            (point(a, bone), Vec2::new(pitch.cos(), -pitch.sin()))
+        });
+        let moved = push_pelvis_and_spine(root, point(a, pelvis), spine_info, pose, surface);
+        let legs_clip = legs.into_iter().zip([-1.0_f32, 1.0]).any(|(leg, side)| {
+            let Some(leg) = leg else { return false };
+            let [hip_m, knee_m, ankle_m] =
+                leg.map(|i| world_to_bike_m(pose, root.transform_point(point(a, i))));
+            leg_lateral_deficit(surface, hip_m, knee_m, ankle_m, side) > 1e-4
+        });
+        if moved || legs_clip {
+            a.locals.copy_from_slice(&pre_ik);
+            let inverse = affine(*root).inverse();
+            solve_legs(
+                a,
+                legs,
+                pose,
+                &bind_posture,
+                inverse,
+                bike,
+                root,
+                Some(surface),
+            );
+            solve_arms(
+                a,
+                [Some(left), Some(right)],
+                pose,
+                clip,
+                hold,
+                inverse,
+                bike,
+                false,
+                motion,
+            );
+        }
+        Some(measure_body_check(
+            a,
+            root,
+            pelvis,
+            bind_posture.spine[0],
+            legs,
+            bike,
+            pose,
+            surface,
+        ))
+    } else {
+        clamp_seat(root, point(a, pelvis), pose);
+        None
+    };
+    (true, check)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn pose(
     rig: &mut Rig,
     pose: RidePose,
     clip: Option<&BasePose>,
+    surface: Option<&BikeSurface>,
     scale: f32,
     ctx: &mut ActorCtx,
     transforms: &mut Query<&mut Transform>,
-) -> bool {
+) -> (bool, Option<BodyCheck>) {
     static ON: std::sync::Once = std::sync::Once::new();
     ON.call_once(|| info!("mod ride: rider life on"));
     let motion = life(pose);
@@ -615,17 +690,29 @@ pub(super) fn pose(
         scale: Vec3::splat(scale),
         ..default()
     };
-    if rig.view == View::Third {
-        if !pose_third_body(a, &mut root, pose, clip, hold.as_deref(), scale, facing, motion) {
-            return false;
+    let body_check = if rig.view == View::Third {
+        let (ok, check) = pose_third_body(
+            a,
+            &mut root,
+            pose,
+            clip,
+            hold.as_deref(),
+            scale,
+            facing,
+            motion,
+            surface,
+        );
+        if !ok {
+            return (false, None);
         }
+        check
     } else {
         let arms = [
             chain(a, ["Bip01 L UpperArm", "Bip01 L Forearm", "Bip01 L Hand"]),
             chain(a, ["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]),
         ];
         let [Some(left), Some(right)] = arms else {
-            return false;
+            return (false, None);
         };
         // Keep the shirt behind the eye. Align the bind shoulder line with
         // bike right even when the first-person skeleton has a rotated bind.
@@ -650,7 +737,8 @@ pub(super) fn pose(
             true,
             motion,
         );
-    }
+        None
+    };
     a.apply(transforms);
     if let Ok(mut t) = transforms.get_mut(rig.root) {
         *t = root;
@@ -668,13 +756,21 @@ pub(super) fn pose(
             transforms,
         );
     }
-    true
+    (true, body_check)
 }
 
 // The rider marker is the seat surface. Distances are in game units.
 const PELVIS_HEIGHT: f32 = 0.12 * 70.0;
 const SEAT_HALF_WIDTH: f32 = 0.10 * 70.0;
 const MAX_SLIDE: f32 = 0.08 * 70.0;
+
+// [design] Skinned rider clearance margins against the real bike mesh (metres).
+const BUTTOCK_THICKNESS: f32 = 0.11;
+const ABDOMEN_THICKNESS: f32 = 0.13;
+const LEG_CLEARANCE: f32 = 0.07;
+const MAX_BACK_SHIFT: f32 = 0.25;
+const BACK_SHIFT_STEP: f32 = 0.02;
+const MAX_KNEE_OPENING_DEG: f32 = 88.0;
 
 fn seat_target(pose: RidePose) -> Vec3 {
     pose.rider + pose.bike_frame * Vec3::new(MAX_SLIDE * pose.hang_off, 0.0, PELVIS_HEIGHT)
@@ -690,19 +786,189 @@ fn clamp_seat(root: &mut Transform, hip: Vec3, pose: RidePose) {
     root.translation += pose.bike_frame * correction;
 }
 
-fn knee_pole(bike: Quat, side: f32, hang_off: f32) -> Vec3 {
-    let opening = (KNEE_OPENING + KNEE_HANG_OPENING * (side * hang_off).max(0.0)).to_radians();
-    bike * Vec3::new(side * opening.tan(), 1.0, 0.0)
+/// Convert a game-space world point to bike-local metres (+X forward, +Y up, +Z right).
+fn world_to_bike_m(pose: RidePose, world: Vec3) -> Vec3 {
+    let rf_u = pose.bike_frame.inverse() * (world - pose.bike_origin) / 70.0;
+    Vec3::new(rf_u.y, rf_u.z, rf_u.x)
 }
 
-fn plant_foot(
+/// Convert a shift in bike-local metres (+X forward, +Y up, +Z right) to a game-space delta.
+fn bike_m_delta_to_world(pose: RidePose, delta_m: Vec3) -> Vec3 {
+    pose.bike_frame * Vec3::new(delta_m.z, delta_m.x, delta_m.y) * 70.0
+}
+
+/// Signed vertical clearance (metres) of the lower spine + abdomen (`ABDOMEN_THICKNESS`
+/// in front of the lower spine) above the bike's top surface. Negative = inside the bike.
+fn measure_belly_gap(surface: &BikeSurface, spine_m: Vec3, belly_fwd: Vec2) -> Option<f32> {
+    let probes = [
+        (spine_m.x, spine_m.y),
+        (
+            spine_m.x + belly_fwd.x * (0.5 * ABDOMEN_THICKNESS),
+            spine_m.y + belly_fwd.y * (0.5 * ABDOMEN_THICKNESS),
+        ),
+        (
+            spine_m.x + belly_fwd.x * ABDOMEN_THICKNESS,
+            spine_m.y + belly_fwd.y * ABDOMEN_THICKNESS,
+        ),
+        (spine_m.x + ABDOMEN_THICKNESS, spine_m.y),
+    ];
+    let mut min_gap: Option<f32> = None;
+    for (x, y) in probes {
+        if let Some(h) = surface.top_y(x) {
+            let gap = y - h;
+            min_gap = Some(min_gap.map_or(gap, |cur| cur.min(gap)));
+        }
+    }
+    min_gap
+}
+
+/// Push the rider's root up and/or back so the pelvis clears the bike's top surface by
+/// `BUTTOCK_THICKNESS` and the lower spine + abdomen (`ABDOMEN_THICKNESS` in front) clears
+/// the seat/tank. Returns `true` if `root.translation` changed.
+fn push_pelvis_and_spine(
+    root: &mut Transform,
+    pelvis_rig: Vec3,
+    spine_rig: Option<(Vec3, Vec2)>,
+    pose: RidePose,
+    surface: &BikeSurface,
+) -> bool {
+    let before = root.translation;
+
+    // Keep lateral hang-off slide within seat width relative to the rider marker.
+    let rel = pose.bike_frame.inverse() * (root.transform_point(pelvis_rig) - pose.rider);
+    let lateral_fix = rel.x.clamp(-SEAT_HALF_WIDTH, SEAT_HALF_WIDTH) - rel.x;
+    if lateral_fix.abs() > 1e-6 {
+        root.translation += pose.bike_frame * Vec3::new(lateral_fix, 0.0, 0.0);
+    }
+
+    let pelvis_m = world_to_bike_m(pose, root.transform_point(pelvis_rig));
+    let spine_m = spine_rig.map(|(p, fwd)| (world_to_bike_m(pose, root.transform_point(p)), fwd));
+
+    let lift_for = |back: f32| -> f32 {
+        let px = pelvis_m.x - back;
+        let pelvis_need = surface
+            .top_y(px)
+            .map_or(0.0, |h| (h + BUTTOCK_THICKNESS - pelvis_m.y).max(0.0));
+        let belly_need = spine_m.map_or(0.0, |(sm, fwd)| {
+            let shifted = Vec3::new(sm.x - back, sm.y + pelvis_need, sm.z);
+            measure_belly_gap(surface, shifted, fwd).map_or(0.0, |gap| (-gap).max(0.0))
+        });
+        pelvis_need + belly_need
+    };
+
+    let base_pelvis_need = surface
+        .top_y(pelvis_m.x)
+        .map_or(0.0, |h| (h + BUTTOCK_THICKNESS - pelvis_m.y).max(0.0));
+    let base_total_lift = lift_for(0.0);
+    let mut best_back = 0.0_f32;
+    let mut best_lift = base_total_lift;
+
+    // If the belly still clips a rising tank ahead after clearing the pelvis, prefer
+    // sliding back along the seat rather than floating high above it.
+    if base_total_lift > base_pelvis_need + 1e-4 {
+        let steps = (MAX_BACK_SHIFT / BACK_SHIFT_STEP).round() as usize;
+        for step in 1..=steps {
+            let back = (step as f32 * BACK_SHIFT_STEP).min(MAX_BACK_SHIFT);
+            if surface.top_y(pelvis_m.x - back).is_none() {
+                break;
+            }
+            let total_lift = lift_for(back);
+            if total_lift < best_lift - 1e-4 {
+                best_lift = total_lift;
+                best_back = back;
+                let pelvis_only = surface
+                    .top_y(pelvis_m.x - back)
+                    .map_or(0.0, |h| (h + BUTTOCK_THICKNESS - pelvis_m.y).max(0.0));
+                if total_lift <= pelvis_only + 1e-4 {
+                    break;
+                }
+            }
+        }
+    }
+
+    if best_back > 0.0 || best_lift > 0.0 {
+        root.translation += bike_m_delta_to_world(pose, Vec3::new(-best_back, best_lift, 0.0));
+    }
+    root.translation.distance_squared(before) > 1e-8
+}
+
+/// Maximum lateral penetration (metres, >= 0) of a leg's thigh, knee, or calf into the
+/// bike body (`half_width_at + LEG_CLEARANCE`) on side `side` (`-1.0` left, `+1.0` right).
+fn leg_lateral_deficit(
+    surface: &BikeSurface,
+    hip_m: Vec3,
+    knee_m: Vec3,
+    ankle_m: Vec3,
+    side: f32,
+) -> f32 {
+    let samples = [
+        hip_m.lerp(knee_m, 0.5),
+        knee_m,
+        knee_m.lerp(ankle_m, 0.5),
+    ];
+    let mut max_def = 0.0_f32;
+    for q in samples {
+        let hw = surface.half_width_at(q.x, q.y, LEG_CLEARANCE);
+        if hw > 0.0 {
+            max_def = max_def.max(hw + LEG_CLEARANCE - side * q.z);
+        }
+    }
+    max_def
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_body_check(
+    a: &Animator,
+    root: &Transform,
+    pelvis: usize,
+    spine: Option<(usize, Quat)>,
+    legs: [Option<[usize; 3]>; 2],
+    bike: Quat,
+    pose: RidePose,
+    surface: &BikeSurface,
+) -> BodyCheck {
+    let pelvis_m = world_to_bike_m(pose, root.transform_point(point(a, pelvis)));
+    let pelvis_up = surface.top_y(pelvis_m.x).map_or(0.0, |h| pelvis_m.y - h);
+    let belly_gap = spine
+        .and_then(|(bone, bind_rot)| {
+            let spine_m = world_to_bike_m(pose, root.transform_point(point(a, bone)));
+            let pitch = pitch_from_bind(a, bone, bind_rot, bike);
+            let fwd = Vec2::new(pitch.cos(), -pitch.sin());
+            measure_belly_gap(surface, spine_m, fwd)
+        })
+        .unwrap_or(pelvis_up);
+    let knee_gap = |leg: Option<[usize; 3]>, side: f32| -> f32 {
+        let Some(leg) = leg else {
+            return 0.0;
+        };
+        let knee_m = world_to_bike_m(pose, root.transform_point(point(a, leg[1])));
+        let hw = surface.half_width_at(knee_m.x, knee_m.y, LEG_CLEARANCE);
+        side * knee_m.z - (hw + LEG_CLEARANCE)
+    };
+    BodyCheck {
+        pelvis_up,
+        belly_gap,
+        knee_gap_l: knee_gap(legs[0], -1.0),
+        knee_gap_r: knee_gap(legs[1], 1.0),
+    }
+}
+
+fn knee_pole_dir(bike: Quat, side: f32, opening_rad: f32) -> Vec3 {
+    let (s, c) = opening_rad.sin_cos();
+    bike * Vec3::new(side * s, c, 0.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plant_foot_with_clearance(
     a: &mut Animator,
     leg: [usize; 3],
     toe: &str,
     peg: Vec3,
     bike: Quat,
     side: f32,
-    hang_off: f32,
+    pose: RidePose,
+    root: &Transform,
+    surface: Option<&BikeSurface>,
 ) {
     let foot = leg[2];
     // Preserve the standing sole orientation. Toe0 pivots at the ball of the foot.
@@ -717,14 +983,93 @@ fn plant_foot(
     // Remove bind-pose toe-out without changing the sole's pitch.
     let local = bike.inverse() * offset;
     let straighten = Quat::from_axis_angle(bike * Vec3::Z, local.x.atan2(local.y));
-    reach(
-        a,
-        leg,
-        peg - straighten * offset,
-        knee_pole(bike, side, hang_off),
-    );
+    let mut ankle_target = peg - straighten * offset;
+    let base_opening =
+        (KNEE_OPENING + KNEE_HANG_OPENING * (side * pose.hang_off).max(0.0)).to_radians();
+    let mut opening = base_opening;
+
+    if let Some(surface) = surface {
+        let [start, joint, tip] = leg.map(|i| point(a, i));
+        let hip_m = world_to_bike_m(pose, root.transform_point(start));
+        let eval = |angle: f32, target: Vec3| -> (f32, f32) {
+            let pole = knee_pole_dir(bike, side, angle);
+            let (k_rig, a_rig) = crate::codemod_anim_ik::solve_two_bone_ik(
+                start,
+                joint,
+                tip,
+                target,
+                Some(start + pole),
+            );
+            let knee_m = world_to_bike_m(pose, root.transform_point(k_rig));
+            let ankle_m = world_to_bike_m(pose, root.transform_point(a_rig));
+            let leg_def = leg_lateral_deficit(surface, hip_m, knee_m, ankle_m, side);
+            let knee_hw = surface.half_width_at(knee_m.x, knee_m.y, LEG_CLEARANCE);
+            let knee_def = if knee_hw > 0.0 {
+                (knee_hw + LEG_CLEARANCE - side * knee_m.z).max(0.0)
+            } else {
+                0.0
+            };
+            (leg_def, knee_def)
+        };
+        let (base_def, _) = eval(base_opening, ankle_target);
+        if base_def > 1e-4 {
+            let max_opening = MAX_KNEE_OPENING_DEG.to_radians();
+            let (max_def, max_knee_def) = eval(max_opening, ankle_target);
+            if max_def <= 1e-4 {
+                // Bisect for the smallest outward opening that clears the bike body
+                // so the knees stay snug against the tank without passing into it.
+                let mut lo = base_opening;
+                let mut hi = max_opening;
+                for _ in 0..10 {
+                    let mid = 0.5 * (lo + hi);
+                    if eval(mid, ankle_target).0 <= 1e-4 {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                opening = hi;
+            } else {
+                opening = max_opening;
+                // Fallback if the peg itself sits inside a wide hull: nudge the foot
+                // target laterally outward just enough for the knee to clear.
+                if max_knee_def > 1e-4 {
+                    let inv_scale = 1.0 / root.scale.x.max(1e-4);
+                    ankle_target += bike * Vec3::X * (side * max_knee_def * 70.0 * inv_scale);
+                }
+            }
+        }
+    }
+
+    reach(a, leg, ankle_target, knee_pole_dir(bike, side, opening));
     let current = model_rot(a, foot);
     turn(a, foot, straighten * rest * current.inverse());
+}
+
+#[cfg(test)]
+fn plant_foot(
+    a: &mut Animator,
+    leg: [usize; 3],
+    toe: &str,
+    peg: Vec3,
+    bike: Quat,
+    side: f32,
+    hang_off: f32,
+) {
+    plant_foot_with_clearance(
+        a,
+        leg,
+        toe,
+        peg,
+        bike,
+        side,
+        RidePose {
+            hang_off,
+            ..default()
+        },
+        &Transform::IDENTITY,
+        None,
+    );
 }
 
 fn arm_span(s: Vec3, e: Vec3, h: Vec3, degrees: f32) -> f32 {
@@ -1196,7 +1541,9 @@ fn posture_sets_rider_triangle_at_rest_and_tuck() {
                 1.0,
                 Quat::IDENTITY,
                 life(pose),
-            ));
+                None,
+            )
+            .0);
             (a, root)
         };
 
@@ -1309,4 +1656,258 @@ fn pelvis_stays_on_seat_in_both_turns_and_upright() {
         let local = frame.inverse() * (root.transform_point(hip) - pose.rider) / 70.0;
         assert!(local.z >= 0.12 - 1e-6 && local.x.abs() <= 0.10 + 1e-6);
     }
+}
+
+#[cfg(test)]
+fn rider_test_skeleton() -> Arc<PreparedSkeleton> {
+    let nodes: [(&str, Option<usize>, Vec3); 29] = [
+        ("Bip01", None, Vec3::ZERO),
+        ("Bip01 NonAccum", Some(0), Vec3::ZERO),
+        ("Bip01 Pelvis", Some(1), Vec3::new(0.0, 0.0, 70.0)),
+        ("Bip01 Spine", Some(1), Vec3::new(0.0, 0.0, 78.0)),
+        ("Bip01 Spine1", Some(3), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Spine2", Some(4), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Neck", Some(5), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Neck1", Some(6), Vec3::new(0.0, 0.0, 3.0)),
+        ("Bip01 Head", Some(7), Vec3::new(0.0, 0.0, 4.0)),
+        ("Bip01 L Clavicle", Some(6), Vec3::new(-2.0, 0.0, -2.0)),
+        ("Bip01 L UpperArm", Some(9), Vec3::new(-12.0, 0.0, -2.0)),
+        ("Bip01 L Forearm", Some(10), Vec3::new(0.0, 0.0, -24.0)),
+        ("Bip01 L Hand", Some(11), Vec3::new(0.0, 0.0, -22.0)),
+        ("Bip01 L Finger1", Some(12), Vec3::new(0.0, 2.0, -8.0)),
+        ("Bip01 L Finger4", Some(12), Vec3::new(0.0, -2.0, -8.0)),
+        ("Bip01 R Clavicle", Some(6), Vec3::new(2.0, 0.0, -2.0)),
+        ("Bip01 R UpperArm", Some(15), Vec3::new(12.0, 0.0, -2.0)),
+        ("Bip01 R Forearm", Some(16), Vec3::new(0.0, 0.0, -24.0)),
+        ("Bip01 R Hand", Some(17), Vec3::new(0.0, 0.0, -22.0)),
+        ("Bip01 R Finger1", Some(18), Vec3::new(0.0, 2.0, -8.0)),
+        ("Bip01 R Finger4", Some(18), Vec3::new(0.0, -2.0, -8.0)),
+        ("Bip01 L Thigh", Some(2), Vec3::new(-7.0, 0.0, 0.0)),
+        ("Bip01 L Calf", Some(21), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 L Foot", Some(22), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 L Toe0", Some(23), Vec3::new(-2.0, 9.0, -5.0)),
+        ("Bip01 R Thigh", Some(2), Vec3::new(7.0, 0.0, 0.0)),
+        ("Bip01 R Calf", Some(25), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 R Foot", Some(26), Vec3::new(0.0, 0.0, -29.0)),
+        ("Bip01 R Toe0", Some(27), Vec3::new(2.0, 9.0, -5.0)),
+    ];
+    Arc::new(PreparedSkeleton {
+        names: nodes.iter().map(|(n, _, _)| Some((*n).to_string())).collect(),
+        by_name: nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| ((*n).to_string(), i))
+            .collect(),
+        parents: nodes.iter().map(|(_, p, _)| *p).collect(),
+        locals: nodes
+            .iter()
+            .map(|(_, _, t)| Transform::from_translation(*t))
+            .collect(),
+        ..default()
+    })
+}
+
+#[test]
+fn box_bike_pushes_low_rider_out_with_pelvis_up_and_knees_outside() {
+    let skel = rider_test_skeleton();
+    // Box-shaped bike: x in [-0.9, 0.9], y in [0.0, 0.80], z in [-0.18, +0.18] metres.
+    let box_mesh = Mesh::from(Cuboid::new(1.8, 0.80, 0.36));
+    let surface = BikeSurface::from_mesh(
+        &box_mesh,
+        Affine3A::from_translation(Vec3::new(0.0, 0.40, 0.0)),
+    )
+    .expect("box surface");
+
+    for (bike_frame, facing) in [
+        (Quat::IDENTITY, Quat::IDENTITY),
+        (
+            Quat::from_rotation_z(0.6) * Quat::from_rotation_y(-0.2),
+            Quat::from_rotation_z(0.6),
+        ),
+    ] {
+        // Test both: rider marker 0.1 m too low for buttock clearance (0.69 m) and
+        // pelvis bone placed 0.1 m below the top of the box (0.58 m).
+        for rider_y in [0.69_f32, 0.58_f32] {
+            let bike_origin = Vec3::new(15.0, -25.0, 5.0);
+            let pt = |x, y, z| bike_origin + bike_frame * Vec3::new(z, x, y) * 70.0;
+            let grip_l = pt(0.45, 0.99, -0.37);
+            let grip_r = pt(0.45, 0.99, 0.37);
+            let peg_l = pt(-0.18, 0.37, -0.22);
+            let peg_r = pt(-0.18, 0.37, 0.22);
+            let pose = RidePose {
+                seconds: 0.0,
+                speed_fraction: 0.0,
+                bike_origin,
+                rider: pt(-0.25, rider_y, 0.0),
+                bike_frame,
+                grips: [Some(grip_l), Some(grip_r)],
+                pegs: [Some(peg_l), Some(peg_r)],
+                ..default()
+            };
+            let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; 29], None);
+            let mut root = Transform::IDENTITY;
+            let (ok, check) = pose_third_body(
+                &mut a,
+                &mut root,
+                pose,
+                None,
+                None,
+                1.0,
+                facing,
+                life(pose),
+                Some(&surface),
+            );
+            assert!(ok);
+            let check = check.expect("body check");
+            assert!(
+                check.pelvis_up >= BUTTOCK_THICKNESS - 1e-4,
+                "rider_y={rider_y} pelvis_up={}",
+                check.pelvis_up
+            );
+            assert!(
+                check.belly_gap >= -1e-4,
+                "rider_y={rider_y} belly_gap={}",
+                check.belly_gap
+            );
+            assert!(
+                check.knee_gap_l >= -1e-4,
+                "rider_y={rider_y} knee_gap_l={}",
+                check.knee_gap_l
+            );
+            assert!(
+                check.knee_gap_r >= -1e-4,
+                "rider_y={rider_y} knee_gap_r={}",
+                check.knee_gap_r
+            );
+
+            // Confirm knees, mid-thighs, and mid-calves sit outside half_width + 0.07 m,
+            // while feet stay on pegs and palms stay on grips after re-solving IK.
+            for ([hip_i, knee_i, ankle_i, toe_i], peg, side) in [
+                ([21, 22, 23, 24], peg_l, -1.0_f32),
+                ([25, 26, 27, 28], peg_r, 1.0_f32),
+            ] {
+                let hip_m = world_to_bike_m(pose, root.transform_point(point(&a, hip_i)));
+                let knee_m = world_to_bike_m(pose, root.transform_point(point(&a, knee_i)));
+                let ankle_m = world_to_bike_m(pose, root.transform_point(point(&a, ankle_i)));
+                assert!(
+                    side * knee_m.z >= 0.18 + LEG_CLEARANCE - 1e-3,
+                    "side={side} knee_m={knee_m:?}"
+                );
+                assert!(
+                    leg_lateral_deficit(&surface, hip_m, knee_m, ankle_m, side) < 1e-3,
+                    "side={side} leg still inside box"
+                );
+                let toe_world = root.transform_point(point(&a, toe_i));
+                assert!(
+                    toe_world.distance(peg) < 1.0,
+                    "side={side} toe missed peg: {toe_world:?} vs {peg:?}"
+                );
+            }
+            for ([h, f1, f4], grip, side) in [
+                ([12, 13, 14], grip_l, -1.0_f32),
+                ([18, 19, 20], grip_r, 1.0_f32),
+            ] {
+                let hand_dir =
+                    ((point(&a, f1) + point(&a, f4)) * 0.5 - point(&a, h)).normalize();
+                let palm_world = root.transform_point(
+                    point(&a, h)
+                        + hand_dir * 4.8
+                        + hand_dir
+                            .cross((point(&a, f4) - point(&a, f1)) * side)
+                            .normalize()
+                            * 3.0,
+                );
+                assert!(
+                    palm_world.distance(grip) < 1.0,
+                    "side={side} palm missed grip: {palm_world:?} vs {grip:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
+    let skel = rider_test_skeleton();
+    let mut tris = Vec::new();
+    let mut add_box = |cx: f32, cy: f32, sx: f32, sy: f32, sz: f32| {
+        let mesh = Mesh::from(Cuboid::new(sx, sy, sz));
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) =
+            mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+        else {
+            panic!("missing positions");
+        };
+        let off = Vec3::new(cx, cy, 0.0);
+        match mesh.indices() {
+            Some(bevy::mesh::Indices::U32(idx)) => {
+                for tri in idx.chunks_exact(3) {
+                    tris.push([
+                        Vec3::from_array(pos[tri[0] as usize]) + off,
+                        Vec3::from_array(pos[tri[1] as usize]) + off,
+                        Vec3::from_array(pos[tri[2] as usize]) + off,
+                    ]);
+                }
+            }
+            Some(bevy::mesh::Indices::U16(idx)) => {
+                for tri in idx.chunks_exact(3) {
+                    tris.push([
+                        Vec3::from_array(pos[tri[0] as usize]) + off,
+                        Vec3::from_array(pos[tri[1] as usize]) + off,
+                        Vec3::from_array(pos[tri[2] as usize]) + off,
+                    ]);
+                }
+            }
+            None => {
+                for tri in pos.chunks_exact(3) {
+                    tris.push([
+                        Vec3::from_array(tri[0]) + off,
+                        Vec3::from_array(tri[1]) + off,
+                        Vec3::from_array(tri[2]) + off,
+                    ]);
+                }
+            }
+        }
+    };
+    // Seat: x in [-0.70, -0.20], y in [0.0, 0.80], half-width 0.14 m.
+    add_box(-0.45, 0.40, 0.50, 0.80, 0.28);
+    // Tall fuel tank ahead of seat: x in [-0.20, 0.40], y in [0.0, 1.04], half-width 0.18 m.
+    add_box(0.10, 0.52, 0.60, 1.04, 0.36);
+    let surface = BikeSurface::from_triangles(&tris).expect("stepped surface");
+
+    let pt = |x, y, z| Vec3::new(z, x, y) * 70.0;
+    let pose = RidePose {
+        bike_origin: Vec3::ZERO,
+        rider: pt(-0.24, 0.80, 0.0),
+        bike_frame: Quat::IDENTITY,
+        grips: [Some(pt(0.45, 1.05, -0.37)), Some(pt(0.45, 1.05, 0.37))],
+        pegs: [Some(pt(-0.18, 0.37, -0.22)), Some(pt(-0.18, 0.37, 0.22))],
+        ..default()
+    };
+    let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; 29], None);
+    let mut root = Transform::IDENTITY;
+    let (ok, check) = pose_third_body(
+        &mut a,
+        &mut root,
+        pose,
+        None,
+        None,
+        1.0,
+        Quat::IDENTITY,
+        life(pose),
+        Some(&surface),
+    );
+    assert!(ok);
+    let check = check.expect("body check");
+    assert!(check.pelvis_up >= BUTTOCK_THICKNESS - 1e-4, "{check:?}");
+    assert!(check.belly_gap >= -1e-4, "{check:?}");
+    assert!(check.knee_gap_l >= -1e-4 && check.knee_gap_r >= -1e-4, "{check:?}");
+    let pelvis_m = world_to_bike_m(pose, root.transform_point(point(&a, 2)));
+    assert!(
+        pelvis_m.x < -0.25,
+        "expected pelvis to slide back along seat away from tank, got {pelvis_m:?}"
+    );
+    assert!(
+        check.pelvis_up < 0.14,
+        "expected pelvis to stay near seat instead of floating: {check:?}"
+    );
 }

@@ -5909,7 +5909,7 @@ fn drive_body(
     // through furniture, death or a missing body to arrive after.
     let third_step = std::mem::take(&mut state.motion.third_step);
     let ride = ride_toggle.as_deref().and_then(|r| r.pose());
-    let mut log_ride = |rig: Option<&Rig>| {
+    let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
         if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
             return;
         }
@@ -5922,9 +5922,15 @@ fn drive_body(
         if let Some(toggle) = ride_toggle.as_deref() {
             toggle.log_pose(name, rig.map_or([None; 2], ride::hands));
         }
+        if let Some(check) = check {
+            info!(
+                "mod ride: body check pelvis_up={:.3} belly_gap={:.3} knee_gap_l={:.3} knee_gap_r={:.3}",
+                check.pelvis_up, check.belly_gap, check.knee_gap_l, check.knee_gap_r
+            );
+        }
     };
     let Some(body) = state.body.as_mut() else {
-        log_ride(None);
+        log_ride(None, None);
         player.body_eye = ride.filter(|_| !control.third_person_view()).map(|p| p.eye.to_array());
         view.pivot = None;
         // No body to time the weapon: it is ready as soon as it is wanted out.
@@ -5945,7 +5951,7 @@ fn drive_body(
             let scale = body.scale * script_scale;
             let clip = ride_clips.get(root).ok();
             let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-            ride::pose(&mut body.third, pose, clip, scale, &mut ctx, &mut transforms);
+            ride::pose(&mut body.third, pose, clip, None, scale, &mut ctx, &mut transforms);
         }
         anim.ready = false;
         anim.muzzle = None;
@@ -6073,14 +6079,16 @@ fn drive_body(
         let pose = ride.filter(|p| third_view || p.grips.iter().any(Option::is_some));
         let mut first = false;
         let mut third = false;
+        let mut body_check = None;
         if let Some(p) = pose {
             let scale = body.scale * script_scale;
             let clip = ride_toggle.as_deref().and_then(|r| r.mounted_root())
                 .and_then(|root| ride_clips.get(root).ok());
+            let surface = ride_toggle.as_deref().and_then(|r| r.surface());
             if third_view {
-                third = ride::pose(&mut body.third, p, clip, scale, &mut ctx, &mut transforms);
+                (third, body_check) = ride::pose(&mut body.third, p, clip, surface, scale, &mut ctx, &mut transforms);
             } else if let Some(f) = body.first.as_mut() {
-                first = ride::pose(f, p, clip, scale, &mut ctx, &mut transforms);
+                (first, _) = ride::pose(f, p, clip, surface, scale, &mut ctx, &mut transforms);
                 for part in &mut f.weapon_parts {
                     if let Ok(mut v) = visibility.get_mut(part.entity) {
                         *v = Visibility::Hidden;
@@ -6089,7 +6097,7 @@ fn drive_body(
                 }
             }
         }
-        log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None });
+        log_ride(if third { Some(&body.third) } else if first { body.first.as_ref() } else { None }, body_check);
         show_rigs(body, &mut commands, &mut visibility, Seen { body: third, head: third, arms: third, weapon: false }, first, hidden);
         return;
     }

@@ -14,6 +14,8 @@ use crate::player::Player;
 use crate::script::ScriptState;
 use crate::{space, PlaySet, PlayState};
 use bevy::camera::primitives::Aabb;
+use bevy::math::Affine3A;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use std::f32::consts::FRAC_PI_2;
@@ -49,6 +51,302 @@ struct RideControls {
     steer: f32,
 }
 
+/// Bike-local surface profile sampled from the bike's `RideMesh` triangles at mount.
+/// Coordinates are in bike-local metres: `+X` forward, `+Y` up, `+Z` right, origin at
+/// the bike root.
+#[derive(Clone, Debug, Default)]
+pub struct BikeSurface {
+    pub x_min: f32,
+    pub x_step: f32,
+    pub y_min: f32,
+    pub y_step: f32,
+    /// Top surface height `y` (metres) along the centreline (`|z| <= CENTRE_HALF_WIDTH`)
+    /// per `x` slice (seat + tank).
+    pub top_y: Vec<Option<f32>>,
+    /// Maximum lateral body half-width (`|z|`, metres) per `x` slice across all `y`.
+    pub half_width: Vec<f32>,
+    /// Lateral body half-width (`|z|`, metres) per `(x_slice, y_band)` cell (tank, engine).
+    pub band_half_width: Vec<[f32; Self::Y_BANDS]>,
+}
+
+const MAX_CLIP_POLY: usize = 12;
+
+fn clip_poly(verts: &[Vec3], out: &mut [Vec3; MAX_CLIP_POLY], dist: impl Fn(Vec3) -> f32) -> usize {
+    let n = verts.len();
+    if n == 0 {
+        return 0;
+    }
+    let mut out_len = 0;
+    let mut prev = verts[n - 1];
+    let mut prev_d = dist(prev);
+    for &curr in verts {
+        let curr_d = dist(curr);
+        let prev_in = prev_d >= 0.0;
+        let curr_in = curr_d >= 0.0;
+        if prev_in != curr_in {
+            let denom = prev_d - curr_d;
+            if denom.abs() > 1e-12 && out_len < MAX_CLIP_POLY {
+                let t = (prev_d / denom).clamp(0.0, 1.0);
+                out[out_len] = prev.lerp(curr, t);
+                out_len += 1;
+            }
+        }
+        if curr_in && out_len < MAX_CLIP_POLY {
+            out[out_len] = curr;
+            out_len += 1;
+        }
+        prev = curr;
+        prev_d = curr_d;
+    }
+    out_len
+}
+
+fn collect_mesh_triangles(mesh: &Mesh, local_to_bike_m: Affine3A, out: &mut Vec<[Vec3; 3]>) {
+    if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+        return;
+    }
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return;
+    };
+    let xform = |idx: usize| -> Option<Vec3> {
+        let p = *positions.get(idx)?;
+        let v = local_to_bike_m.transform_point3(Vec3::from_array(p));
+        v.is_finite().then_some(v)
+    };
+    match mesh.indices() {
+        Some(Indices::U32(indices)) => {
+            for tri in indices.chunks_exact(3) {
+                if let (Some(a), Some(b), Some(c)) = (
+                    xform(tri[0] as usize),
+                    xform(tri[1] as usize),
+                    xform(tri[2] as usize),
+                ) {
+                    out.push([a, b, c]);
+                }
+            }
+        }
+        Some(Indices::U16(indices)) => {
+            for tri in indices.chunks_exact(3) {
+                if let (Some(a), Some(b), Some(c)) = (
+                    xform(tri[0] as usize),
+                    xform(tri[1] as usize),
+                    xform(tri[2] as usize),
+                ) {
+                    out.push([a, b, c]);
+                }
+            }
+        }
+        None => {
+            for i in (0..positions.len()).step_by(3) {
+                if i + 2 < positions.len() {
+                    if let (Some(a), Some(b), Some(c)) = (xform(i), xform(i + 1), xform(i + 2)) {
+                        out.push([a, b, c]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl BikeSurface {
+    pub const Y_BANDS: usize = 16;
+    pub const CENTRE_HALF_WIDTH: f32 = 0.12;
+    const SLICE_STEP: f32 = 0.02;
+    const MAX_SLICES: usize = 256;
+
+    pub fn from_mesh(mesh: &Mesh, local_to_bike_m: Affine3A) -> Option<Self> {
+        let mut tris = Vec::new();
+        collect_mesh_triangles(mesh, local_to_bike_m, &mut tris);
+        Self::from_triangles(&tris)
+    }
+
+    pub fn from_triangles(triangles: &[[Vec3; 3]]) -> Option<Self> {
+        let mut x_min = f32::INFINITY;
+        let mut x_max = f32::NEG_INFINITY;
+        let mut y_min = f32::INFINITY;
+        let mut y_max = f32::NEG_INFINITY;
+        for tri in triangles {
+            if !tri.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            for v in tri {
+                x_min = x_min.min(v.x);
+                x_max = x_max.max(v.x);
+                y_min = y_min.min(v.y);
+                y_max = y_max.max(v.y);
+            }
+        }
+        if !x_min.is_finite() || !x_max.is_finite() || !y_min.is_finite() || !y_max.is_finite() {
+            return None;
+        }
+        let x_span = (x_max - x_min).max(Self::SLICE_STEP);
+        let count = ((x_span / Self::SLICE_STEP).ceil() as usize).clamp(1, Self::MAX_SLICES);
+        let x_step = x_span / count as f32;
+        let y_span = (y_max - y_min).max(Self::SLICE_STEP);
+        let y_step = y_span / Self::Y_BANDS as f32;
+
+        let mut top_y = vec![None::<f32>; count];
+        let mut half_width = vec![0.0_f32; count];
+        let mut band_half_width = vec![[0.0_f32; Self::Y_BANDS]; count];
+
+        for tri in triangles {
+            if !tri.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let tx_min = tri[0].x.min(tri[1].x).min(tri[2].x);
+            let tx_max = tri[0].x.max(tri[1].x).max(tri[2].x);
+            let i0 = (((tx_min - x_min) / x_step).floor() as isize)
+                .clamp(0, (count - 1) as isize) as usize;
+            let i1 = (((tx_max - x_min) / x_step).floor() as isize)
+                .clamp(0, (count - 1) as isize) as usize;
+
+            for i in i0..=i1 {
+                let sx0 = x_min + i as f32 * x_step - 1e-5;
+                let sx1 = x_min + (i + 1) as f32 * x_step + 1e-5;
+                let mut buf_a = [Vec3::ZERO; MAX_CLIP_POLY];
+                let mut buf_b = [Vec3::ZERO; MAX_CLIP_POLY];
+                let n = clip_poly(tri, &mut buf_a, |p| p.x - sx0);
+                let n = clip_poly(&buf_a[..n], &mut buf_b, |p| sx1 - p.x);
+                if n == 0 {
+                    continue;
+                }
+                let slice_poly = &buf_b[..n];
+
+                let mut py_min = f32::INFINITY;
+                let mut py_max = f32::NEG_INFINITY;
+                for &p in slice_poly {
+                    half_width[i] = half_width[i].max(p.z.abs());
+                    py_min = py_min.min(p.y);
+                    py_max = py_max.max(p.y);
+                }
+
+                let j0 = (((py_min - y_min) / y_step).floor() as isize)
+                    .clamp(0, (Self::Y_BANDS - 1) as isize) as usize;
+                let j1 = (((py_max - y_min) / y_step).floor() as isize)
+                    .clamp(0, (Self::Y_BANDS - 1) as isize) as usize;
+                let mut ybuf_a = [Vec3::ZERO; MAX_CLIP_POLY];
+                let mut ybuf_b = [Vec3::ZERO; MAX_CLIP_POLY];
+                for j in j0..=j1 {
+                    let by0 = y_min + j as f32 * y_step - 1e-5;
+                    let by1 = y_min + (j + 1) as f32 * y_step + 1e-5;
+                    let yn = clip_poly(slice_poly, &mut ybuf_a, |p| p.y - by0);
+                    let yn = clip_poly(&ybuf_a[..yn], &mut ybuf_b, |p| by1 - p.y);
+                    for &p in &ybuf_b[..yn] {
+                        band_half_width[i][j] = band_half_width[i][j].max(p.z.abs());
+                    }
+                }
+
+                let cn = clip_poly(slice_poly, &mut ybuf_a, |p| p.z + Self::CENTRE_HALF_WIDTH);
+                let cn = clip_poly(&ybuf_a[..cn], &mut ybuf_b, |p| {
+                    Self::CENTRE_HALF_WIDTH - p.z
+                });
+                if cn > 0 {
+                    let mut max_y = f32::NEG_INFINITY;
+                    for &p in &ybuf_b[..cn] {
+                        max_y = max_y.max(p.y);
+                    }
+                    top_y[i] = Some(top_y[i].map_or(max_y, |cur| cur.max(max_y)));
+                }
+            }
+        }
+
+        Some(Self {
+            x_min,
+            x_step,
+            y_min,
+            y_step,
+            top_y,
+            half_width,
+            band_half_width,
+        })
+    }
+
+    pub fn x_max(&self) -> f32 {
+        self.x_min + self.top_y.len() as f32 * self.x_step
+    }
+
+    /// Top surface height `y` (metres) along the centreline at bike-local `x`.
+    pub fn top_y(&self, x: f32) -> Option<f32> {
+        let n = self.top_y.len();
+        if n == 0 || !x.is_finite() || x < self.x_min || x > self.x_max() {
+            return None;
+        }
+        let f = (x - (self.x_min + 0.5 * self.x_step)) / self.x_step;
+        if f <= 0.0 {
+            return self.top_y[0];
+        }
+        if f >= (n - 1) as f32 {
+            return self.top_y[n - 1];
+        }
+        let i = f.floor() as usize;
+        let t = f - i as f32;
+        match (self.top_y[i], self.top_y[i + 1]) {
+            (Some(a), Some(b)) => Some(a + (b - a) * t),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    /// Maximum lateral body half-width (`|z|`, metres) at bike-local `x`.
+    pub fn half_width(&self, x: f32) -> f32 {
+        let n = self.half_width.len();
+        if n == 0 || !x.is_finite() || x < self.x_min || x > self.x_max() {
+            return 0.0;
+        }
+        let f = (x - (self.x_min + 0.5 * self.x_step)) / self.x_step;
+        if f <= 0.0 {
+            return self.half_width[0];
+        }
+        if f >= (n - 1) as f32 {
+            return self.half_width[n - 1];
+        }
+        let i = f.floor() as usize;
+        let t = f - i as f32;
+        self.half_width[i] + (self.half_width[i + 1] - self.half_width[i]) * t
+    }
+
+    /// Lateral body half-width (`|z|`, metres) at bike-local `x` within vertical band
+    /// `[y - y_margin, y + y_margin]`. Returns `0.0` outside the bike's `x` or `y` extent.
+    pub fn half_width_at(&self, x: f32, y: f32, y_margin: f32) -> f32 {
+        let n = self.band_half_width.len();
+        if n == 0 || !x.is_finite() || !y.is_finite() || x < self.x_min || x > self.x_max() {
+            return 0.0;
+        }
+        let y_max = self.y_min + Self::Y_BANDS as f32 * self.y_step;
+        let lo_y = y - y_margin.max(0.0);
+        let hi_y = y + y_margin.max(0.0);
+        if hi_y < self.y_min || lo_y > y_max {
+            return 0.0;
+        }
+        let j0 = (((lo_y - self.y_min) / self.y_step).floor() as isize)
+            .clamp(0, (Self::Y_BANDS - 1) as isize) as usize;
+        let j1 = (((hi_y - self.y_min) / self.y_step).floor() as isize)
+            .clamp(0, (Self::Y_BANDS - 1) as isize) as usize;
+        let slice_hw = |i: usize| -> f32 {
+            let mut m = 0.0_f32;
+            for j in j0..=j1 {
+                m = m.max(self.band_half_width[i][j]);
+            }
+            m
+        };
+        let f = (x - (self.x_min + 0.5 * self.x_step)) / self.x_step;
+        if f <= 0.0 {
+            return slice_hw(0);
+        }
+        if f >= (n - 1) as f32 {
+            return slice_hw(n - 1);
+        }
+        let i = f.floor() as usize;
+        let t = f - i as f32;
+        let a = slice_hw(i);
+        let b = slice_hw(i + 1);
+        a + (b - a) * t
+    }
+}
+
 /// Current game-space targets for the renderer. Absent outside a ride.
 #[derive(Clone, Copy, Default, Debug)]
 pub struct RidePose {
@@ -56,6 +354,7 @@ pub struct RidePose {
     pub speed_fraction: f32,
     pub throttle: f32,
     pub brake: f32,
+    pub bike_origin: Vec3,
     pub rider: Vec3,
     pub eye: Vec3,
     pub heading: f32,
@@ -122,6 +421,7 @@ struct Mount {
     sweep: Sweep,
     stop: Stop,
     pose: RidePose,
+    surface: Option<BikeSurface>,
     motion: CameraMotion,
     look: Look,
     chase: Option<Chase>,
@@ -428,6 +728,13 @@ impl RideToggle {
             .as_ref()
             .filter(|_| self.enabled)
             .map(|m| m.pose)
+    }
+
+    pub fn surface(&self) -> Option<&BikeSurface> {
+        self.mounted
+            .as_ref()
+            .filter(|_| self.enabled)
+            .and_then(|m| m.surface.as_ref())
     }
 
     pub fn take_crash(&mut self) -> Option<RideCrash> {
@@ -1565,6 +1872,7 @@ fn drive(
             let delta = m.pos - start;
             root.translation = space::to_bevy(m.pos.to_array());
             root.rotation = bike_rotation(m.yaw, m.suspension.pitch, start_lean);
+            m.pose.bike_origin += delta;
             m.pose.rider += delta;
             m.pose.eye += delta;
             for grip in m.pose.grips.iter_mut().flatten() {
@@ -1678,6 +1986,8 @@ struct Bikes<'w, 's> {
         ),
     >,
     nodes: Query<'w, 's, (&'static Transform, &'static ChildOf)>,
+    mesh_handles: Query<'w, 's, &'static Mesh3d>,
+    meshes: Option<Res<'w, Assets<Mesh>>>,
 }
 
 impl Bikes<'_, '_> {
@@ -1745,6 +2055,70 @@ impl Bikes<'_, '_> {
         Some(tf.transform_point(at))
     }
 
+    fn local_to_root(&self, root: Entity, mut node: Entity) -> Option<Affine3A> {
+        let mut chain = Affine3A::IDENTITY;
+        while node != root {
+            let (local, parent) = self.nodes.get(node).ok()?;
+            chain = Affine3A::from_scale_rotation_translation(
+                local.scale,
+                local.rotation,
+                local.translation,
+            ) * chain;
+            node = parent.parent();
+        }
+        Some(chain)
+    }
+
+    fn is_under(&self, root: Entity, mut node: Entity, ancestor: Entity) -> bool {
+        loop {
+            if node == ancestor {
+                return true;
+            }
+            if node == root {
+                return false;
+            }
+            let Ok((_, parent)) = self.nodes.get(node) else {
+                return false;
+            };
+            node = parent.parent();
+        }
+    }
+
+    fn sample_surface(
+        &self,
+        root: Entity,
+        ride_mesh: &RideMesh,
+        tf: &Transform,
+    ) -> Option<BikeSurface> {
+        let meshes = self.meshes.as_deref()?;
+        let scale_m = Vec3::new(
+            tf.scale.x.abs().max(1e-4),
+            tf.scale.y.abs().max(1e-4),
+            tf.scale.z.abs().max(1e-4),
+        ) / 70.0;
+        let to_metres = Affine3A::from_scale(scale_m);
+        let mut triangles = Vec::new();
+        for entity in std::iter::once(root).chain(self.children.iter_descendants(root)) {
+            if ride_mesh
+                .steer
+                .is_some_and(|steer| self.is_under(root, entity, steer))
+            {
+                continue;
+            }
+            let Ok(handle) = self.mesh_handles.get(entity) else {
+                continue;
+            };
+            let Some(mesh) = meshes.get(&handle.0) else {
+                continue;
+            };
+            let Some(local_to_root) = self.local_to_root(root, entity) else {
+                continue;
+            };
+            collect_mesh_triangles(mesh, to_metres * local_to_root, &mut triangles);
+        }
+        BikeSurface::from_triangles(&triangles)
+    }
+
     fn snap(
         &self,
         m: &mut Mount,
@@ -1784,6 +2158,7 @@ impl Bikes<'_, '_> {
             Some(Vec3::from_array(space::to_game(world)))
         };
         m.pose = RidePose {
+            bike_origin: Vec3::from_array(space::to_game(tf.translation)),
             rider,
             heading,
             lean: m.pose.lean,
@@ -2060,6 +2435,7 @@ fn mount(
             Some((node, *bikes.nodes.get(node).ok()?.0))
         })
     });
+    let surface = bikes.sample_surface(root, mesh, &upright_tf);
     let m = ride.mounted.insert(Mount {
         bank: default(),
         slip: 0.0,
@@ -2068,6 +2444,7 @@ fn mount(
         sweep: Sweep::Idle,
         stop: default(),
         pose: default(),
+        surface,
         motion: default(),
         look: default(),
         chase: None,
@@ -3482,5 +3859,90 @@ mod tests {
             .end_knockout(FormId::PLAYER_REF);
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
         assert!(!world.resource::<RideToggle>().downed.contains_key(&root));
+    }
+
+    #[test]
+    fn bike_surface_samples_box_mesh_height_and_half_width() {
+        let box_mesh = Mesh::from(Cuboid::new(1.8, 0.80, 0.36));
+        let surface = BikeSurface::from_mesh(
+            &box_mesh,
+            Affine3A::from_translation(Vec3::new(0.0, 0.40, 0.0)),
+        )
+        .expect("box surface");
+        for x in [-0.7, -0.25, 0.0, 0.4, 0.8] {
+            let h = surface.top_y(x).expect("inside x range");
+            assert!((h - 0.80).abs() < 1e-4, "x={x} h={h}");
+            let hw = surface.half_width(x);
+            assert!((hw - 0.18).abs() < 1e-4, "x={x} hw={hw}");
+            assert!((surface.half_width_at(x, 0.50, 0.07) - 0.18).abs() < 1e-4);
+            assert_eq!(surface.half_width_at(x, 0.91, 0.07), 0.0);
+        }
+        assert!(surface.top_y(1.2).is_none());
+        assert_eq!(surface.half_width(1.2), 0.0);
+    }
+
+    #[test]
+    fn mount_samples_ride_mesh_surface_excluding_steer() {
+        let mut world = World::new();
+        world.init_resource::<RideToggle>();
+        world.init_resource::<PlayerControl>();
+        world.init_resource::<PlayerSeat>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<Assets<Mesh>>();
+        world.insert_resource(Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 50.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        });
+
+        let body_handle = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(1.8, 0.80, 0.36)));
+        let bar_handle = world
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::from(Cuboid::new(0.2, 0.20, 0.90)));
+
+        let root = world
+            .spawn((
+                Transform::from_xyz(100.0, 0.0, 0.0).with_scale(Vec3::splat(70.0)),
+                Visibility::Inherited,
+            ))
+            .id();
+        let rider = world
+            .spawn((Transform::from_xyz(-0.25, 0.80, 0.0), ChildOf(root)))
+            .id();
+        let body_node = world
+            .spawn((Transform::from_xyz(0.0, 0.40, 0.0), ChildOf(root)))
+            .id();
+        world.spawn((Mesh3d(body_handle), Transform::IDENTITY, ChildOf(body_node)));
+        let steer = world
+            .spawn((Transform::from_xyz(0.45, 1.10, 0.0), ChildOf(root)))
+            .id();
+        world.spawn((Mesh3d(bar_handle), Transform::IDENTITY, ChildOf(steer)));
+
+        world.entity_mut(root).insert(RideMesh {
+            rider,
+            steer: Some(steer),
+            grip_l: None,
+            grip_r: None,
+            peg_l: None,
+            peg_r: None,
+            wheel_f: None,
+            wheel_r: None,
+        });
+
+        assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
+        let ride = world.resource::<RideToggle>();
+        let surface = ride.surface().expect("surface sampled at mount");
+        let top = surface.top_y(0.0).expect("centreline top");
+        assert!((top - 0.80).abs() < 1e-4, "top={top}");
+        assert!((surface.half_width(0.0) - 0.18).abs() < 1e-4);
+        assert!((surface.half_width(0.45) - 0.18).abs() < 1e-4);
+        let pose = ride.pose().expect("ride pose");
+        assert!(pose.bike_origin.distance(Vec3::new(100.0, 0.0, 0.0)) < 1e-4);
     }
 }
