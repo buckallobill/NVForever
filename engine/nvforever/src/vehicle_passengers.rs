@@ -445,6 +445,10 @@ pub struct VehiclePassengersState {
     drive_input_accum: f32,
     /// Actor FormIDs currently locked to a vehicle seat with sitting pose.
     seated_entities: BTreeSet<u32>,
+    /// Guest only: smoothed pose history of host-driven vehicles, and the local clock it runs on.
+    replicas: HashMap<u32, crate::vehicle_replica::VehicleReplica>,
+    replica_clock: f64,
+    replica_log_accum: f32,
 }
 
 impl VehiclePassengersState {
@@ -1314,6 +1318,14 @@ fn handle_host_coop_messages(
                 let occupied = v.seats.iter().any(|s| s.occupant.is_some())
                     || state.seats.keys().any(|&(vid, _)| vid == v.vehicle_id);
                 if occupied || v.speed_kmh > 0.5 {
+                    state.replica_log_accum += POSE_SYNC_INTERVAL;
+                    if state.replica_log_accum >= 1.0 && v.speed_kmh > 0.5 {
+                        state.replica_log_accum = 0.0;
+                        info!(
+                            "vehicle sync host: id={:08X} pos=[{:.0},{:.0},{:.0}]",
+                            v.vehicle_id, v.pos_game[0], v.pos_game[1], v.pos_game[2]
+                        );
+                    }
                     let blob = SeatWireMsg::VehiclePose {
                         vehicle_id: v.vehicle_id,
                         pos: v.pos_game,
@@ -1341,6 +1353,8 @@ fn handle_guest_coop_sync(
         .as_deref_mut()
         .map(|t| t.take_actions(game::VEHICLE_SEATS))
         .unwrap_or_default();
+    state.replica_clock += f64::from(dt);
+    let now = state.replica_clock;
     for (_from, _table, blob) in actions {
         let Some(SeatWireMsg::VehiclePose {
             vehicle_id,
@@ -1351,6 +1365,35 @@ fn handle_guest_coop_sync(
         else {
             continue;
         };
+        state
+            .replicas
+            .entry(vehicle_id)
+            .or_default()
+            .push(now, pos, rot, speed_kmh);
+    }
+    // Draw every host-driven vehicle from its smoothed history each frame, not only on packets.
+    state.replicas.retain(|id, _| vehicles.iter().any(|v| v.vehicle_id == *id));
+    state.replica_log_accum += dt;
+    let log_now = state.replica_log_accum >= 1.0;
+    if log_now {
+        state.replica_log_accum = 0.0;
+    }
+    for (&vehicle_id, replica) in &state.replicas {
+        let Some(sample) = replica.sample(now) else {
+            continue;
+        };
+        let pos = sample.pos.to_array();
+        let rot = sample.rot.to_array();
+        let speed_kmh = sample.speed_kmh;
+        if log_now && speed_kmh > 0.5 {
+            info!(
+                "vehicle sync guest: id={vehicle_id:08X} pos=[{:.0},{:.0},{:.0}] mode={}",
+                pos[0],
+                pos[1],
+                pos[2],
+                if sample.extrapolating { "extrap" } else { "interp" }
+            );
+        }
         if let Some(v) = vehicles.iter_mut().find(|v| v.vehicle_id == vehicle_id) {
             v.pos_game = pos;
             v.rot_game = rot;

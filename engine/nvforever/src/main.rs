@@ -79,6 +79,7 @@ mod codemod_vehicles;
 mod vehicle_lights;
 mod vehicle_paint;
 mod vehicle_passengers;
+mod vehicle_replica;
 mod codemod_visual;
 mod codemod_weather;
 mod codemod_world_builder;

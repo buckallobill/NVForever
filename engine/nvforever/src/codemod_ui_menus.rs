@@ -796,10 +796,43 @@ fn ui_text_font_bold(font: &Handle<bevy::text::Font>, px: f32) -> TextFont {
     }
 }
 
-const MECH_ORANGE: Color = Color::srgba(1.0, 0.42, 0.24, 1.0);
-const MECH_ORANGE_HI: Color = Color::srgba(1.0, 0.72, 0.42, 1.0);
-const MECH_OWNED: Color = Color::srgba(0.68, 0.88, 0.56, 0.95);
-const MECH_DISABLED: Color = Color::srgba(0.55, 0.55, 0.55, 0.65);
+/// Built-in specialized panel layouts selected via `UiPanelSpec::title`
+/// (prefix `"layout:carousel"`, `"layout:carousel_side_l"`, `"layout:carousel_side_r"`,
+/// or `"layout:split_work"`, with an optional `|<display title>` suffix).
+/// Keeping the layout directive in `title` preserves the frozen API 0.3 WIT enum ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelLayoutKind {
+    Standard,
+    Carousel,
+    CarouselSideLeft,
+    CarouselSideRight,
+    SplitWork,
+}
+
+impl PanelLayoutKind {
+    fn from_spec(spec: &UiPanelSpec) -> Self {
+        let Some(rest) = spec.title.strip_prefix("layout:") else {
+            return Self::Standard;
+        };
+        let tag = rest.split('|').next().unwrap_or("").trim();
+        match tag {
+            "carousel" => Self::Carousel,
+            "carousel_side_l" => Self::CarouselSideLeft,
+            "carousel_side_r" => Self::CarouselSideRight,
+            "split_work" => Self::SplitWork,
+            _ => Self::Standard,
+        }
+    }
+
+    fn is_specialized(self) -> bool {
+        self != Self::Standard
+    }
+}
+
+const LAYOUT_ACCENT: Color = Color::srgba(1.0, 0.42, 0.24, 1.0);
+const LAYOUT_ACCENT_HI: Color = Color::srgba(1.0, 0.72, 0.42, 1.0);
+const LAYOUT_POSITIVE: Color = Color::srgba(0.68, 0.88, 0.56, 0.95);
+const LAYOUT_DISABLED: Color = Color::srgba(0.55, 0.55, 0.55, 0.65);
 
 fn label_text<'a>(panel: &'a LivePanel, wid: &str) -> &'a str {
     panel
@@ -812,9 +845,9 @@ fn label_text<'a>(panel: &'a LivePanel, wid: &str) -> &'a str {
         .unwrap_or("")
 }
 
-/// Full-screen Novac Mechanic Buy Carousel showroom (`4-buy-carousel.jpg`).
+/// Full-screen 3D carousel showcase layout (`layout:carousel`).
 #[allow(clippy::too_many_arguments)]
-fn rebuild_mechanic_buy_ui(
+fn rebuild_carousel_ui(
     commands: &mut Commands,
     ui_root: Entity,
     owner: &OwnerScope,
@@ -848,7 +881,7 @@ fn rebuild_mechanic_buy_ui(
         ))
         .id();
 
-    // Top bar: Caps top-right, giant centered vehicle name below it.
+    // Top bar: currency/status top-right, giant centered title below it.
     let top_area = commands
         .spawn((
             Node {
@@ -875,14 +908,14 @@ fn rebuild_mechanic_buy_ui(
     commands.spawn((
         Text::new(label_text(panel, "caps_lbl").to_owned()),
         ui_text_font_bold(font_handle, 24.0),
-        TextColor(MECH_ORANGE_HI),
+        TextColor(LAYOUT_ACCENT_HI),
         ChildOf(caps_row),
     ));
 
     commands.spawn((
         Text::new(label_text(panel, "title_lbl").to_owned()),
         ui_text_font_bold(font_handle, 58.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         TextLayout::justify(Justify::Center),
         ChildOf(top_area),
     ));
@@ -925,7 +958,7 @@ fn rebuild_mechanic_buy_ui(
     commands.spawn((
         Text::new("<"),
         ui_text_font_bold(font_handle, 88.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(prev_btn),
     ));
 
@@ -981,7 +1014,7 @@ fn rebuild_mechanic_buy_ui(
     commands.spawn((
         Text::new(">"),
         ui_text_font_bold(font_handle, 88.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(next_btn),
     ));
 
@@ -1028,7 +1061,7 @@ fn rebuild_mechanic_buy_ui(
     commands.spawn((
         Text::new("Tab back"),
         ui_text_font_bold(font_handle, 30.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(back_btn),
     ));
     let quit_btn = commands
@@ -1048,7 +1081,7 @@ fn rebuild_mechanic_buy_ui(
     commands.spawn((
         Text::new("Esc quit"),
         ui_text_font_bold(font_handle, 30.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(quit_btn),
     ));
 
@@ -1066,11 +1099,11 @@ fn rebuild_mechanic_buy_ui(
 
     let price_txt = label_text(panel, "price_lbl").to_owned();
     let price_col = if price_txt.contains("OWNED") {
-        MECH_OWNED
+        LAYOUT_POSITIVE
     } else if price_txt.contains("INSUFFICIENT") {
-        MECH_DISABLED
+        LAYOUT_DISABLED
     } else {
-        MECH_ORANGE
+        LAYOUT_ACCENT
     };
     commands.spawn((
         Text::new(price_txt),
@@ -1099,14 +1132,14 @@ fn rebuild_mechanic_buy_ui(
                 } else {
                     Color::srgba(0.12, 0.12, 0.14, 0.65)
                 }),
-                BorderColor::all(if b.enabled { MECH_ORANGE } else { MECH_DISABLED }),
+                BorderColor::all(if b.enabled { LAYOUT_ACCENT } else { LAYOUT_DISABLED }),
                 ChildOf(buy_col),
             ))
             .id();
         commands.spawn((
             Text::new(b.label.clone()),
             ui_text_font_bold(font_handle, 24.0),
-            TextColor(if b.enabled { MECH_ORANGE_HI } else { MECH_DISABLED }),
+            TextColor(if b.enabled { LAYOUT_ACCENT_HI } else { LAYOUT_DISABLED }),
             ChildOf(buy_btn),
         ));
     }
@@ -1116,7 +1149,7 @@ fn rebuild_mechanic_buy_ui(
         commands.spawn((
             Text::new(status_txt.to_owned()),
             ui_text_font_bold(font_handle, 18.0),
-            TextColor(MECH_ORANGE_HI),
+            TextColor(LAYOUT_ACCENT_HI),
             ChildOf(buy_col),
         ));
     }
@@ -1134,13 +1167,14 @@ fn rebuild_mechanic_buy_ui(
     panel.dirty = false;
 }
 
-/// Frameless side-preview panel for the Buy Carousel (`moto_mech_side_l` / `moto_mech_side_r`).
-fn rebuild_mechanic_side_preview_ui(
+/// Frameless side-preview panel for the carousel layout (`layout:carousel_side_l` / `layout:carousel_side_r`).
+fn rebuild_carousel_side_preview_ui(
     commands: &mut Commands,
     ui_root: Entity,
     owner: &OwnerScope,
     token: HandleToken,
     panel: &mut LivePanel,
+    is_left: bool,
 ) {
     let vis = if panel.visible {
         Visibility::Inherited
@@ -1166,11 +1200,7 @@ fn rebuild_mechanic_side_preview_ui(
         ))
         .id();
     if let Some((wid, live)) = panel.previews.iter().next() {
-        let btn_id = if panel.spec.panel_key == "moto_mech_side_l" {
-            "nav_prev"
-        } else {
-            "nav_next"
-        };
+        let btn_id = if is_left { "nav_prev" } else { "nav_next" };
         let frame = commands
             .spawn((
                 UiButton,
@@ -1204,9 +1234,9 @@ fn rebuild_mechanic_side_preview_ui(
     panel.dirty = false;
 }
 
-/// Novac Mechanic Work Categories / Tiers / Paint split layout (`2-work-categories.jpg`, `1-armor-tiers.jpg`).
+/// Two-column split list + live 3D preview layout (`layout:split_work`).
 #[allow(clippy::too_many_arguments)]
-fn rebuild_mechanic_work_ui(
+fn rebuild_split_work_ui(
     commands: &mut Commands,
     ui_root: Entity,
     owner: &OwnerScope,
@@ -1240,7 +1270,7 @@ fn rebuild_mechanic_work_ui(
         ))
         .id();
 
-    // Left column: Vehicle Name, Category Title, Items List, optional Hex Input + Apply, Status, and bottom legend.
+    // Left column: Title, Category Title, Items List, optional Hex Input + Apply, Status, and bottom legend.
     let left_col = commands
         .spawn((
             Node {
@@ -1271,7 +1301,7 @@ fn rebuild_mechanic_work_ui(
     commands.spawn((
         Text::new(label_text(panel, "title_lbl").to_owned()),
         ui_text_font_bold(font_handle, 54.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(top_stack),
     ));
 
@@ -1280,12 +1310,12 @@ fn rebuild_mechanic_work_ui(
         commands.spawn((
             Text::new(cat_txt.to_owned()),
             ui_text_font_bold(font_handle, 34.0),
-            TextColor(MECH_ORANGE_HI),
+            TextColor(LAYOUT_ACCENT_HI),
             ChildOf(top_stack),
         ));
     }
 
-    // Optional wear-stage tabs row on the PAINT page.
+    // Optional stage/variant tabs row.
     if let Some(w) = panel.widgets.get("stage_tabs") {
         if let UiWidgetKind::Tabs(t) = &w.kind {
             let tab_bar = commands
@@ -1322,14 +1352,14 @@ fn rebuild_mechanic_work_ui(
                         } else {
                             Color::srgba(0.06, 0.06, 0.08, 0.72)
                         }),
-                        BorderColor::all(if active { MECH_ORANGE } else { Color::srgba(0.45, 0.30, 0.22, 0.8) }),
+                        BorderColor::all(if active { LAYOUT_ACCENT } else { Color::srgba(0.45, 0.30, 0.22, 0.8) }),
                         ChildOf(tab_bar),
                     ))
                     .id();
                 commands.spawn((
                     Text::new(lbl.clone()),
                     ui_text_font_bold(font_handle, 17.0),
-                    TextColor(if active { MECH_ORANGE_HI } else { MECH_ORANGE }),
+                    TextColor(if active { LAYOUT_ACCENT_HI } else { LAYOUT_ACCENT }),
                     ChildOf(tb),
                 ));
             }
@@ -1363,13 +1393,13 @@ fn rebuild_mechanic_work_ui(
                 let is_unaffordable = badge_s.starts_with("NO CAPS")
                     || badge_s.starts_with("LOCKED");
                 let label_color = if is_unaffordable {
-                    MECH_DISABLED
+                    LAYOUT_DISABLED
                 } else if is_owned {
-                    MECH_OWNED
+                    LAYOUT_POSITIVE
                 } else if selected {
-                    MECH_ORANGE_HI
+                    LAYOUT_ACCENT_HI
                 } else {
-                    MECH_ORANGE
+                    LAYOUT_ACCENT
                 };
                 let row = commands
                     .spawn((
@@ -1394,7 +1424,7 @@ fn rebuild_mechanic_work_ui(
                         } else {
                             Color::srgba(0.0, 0.0, 0.0, 0.20)
                         }),
-                        BorderColor::all(if selected { MECH_ORANGE_HI } else { Color::NONE }),
+                        BorderColor::all(if selected { LAYOUT_ACCENT_HI } else { Color::NONE }),
                         ChildOf(list_box),
                     ))
                     .id();
@@ -1419,7 +1449,7 @@ fn rebuild_mechanic_work_ui(
                             Text::new(sub.clone()),
                             ui_text_font_bold(font_handle, 14.0),
                             TextColor(if is_unaffordable {
-                                MECH_DISABLED
+                                LAYOUT_DISABLED
                             } else {
                                 Color::srgba(0.92, 0.76, 0.62, 0.90)
                             }),
@@ -1436,11 +1466,11 @@ fn rebuild_mechanic_work_ui(
                         Text::new(display_badge.to_owned()),
                         ui_text_font_bold(font_handle, 22.0),
                         TextColor(if is_unaffordable {
-                            MECH_DISABLED
+                            LAYOUT_DISABLED
                         } else if is_owned {
-                            MECH_OWNED
+                            LAYOUT_POSITIVE
                         } else {
-                            MECH_ORANGE_HI
+                            LAYOUT_ACCENT_HI
                         }),
                         ChildOf(row),
                     ));
@@ -1449,7 +1479,7 @@ fn rebuild_mechanic_work_ui(
         }
     }
 
-    // Optional custom hex input + apply paint button (on PAINT page).
+    // Optional custom hex input + apply button.
     if let Some(w) = panel.widgets.get("hex_input") {
         if let UiWidgetKind::TextInput(ti) = &w.kind {
             let is_focused = focused.is_some_and(|f| {
@@ -1473,7 +1503,7 @@ fn rebuild_mechanic_work_ui(
                         ..default()
                     },
                     BackgroundColor(Color::srgba(0.05, 0.05, 0.07, 0.88)),
-                    BorderColor::all(if is_focused { MECH_ORANGE_HI } else { MECH_ORANGE }),
+                    BorderColor::all(if is_focused { LAYOUT_ACCENT_HI } else { LAYOUT_ACCENT }),
                     ChildOf(top_stack),
                 ))
                 .id();
@@ -1481,7 +1511,7 @@ fn rebuild_mechanic_work_ui(
                 commands.spawn((
                     Text::new(ti.label.clone()),
                     ui_text_font_bold(font_handle, 13.0),
-                    TextColor(MECH_ORANGE),
+                    TextColor(LAYOUT_ACCENT),
                     ChildOf(wrap),
                 ));
             }
@@ -1500,7 +1530,7 @@ fn rebuild_mechanic_work_ui(
                 Text::new(shown),
                 ui_text_font_bold(font_handle, 18.0),
                 TextColor(if ti.text.is_empty() {
-                    MECH_DISABLED
+                    LAYOUT_DISABLED
                 } else {
                     Color::WHITE
                 }),
@@ -1529,14 +1559,14 @@ fn rebuild_mechanic_work_ui(
                 } else {
                     Color::srgba(0.12, 0.12, 0.14, 0.65)
                 }),
-                BorderColor::all(if b.enabled { MECH_ORANGE } else { MECH_DISABLED }),
+                BorderColor::all(if b.enabled { LAYOUT_ACCENT } else { LAYOUT_DISABLED }),
                 ChildOf(top_stack),
             ))
             .id();
         commands.spawn((
             Text::new(b.label.clone()),
             ui_text_font_bold(font_handle, 20.0),
-            TextColor(if b.enabled { MECH_ORANGE_HI } else { MECH_DISABLED }),
+            TextColor(if b.enabled { LAYOUT_ACCENT_HI } else { LAYOUT_DISABLED }),
             ChildOf(abtn),
         ));
     }
@@ -1546,12 +1576,12 @@ fn rebuild_mechanic_work_ui(
         commands.spawn((
             Text::new(status_txt.to_owned()),
             ui_text_font_bold(font_handle, 17.0),
-            TextColor(MECH_ORANGE_HI),
+            TextColor(LAYOUT_ACCENT_HI),
             ChildOf(top_stack),
         ));
     }
 
-    // Bottom-left legend (`Tab back` / `Esc quit` + caps).
+    // Bottom-left legend (`Tab back` / `Esc quit` + balance).
     let bottom_stack = commands
         .spawn((
             Node {
@@ -1567,7 +1597,7 @@ fn rebuild_mechanic_work_ui(
         commands.spawn((
             Text::new(caps_txt.to_owned()),
             ui_text_font_bold(font_handle, 20.0),
-            TextColor(MECH_ORANGE_HI),
+            TextColor(LAYOUT_ACCENT_HI),
             ChildOf(bottom_stack),
         ));
     }
@@ -1589,7 +1619,7 @@ fn rebuild_mechanic_work_ui(
     commands.spawn((
         Text::new("Tab back"),
         ui_text_font_bold(font_handle, 30.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(back_btn),
     ));
     let quit_btn = commands
@@ -1609,11 +1639,11 @@ fn rebuild_mechanic_work_ui(
     commands.spawn((
         Text::new("Esc quit"),
         ui_text_font_bold(font_handle, 30.0),
-        TextColor(MECH_ORANGE),
+        TextColor(LAYOUT_ACCENT),
         ChildOf(quit_btn),
     ));
 
-    // Right column: live rotating 3D vehicle preview (live-painted through Part A).
+    // Right column: live rotating 3D preview.
     let right_col = commands
         .spawn((
             UiButton,
@@ -1665,17 +1695,24 @@ fn rebuild_panel_ui(
     if let Some(old_root) = panel.root_entity.take() {
         commands.entity(old_root).try_despawn();
     }
-    if panel.spec.panel_key == "moto_mech_buy" {
-        rebuild_mechanic_buy_ui(commands, ui_root, owner, token, panel, font_handle);
-        return;
-    }
-    if panel.spec.panel_key == "moto_mech_work" {
-        rebuild_mechanic_work_ui(commands, ui_root, owner, token, panel, focused, font_handle);
-        return;
-    }
-    if panel.spec.panel_key == "moto_mech_side_l" || panel.spec.panel_key == "moto_mech_side_r" {
-        rebuild_mechanic_side_preview_ui(commands, ui_root, owner, token, panel);
-        return;
+    match PanelLayoutKind::from_spec(&panel.spec) {
+        PanelLayoutKind::Carousel => {
+            rebuild_carousel_ui(commands, ui_root, owner, token, panel, font_handle);
+            return;
+        }
+        PanelLayoutKind::SplitWork => {
+            rebuild_split_work_ui(commands, ui_root, owner, token, panel, focused, font_handle);
+            return;
+        }
+        PanelLayoutKind::CarouselSideLeft => {
+            rebuild_carousel_side_preview_ui(commands, ui_root, owner, token, panel, true);
+            return;
+        }
+        PanelLayoutKind::CarouselSideRight => {
+            rebuild_carousel_side_preview_ui(commands, ui_root, owner, token, panel, false);
+            return;
+        }
+        PanelLayoutKind::Standard => {}
     }
     let border_col = rgba_to_color(panel.spec.border_color);
     let accent_col = rgba_to_color(panel.spec.accent_color);
@@ -2957,11 +2994,11 @@ fn ui_menus_mouse_input_system(
         }
     }
 
-    // ScrollList item selection (on mechanic menus, clicking a list row selects & activates).
+    // ScrollList item selection (on specialized full-screen layouts, clicking a list row selects & activates).
     for (interaction, marker) in &list_q {
         if *interaction == PointerState::Pressed {
             if let Some(panel) = state.panels.get_mut(&(marker.owner.clone(), marker.token)) {
-                let activate_on_click = panel.spec.panel_key.starts_with("moto_mech_");
+                let activate_on_click = PanelLayoutKind::from_spec(&panel.spec).is_specialized();
                 if let Some(w) = panel.widgets.get_mut(&marker.widget_id) {
                     if let UiWidgetKind::ScrollList(sl) = &mut w.kind {
                         sl.selected_id = Some(marker.item_id.clone());
@@ -3320,7 +3357,7 @@ fn ui_menus_keyboard_gamepad_system(
         if state
             .panels
             .get(&panel_key)
-            .is_some_and(|p| p.spec.panel_key.starts_with("moto_mech_"))
+            .is_some_and(|p| PanelLayoutKind::from_spec(&p.spec).is_specialized())
         {
             state.focused = None;
             if let Some(panel) = state.panels.get_mut(&panel_key) {
@@ -3332,13 +3369,13 @@ fn ui_menus_keyboard_gamepad_system(
         key_events.clear();
     }
 
-    // Mechanic showroom & work-screen direct navigation (`Tab` back, `A`/`D`/Left/Right carousel,
+    // Specialized carousel & split-work direct navigation (`Tab` back, `A`/`D`/Left/Right carousel,
     // `W`/`S`/Up/Down list, `E`/Enter/PadA confirm).
-    let is_mech_panel = state
+    let is_specialized_panel = state
         .panels
         .get(&panel_key)
-        .is_some_and(|p| p.spec.panel_key.starts_with("moto_mech_"));
-    if is_mech_panel {
+        .is_some_and(|p| PanelLayoutKind::from_spec(&p.spec).is_specialized());
+    if is_specialized_panel {
         if keys.just_pressed(KeyCode::Tab) {
             if let Some(panel) = state.panels.get(&panel_key) {
                 push_ui_event(
@@ -3362,16 +3399,16 @@ fn ui_menus_keyboard_gamepad_system(
                 .values()
                 .any(|w| matches!(w.kind, UiWidgetKind::Tabs(_)))
         });
-        let mech_left = keys.just_pressed(KeyCode::KeyA)
+        let nav_left = keys.just_pressed(KeyCode::KeyA)
             || keys.just_pressed(KeyCode::ArrowLeft)
             || pad_left
             || (!has_tabs && pad_lb);
-        let mech_right = keys.just_pressed(KeyCode::KeyD)
+        let nav_right = keys.just_pressed(KeyCode::KeyD)
             || keys.just_pressed(KeyCode::ArrowRight)
             || pad_right
             || (!has_tabs && pad_rb);
-        if mech_left || mech_right {
-            let wid = if mech_left { "nav_prev" } else { "nav_next" };
+        if nav_left || nav_right {
+            let wid = if nav_left { "nav_prev" } else { "nav_next" };
             if let Some(panel) = state.panels.get(&panel_key) {
                 if panel.widgets.contains_key(wid) {
                     push_ui_event(
@@ -3391,7 +3428,7 @@ fn ui_menus_keyboard_gamepad_system(
                 }
             }
         }
-        // Auto-focus `menu_list` when present on mechanic work screens so W/S/Up/Down/E/Enter work immediately.
+        // Auto-focus `menu_list` when present on specialized split-work screens so W/S/Up/Down/E/Enter work immediately.
         if state
             .panels
             .get(&panel_key)
@@ -3478,6 +3515,7 @@ fn ui_menus_keyboard_gamepad_system(
                 let active_tab = panel.active_tab;
                 let panel_visible = panel.visible;
                 let panel_key_str = panel.spec.panel_key.clone();
+                let is_specialized_layout = PanelLayoutKind::from_spec(&panel.spec).is_specialized();
                 if panel_visible {
                     let mut list_scroll_update: Option<(String, usize)> = None;
                     if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
@@ -3521,7 +3559,7 @@ fn ui_menus_keyboard_gamepad_system(
                                     };
                                     let next_id = sl.items[next_idx].id.clone();
                                     sl.selected_id = Some(next_id.clone());
-                                    let row_h = if panel_key_str.starts_with("moto_mech_") {
+                                    let row_h = if is_specialized_layout {
                                         44.0
                                     } else {
                                         34.0
@@ -3606,6 +3644,7 @@ fn ui_menus_keyboard_gamepad_system(
                 let active_tab = panel.active_tab;
                 let panel_visible = panel.visible;
                 let panel_key_str = panel.spec.panel_key.clone();
+                let is_specialized_layout = PanelLayoutKind::from_spec(&panel.spec).is_specialized();
                 if panel_visible {
                     if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
                         if w.parent_tab.is_none_or(|t| t == active_tab) {
@@ -4254,5 +4293,35 @@ mod tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
         assert!(bridge.drain_pending_events().is_empty());
         assert!(app.world().resource::<CodemodUiMenusState>().focused.is_none());
+    }
+
+    #[test]
+    fn specialized_layout_kind_parsed_from_title_directive() {
+        let mut spec = UiPanelSpec {
+            panel_key: "any_mod_panel".into(),
+            title: "Standard Panel".into(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            modal: true,
+            layout: UiLayoutMode::FlexColumn,
+            grid_columns: 2,
+            bg_color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            border_color: Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },
+            accent_color: Rgba { r: 1.0, g: 0.5, b: 0.0, a: 1.0 },
+            visible: true,
+        };
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Standard);
+        spec.title = "layout:carousel|BUY".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Carousel);
+        spec.title = "layout:carousel_side_l".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::CarouselSideLeft);
+        spec.title = "layout:carousel_side_r".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::CarouselSideRight);
+        spec.title = "layout:split_work|WORK".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::SplitWork);
+        spec.title = "layout:unknown".into();
+        assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Standard);
     }
 }
