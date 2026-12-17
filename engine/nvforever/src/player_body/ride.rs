@@ -1764,6 +1764,24 @@ fn rider_test_skeleton() -> Arc<PreparedSkeleton> {
     })
 }
 
+#[cfg(test)]
+pub(crate) fn posed_test_rider(pose: RidePose) -> (Animator, Transform) {
+    let skel = rider_test_skeleton();
+    let nodes = vec![Entity::PLACEHOLDER; skel.locals.len()];
+    let mut a = Animator::new(skel, nodes, None);
+    // The walking solver reads the bind heights of the hands, hips and ankles.
+    let bind_world = (0..a.locals.len()).map(|i| a.model_space(i)).collect();
+    Arc::get_mut(&mut a.skel).unwrap().bind_world = bind_world;
+    let mut root = Transform::IDENTITY;
+    let surface = BikeSurface::from_mesh(
+        &Mesh::from(Cuboid::new(1.8, 0.858, 0.28)),
+        Affine3A::from_translation(Vec3::Y * 0.429),
+    ).unwrap();
+    assert!(pose_third_body(&mut a, &mut root, pose, None, None, 1.0,
+        pose.bike_frame, life(pose), Some(&surface)).0);
+    (a, root)
+}
+
 #[test]
 fn leg_probes_catch_a_narrow_obstruction_between_midpoint_and_ankle() {
     let surface = BikeSurface::from_mesh(
