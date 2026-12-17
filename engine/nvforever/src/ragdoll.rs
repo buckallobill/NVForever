@@ -357,7 +357,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -402,6 +402,9 @@ pub struct Corpse {
     /// The velocity its bodies start with (game units a second, game space): a knockdown's
     /// shove (`knockouts.rs`); used once.
     pub velocity: [f32; 3],
+    /// Optional rigid-body launch `(pivot, angvel)` (game units, rad/s) applied on top of
+    /// [`Self::velocity`] via `PhysWorld::set_ragdoll_rigid_velocity`; used once.
+    pub rigid: Option<([f32; 3], [f32; 3])>,
     /// The bones hold the pose the ragdoll went to sleep in.
     settled: bool,
     lifts: u8,
@@ -668,12 +671,13 @@ fn start(
             Some(s) => s.iter().copied().collect(),
             None => c.bones.iter().map(|&b| global(rig.nodes[b]).map(|g| game_iso(&g.affine()))).collect(),
         };
+        let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
+        let raw_z0 = nodes[0].translation[2];
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
         // that shell, or it never settles.
         let lift = if stored.is_some() { 0.0 } else { phys.drawn_sink_of(rig.reference) };
-        let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
-        let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
+        let nodes: Vec<Iso> = nodes.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect();
         if !phys.ready_at(nodes[0].translation) {
             continue;
         }
@@ -701,6 +705,7 @@ fn start(
         }
         let (nodes, dropped) = if falling { set_down(&mut phys, rig.reference, nodes) } else { (nodes, false) };
         let (nodes, lifted) = out_of_terrain(&mut phys, rig.reference, &c, nodes, stored.is_some() && !dropped);
+        let z_shift = nodes[0].translation[2] - raw_z0;
         let parts = body_parts(rig, &c, limbs);
         // A saved pose lifted out of the ground starts awake, to come down onto it: held at
         // rest it would hover where it was lifted to. So does a designer's pose on a
@@ -712,6 +717,7 @@ fn start(
             info!("ragdoll: actor {:08X} starts awake from the pose its reference stores, to settle: a skeleton the stored poses' reading was not checked on", rig.reference);
         }
         let velocity = std::mem::take(&mut c.velocity);
+        let rigid = c.rigid.take();
         let start = RagdollStart { form_id: rig.reference, ragdoll: &c.data, scale, nodes: &nodes, velocity, parts: &parts, asleep };
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the
@@ -743,6 +749,10 @@ fn start(
             }
             continue;
         }
+        if let Some((mut pivot, angvel)) = rigid.filter(|_| !asleep) {
+            pivot[2] += z_shift;
+            phys.world.set_ragdoll_rigid_velocity(rig.reference, pivot, velocity, angvel);
+        }
         c.live = true;
         c.place = Some((phys.space, phys.worldspace));
         // Its sinking is logged again for this start (`note_sinking`).
@@ -758,7 +768,8 @@ fn start(
         c.settle = None;
         c.hits = 0;
         c.settle_contacts = None;
-        c.capped = if lifted || dropped || c.lifts > 0 { LIFTED_TIME } else { 0.0 };
+        let launched = velocity != [0.0; 3] || rigid.is_some();
+        c.capped = if !launched && (lifted || dropped || c.lifts > 0) { LIFTED_TIME } else { 0.0 };
         ragdolls.falling.remove(&rig.reference);
         if let Some(m) = ragdolls.calm.get_mut(&rig.reference) {
             m.wake_breakers.clear();

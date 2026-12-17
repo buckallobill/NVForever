@@ -1050,6 +1050,33 @@ impl PhysWorld {
         true
     }
 
+    /// Give every dynamic body of actor `form_id`'s ragdoll the rigid-body velocity field
+    /// `linvel + angvel × (body_com - pivot)` (game units per second, radians per second,
+    /// pivot in game units) and angular velocity `angvel`. Used when launching a ragdoll
+    /// from a moving, turning frame so linear and angular momentum carry without clamping.
+    pub fn set_ragdoll_rigid_velocity(&mut self, form_id: u32, pivot: [f32; 3], linvel: [f32; 3], angvel: [f32; 3]) -> bool {
+        let Some(r) = self.ragdolls.get(&form_id).filter(|r| !r.at_rest) else { return false };
+        let k = self.k;
+        let v0 = vec3(linvel) * k;
+        let w = vec3(angvel);
+        let p0 = vec3(pivot) * k;
+        if !(v0.is_finite() && w.is_finite() && p0.is_finite()) {
+            return false;
+        }
+        let mut any = false;
+        for &h in r.bodies.iter().flatten() {
+            let Some(body) = self.w.bodies.get_mut(h) else { continue };
+            if !body.is_dynamic() {
+                continue;
+            }
+            let r_arm = body.center_of_mass() - p0;
+            body.set_linvel(v0 + w.cross(r_arm), true);
+            body.set_angvel(w, true);
+            any = true;
+        }
+        any
+    }
+
     /// Slow every body of actor `form_id`'s ragdoll moving faster than `max` game units a
     /// second down to `max`, and its spin to `max_spin` radians a second. Returns how many
     /// bodies were slowed (0 without a ragdoll, or one held at rest).
@@ -1149,5 +1176,49 @@ mod query_refresh_lifecycle_tests {
         world.w.bodies[handle].set_enabled(true);world.mark_dirty_bodies();world.update_queries();
         assert!(world.w.bodies[handle].is_enabled());assert_eq!(world.steps(),steps);
         assert_eq!(world.ref_bodies(99)[0],body);assert_eq!(world.stats().bodies_awake,1);
+    }
+
+    #[test]
+    fn rigid_velocity_carries_linear_and_angular_momentum_per_body() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        let mut world = PhysWorld::new(crate::PhysParams::default());
+        let make = |name: &str| RagdollBody {
+            object: CollisionObject {
+                node: Some(name.into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: layers::BIPED,
+                mass: 10.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 8.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![make("pelvis"), make("head")], joints: vec![], problems: vec![] });
+        let pelvis = Iso { translation: [0.0, 0.0, 50.0], rotation: Iso::IDENTITY.rotation };
+        let head = Iso { translation: [0.0, 0.0, 85.0], rotation: Iso::IDENTITY.rotation };
+        let report = world.add_ragdoll(&RagdollStart { form_id: 0x14, ragdoll: &rag, scale: 1.0, nodes: &[pelvis, head], velocity: [0.0; 3], parts: &[], asleep: false });
+        assert_eq!(report.bodies, 2);
+        // High speed (2000 u/s) + forward pitch-over spin (6 rad/s about +Y): no clamp under 3000 u/s.
+        assert!(world.set_ragdoll_rigid_velocity(0x14, [0.0, 0.0, 50.0], [2000.0, 0.0, 200.0], [0.0, 6.0, 0.0]));
+        let nodes = world.ragdoll_nodes(0x14).unwrap();
+        let vp = nodes[0].unwrap().linvel;
+        let vh = nodes[1].unwrap().linvel;
+        let head_body = world.ragdolls[&0x14].bodies[1].unwrap();
+        let wh = world.w.bodies[head_body].angvel();
+        assert!((vp[0] - 2000.0).abs() < 0.1 && (vp[2] - 200.0).abs() < 0.1, "{vp:?}");
+        // Head is 35 units above pivot: +6 * 35 = +210 u/s forward.
+        assert!((vh[0] - 2210.0).abs() < 0.5 && (vh[2] - 200.0).abs() < 0.1, "{vh:?}");
+        assert!((wh.y - 6.0).abs() < 1e-4, "{wh:?}");
     }
 }

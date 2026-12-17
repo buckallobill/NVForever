@@ -39,6 +39,7 @@ use bevy::prelude::*;
 use fnv_game::idles::IdleSource;
 use fnv_sim::FormId;
 use nvf_assets::data::GameData;
+use nvf_play::codemod_ride::{RidePose, RideToggle};
 use nvf_play::control::{PlayerControl, Pov};
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
@@ -51,6 +52,14 @@ pub const RISE_MAX: f32 = 4.0;
 /// The get-up idles, by side (face up, face down) [observed: FalloutNV.esm IDLE records,
 /// unconscious.md §1].
 pub const GETUP_IDLES: [&str; 2] = ["GetUpFaceUp", "GetUpFaceDown"];
+
+/// Trunk speed (game units/s) below which a bike-crash ragdoll counts as stopped by
+/// friction so the knockdown's normal lying timer can begin [design].
+const CRASH_STOP_SPEED: f32 = 35.0;
+/// Earliest game seconds after a bike crash before the slide-hold can release [design].
+const CRASH_MIN_FLIGHT: f32 = 0.25;
+/// Longest game seconds a bike crash delays the lying timer while sliding [design].
+const CRASH_MAX_SLIDE: f32 = crate::ragdoll::MAX_AWAKE;
 
 /// The player's knockdown on screen.
 #[derive(Resource, Default)]
@@ -70,6 +79,9 @@ pub struct PlayerKnockdown {
     pub revived: bool,
     /// The knockdown being started is that revive's.
     reviving: bool,
+    /// One-shot seated riding pose (and bike root) for the frame a bike crash starts,
+    /// consumed by `player_body::drive_body` so the ragdoll begins from the seat pose.
+    crash_pose: Option<(RidePose, Entity)>,
 }
 
 impl PlayerKnockdown {
@@ -112,6 +124,10 @@ impl PlayerKnockdown {
     pub fn third_person_view(&self, control: &PlayerControl) -> bool {
         control.third_person_view() || self.camera_outside()
     }
+
+    pub(crate) fn take_crash_pose(&mut self) -> Option<(RidePose, Entity)> {
+        self.crash_pose.take()
+    }
 }
 
 struct Down {
@@ -134,6 +150,10 @@ struct Down {
     face_up: Option<bool>,
     /// A co-op revive's knockdown.
     revive: bool,
+    /// Bike crash: hold the knockdown timer until friction stops the sliding body.
+    slide_hold: bool,
+    /// Game seconds spent in the bike-crash flight/slide.
+    slide_time: f32,
 }
 
 impl Down {
@@ -218,7 +238,7 @@ pub fn lay_over(feet: [f32; 3], heading: f32, got: ([f32; 3], [f32; 3]), want: (
 #[allow(clippy::too_many_arguments)]
 fn watch(
     mut commands: Commands,
-    real: Res<Time<Real>>,
+    (real, time): (Res<Time<Real>>, Res<Time>),
     mut script: Option<ResMut<ScriptState>>,
     mut control: ResMut<PlayerControl>,
     body: Res<PlayerBody>,
@@ -229,7 +249,7 @@ fn watch(
     mut kd: ResMut<PlayerKnockdown>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
-    idles: Option<Res<crate::idles::PlayerIdles>>,
+    (idles, mut ride): (Option<Res<crate::idles::PlayerIdles>>, Option<ResMut<RideToggle>>),
 ) {
     let me = FormId::PLAYER_REF;
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
@@ -248,6 +268,7 @@ fn watch(
     let knocked = rt.game.knockout(me);
     // Killed while down, or the knockdown gone (a load, ResurrectActor): let go.
     if kd.down.is_some() && (rt.game.is_dead(me) || death.down() || knocked.is_none()) {
+        kd.crash_pose = None;
         let d = kd.down.take().expect("checked");
         if !rt.game.is_dead(me) {
             d.view_back(&mut control);
@@ -282,9 +303,14 @@ fn watch(
         ragdolls.rest.remove(&me.0);
         let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
         let mut corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
+        let crash = ride.as_deref_mut().and_then(RideToggle::take_crash);
         let shove = rt.game.take_shove(me);
         if let (Some((_, c, _)), Some(v)) = (corpse.as_mut(), shove) {
             c.velocity = v;
+        }
+        if let (Some((_, c, _)), Some(cr)) = (corpse.as_mut(), crash) {
+            c.rigid = Some((cr.pivot, cr.angvel));
+            kd.crash_pose = Some((cr.pose, cr.root));
         }
         let body = corpse.map(|(root, c, rig)| {
             commands.entity(root).insert((PlayerRig(rig.clone()), c));
@@ -318,13 +344,39 @@ fn watch(
         if chase.is_some() {
             info!("player knockdown: a revive: the camera follows the body");
         }
-        kd.down = Some(Down { was_first: was_first && body.is_some(), outside: !was_first, body, phase: Phase::Lying, real: 0.0, held, chase, face_up: None, revive: reviving });
+        kd.down = Some(Down {
+            was_first: was_first && body.is_some(),
+            outside: !was_first,
+            slide_hold: crash.is_some() && body.is_some(),
+            slide_time: 0.0,
+            body,
+            phase: Phase::Lying,
+            real: 0.0,
+            held,
+            chase,
+            face_up: None,
+            revive: reviving,
+        });
         return;
     }
     let d = kd.down.as_mut().expect("checked");
     d.real += real.delta_secs();
     match &mut d.phase {
         Phase::Lying if k.lying() => {
+            if d.slide_hold {
+                d.slide_time += time.delta_secs();
+                let stopped = phys.as_deref().is_some_and(|p| {
+                    p.world.ragdoll_center_speed(me.0).is_some_and(|v| {
+                        (p.world.ragdoll_asleep(me.0) || v <= CRASH_STOP_SPEED)
+                            && d.slide_time >= CRASH_MIN_FLIGHT
+                    })
+                });
+                if stopped || d.slide_time >= CRASH_MAX_SLIDE {
+                    d.slide_hold = false;
+                } else {
+                    rt.game.hold_knockdown(me);
+                }
+            }
             if let Some(dv) = rt.game.take_shove(me) {
                 if let Some((pelvis, _)) = d.body.as_ref().and_then(|(_, rig)| pelvis_head(rig, &globals)) {
                     pushes.write(nvf_play::combat::ActorPush { form_id: me.0, point: pelvis, dv });
@@ -523,7 +575,7 @@ mod tests {
 
     fn down(chase: Option<(Vec2, Option<Transform>)>, phase: Phase) -> PlayerKnockdown {
         let revive = chase.is_some();
-        PlayerKnockdown { down: Some(Down { was_first: true, outside: false, body: None, phase, real: 0.0, held: None, chase, face_up: None, revive }), ..default() }
+        PlayerKnockdown { down: Some(Down { was_first: true, outside: false, body: None, phase, real: 0.0, held: None, chase, face_up: None, revive, slide_hold: false, slide_time: 0.0 }), ..default() }
     }
 
     /// Revived from first person: the held controls keep the player's own view in first
