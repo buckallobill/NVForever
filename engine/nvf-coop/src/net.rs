@@ -568,6 +568,9 @@ pub const MAX_VEHICLE_LIGHTS: usize = 8;
 /// Maximum synced vehicle seat assignments carried in one [`PlayerState`].
 pub const MAX_VEHICLE_SEATS: usize = 16;
 
+/// Maximum synced vehicle paint states carried in one [`PlayerState`].
+pub const MAX_VEHICLE_PAINTS: usize = 8;
+
 /// Maximum seat index supported by [`VehicleSeatSync`].
 pub const MAX_VEHICLE_SEAT_INDEX: u8 = 7;
 
@@ -576,6 +579,28 @@ const VEHICLE_LIGHTS_TAG: u8 = 0x56;
 
 /// Trailing tag byte marking optional vehicle seat assignments at the end of `Msg::State`.
 const VEHICLE_SEATS_TAG: u8 = 0x57;
+
+/// Trailing tag byte marking optional vehicle paint states at the end of `Msg::State`.
+const VEHICLE_PAINTS_TAG: u8 = 0x58;
+
+/// Synced paint state (sRGB color + wear stage 1..=4) for one mod vehicle, carried on
+/// [`PlayerState`] by the host so co-op guests and late joiners see the same paint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehiclePaintSync {
+    /// Stable non-zero vehicle identifier (`vehicle_id_for(label, ordinal)`).
+    pub vehicle_id: u32,
+    /// Paint color in sRGB `0..=255`.
+    pub rgb: [u8; 3],
+    /// Wear stage `1..=4` (`01_light` .. `04_heavy`).
+    pub stage: u8,
+}
+
+impl VehiclePaintSync {
+    /// Whether this entry satisfies the protocol's wire bounds.
+    pub fn is_valid(self) -> bool {
+        self.vehicle_id != 0 && (1..=4).contains(&self.stage)
+    }
+}
 
 /// [`VehicleSeatSync::occupant_kind`] values.
 pub mod vehicle_occupant_kind {
@@ -695,6 +720,11 @@ pub struct PlayerState {
     /// motorcycle seat. Omitted on the wire when `vehicle_seats_len == 0`.
     pub vehicle_seats: [VehicleSeatSync; MAX_VEHICLE_SEATS],
     pub vehicle_seats_len: u8,
+    /// Synced host-authoritative vehicle paint states (first `vehicle_paints_len` entries).
+    /// Carried on `Msg::State` so every client and late joiner sees each vehicle's paint color
+    /// and wear stage. Omitted on the wire when `vehicle_paints_len == 0`.
+    pub vehicle_paints: [VehiclePaintSync; MAX_VEHICLE_PAINTS],
+    pub vehicle_paints_len: u8,
 }
 
 /// A player's flashlight as it goes to the others: the light the sender's own game draws
@@ -805,6 +835,8 @@ impl PlayerState {
             vehicle_lights_len: 0,
             vehicle_seats: [VehicleSeatSync::default(); MAX_VEHICLE_SEATS],
             vehicle_seats_len: 0,
+            vehicle_paints: [VehiclePaintSync::default(); MAX_VEHICLE_PAINTS],
+            vehicle_paints_len: 0,
         }
     }
 
@@ -843,6 +875,23 @@ impl PlayerState {
             n += 1;
         }
         self.vehicle_seats_len = n as u8;
+    }
+
+    pub fn vehicle_paints(&self) -> &[VehiclePaintSync] {
+        &self.vehicle_paints[..(self.vehicle_paints_len as usize).min(MAX_VEHICLE_PAINTS)]
+    }
+
+    pub fn set_vehicle_paints(&mut self, entries: &[VehiclePaintSync]) {
+        self.vehicle_paints = [VehiclePaintSync::default(); MAX_VEHICLE_PAINTS];
+        let mut n = 0usize;
+        for &entry in entries {
+            if !entry.is_valid() || n >= MAX_VEHICLE_PAINTS {
+                continue;
+            }
+            self.vehicle_paints[n] = entry;
+            n += 1;
+        }
+        self.vehicle_paints_len = n as u8;
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -3259,6 +3308,16 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                     b.extend_from_slice(&vs.occupant_id.to_le_bytes());
                 }
             }
+            let vpaints = state.vehicle_paints();
+            if !vpaints.is_empty() {
+                b.push(VEHICLE_PAINTS_TAG);
+                b.push(vpaints.len() as u8);
+                for vp in vpaints {
+                    b.extend_from_slice(&vp.vehicle_id.to_le_bytes());
+                    b.extend_from_slice(&vp.rgb);
+                    b.push(vp.stage);
+                }
+            }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
         // An empty body on the host-restart lane (#5908).
@@ -3522,6 +3581,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             }
             let mut seen_vlights = false;
             let mut seen_vseats = false;
+            let mut seen_vpaints = false;
             while !r.0.is_empty() {
                 match r.u8()? {
                     VEHICLE_LIGHTS_TAG if !seen_vlights => {
@@ -3559,6 +3619,25 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                             *vs = entry;
                         }
                         state.vehicle_seats_len = sn as u8;
+                    }
+                    VEHICLE_PAINTS_TAG if !seen_vpaints => {
+                        seen_vpaints = true;
+                        let pn = r.u8()? as usize;
+                        if pn == 0 || pn > MAX_VEHICLE_PAINTS {
+                            return None;
+                        }
+                        for vp in &mut state.vehicle_paints[..pn] {
+                            let entry = VehiclePaintSync {
+                                vehicle_id: r.u32()?,
+                                rgb: [r.u8()?, r.u8()?, r.u8()?],
+                                stage: r.u8()?,
+                            };
+                            if !entry.is_valid() {
+                                return None;
+                            }
+                            *vp = entry;
+                        }
+                        state.vehicle_paints_len = pn as u8;
                     }
                     _ => return None,
                 }
@@ -5730,5 +5809,53 @@ mod tests {
         // Leaving resets the receiver's sequence state for that peer.
         host.push_event(Event::Left(1));
         assert!(host.item_use_in.take(1, 0, clock));
+    }
+
+    #[test]
+    fn vehicle_paints_wire_roundtrip_alongside_lights_and_seats() {
+        let mut s = PlayerState::at(Place::Exterior(0xA001), [120.0, -45.0, 10.0], 1.25);
+        s.set_vehicle_lights(&[VehicleLightSync {
+            vehicle_id: 0x1122_3344,
+            mask: vehicle_light_mask::HEAD_LOW | vehicle_light_mask::BRAKE,
+        }]);
+        s.set_vehicle_seats(&[VehicleSeatSync {
+            vehicle_id: 0x1122_3344,
+            seat_index: 0,
+            occupant_kind: vehicle_occupant_kind::PLAYER,
+            occupant_id: 0,
+        }]);
+        s.set_vehicle_paints(&[
+            VehiclePaintSync {
+                vehicle_id: 0x1122_3344,
+                rgb: [164, 53, 47],
+                stage: 2,
+            },
+            VehiclePaintSync {
+                vehicle_id: 0x5566_7788,
+                rgb: [69, 113, 119],
+                stage: 4,
+            },
+        ]);
+        let msg = Msg::State { id: 0, seq: 7, state: s };
+        let bytes = encode(&msg);
+        let decoded = decode(&bytes).expect("decode vehicle paints state");
+        assert_eq!(decoded, msg);
+        if let Msg::State { state, .. } = decoded {
+            assert_eq!(
+                state.vehicle_paints(),
+                &[
+                    VehiclePaintSync {
+                        vehicle_id: 0x1122_3344,
+                        rgb: [164, 53, 47],
+                        stage: 2,
+                    },
+                    VehiclePaintSync {
+                        vehicle_id: 0x5566_7788,
+                        rgb: [69, 113, 119],
+                        stage: 4,
+                    },
+                ]
+            );
+        }
     }
 }

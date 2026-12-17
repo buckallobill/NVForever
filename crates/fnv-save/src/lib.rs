@@ -929,6 +929,14 @@ pub struct SavedVehicleTrunkItem {
     pub count: u32,
 }
 
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+fn is_false_bool(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SavedCodemodVehicle {
     #[serde(deserialize_with = "de_mod_id")]
@@ -941,6 +949,26 @@ pub struct SavedCodemodVehicle {
     pub rot: [f32; 4],
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_trunk_items")]
     pub trunk_items: Vec<SavedVehicleTrunkItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub engine_stage: u8,
+    #[serde(default, skip_serializing_if = "is_false_bool")]
+    pub bobblehead: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub armor_tier: u8,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub storage_tier: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_rgb: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub paint_stage: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_material: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint_dir: Option<String>,
 }
 
 /// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
@@ -2385,6 +2413,16 @@ mod tests {
                 pos: [1.0, 2.0, 3.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 15, count: 3 }],
+                owner_kind: None,
+                owner_id: None,
+                engine_stage: 0,
+                bobblehead: false,
+                armor_tier: 0,
+                storage_tier: 0,
+                paint_rgb: None,
+                paint_stage: 0,
+                paint_material: None,
+                paint_dir: None,
             }],
         };
         let mut valid_codemods = BTreeMap::new();

@@ -12,7 +12,20 @@ use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p2a::Phase2aBridge;
 use nvf_play::codemod_p2d::{PartTransform, Phase2dBridge};
+use nvf_play::vehicle_custom::BobbleSpring;
 use std::collections::{BTreeMap, BTreeSet};
+
+const UNITS_PER_M: f32 = 70.0;
+
+struct LiveBobblehead {
+    root: Entity,
+    asset: String,
+    marker: String,
+    head: Option<(Entity, Transform)>,
+    spring: BobbleSpring,
+    prev_vel_mps: Vec3,
+    has_prev_vel: bool,
+}
 
 struct RenderedVehicle {
     root: Entity,
@@ -24,6 +37,7 @@ struct RenderedVehicle {
     model_rot: Quat,
     /// Uniform scale from `.glb` units to game units (`70.0` for metre exports, `1.0` for game units).
     model_scale: f32,
+    bobble: Option<LiveBobblehead>,
 }
 
 #[derive(Resource, Default)]
@@ -175,6 +189,7 @@ impl CodemodVehiclesRenderState {
 
 #[allow(clippy::too_many_arguments)]
 pub fn drive_vehicles(
+    time: Res<Time>,
     bridge2d: Option<Res<Phase2dBridge>>,
     bridge2a: Option<Res<Phase2aBridge>>,
     mut state: ResMut<CodemodVehiclesRenderState>,
@@ -186,6 +201,7 @@ pub fn drive_vehicles(
     mut transforms: Query<&mut Transform>,
 ) {
     let Some(bridge2d) = bridge2d else { return };
+    let dt = time.delta_secs();
     let snapshot = bridge2d.render_snapshot();
     let active_tokens: BTreeSet<HandleToken> = snapshot.iter().map(|v| v.token).collect();
 
@@ -287,11 +303,12 @@ pub fn drive_vehicles(
                     parts,
                     model_rot,
                     model_scale,
+                    bobble: None,
                 },
             );
         }
 
-        if let Some(rv) = state.vehicles.get(&item.token) {
+        if let Some(rv) = state.vehicles.get_mut(&item.token) {
             let tf = chassis_transform(item.pos, item.rot, rv.model_rot, rv.model_scale);
             if let Ok(mut root_tf) = transforms.get_mut(rv.root) {
                 *root_tf = tf;
@@ -300,6 +317,103 @@ pub fn drive_vehicles(
                 if let Some(ov) = item.part_transforms.get(part_name) {
                     if let Ok(mut part_tf) = transforms.get_mut(*entity) {
                         *part_tf = apply_part_override(*base_tf, *ov, rv.model_rot, rv.model_scale);
+                    }
+                }
+            }
+
+            // Sync optional dashboard bobblehead attachment and damped spring head physics.
+            match (item.bobble_asset.as_deref(), item.bobble_marker.as_deref()) {
+                (Some(b_asset), Some(b_marker)) => {
+                    let needs_bobble = match rv.bobble.as_ref() {
+                        Some(existing) => existing.asset != b_asset || existing.marker != b_marker,
+                        None => true,
+                    };
+                    if needs_bobble {
+                        if let Some(old) = rv.bobble.take() {
+                            commands.entity(old.root).try_despawn();
+                        }
+                        if let (Some(&(marker_entity, _)), Some(b2a)) =
+                            (rv.parts.get(b_marker), bridge2a.as_deref())
+                        {
+                            // Rotate 180 deg around Y so the bobblehead faces back toward the driver.
+                            let mount_tf = Transform::from_rotation(Quat::from_rotation_y(
+                                std::f32::consts::PI,
+                            ));
+                            match crate::codemod_gltf::load_and_spawn_gltf(
+                                &mut commands,
+                                b2a,
+                                &item.mod_id,
+                                b_asset,
+                                None,
+                                mount_tf,
+                                Visibility::Visible,
+                                asset_cache.as_deref_mut(),
+                                &mut meshes,
+                                &mut materials,
+                                pbr_materials.as_deref_mut(),
+                                &mut images,
+                                inverse_bindposes.as_deref_mut(),
+                            ) {
+                                Ok((b_root, b_parts)) => {
+                                    commands.entity(b_root).insert(ChildOf(marker_entity));
+                                    let head = b_parts.get("bobble_head").copied();
+                                    rv.bobble = Some(LiveBobblehead {
+                                        root: b_root,
+                                        asset: b_asset.to_owned(),
+                                        marker: b_marker.to_owned(),
+                                        head,
+                                        spring: BobbleSpring::default(),
+                                        prev_vel_mps: Vec3::from_array(item.linear_vel) / UNITS_PER_M,
+                                        has_prev_vel: true,
+                                    });
+                                }
+                                Err(e) => {
+                                    warn!(
+                                        "codemod[vehicles]: failed to load bobblehead {} for {}: {e}",
+                                        b_asset, item.vehicle_key
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if let Some(bobble) = rv.bobble.as_mut() {
+                        let vel_mps = Vec3::from_array(item.linear_vel) / UNITS_PER_M;
+                        let local_accel = if bobble.has_prev_vel && dt > 1e-4 {
+                            let world_accel = (vel_mps - bobble.prev_vel_mps) / dt;
+                            let raw_q = Quat::from_xyzw(
+                                item.rot[0],
+                                item.rot[1],
+                                item.rot[2],
+                                item.rot[3],
+                            );
+                            let game_q = if raw_q.length_squared() > 1e-8 {
+                                raw_q.normalize()
+                            } else {
+                                Quat::IDENTITY
+                            };
+                            let la = game_q.conjugate() * world_accel;
+                            [la.x, la.y, la.z]
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        };
+                        bobble.prev_vel_mps = vel_mps;
+                        bobble.has_prev_vel = true;
+                        let pose = bobble.spring.step(local_accel, dt);
+                        if let Some((head_entity, base_tf)) = bobble.head {
+                            if let Ok(mut htf) = transforms.get_mut(head_entity) {
+                                htf.translation =
+                                    base_tf.translation + Vec3::new(0.0, pose.bounce_m, 0.0);
+                                let q_tilt = Quat::from_rotation_z(pose.pitch_rad)
+                                    * Quat::from_rotation_x(pose.roll_rad);
+                                htf.rotation = (base_tf.rotation * q_tilt).normalize();
+                                htf.scale = base_tf.scale;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(old) = rv.bobble.take() {
+                        commands.entity(old.root).try_despawn();
                     }
                 }
             }

@@ -1414,7 +1414,15 @@ impl DriveAssist {
     }
 }
 
-fn next_speed(v: f32, gas: f32, brake: f32, reversing: bool, top: f32, dt: f32) -> f32 {
+fn next_speed_scaled(
+    v: f32,
+    gas: f32,
+    brake: f32,
+    reversing: bool,
+    top: f32,
+    accel_mult: f32,
+    dt: f32,
+) -> f32 {
     let gas = gas.clamp(0.0, 1.0);
     let brake = brake.clamp(0.0, 1.0);
     if v <= 0.0 && brake > 0.0 && gas == 0.0 {
@@ -1435,11 +1443,15 @@ fn next_speed(v: f32, gas: f32, brake: f32, reversing: bool, top: f32, dt: f32) 
     let a = if brake > 0.0 {
         -(COAST_DECEL + brake * (BRAKE_DECEL - COAST_DECEL))
     } else if gas > 0.0 {
-        gas * ACCEL * (1.0 - (v / top).powi(2))
+        gas * ACCEL * accel_mult.max(0.1) * (1.0 - (v / top).powi(2))
     } else {
         -COAST_DECEL
     };
     (v + a * dt).clamp(0.0, top)
+}
+
+fn next_speed(v: f32, gas: f32, brake: f32, reversing: bool, top: f32, dt: f32) -> f32 {
+    next_speed_scaled(v, gas, brake, reversing, top, 1.0, dt)
 }
 
 fn turn_rate(v: f32, top: f32) -> f32 {
@@ -1579,10 +1591,27 @@ impl Bank {
         top: f32,
         dt: f32,
     ) {
+        self.integrate_scaled(gravity, pos, yaw, speed, controls, reversing, up, top, 1.0, dt);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_scaled(
+        &mut self,
+        gravity: f32,
+        pos: &mut Vec3,
+        yaw: &mut f32,
+        speed: &mut f32,
+        controls: RideControls,
+        reversing: bool,
+        up: bool,
+        top: f32,
+        accel_mult: f32,
+        dt: f32,
+    ) {
         let dt = dt.clamp(0.0, MAX_DT);
         let walking =
             *speed <= 0.0 && (controls.gas > 0.0 || (controls.brake > 0.0 && reversing));
-        *speed = next_speed(*speed, controls.gas, controls.brake, reversing, top, dt);
+        *speed = next_speed_scaled(*speed, controls.gas, controls.brake, reversing, top, accel_mult, dt);
         let rate = if walking || *speed < 0.0 {
             TURN_CREEP
         } else {
@@ -3574,13 +3603,30 @@ fn drive(
     mut seat: ResMut<PlayerSeat>,
     mut roots: Query<&mut Transform, With<RideMesh>>,
     mut bars: Query<&mut Transform, Without<RideMesh>>,
+    handle_tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
+    custom: Option<Res<crate::vehicle_custom::VehicleCustomState>>,
     mut phys: Option<ResMut<PhysState>>,
     mut player: Option<ResMut<Player>>,
     mut script: Option<ResMut<ScriptState>>,
     mut fell: Option<ResMut<Messages<Fell>>>,
     mut vehicle_hits: Option<ResMut<crate::vehicle_hits::VehicleHitQueue>>,
 ) {
-    let top = ride.speed_limit.unwrap_or(MAX_SPEED);
+    let base_top = ride.speed_limit.unwrap_or(MAX_SPEED);
+    let (engine_stage, armor_tier) = ride
+        .mounted
+        .as_ref()
+        .and_then(|m| {
+            let cs = custom.as_deref()?;
+            handle_tokens
+                .get(m.root)
+                .ok()
+                .and_then(|t| cs.get_by_token(t.0))
+                .or_else(|| cs.get_by_key("moto-bike"))
+                .map(|r| (r.engine_stage, r.armor_tier))
+        })
+        .unwrap_or((0, 0));
+    let (top, accel_mult) =
+        crate::vehicle_custom::apply_bike_upgrades(base_top, 1.0, engine_stage, armor_tier);
     let bike = ride
         .mounted
         .as_ref()
@@ -3642,7 +3688,7 @@ fn drive(
                 // Rear handbrake locks only the rear wheel: cut throttle, avoid front stoppie.
                 drive_controls.gas = 0.0;
             }
-            m.bank.integrate(
+            m.bank.integrate_scaled(
                 gravity,
                 &mut m.pos,
                 &mut m.yaw,
@@ -3651,6 +3697,7 @@ fn drive(
                 reversing,
                 is_up,
                 top,
+                accel_mult,
                 dt,
             );
             // Rear-wheel handbrake slide: moderate rear braking, yaw kick for sharp turns,
@@ -4139,6 +4186,7 @@ struct Bikes<'w, 's> {
     >,
     nodes: Query<'w, 's, (&'static Transform, &'static ChildOf)>,
     mesh_handles: Query<'w, 's, &'static Mesh3d>,
+    handle_tokens: Query<'w, 's, &'static crate::vehicle_custom::VehicleHandleToken>,
     meshes: Option<Res<'w, Assets<Mesh>>>,
 }
 
@@ -4374,6 +4422,8 @@ struct Rider<'w, 's> {
     view: ResMut<'w, PlayerControl>,
     phys: Option<ResMut<'w, PhysState>>,
     script: Option<ResMut<'w, ScriptState>>,
+    sim: Option<ResMut<'w, crate::sim::SimState>>,
+    custom: Option<Res<'w, crate::vehicle_custom::VehicleCustomState>>,
     locks: Option<Res<'w, ControlLocks>>,
     fell: Option<ResMut<'w, Messages<Fell>>>,
 }
@@ -4575,10 +4625,28 @@ fn activate(
     let Some((root, distance)) = bikes.pick(player, &rider.view, &target, &ride, phys) else {
         return false;
     };
+    let bike_owner = rider
+        .custom
+        .as_deref()
+        .and_then(|cs| {
+            bikes
+                .handle_tokens
+                .get(root)
+                .ok()
+                .and_then(|t| cs.get_by_token(t.0))
+                .or_else(|| cs.get_by_key("moto-bike"))
+                .map(|r| r.owner)
+        })
+        .unwrap_or(crate::vehicle_custom::VehicleOwner::None);
+    let steal_decision =
+        crate::vehicle_custom::decide_vehicle_entry(bike_owner, None, true);
     if !pressed {
         // find_target refreshes the native pick each frame before this system.
         // A newly spawned mesh may not have a chassis until the first physics tick.
-        let action_label = if ride.coop_guest {
+        let is_crime = matches!(steal_decision, crate::vehicle_custom::StealDecision::Steal { .. });
+        let action_label = if is_crime {
+            "Steal"
+        } else if ride.coop_guest {
             "Ride Pillion"
         } else {
             "Ride"
@@ -4589,7 +4657,7 @@ fn activate(
             action: Action::Custom(action_label.into()),
             distance,
             source: pick::Source::Bounds,
-            crime: false,
+            crime: is_crime,
             empty: false,
             through: None,
         });
@@ -4599,13 +4667,33 @@ fn activate(
         ride.guest_bike_toggle = Some(root);
         return true;
     }
-    mount(
+    let mounted = mount(
         &mut ride,
         &bikes,
         &mut rider,
         root,
         RideControls::read(&input),
-    )
+    );
+    if mounted {
+        if let crate::vehicle_custom::StealDecision::Steal { victim } = steal_decision {
+            let witnesses = if let Some(rt) = rider.script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                if let Some(sim) = rider.sim.as_deref_mut() {
+                    crate::script::with_world(rt, sim, |rt| {
+                        rt.game.player_stole_from_owner(FormId(victim), "Motorcycle")
+                    })
+                } else {
+                    rt.game.player_stole_from_owner(FormId(victim), "Motorcycle")
+                }
+            } else {
+                0
+            };
+            info!(
+                "vehicle: steal vehicle=motorcycle owner=0x{:08X} witnesses={}",
+                victim, witnesses
+            );
+        }
+    }
+    mounted
 }
 
 fn mount(

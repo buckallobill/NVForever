@@ -2959,7 +2959,10 @@ where
         uniform.emissive_uv1 = u1;
     }
     uniform.scalars = Vec4::new(normal_scale, occlusion_strength, extra_flags as f32, 0.0);
-    let pbr_ext = (extra_flags != 0).then_some(CodemodPbrExt { params: uniform });
+    let pbr_ext = (extra_flags != 0).then_some(CodemodPbrExt {
+        params: uniform,
+        paint_kw: None,
+    });
 
     let mat = StandardMaterial {
         base_color: Color::LinearRgba(LinearRgba::new(

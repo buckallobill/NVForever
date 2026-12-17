@@ -130,6 +130,7 @@ struct LivePreview3d {
 struct LivePanel {
     spec: UiPanelSpec,
     visible: bool,
+    just_opened: bool,
     active_tab: u32,
     widgets: BTreeMap<String, UiWidgetSpec>,
     list_scroll: BTreeMap<String, usize>,
@@ -144,6 +145,7 @@ impl LivePanel {
         Self {
             spec,
             visible,
+            just_opened: visible,
             active_tab: 0,
             widgets: BTreeMap::new(),
             list_scroll: BTreeMap::new(),
@@ -295,6 +297,19 @@ impl CodemodUiMenusState {
         self.used_preview_slots.iter().filter(|&&u| u).count()
     }
 
+    /// Return `(mod_id, model_root)` for a live `Preview3d` widget so systems like
+    /// `vehicle_paint` can update materials on the preview turntable in real time.
+    pub fn preview_model_root(&self, panel_key: &str, widget_id: &str) -> Option<(String, Entity)> {
+        for ((owner, _), panel) in &self.panels {
+            if panel.spec.panel_key == panel_key {
+                if let Some(live) = panel.previews.get(widget_id) {
+                    return Some((owner.mod_id.to_string(), live.model_root));
+                }
+            }
+        }
+        None
+    }
+
     fn alloc_preview_slot(&mut self) -> Option<usize> {
         for (i, used) in self.used_preview_slots.iter_mut().enumerate() {
             if !*used {
@@ -427,16 +442,26 @@ pub fn apply_grid_drop(slots: &mut [UiGridSlot], capacity: u32, from_slot: u32, 
     Some(item_id)
 }
 
-fn create_preview_image(images: &mut Assets<Image>, width: u32, height: u32) -> Handle<Image> {
+fn create_preview_image(
+    images: &mut Assets<Image>,
+    width: u32,
+    height: u32,
+    transparent: bool,
+) -> Handle<Image> {
     let size = Extent3d {
         width: width.max(64),
         height: height.max(64),
         depth_or_array_layers: 1,
     };
+    let fill = if transparent {
+        [0, 0, 0, 0]
+    } else {
+        [12, 16, 22, 255]
+    };
     let mut image = Image::new_fill(
         size,
         TextureDimension::D2,
-        &[12, 16, 22, 255],
+        &fill,
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::default(),
     );
@@ -462,7 +487,7 @@ fn spawn_preview_stage(
     let slot = state.alloc_preview_slot()?;
     let layer = RenderLayers::layer(PREVIEW_3D_LAYERS[slot]);
     let stage_origin = Vec3::new(0.0, 0.0, -50_000.0 - (slot as f32) * 500.0);
-    let image = create_preview_image(images, spec.width_px, spec.height_px);
+    let image = create_preview_image(images, spec.width_px, spec.height_px, spec.bg_color.a < 0.05);
 
     // Load & normalize `.glb`/`.gltf` model onto the isolated preview layer.
     let model_root = if let Some(p2a) = p2a {
@@ -502,31 +527,41 @@ fn spawn_preview_stage(
                     for mut prim in node.primitives {
                         crate::codemod_gltf::attach_prim_textures(&mut prim, uploaded);
                         let mesh_h = meshes.add(prim.mesh);
-                        if let (Some(ext), Some(pbr_mats)) =
+                        let mat_name = prim.material_name.take();
+                        let prim_e = if let (Some(ext), Some(pbr_mats)) =
                             (prim.pbr_ext, pbr_materials.as_deref_mut())
                         {
                             let mat_h = pbr_mats.add(crate::codemod_gltf_pbr::CodemodPbrMaterial {
                                 base: prim.material,
                                 extension: ext,
                             });
-                            commands.spawn((
-                                Mesh3d(mesh_h),
-                                MeshMaterial3d(mat_h),
-                                Transform::IDENTITY,
-                                Visibility::Inherited,
-                                layer.clone(),
-                                ChildOf(entity),
-                            ));
+                            commands
+                                .spawn((
+                                    Mesh3d(mesh_h),
+                                    MeshMaterial3d(mat_h),
+                                    Transform::IDENTITY,
+                                    Visibility::Inherited,
+                                    layer.clone(),
+                                    ChildOf(entity),
+                                ))
+                                .id()
                         } else {
                             let mat_h = materials.add(prim.material);
-                            commands.spawn((
-                                Mesh3d(mesh_h),
-                                MeshMaterial3d(mat_h),
-                                Transform::IDENTITY,
-                                Visibility::Inherited,
-                                layer.clone(),
-                                ChildOf(entity),
-                            ));
+                            commands
+                                .spawn((
+                                    Mesh3d(mesh_h),
+                                    MeshMaterial3d(mat_h),
+                                    Transform::IDENTITY,
+                                    Visibility::Inherited,
+                                    layer.clone(),
+                                    ChildOf(entity),
+                                ))
+                                .id()
+                        };
+                        if let Some(name) = mat_name {
+                            commands
+                                .entity(prim_e)
+                                .insert(crate::codemod_gltf::GltfMaterialName(name));
                         }
                     }
                     for child in node.children {
@@ -743,6 +778,876 @@ fn load_icon_handle(
     Some(handle)
 }
 
+fn ui_text_font(font: &Handle<bevy::text::Font>, px: f32) -> TextFont {
+    TextFont {
+        font: bevy::text::FontSource::Handle(font.clone()),
+        font_size: FontSize::Px(px),
+        ..default()
+    }
+}
+
+fn ui_text_font_bold(font: &Handle<bevy::text::Font>, px: f32) -> TextFont {
+    TextFont {
+        font: bevy::text::FontSource::Handle(font.clone()),
+        font_size: FontSize::Px(px),
+        weight: bevy::text::FontWeight(700),
+        font_features: nvf_play::vector_font::features(),
+        ..default()
+    }
+}
+
+const MECH_ORANGE: Color = Color::srgba(1.0, 0.42, 0.24, 1.0);
+const MECH_ORANGE_HI: Color = Color::srgba(1.0, 0.72, 0.42, 1.0);
+const MECH_OWNED: Color = Color::srgba(0.68, 0.88, 0.56, 0.95);
+const MECH_DISABLED: Color = Color::srgba(0.55, 0.55, 0.55, 0.65);
+
+fn label_text<'a>(panel: &'a LivePanel, wid: &str) -> &'a str {
+    panel
+        .widgets
+        .get(wid)
+        .and_then(|w| match &w.kind {
+            UiWidgetKind::Label(l) => Some(l.text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("")
+}
+
+/// Full-screen Novac Mechanic Buy Carousel showroom (`4-buy-carousel.jpg`).
+#[allow(clippy::too_many_arguments)]
+fn rebuild_mechanic_buy_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    font_handle: &Handle<bevy::text::Font>,
+) {
+    let vis = if panel.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::Center,
+                padding: UiRect::axes(Val::Px(36.0), Val::Px(28.0)),
+                ..default()
+            },
+            BackgroundColor(rgba_to_color(panel.spec.bg_color)),
+            vis,
+            ChildOf(ui_root),
+        ))
+        .id();
+
+    // Top bar: Caps top-right, giant centered vehicle name below it.
+    let top_area = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let caps_row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                justify_content: JustifyContent::FlexEnd,
+                ..default()
+            },
+            ChildOf(top_area),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(label_text(panel, "caps_lbl").to_owned()),
+        ui_text_font_bold(font_handle, 24.0),
+        TextColor(MECH_ORANGE_HI),
+        ChildOf(caps_row),
+    ));
+
+    commands.spawn((
+        Text::new(label_text(panel, "title_lbl").to_owned()),
+        ui_text_font_bold(font_handle, 58.0),
+        TextColor(MECH_ORANGE),
+        TextLayout::justify(Justify::Center),
+        ChildOf(top_area),
+    ));
+
+    // Middle showcase row: `<` arrow, large center turntable preview, `>` arrow.
+    let mid_row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_grow: 1.0,
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                column_gap: Val::Px(28.0),
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let prev_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_prev".to_owned(),
+            },
+            Node {
+                padding: UiRect::axes(Val::Px(18.0), Val::Px(12.0)),
+                margin: UiRect::left(Val::Percent(14.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.22)),
+            ChildOf(mid_row),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("<"),
+        ui_text_font_bold(font_handle, 88.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(prev_btn),
+    ));
+
+    let center_frame = commands
+        .spawn((
+            UiButton,
+            PreviewViewportMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "center_preview".to_owned(),
+            },
+            Node {
+                width: Val::Percent(48.0),
+                height: Val::Percent(88.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ChildOf(mid_row),
+        ))
+        .id();
+    if let Some(live) = panel.previews.get("center_preview") {
+        commands.spawn((
+            ImageNode::new(live.image.clone()),
+            Node {
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                ..default()
+            },
+            ChildOf(center_frame),
+        ));
+    }
+
+    let next_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_next".to_owned(),
+            },
+            Node {
+                padding: UiRect::axes(Val::Px(18.0), Val::Px(12.0)),
+                margin: UiRect::right(Val::Percent(14.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.22)),
+            ChildOf(mid_row),
+        ))
+        .id();
+    commands.spawn((
+        Text::new(">"),
+        ui_text_font_bold(font_handle, 88.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(next_btn),
+    ));
+
+    // Bottom bar: `Tab back` / `Esc quit` left, price & Buy button centered.
+    let bottom_row = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Row,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::FlexEnd,
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let legend_col = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                min_width: Val::Px(200.0),
+                ..default()
+            },
+            ChildOf(bottom_row),
+        ))
+        .id();
+    let back_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_back".to_owned(),
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(legend_col),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Tab back"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(back_btn),
+    ));
+    let quit_btn = commands
+        .spawn((
+            UiButton,
+            CloseButtonMarker {
+                owner: owner.clone(),
+                token,
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(legend_col),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Esc quit"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(quit_btn),
+    ));
+
+    let buy_col = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::Center,
+                row_gap: Val::Px(6.0),
+                ..default()
+            },
+            ChildOf(bottom_row),
+        ))
+        .id();
+
+    let price_txt = label_text(panel, "price_lbl").to_owned();
+    let price_col = if price_txt.contains("OWNED") {
+        MECH_OWNED
+    } else if price_txt.contains("INSUFFICIENT") {
+        MECH_DISABLED
+    } else {
+        MECH_ORANGE
+    };
+    commands.spawn((
+        Text::new(price_txt),
+        ui_text_font_bold(font_handle, 34.0),
+        TextColor(price_col),
+        ChildOf(buy_col),
+    ));
+
+    if let Some(UiWidgetKind::Button(b)) = panel.widgets.get("buy_btn").map(|w| &w.kind) {
+        let buy_btn = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker {
+                    owner: owner.clone(),
+                    token,
+                    widget_id: "buy_btn".to_owned(),
+                },
+                Node {
+                    padding: UiRect::axes(Val::Px(28.0), Val::Px(8.0)),
+                    border: UiRect::all(Val::Px(2.0)),
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                    ..default()
+                },
+                BackgroundColor(if b.enabled {
+                    Color::srgba(0.24, 0.10, 0.05, 0.88)
+                } else {
+                    Color::srgba(0.12, 0.12, 0.14, 0.65)
+                }),
+                BorderColor::all(if b.enabled { MECH_ORANGE } else { MECH_DISABLED }),
+                ChildOf(buy_col),
+            ))
+            .id();
+        commands.spawn((
+            Text::new(b.label.clone()),
+            ui_text_font_bold(font_handle, 24.0),
+            TextColor(if b.enabled { MECH_ORANGE_HI } else { MECH_DISABLED }),
+            ChildOf(buy_btn),
+        ));
+    }
+
+    let status_txt = label_text(panel, "status_lbl");
+    if !status_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(status_txt.to_owned()),
+            ui_text_font_bold(font_handle, 18.0),
+            TextColor(MECH_ORANGE_HI),
+            ChildOf(buy_col),
+        ));
+    }
+
+    // Right spacer to keep center column centered.
+    commands.spawn((
+        Node {
+            min_width: Val::Px(200.0),
+            ..default()
+        },
+        ChildOf(bottom_row),
+    ));
+
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
+/// Frameless side-preview panel for the Buy Carousel (`moto_mech_side_l` / `moto_mech_side_r`).
+fn rebuild_mechanic_side_preview_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+) {
+    let vis = if panel.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            vis,
+            ChildOf(ui_root),
+        ))
+        .id();
+    if let Some((wid, live)) = panel.previews.iter().next() {
+        let btn_id = if panel.spec.panel_key == "moto_mech_side_l" {
+            "nav_prev"
+        } else {
+            "nav_next"
+        };
+        let frame = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker {
+                    owner: owner.clone(),
+                    token,
+                    widget_id: btn_id.to_owned(),
+                },
+                Node {
+                    width: Val::Percent(100.0),
+                    height: Val::Percent(100.0),
+                    justify_content: JustifyContent::Center,
+                    align_items: AlignItems::Center,
+                    ..default()
+                },
+                ChildOf(panel_root),
+            ))
+            .id();
+        let _ = wid;
+        commands.spawn((
+            ImageNode::new(live.image.clone()),
+            Node {
+                width: Val::Percent(92.0),
+                height: Val::Percent(92.0),
+                ..default()
+            },
+            ChildOf(frame),
+        ));
+    }
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
+/// Novac Mechanic Work Categories / Tiers / Paint split layout (`2-work-categories.jpg`, `1-armor-tiers.jpg`).
+#[allow(clippy::too_many_arguments)]
+fn rebuild_mechanic_work_ui(
+    commands: &mut Commands,
+    ui_root: Entity,
+    owner: &OwnerScope,
+    token: HandleToken,
+    panel: &mut LivePanel,
+    focused: Option<&FocusTarget>,
+    font_handle: &Handle<bevy::text::Font>,
+) {
+    let vis = if panel.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    let panel_root = commands
+        .spawn((
+            PanelRootMarker,
+            Node {
+                position_type: PositionType::Absolute,
+                left: Val::Percent(panel.spec.x * 100.0),
+                top: Val::Percent(panel.spec.y * 100.0),
+                width: Val::Percent(panel.spec.w * 100.0),
+                height: Val::Percent(panel.spec.h * 100.0),
+                flex_direction: FlexDirection::Row,
+                padding: UiRect::axes(Val::Px(42.0), Val::Px(32.0)),
+                column_gap: Val::Px(24.0),
+                ..default()
+            },
+            BackgroundColor(rgba_to_color(panel.spec.bg_color)),
+            vis,
+            ChildOf(ui_root),
+        ))
+        .id();
+
+    // Left column: Vehicle Name, Category Title, Items List, optional Hex Input + Apply, Status, and bottom legend.
+    let left_col = commands
+        .spawn((
+            Node {
+                width: Val::Percent(45.0),
+                height: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::SpaceBetween,
+                align_items: AlignItems::FlexStart,
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+
+    let top_stack = commands
+        .spawn((
+            Node {
+                width: Val::Percent(100.0),
+                flex_direction: FlexDirection::Column,
+                align_items: AlignItems::FlexStart,
+                row_gap: Val::Px(8.0),
+                ..default()
+            },
+            ChildOf(left_col),
+        ))
+        .id();
+
+    commands.spawn((
+        Text::new(label_text(panel, "title_lbl").to_owned()),
+        ui_text_font_bold(font_handle, 54.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(top_stack),
+    ));
+
+    let cat_txt = label_text(panel, "cat_lbl");
+    if !cat_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(cat_txt.to_owned()),
+            ui_text_font_bold(font_handle, 34.0),
+            TextColor(MECH_ORANGE_HI),
+            ChildOf(top_stack),
+        ));
+    }
+
+    // Optional wear-stage tabs row on the PAINT page.
+    if let Some(w) = panel.widgets.get("stage_tabs") {
+        if let UiWidgetKind::Tabs(t) = &w.kind {
+            let tab_bar = commands
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        flex_direction: FlexDirection::Row,
+                        column_gap: Val::Px(8.0),
+                        margin: UiRect::vertical(Val::Px(4.0)),
+                        ..default()
+                    },
+                    ChildOf(top_stack),
+                ))
+                .id();
+            for (idx, lbl) in t.labels.iter().enumerate() {
+                let active = idx as u32 == panel.active_tab;
+                let tb = commands
+                    .spawn((
+                        UiButton,
+                        TabButtonMarker {
+                            owner: owner.clone(),
+                            token,
+                            widget_id: "stage_tabs".to_owned(),
+                            tab_index: idx as u32,
+                        },
+                        Node {
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(5.0)),
+                            border: UiRect::all(Val::Px(1.5)),
+                            border_radius: BorderRadius::all(Val::Px(4.0)),
+                            ..default()
+                        },
+                        BackgroundColor(if active {
+                            Color::srgba(0.32, 0.12, 0.05, 0.92)
+                        } else {
+                            Color::srgba(0.06, 0.06, 0.08, 0.72)
+                        }),
+                        BorderColor::all(if active { MECH_ORANGE } else { Color::srgba(0.45, 0.30, 0.22, 0.8) }),
+                        ChildOf(tab_bar),
+                    ))
+                    .id();
+                commands.spawn((
+                    Text::new(lbl.clone()),
+                    ui_text_font_bold(font_handle, 17.0),
+                    TextColor(if active { MECH_ORANGE_HI } else { MECH_ORANGE }),
+                    ChildOf(tb),
+                ));
+            }
+        }
+    }
+
+    // Main category / tier / palette list.
+    if let Some(w) = panel.widgets.get("menu_list") {
+        if let UiWidgetKind::ScrollList(sl) = &w.kind {
+            let offset = panel.list_scroll.get("menu_list").copied().unwrap_or(0);
+            let visible_rows = ((sl.max_height_px / 44.0).floor() as usize).max(4);
+            let list_box = commands
+                .spawn((
+                    Node {
+                        width: Val::Percent(100.0),
+                        max_height: Val::Px(sl.max_height_px),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(4.0),
+                        margin: UiRect::top(Val::Px(4.0)),
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    ChildOf(top_stack),
+                ))
+                .id();
+            for (idx, item) in sl.items.iter().enumerate().skip(offset).take(visible_rows) {
+                let selected = sl.selected_id.as_deref() == Some(item.id.as_str());
+                let badge_s = item.badge.as_deref().unwrap_or("");
+                let is_owned = badge_s.eq_ignore_ascii_case("OWNED")
+                    || badge_s.eq_ignore_ascii_case("CURRENT");
+                let is_unaffordable = badge_s.starts_with("NO CAPS")
+                    || badge_s.starts_with("LOCKED");
+                let label_color = if is_unaffordable {
+                    MECH_DISABLED
+                } else if is_owned {
+                    MECH_OWNED
+                } else if selected {
+                    MECH_ORANGE_HI
+                } else {
+                    MECH_ORANGE
+                };
+                let row = commands
+                    .spawn((
+                        UiButton,
+                        ListItemMarker {
+                            owner: owner.clone(),
+                            token,
+                            widget_id: "menu_list".to_owned(),
+                            item_index: idx,
+                            item_id: item.id.clone(),
+                        },
+                        Node {
+                            width: Val::Percent(100.0),
+                            padding: UiRect::axes(Val::Px(12.0), Val::Px(6.0)),
+                            justify_content: JustifyContent::SpaceBetween,
+                            align_items: AlignItems::Center,
+                            border: UiRect::left(Val::Px(if selected { 4.0 } else { 0.0 })),
+                            ..default()
+                        },
+                        BackgroundColor(if selected {
+                            Color::srgba(0.18, 0.08, 0.04, 0.72)
+                        } else {
+                            Color::srgba(0.0, 0.0, 0.0, 0.20)
+                        }),
+                        BorderColor::all(if selected { MECH_ORANGE_HI } else { Color::NONE }),
+                        ChildOf(list_box),
+                    ))
+                    .id();
+                let txt_col = commands
+                    .spawn((
+                        Node {
+                            flex_direction: FlexDirection::Column,
+                            ..default()
+                        },
+                        ChildOf(row),
+                    ))
+                    .id();
+                commands.spawn((
+                    Text::new(item.label.clone()),
+                    ui_text_font_bold(font_handle, 28.0),
+                    TextColor(label_color),
+                    ChildOf(txt_col),
+                ));
+                if let Some(sub) = &item.sublabel {
+                    if !sub.is_empty() {
+                        commands.spawn((
+                            Text::new(sub.clone()),
+                            ui_text_font_bold(font_handle, 14.0),
+                            TextColor(if is_unaffordable {
+                                MECH_DISABLED
+                            } else {
+                                Color::srgba(0.92, 0.76, 0.62, 0.90)
+                            }),
+                            ChildOf(txt_col),
+                        ));
+                    }
+                }
+                if !badge_s.is_empty() {
+                    let display_badge = badge_s
+                        .strip_prefix("NO CAPS:")
+                        .or_else(|| badge_s.strip_prefix("LOCKED:"))
+                        .unwrap_or(badge_s);
+                    commands.spawn((
+                        Text::new(display_badge.to_owned()),
+                        ui_text_font_bold(font_handle, 22.0),
+                        TextColor(if is_unaffordable {
+                            MECH_DISABLED
+                        } else if is_owned {
+                            MECH_OWNED
+                        } else {
+                            MECH_ORANGE_HI
+                        }),
+                        ChildOf(row),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Optional custom hex input + apply paint button (on PAINT page).
+    if let Some(w) = panel.widgets.get("hex_input") {
+        if let UiWidgetKind::TextInput(ti) = &w.kind {
+            let is_focused = focused.is_some_and(|f| {
+                f.owner == *owner && f.token == token && f.widget_id == "hex_input"
+            });
+            let wrap = commands
+                .spawn((
+                    UiButton,
+                    TextInputMarker {
+                        owner: owner.clone(),
+                        token,
+                        widget_id: "hex_input".to_owned(),
+                    },
+                    Node {
+                        width: Val::Percent(88.0),
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(2.0),
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
+                        border: UiRect::all(Val::Px(if is_focused { 2.0 } else { 1.5 })),
+                        border_radius: BorderRadius::all(Val::Px(4.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.05, 0.05, 0.07, 0.88)),
+                    BorderColor::all(if is_focused { MECH_ORANGE_HI } else { MECH_ORANGE }),
+                    ChildOf(top_stack),
+                ))
+                .id();
+            if !ti.label.is_empty() {
+                commands.spawn((
+                    Text::new(ti.label.clone()),
+                    ui_text_font_bold(font_handle, 13.0),
+                    TextColor(MECH_ORANGE),
+                    ChildOf(wrap),
+                ));
+            }
+            let shown = if ti.text.is_empty() {
+                if is_focused {
+                    "_".to_owned()
+                } else {
+                    ti.placeholder.clone()
+                }
+            } else if is_focused {
+                format!("{}_", ti.text)
+            } else {
+                ti.text.clone()
+            };
+            commands.spawn((
+                Text::new(shown),
+                ui_text_font_bold(font_handle, 18.0),
+                TextColor(if ti.text.is_empty() {
+                    MECH_DISABLED
+                } else {
+                    Color::WHITE
+                }),
+                ChildOf(wrap),
+            ));
+        }
+    }
+
+    if let Some(UiWidgetKind::Button(b)) = panel.widgets.get("apply_paint_btn").map(|w| &w.kind) {
+        let abtn = commands
+            .spawn((
+                UiButton,
+                WidgetButtonMarker {
+                    owner: owner.clone(),
+                    token,
+                    widget_id: "apply_paint_btn".to_owned(),
+                },
+                Node {
+                    padding: UiRect::axes(Val::Px(20.0), Val::Px(7.0)),
+                    border: UiRect::all(Val::Px(2.0)),
+                    border_radius: BorderRadius::all(Val::Px(4.0)),
+                    ..default()
+                },
+                BackgroundColor(if b.enabled {
+                    Color::srgba(0.26, 0.11, 0.05, 0.90)
+                } else {
+                    Color::srgba(0.12, 0.12, 0.14, 0.65)
+                }),
+                BorderColor::all(if b.enabled { MECH_ORANGE } else { MECH_DISABLED }),
+                ChildOf(top_stack),
+            ))
+            .id();
+        commands.spawn((
+            Text::new(b.label.clone()),
+            ui_text_font_bold(font_handle, 20.0),
+            TextColor(if b.enabled { MECH_ORANGE_HI } else { MECH_DISABLED }),
+            ChildOf(abtn),
+        ));
+    }
+
+    let status_txt = label_text(panel, "status_lbl");
+    if !status_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(status_txt.to_owned()),
+            ui_text_font_bold(font_handle, 17.0),
+            TextColor(MECH_ORANGE_HI),
+            ChildOf(top_stack),
+        ));
+    }
+
+    // Bottom-left legend (`Tab back` / `Esc quit` + caps).
+    let bottom_stack = commands
+        .spawn((
+            Node {
+                flex_direction: FlexDirection::Column,
+                row_gap: Val::Px(2.0),
+                ..default()
+            },
+            ChildOf(left_col),
+        ))
+        .id();
+    let caps_txt = label_text(panel, "caps_lbl");
+    if !caps_txt.trim().is_empty() {
+        commands.spawn((
+            Text::new(caps_txt.to_owned()),
+            ui_text_font_bold(font_handle, 20.0),
+            TextColor(MECH_ORANGE_HI),
+            ChildOf(bottom_stack),
+        ));
+    }
+    let back_btn = commands
+        .spawn((
+            UiButton,
+            WidgetButtonMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "nav_back".to_owned(),
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(bottom_stack),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Tab back"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(back_btn),
+    ));
+    let quit_btn = commands
+        .spawn((
+            UiButton,
+            CloseButtonMarker {
+                owner: owner.clone(),
+                token,
+            },
+            Node {
+                padding: UiRect::vertical(Val::Px(2.0)),
+                ..default()
+            },
+            ChildOf(bottom_stack),
+        ))
+        .id();
+    commands.spawn((
+        Text::new("Esc quit"),
+        ui_text_font_bold(font_handle, 30.0),
+        TextColor(MECH_ORANGE),
+        ChildOf(quit_btn),
+    ));
+
+    // Right column: live rotating 3D vehicle preview (live-painted through Part A).
+    let right_col = commands
+        .spawn((
+            UiButton,
+            PreviewViewportMarker {
+                owner: owner.clone(),
+                token,
+                widget_id: "work_preview".to_owned(),
+            },
+            Node {
+                width: Val::Percent(55.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            ChildOf(panel_root),
+        ))
+        .id();
+    if let Some(live) = panel.previews.get("work_preview") {
+        commands.spawn((
+            ImageNode::new(live.image.clone()),
+            Node {
+                width: Val::Percent(96.0),
+                height: Val::Percent(82.0),
+                ..default()
+            },
+            ChildOf(right_col),
+        ));
+    }
+
+    panel.root_entity = Some(panel_root);
+    panel.dirty = false;
+}
+
 #[allow(clippy::too_many_arguments)]
 fn rebuild_panel_ui(
     commands: &mut Commands,
@@ -755,9 +1660,22 @@ fn rebuild_panel_ui(
     icon_cache: &mut BTreeMap<(String, String), Handle<Image>>,
     p2a: Option<&Phase2aBridge>,
     images: &mut Assets<Image>,
+    font_handle: &Handle<bevy::text::Font>,
 ) {
     if let Some(old_root) = panel.root_entity.take() {
         commands.entity(old_root).try_despawn();
+    }
+    if panel.spec.panel_key == "moto_mech_buy" {
+        rebuild_mechanic_buy_ui(commands, ui_root, owner, token, panel, font_handle);
+        return;
+    }
+    if panel.spec.panel_key == "moto_mech_work" {
+        rebuild_mechanic_work_ui(commands, ui_root, owner, token, panel, focused, font_handle);
+        return;
+    }
+    if panel.spec.panel_key == "moto_mech_side_l" || panel.spec.panel_key == "moto_mech_side_r" {
+        rebuild_mechanic_side_preview_ui(commands, ui_root, owner, token, panel);
+        return;
     }
     let border_col = rgba_to_color(panel.spec.border_color);
     let accent_col = rgba_to_color(panel.spec.accent_color);
@@ -811,10 +1729,7 @@ fn rebuild_panel_ui(
 
     commands.spawn((
         Text::new(panel.spec.title.clone()),
-        TextFont {
-            font_size: FontSize::Px(16.0),
-            ..default()
-        },
+        ui_text_font(font_handle, 16.0),
         TextColor(border_col),
         ChildOf(header),
     ));
@@ -840,10 +1755,7 @@ fn rebuild_panel_ui(
             .id();
         commands.spawn((
             Text::new("ESC [X]"),
-            TextFont {
-                font_size: FontSize::Px(12.0),
-                ..default()
-            },
+            ui_text_font(font_handle, 12.0),
             TextColor(Color::srgba(1.0, 0.85, 0.75, 1.0)),
             ChildOf(close_btn),
         ));
@@ -934,10 +1846,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(l.text.clone()),
-                    TextFont {
-                        font_size: FontSize::Px(l.font_size),
-                        ..default()
-                    },
+                    ui_text_font(font_handle, l.font_size),
                     TextColor(rgba_to_color(l.color)),
                     TextLayout::justify(justify_for(l.align)),
                     ChildOf(wrap),
@@ -992,10 +1901,7 @@ fn rebuild_panel_ui(
                         .id();
                     commands.spawn((
                         Text::new(lbl.clone()),
-                        TextFont {
-                            font_size: FontSize::Px(13.5),
-                            ..default()
-                        },
+                        ui_text_font(font_handle, 13.5),
                         TextColor(if active {
                             accent_col
                         } else {
@@ -1049,10 +1955,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(b.label.clone()),
-                    TextFont {
-                        font_size: FontSize::Px(13.5),
-                        ..default()
-                    },
+                    ui_text_font(font_handle, 13.5),
                     TextColor(if !b.enabled {
                         Color::srgba(0.55, 0.58, 0.62, 0.7)
                     } else if b.accent {
@@ -1094,13 +1997,13 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(s.label.clone()),
-                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    ui_text_font(font_handle, 13.0),
                     TextColor(Color::srgba(0.90, 0.92, 0.95, 1.0)),
                     ChildOf(top_row),
                 ));
                 commands.spawn((
                     Text::new(format!("{:.0}", s.value)),
-                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    ui_text_font(font_handle, 13.0),
                     TextColor(accent_col),
                     ChildOf(top_row),
                 ));
@@ -1161,7 +2064,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(t.label.clone()),
-                    TextFont { font_size: FontSize::Px(13.0), ..default() },
+                    ui_text_font(font_handle, 13.0),
                     TextColor(Color::srgba(0.92, 0.93, 0.95, 1.0)),
                     ChildOf(row),
                 ));
@@ -1189,7 +2092,7 @@ fn rebuild_panel_ui(
                     .id();
                 commands.spawn((
                     Text::new(if t.checked { "ON" } else { "OFF" }),
-                    TextFont { font_size: FontSize::Px(12.0), ..default() },
+                    ui_text_font(font_handle, 12.0),
                     TextColor(if t.checked { accent_col } else { Color::srgba(0.65, 0.68, 0.72, 1.0) }),
                     ChildOf(pill),
                 ));
@@ -1221,7 +2124,7 @@ fn rebuild_panel_ui(
                 if !ti.label.is_empty() {
                     commands.spawn((
                         Text::new(ti.label.clone()),
-                        TextFont { font_size: FontSize::Px(11.5), ..default() },
+                        ui_text_font(font_handle, 11.5),
                         TextColor(Color::srgba(0.70, 0.76, 0.84, 0.95)),
                         ChildOf(wrap),
                     ));
@@ -1239,7 +2142,7 @@ fn rebuild_panel_ui(
                 };
                 commands.spawn((
                     Text::new(shown),
-                    TextFont { font_size: FontSize::Px(13.5), ..default() },
+                    ui_text_font(font_handle, 13.5),
                     TextColor(col),
                     ChildOf(wrap),
                 ));
@@ -1316,14 +2219,14 @@ fn rebuild_panel_ui(
                         .id();
                     commands.spawn((
                         Text::new(item.label.clone()),
-                        TextFont { font_size: FontSize::Px(13.0), ..default() },
+                        ui_text_font(font_handle, 13.0),
                         TextColor(if selected { accent_col } else { Color::srgba(0.95, 0.95, 0.93, 1.0) }),
                         ChildOf(left_col),
                     ));
                     if let Some(sub) = &item.sublabel {
                         commands.spawn((
                             Text::new(sub.clone()),
-                            TextFont { font_size: FontSize::Px(11.0), ..default() },
+                            ui_text_font(font_handle, 11.0),
                             TextColor(Color::srgba(0.66, 0.72, 0.78, 0.9)),
                             ChildOf(left_col),
                         ));
@@ -1342,7 +2245,7 @@ fn rebuild_panel_ui(
                             .id();
                         commands.spawn((
                             Text::new(badge.clone()),
-                            TextFont { font_size: FontSize::Px(11.0), ..default() },
+                            ui_text_font(font_handle, 11.0),
                             TextColor(border_col),
                             ChildOf(b_node),
                         ));
@@ -1441,7 +2344,7 @@ fn rebuild_panel_ui(
                         };
                         commands.spawn((
                             Text::new(txt),
-                            TextFont { font_size: FontSize::Px(11.0), ..default() },
+                            ui_text_font(font_handle, 11.0),
                             TextColor(Color::srgba(0.95, 0.95, 0.92, 1.0)),
                             TextLayout::justify(Justify::Center),
                             ChildOf(tile),
@@ -1449,7 +2352,7 @@ fn rebuild_panel_ui(
                     } else {
                         commands.spawn((
                             Text::new(format!("#{}", idx + 1)),
-                            TextFont { font_size: FontSize::Px(10.5), ..default() },
+                            ui_text_font(font_handle, 10.5),
                             TextColor(Color::srgba(0.40, 0.44, 0.50, 0.7)),
                             ChildOf(tile),
                         ));
@@ -1540,6 +2443,7 @@ fn apply_phase3f_ops_system(
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut pbr_materials: Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
     mut images: ResMut<Assets<Image>>,
+    mut fonts: Option<ResMut<Assets<bevy::text::Font>>>,
 ) {
     let Some(bridge) = bridge else { return };
     let ops = bridge.drain_engine_ops();
@@ -1566,6 +2470,7 @@ fn apply_phase3f_ops_system(
                 if let Some(panel) = state.panels.get_mut(&(owner.clone(), token)) {
                     if panel.visible != visible {
                         panel.visible = visible;
+                        panel.just_opened = visible;
                         panel.dirty = true;
                     }
                 }
@@ -1790,6 +2695,10 @@ fn apply_phase3f_ops_system(
     // Rebuild any dirty panels in one pass.
     let any_dirty = state.panels.values().any(|p| p.dirty);
     if any_dirty {
+        let font_handle = fonts
+            .as_deref_mut()
+            .map(nvf_play::vector_font::ensure_font)
+            .unwrap_or_default();
         let ui_root = ensure_ui_root(&mut commands, &mut state);
         let focused = state.focused.clone();
         let grid_drag = state.grid_drag.clone();
@@ -1807,6 +2716,7 @@ fn apply_phase3f_ops_system(
                     &mut state_ref.icon_cache,
                     p2a.as_deref(),
                     &mut images,
+                    &font_handle,
                 );
             }
         }
@@ -2047,10 +2957,11 @@ fn ui_menus_mouse_input_system(
         }
     }
 
-    // ScrollList item selection
+    // ScrollList item selection (on mechanic menus, clicking a list row selects & activates).
     for (interaction, marker) in &list_q {
         if *interaction == PointerState::Pressed {
             if let Some(panel) = state.panels.get_mut(&(marker.owner.clone(), marker.token)) {
+                let activate_on_click = panel.spec.panel_key.starts_with("moto_mech_");
                 if let Some(w) = panel.widgets.get_mut(&marker.widget_id) {
                     if let UiWidgetKind::ScrollList(sl) = &mut w.kind {
                         sl.selected_id = Some(marker.item_id.clone());
@@ -2063,7 +2974,7 @@ fn ui_menus_mouse_input_system(
                             &marker.widget_id,
                             UiMenuEventKind::ListSelected,
                             marker.item_index as i32,
-                            0.0,
+                            if activate_on_click { 1.0 } else { 0.0 },
                             marker.item_id.clone(),
                             0,
                             0,
@@ -2222,6 +3133,13 @@ fn ui_menus_keyboard_gamepad_system(
         key_events.clear();
         return;
     };
+    if let Some(panel) = state.panels.get_mut(&panel_key) {
+        if panel.just_opened {
+            panel.just_opened = false;
+            key_events.clear();
+            return;
+        }
+    }
 
     let pad_south = gamepads.iter().any(|g| g.just_pressed(GamepadButton::South));
     let pad_east = gamepads.iter().any(|g| g.just_pressed(GamepadButton::East));
@@ -2399,13 +3317,125 @@ fn ui_menus_keyboard_gamepad_system(
         if !keys.just_pressed(KeyCode::Tab) {
             return;
         }
+        if state
+            .panels
+            .get(&panel_key)
+            .is_some_and(|p| p.spec.panel_key.starts_with("moto_mech_"))
+        {
+            state.focused = None;
+            if let Some(panel) = state.panels.get_mut(&panel_key) {
+                panel.dirty = true;
+            }
+            return;
+        }
     } else {
         key_events.clear();
     }
 
-    // Focus cycling: Tab / Up / Down / D-Pad Up / D-Pad Down
-    let nav_next = keys.just_pressed(KeyCode::Tab) || keys.just_pressed(KeyCode::ArrowDown) || pad_down;
-    let nav_prev = keys.just_pressed(KeyCode::ArrowUp) || pad_up;
+    // Mechanic showroom & work-screen direct navigation (`Tab` back, `A`/`D`/Left/Right carousel,
+    // `W`/`S`/Up/Down list, `E`/Enter/PadA confirm).
+    let is_mech_panel = state
+        .panels
+        .get(&panel_key)
+        .is_some_and(|p| p.spec.panel_key.starts_with("moto_mech_"));
+    if is_mech_panel {
+        if keys.just_pressed(KeyCode::Tab) {
+            if let Some(panel) = state.panels.get(&panel_key) {
+                push_ui_event(
+                    &bridge,
+                    &panel_key.0,
+                    panel_key.1,
+                    &panel.spec.panel_key,
+                    "nav_back",
+                    UiMenuEventKind::Clicked,
+                    1,
+                    0.0,
+                    "Tab back".to_owned(),
+                    0,
+                    0,
+                );
+            }
+            return;
+        }
+        let has_tabs = state.panels.get(&panel_key).is_some_and(|p| {
+            p.widgets
+                .values()
+                .any(|w| matches!(w.kind, UiWidgetKind::Tabs(_)))
+        });
+        let mech_left = keys.just_pressed(KeyCode::KeyA)
+            || keys.just_pressed(KeyCode::ArrowLeft)
+            || pad_left
+            || (!has_tabs && pad_lb);
+        let mech_right = keys.just_pressed(KeyCode::KeyD)
+            || keys.just_pressed(KeyCode::ArrowRight)
+            || pad_right
+            || (!has_tabs && pad_rb);
+        if mech_left || mech_right {
+            let wid = if mech_left { "nav_prev" } else { "nav_next" };
+            if let Some(panel) = state.panels.get(&panel_key) {
+                if panel.widgets.contains_key(wid) {
+                    push_ui_event(
+                        &bridge,
+                        &panel_key.0,
+                        panel_key.1,
+                        &panel.spec.panel_key,
+                        wid,
+                        UiMenuEventKind::Clicked,
+                        1,
+                        0.0,
+                        wid.to_owned(),
+                        0,
+                        0,
+                    );
+                    return;
+                }
+            }
+        }
+        // Auto-focus `menu_list` when present on mechanic work screens so W/S/Up/Down/E/Enter work immediately.
+        if state
+            .panels
+            .get(&panel_key)
+            .is_some_and(|p| p.widgets.contains_key("menu_list"))
+        {
+            state.focused = Some(FocusTarget {
+                owner: panel_key.0.clone(),
+                token: panel_key.1,
+                widget_id: "menu_list".to_owned(),
+                grid_slot: 0,
+            });
+        } else if state
+            .panels
+            .get(&panel_key)
+            .is_some_and(|p| p.widgets.contains_key("buy_btn"))
+        {
+            state.focused = Some(FocusTarget {
+                owner: panel_key.0.clone(),
+                token: panel_key.1,
+                widget_id: "buy_btn".to_owned(),
+                grid_slot: 0,
+            });
+        }
+    }
+
+    // Focus cycling: Tab / Up / Down / W / S / D-Pad Up / D-Pad Down.
+    // When a ScrollList is already focused (and not cycling via Tab), Up/Down/W/S step list items directly.
+    let tab_pressed = keys.just_pressed(KeyCode::Tab);
+    let vert_down = keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down;
+    let vert_up = keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up;
+    let focused_is_scroll_list = state.focused.as_ref().is_some_and(|f| {
+        state
+            .panels
+            .get(&(f.owner.clone(), f.token))
+            .is_some_and(|p| {
+                p.visible
+                    && p.widgets.get(&f.widget_id).is_some_and(|w| {
+                        p.is_widget_visible_in_tab(w)
+                            && matches!(w.kind, UiWidgetKind::ScrollList(_))
+                    })
+            })
+    });
+    let nav_next = tab_pressed || (vert_down && !focused_is_scroll_list);
+    let nav_prev = vert_up && !focused_is_scroll_list;
     if nav_next || nav_prev {
         let focusables = state
             .panels
@@ -2437,9 +3467,9 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
-    // Left / Right adjusts focused slider, ScrollList selection, or InventoryGrid cursor.
-    let step_left = keys.just_pressed(KeyCode::ArrowLeft) || pad_left;
-    let step_right = keys.just_pressed(KeyCode::ArrowRight) || pad_right;
+    // Left / Right (and Up/Down/W/S on focused ScrollList) adjusts focused slider, ScrollList selection, or InventoryGrid cursor.
+    let step_left = keys.just_pressed(KeyCode::ArrowLeft) || pad_left || (focused_is_scroll_list && vert_up);
+    let step_right = keys.just_pressed(KeyCode::ArrowRight) || pad_right || (focused_is_scroll_list && vert_down);
     if step_left || step_right {
         if let Some(focus) = state.focused.clone() {
             let dir = if step_right { 1.0 } else { -1.0 };
@@ -2491,7 +3521,12 @@ fn ui_menus_keyboard_gamepad_system(
                                     };
                                     let next_id = sl.items[next_idx].id.clone();
                                     sl.selected_id = Some(next_id.clone());
-                                    let visible_rows = ((sl.max_height_px / 34.0).floor() as usize).max(2);
+                                    let row_h = if panel_key_str.starts_with("moto_mech_") {
+                                        44.0
+                                    } else {
+                                        34.0
+                                    };
+                                    let visible_rows = ((sl.max_height_px / row_h).floor() as usize).max(2);
                                     let cur_off = panel.list_scroll.get(&focus.widget_id).copied().unwrap_or(0);
                                     let new_off = if next_idx < cur_off {
                                         next_idx
@@ -2543,8 +3578,26 @@ fn ui_menus_keyboard_gamepad_system(
         }
     }
 
-    // Enter / Space / Gamepad South activates focused widget.
-    if keys.just_pressed(KeyCode::Enter) || keys.just_pressed(KeyCode::Space) || pad_south {
+    // E / Enter / Space / Gamepad South activates focused widget.
+    if keys.just_pressed(KeyCode::KeyE)
+        || keys.just_pressed(KeyCode::Enter)
+        || keys.just_pressed(KeyCode::Space)
+        || pad_south
+    {
+        if state.focused.is_none() {
+            if let Some(first_wid) = state
+                .panels
+                .get(&panel_key)
+                .and_then(|p| p.focusable_widget_ids().into_iter().next())
+            {
+                state.focused = Some(FocusTarget {
+                    owner: panel_key.0.clone(),
+                    token: panel_key.1,
+                    widget_id: first_wid,
+                    grid_slot: 0,
+                });
+            }
+        }
         if let Some(focus) = state.focused.clone() {
             let existing_drag = state.grid_drag.clone();
             let mut new_drag = None;
@@ -2607,7 +3660,7 @@ fn ui_menus_keyboard_gamepad_system(
                                         &focus.widget_id,
                                         UiMenuEventKind::ListSelected,
                                         idx as i32,
-                                        0.0,
+                                        1.0,
                                         id,
                                         0,
                                         0,

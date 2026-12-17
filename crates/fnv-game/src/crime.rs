@@ -792,6 +792,37 @@ impl Game<'_> {
         );
     }
 
+    /// Report a witnessed theft against an explicit NPC or faction owner (used for
+    /// owned world objects and vehicles that are not inventory items). Witnesses only:
+    /// if no witness currently sees the player, no crime, karma loss, or hostility is
+    /// raised. Returns the number of witnesses who observed the theft.
+    pub fn player_stole_from_owner(&mut self, owner: FormId, label: &str) -> usize {
+        if owner.0 == 0 {
+            return 0;
+        }
+        let o = Ownership {
+            owner,
+            rank: None,
+            from_cell: false,
+        };
+        if self.counts_as_owner(FormId::PLAYER_REF, &o) {
+            return 0;
+        }
+        let seen_by = self.crime_witnesses();
+        if seen_by.is_empty() {
+            return 0;
+        }
+        let count = seen_by.len();
+        let s = self.crime_settings();
+        if self.karma_for_theft(&o) {
+            self.change_karma(s.stealing, format!("stealing {label}"));
+        }
+        if !self.tweaks.stealing_no_alarm {
+            self.witnessed(Kind::Theft, &o);
+        }
+        count
+    }
+
     /// Report a theft for crime and karma, including when grabbing counts as theft.
     /// Returns whether the reference or container is owned by someone else.
     pub fn player_stole(&mut self, reference: Option<FormId>, container: Option<FormId>, item: FormId, count: i32) -> bool {

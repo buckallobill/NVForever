@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_VEHICLE_SEATS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_VEHICLE_PAINTS, MAX_VEHICLE_SEATS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -668,6 +668,14 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
     }
     for vs in s.vehicle_seats() {
         if !vs.is_valid() {
+            return Err(Reason::Bounds);
+        }
+    }
+    if s.vehicle_paints_len as usize > MAX_VEHICLE_PAINTS {
+        return Err(Reason::Bounds);
+    }
+    for vp in s.vehicle_paints() {
+        if !vp.is_valid() {
             return Err(Reason::Bounds);
         }
     }
@@ -1283,5 +1291,47 @@ mod tests {
             }
         }
         assert!(limited, "item-use rate bucket must bound floods");
+    }
+
+    #[test]
+    fn guard_validates_vehicle_paints_bounds() {
+        use crate::net::{VehiclePaintSync, MAX_VEHICLE_PAINTS};
+        let mut g = Guard::default();
+        let now = Instant::now();
+
+        let mut good = at(0.0, 0.0);
+        good.set_vehicle_paints(&[VehiclePaintSync {
+            vehicle_id: 42,
+            rgb: [164, 53, 47],
+            stage: 3,
+        }]);
+        assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+
+        // Zero vehicle_id rejected.
+        let mut bad_id = at(0.0, 0.0);
+        bad_id.vehicle_paints[0] = VehiclePaintSync {
+            vehicle_id: 0,
+            rgb: [10, 20, 30],
+            stage: 1,
+        };
+        bad_id.vehicle_paints_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_id), now), refused(Reason::Bounds));
+
+        // Out-of-range wear stage (0 or 5) rejected.
+        for bad_stage in [0u8, 5u8] {
+            let mut bad = at(0.0, 0.0);
+            bad.vehicle_paints[0] = VehiclePaintSync {
+                vehicle_id: 42,
+                rgb: [10, 20, 30],
+                stage: bad_stage,
+            };
+            bad.vehicle_paints_len = 1;
+            assert_eq!(check(&mut g, &mut state(bad), now), refused(Reason::Bounds));
+        }
+
+        // Oversized length rejected.
+        let mut bad_len = at(0.0, 0.0);
+        bad_len.vehicle_paints_len = (MAX_VEHICLE_PAINTS as u8) + 1;
+        assert_eq!(check(&mut g, &mut state(bad_len), now), refused(Reason::Bounds));
     }
 }

@@ -23,8 +23,9 @@ pub type CodemodGltfCacheParams<'w> = (
 );
 
 /// Uniform data for per-slot `KHR_texture_transform`, `normalTexture.scale`,
-/// and `occlusionTexture.strength` when a glTF material diverges from Bevy's
-/// single shared `StandardMaterial::uv_transform` or unit normal/occlusion factors.
+/// `occlusionTexture.strength`, and optional vehicle paint color when a glTF
+/// material diverges from Bevy's single shared `StandardMaterial::uv_transform`,
+/// unit normal/occlusion factors, or uses baked vehicle paint maps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, ShaderType, Reflect)]
 pub struct CodemodPbrUniform {
     pub normal_uv0: Vec4,
@@ -36,6 +37,9 @@ pub struct CodemodPbrUniform {
     pub emissive_uv0: Vec4,
     pub emissive_uv1: Vec4,
     pub scalars: Vec4,
+    /// Vehicle paint parameters: `xyz` = paint color in sRGB `0..=255`, `w = 1.0` when painted,
+    /// `0.0` when unpainted (bit-for-bit passthrough).
+    pub paint: Vec4,
 }
 
 impl CodemodPbrUniform {
@@ -48,12 +52,66 @@ impl CodemodPbrUniform {
             Vec4::new(t.x, t.y, uv_channel as f32, 0.0),
         )
     }
+
+    /// Pack an optional sRGB `[0..=255]` vehicle paint color into the shader uniform.
+    /// `None` yields `Vec4::ZERO` (`w == 0.0`), leaving unpainted materials untouched.
+    pub fn pack_paint(rgb: Option<[u8; 3]>) -> Vec4 {
+        match rgb {
+            Some([r, g, b]) => Vec4::new(r as f32, g as f32, b as f32, 1.0),
+            None => Vec4::ZERO,
+        }
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear transfer function matching `codemod_pbr.wesl`.
+#[inline]
+pub fn srgb_to_linear_channel(u: f32) -> f32 {
+    let c = u.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Pure-Rust CPU mirror of the `codemod_pbr.wesl` vehicle paint sRGB math (`bake.py` formula):
+/// `col = K + W * clamp(shade * rgb, 0, 255)` with `shade = (mrs_alpha / 255) * 1.45`.
+pub fn eval_vehicle_paint_srgb(kw_rgba: [u8; 4], mrs_alpha: u8, paint_rgb: [u8; 3]) -> [f32; 3] {
+    let w = kw_rgba[3] as f32 / 255.0;
+    let shade = (mrs_alpha as f32 / 255.0) * 1.45;
+    let mut out = [0.0_f32; 3];
+    for c in 0..3 {
+        let tinted = (shade * paint_rgb[c] as f32).clamp(0.0, 255.0);
+        out[c] = (kw_rgba[c] as f32 + w * tinted).clamp(0.0, 255.0);
+    }
+    out
+}
+
+/// Pure-Rust CPU mirror of `codemod_pbr.wesl`'s final painted linear RGB base color
+/// (`srgb_to_linear(srgb / 255) * base_factor`).
+pub fn eval_vehicle_paint_linear(
+    kw_rgba: [u8; 4],
+    mrs_alpha: u8,
+    paint_rgb: [u8; 3],
+    base_factor: [f32; 3],
+) -> [f32; 3] {
+    let srgb = eval_vehicle_paint_srgb(kw_rgba, mrs_alpha, paint_rgb);
+    [
+        srgb_to_linear_channel(srgb[0] / 255.0) * base_factor[0],
+        srgb_to_linear_channel(srgb[1] / 255.0) * base_factor[1],
+        srgb_to_linear_channel(srgb[2] / 255.0) * base_factor[2],
+    ]
 }
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default, PartialEq)]
 pub struct CodemodPbrExt {
     #[uniform(100)]
     pub params: CodemodPbrUniform,
+    /// Linear RGBA8 paint atlas (`RGB = K` in sRGB 0..255, `A = W` paint weight 0..1).
+    /// Bound only when `params.paint.w > 0.5`; `None` for unpainted materials.
+    #[texture(101)]
+    #[sampler(102)]
+    pub paint_kw: Option<Handle<Image>>,
 }
 
 impl MaterialExtension for CodemodPbrExt {
@@ -573,5 +631,63 @@ mod tests {
         assert!(wesl.contains("@if(!PREPASS_PIPELINE)\n    out.color = main_pass_post_lighting_processing(pbr_input, out.color);"));
         assert!(wesl.contains("SCREEN_SPACE_AMBIENT_OCCLUSION && !PREPASS_PIPELINE"));
         assert!(wesl.contains("alpha_discard(\n        pbr_input.material.flags,\n        pbr_input.material.alpha_cutoff,\n        pbr_input.material.base_color,"));
+        // Vehicle paint shader bindings, uniform field, and exact sRGB EOTF present.
+        assert!(wesl.contains("paint: vec4<f32>,"));
+        assert!(wesl.contains("paint_kw_texture: texture_2d<f32>;"));
+        assert!(wesl.contains("fn srgb_to_linear_channel("));
+    }
+
+    #[test]
+    fn paint_uniform_packing_and_paint_off_identity() {
+        use super::{CodemodPbrExt, CodemodPbrUniform};
+        use bevy::prelude::Vec4;
+
+        assert_eq!(CodemodPbrUniform::pack_paint(None), Vec4::ZERO);
+        assert_eq!(
+            CodemodPbrUniform::pack_paint(Some([164, 53, 47])),
+            Vec4::new(164.0, 53.0, 47.0, 1.0)
+        );
+        let default_ext = CodemodPbrExt::default();
+        assert_eq!(default_ext.params.paint, Vec4::ZERO);
+        assert!(default_ext.paint_kw.is_none());
+    }
+
+    #[test]
+    fn cpu_paint_formula_matches_bake_py_known_pixels() {
+        use super::{eval_vehicle_paint_linear, eval_vehicle_paint_srgb, srgb_to_linear_channel};
+
+        // Pixel 1: Painted tank pixel with partial wear chip/grain offset K and weight W.
+        // K = [18, 12, 10], W = 204/255 = 0.8, mrs.a = 176 -> shade = (176/255)*1.45 = 1.0007843,
+        // paint_rgb = [164, 53, 47] (#A4352F red).
+        let kw_painted = [18u8, 12, 10, 204];
+        let mrs_alpha = 176u8;
+        let paint_red = [164u8, 53, 47];
+        let srgb1 = eval_vehicle_paint_srgb(kw_painted, mrs_alpha, paint_red);
+        let shade = (176.0_f32 / 255.0) * 1.45;
+        let w = 204.0_f32 / 255.0;
+        let exp_r = 18.0 + w * (shade * 164.0).clamp(0.0, 255.0);
+        let exp_g = 12.0 + w * (shade * 53.0).clamp(0.0, 255.0);
+        let exp_b = 10.0 + w * (shade * 47.0).clamp(0.0, 255.0);
+        assert!((srgb1[0] - exp_r).abs() < 1e-4, "srgb R mismatch: {} vs {}", srgb1[0], exp_r);
+        assert!((srgb1[1] - exp_g).abs() < 1e-4, "srgb G mismatch: {} vs {}", srgb1[1], exp_g);
+        assert!((srgb1[2] - exp_b).abs() < 1e-4, "srgb B mismatch: {} vs {}", srgb1[2], exp_b);
+
+        // Verify exact IEC 61966-2-1 sRGB EOTF (not pow 2.2) and base_factor multiplication.
+        let lin1 = eval_vehicle_paint_linear(kw_painted, mrs_alpha, paint_red, [1.0, 0.5, 1.0]);
+        assert!((lin1[0] - srgb_to_linear_channel(exp_r / 255.0)).abs() < 1e-6);
+        assert!((lin1[1] - srgb_to_linear_channel(exp_g / 255.0) * 0.5).abs() < 1e-6);
+        assert!((lin1[2] - srgb_to_linear_channel(exp_b / 255.0)).abs() < 1e-6);
+
+        // Pixel 2: Pure rust / tire / exposed-steel pixel (W = 0) must NEVER be recolored by any paint RGB.
+        let kw_rust = [112u8, 58, 34, 0];
+        let srgb_rust_red = eval_vehicle_paint_srgb(kw_rust, 255, [255, 0, 0]);
+        let srgb_rust_blue = eval_vehicle_paint_srgb(kw_rust, 255, [0, 0, 255]);
+        assert_eq!(srgb_rust_red, [112.0, 58.0, 34.0]);
+        assert_eq!(srgb_rust_blue, [112.0, 58.0, 34.0]);
+
+        // Low-intensity linear segment check (u <= 0.04045 uses u / 12.92, distinct from u.powf(2.2)).
+        let low = srgb_to_linear_channel(0.03);
+        assert!((low - 0.03 / 12.92).abs() < 1e-7);
+        assert!((low - 0.03_f32.powf(2.2)).abs() > 1e-3);
     }
 }

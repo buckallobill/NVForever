@@ -82,11 +82,17 @@ pub struct VehicleRenderItem {
     pub asset: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
+    pub linear_vel: [f32; 3],
     pub part_transforms: BTreeMap<String, PartTransform>,
     pub driver_is_player: bool,
     pub has_driver: bool,
     pub braking: bool,
     pub reversing: bool,
+    pub bobble_asset: Option<String>,
+    pub bobble_marker: Option<String>,
+    pub armor_tier: u8,
+    pub storage_tier: u8,
+    pub paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -113,6 +119,14 @@ struct LiveVehicle {
     part_transforms: BTreeMap<String, PartTransform>,
     last_state: VehicleState,
     last_gear: i8,
+    vehicle_owner: crate::vehicle_custom::VehicleOwner,
+    engine_stage: u8,
+    armor_tier: u8,
+    storage_tier: u8,
+    tuning_dirty: bool,
+    bobble_asset: Option<String>,
+    bobble_marker: Option<String>,
+    paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
 }
 
 #[derive(Clone, Debug)]
@@ -267,10 +281,16 @@ impl Phase2dState {
                     self.finished_handles.push((owner, token));
                     return;
                 };
-                // Check for saved pose & trunk contents for this (mod_id, vehicle_key).
+                // Check for saved pose, trunk contents, and customization for this (mod_id, vehicle_key).
                 let mut spawn_pos = pos;
                 let mut spawn_rot = rot;
                 let mut restored_trunk_items = Vec::new();
+                let mut restored_owner = crate::vehicle_custom::VehicleOwner::None;
+                let mut restored_stage = 0u8;
+                let mut restored_armor = 0u8;
+                let mut restored_storage = 0u8;
+                let mut restored_bobble = false;
+                let mut restored_paint = None;
                 if let Some(idx) = self
                     .saved_vehicles
                     .iter()
@@ -280,6 +300,35 @@ impl Phase2dState {
                     spawn_pos = saved.pos;
                     spawn_rot = saved.rot;
                     restored_trunk_items = saved.trunk_items;
+                    if let Some(ref kind) = saved.owner_kind {
+                        restored_owner = crate::vehicle_custom::VehicleOwner::parse(
+                            kind,
+                            saved.owner_id.unwrap_or(0),
+                        );
+                    }
+                    restored_stage = saved
+                        .engine_stage
+                        .min(crate::vehicle_custom::ENGINE_STAGE_MAX);
+                    restored_armor = saved
+                        .armor_tier
+                        .min(crate::vehicle_custom::ARMOR_TIER_MAX);
+                    restored_storage = saved
+                        .storage_tier
+                        .min(crate::vehicle_custom::STORAGE_TIER_MAX);
+                    restored_bobble = saved.bobblehead;
+                    if let Some(rgb) = saved.paint_rgb {
+                        if (crate::vehicle_custom::PAINT_STAGE_MIN
+                            ..=crate::vehicle_custom::PAINT_STAGE_MAX)
+                            .contains(&saved.paint_stage)
+                        {
+                            restored_paint = Some(crate::vehicle_custom::VehiclePaintSpec::new(
+                                rgb,
+                                saved.paint_stage,
+                                saved.paint_material.as_deref(),
+                                saved.paint_dir.as_deref(),
+                            ));
+                        }
+                    }
                 }
                 let phys_id = self.alloc_phys_id();
                 let trunk_base = spec.trunk_capacity.map(|_| self.alloc_trunk_id());
@@ -316,6 +365,14 @@ impl Phase2dState {
                             ..VehicleState::default()
                         },
                         last_gear: 1,
+                        vehicle_owner: restored_owner,
+                        engine_stage: restored_stage,
+                        armor_tier: restored_armor,
+                        storage_tier: restored_storage,
+                        tuning_dirty: restored_stage > 0 || restored_armor > 0,
+                        bobble_asset: restored_bobble.then(|| "assets/meshes/bobble_ranger.glb".to_owned()),
+                        bobble_marker: restored_bobble.then(|| "dash_bobble".to_owned()),
+                        paint: restored_paint,
                     },
                 );
             }
@@ -749,6 +806,111 @@ impl Phase2dBridge {
         Some((name, v.spec.mass, driver))
     }
 
+    /// Update ownership, engine/armor/storage tiers, and dashboard bobblehead attachment for one live vehicle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_vehicle_customization(
+        &self,
+        token: HandleToken,
+        owner: crate::vehicle_custom::VehicleOwner,
+        engine_stage: u8,
+        armor_tier: u8,
+        storage_tier: u8,
+        bobble_asset: Option<String>,
+        bobble_marker: Option<String>,
+    ) {
+        let mut st = self.lock();
+        if let Some(v) = st.vehicles.get_mut(&token) {
+            let clamped_eng = engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
+            let clamped_arm = armor_tier.min(crate::vehicle_custom::ARMOR_TIER_MAX);
+            let clamped_sto = storage_tier.min(crate::vehicle_custom::STORAGE_TIER_MAX);
+            if v.engine_stage != clamped_eng || v.armor_tier != clamped_arm {
+                v.engine_stage = clamped_eng;
+                v.armor_tier = clamped_arm;
+                v.tuning_dirty = true;
+            }
+            v.storage_tier = clamped_sto;
+            v.vehicle_owner = owner;
+            v.bobble_asset = bobble_asset;
+            v.bobble_marker = bobble_marker;
+        }
+    }
+
+    /// Update ownership, engine/armor/storage tiers, and bobblehead attachment for live vehicles matching `vehicle_key`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_vehicle_customization_by_key(
+        &self,
+        vehicle_key: &str,
+        owner: crate::vehicle_custom::VehicleOwner,
+        engine_stage: u8,
+        armor_tier: u8,
+        storage_tier: u8,
+        bobble_asset: Option<String>,
+        bobble_marker: Option<String>,
+    ) {
+        let mut st = self.lock();
+        let clamped_eng = engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
+        let clamped_arm = armor_tier.min(crate::vehicle_custom::ARMOR_TIER_MAX);
+        let clamped_sto = storage_tier.min(crate::vehicle_custom::STORAGE_TIER_MAX);
+        for v in st.vehicles.values_mut() {
+            if v.vehicle_key == vehicle_key {
+                if v.engine_stage != clamped_eng || v.armor_tier != clamped_arm {
+                    v.engine_stage = clamped_eng;
+                    v.armor_tier = clamped_arm;
+                    v.tuning_dirty = true;
+                }
+                v.storage_tier = clamped_sto;
+                v.vehicle_owner = owner;
+                v.bobble_asset = bobble_asset.clone();
+                v.bobble_marker = bobble_marker.clone();
+            }
+        }
+    }
+
+    /// Update paint (color + wear stage) on one live Phase 2D vehicle.
+    pub fn set_vehicle_paint(
+        &self,
+        token: HandleToken,
+        paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
+    ) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.paint = paint;
+        }
+    }
+
+    /// Update paint (color + wear stage) on all live Phase 2D vehicles matching `vehicle_key`.
+    pub fn set_vehicle_paint_by_key(
+        &self,
+        vehicle_key: &str,
+        paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
+    ) {
+        let mut st = self.lock();
+        for v in st.vehicles.values_mut() {
+            if v.vehicle_key == vehicle_key {
+                v.paint = paint.clone();
+            }
+        }
+    }
+
+    /// Effective trunk capacity (including storage upgrade bonus) for `token`.
+    pub fn vehicle_trunk_capacity(&self, token: HandleToken) -> Option<f32> {
+        let st = self.lock();
+        let v = st.vehicles.get(&token)?;
+        let base = v.spec.trunk_capacity?;
+        Some(crate::vehicle_custom::effective_trunk_capacity(
+            base,
+            v.storage_tier,
+        ))
+    }
+
+    /// Return the current ownership of `token` (defaults to `VehicleOwner::None`).
+    pub fn vehicle_owner(&self, token: HandleToken) -> crate::vehicle_custom::VehicleOwner {
+        self.lock()
+            .vehicles
+            .get(&token)
+            .map(|v| v.vehicle_owner)
+            .unwrap_or(crate::vehicle_custom::VehicleOwner::None)
+    }
+
     pub fn render_snapshot(&self) -> Vec<VehicleRenderItem> {
         let st = self.lock();
         st.vehicles
@@ -773,11 +935,17 @@ impl Phase2dBridge {
                     asset: v.spec.asset.clone(),
                     pos: v.last_state.pos,
                     rot: v.last_state.rot,
+                    linear_vel: v.last_state.linear_vel,
                     part_transforms: v.part_transforms.clone(),
                     driver_is_player,
                     has_driver,
                     braking,
                     reversing,
+                    bobble_asset: v.bobble_asset.clone(),
+                    bobble_marker: v.bobble_marker.clone(),
+                    armor_tier: v.armor_tier,
+                    storage_tier: v.storage_tier,
+                    paint: v.paint.clone(),
                 }
             })
             .collect()
@@ -860,12 +1028,29 @@ impl Phase2dBridge {
                     }
                 }
             }
+            let (owner_kind, owner_id) = match v.vehicle_owner {
+                crate::vehicle_custom::VehicleOwner::None => (None, None),
+                other => {
+                    let (k, id) = other.as_parts();
+                    (Some(k.to_owned()), (id != 0).then_some(id))
+                }
+            };
             vehicles.push(SavedCodemodVehicle {
                 mod_id: v.owner.mod_id.to_string(),
                 vehicle_key: v.vehicle_key.clone(),
                 pos: v.last_state.pos,
                 rot: v.last_state.rot,
                 trunk_items,
+                owner_kind,
+                owner_id,
+                engine_stage: v.engine_stage,
+                bobblehead: v.bobble_asset.is_some(),
+                armor_tier: v.armor_tier,
+                storage_tier: v.storage_tier,
+                paint_rgb: v.paint.as_ref().map(|p| p.rgb),
+                paint_stage: v.paint.as_ref().map_or(0, |p| p.stage),
+                paint_material: v.paint.as_ref().map(|p| p.material.clone()),
+                paint_dir: v.paint.as_ref().map(|p| p.dir.clone()),
             });
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
@@ -1026,8 +1211,33 @@ fn transform_point(pos: [f32; 3], rot: [f32; 4], local: [f32; 3]) -> [f32; 3] {
     [pos[0] + r[0], pos[1] + r[1], pos[2] + r[2]]
 }
 
-fn to_phys_spawn_spec(spec: &VehicleSpec, pos: [f32; 3], rot: [f32; 4]) -> VehicleSpawnSpec {
+fn phys_tuning_for(spec: &VehicleSpec, engine_stage: u8, armor_tier: u8) -> PhysVehicleTuning {
     let t = spec.tuning.unwrap_or_default();
+    let base = PhysVehicleTuning {
+        engine_force: t.engine_force,
+        brake_force: t.brake_force,
+        max_speed_units: t.max_speed_units,
+        anti_roll: t.anti_roll,
+        bike_lean_max_rad: t.bike_lean_max_rad,
+        hover_height: t.hover_height,
+        buoyancy_strength: t.buoyancy_strength,
+        vtol_lift_force: t.vtol_lift_force,
+        vtol_torque: t.vtol_torque,
+        linear_drag: t.linear_drag,
+        angular_drag: t.angular_drag,
+        impact_threshold: fnv_phys::vehicles::DEFAULT_IMPACT_IMPULSE_NS,
+    };
+    crate::vehicle_custom::apply_vehicle_upgrade_tuning(base, engine_stage, armor_tier)
+}
+
+fn to_phys_spawn_spec(
+    spec: &VehicleSpec,
+    pos: [f32; 3],
+    rot: [f32; 4],
+    engine_stage: u8,
+    armor_tier: u8,
+) -> VehicleSpawnSpec {
+    let armor_mass_mult = crate::vehicle_custom::armor_tier_stats(armor_tier).mass_mult;
     VehicleSpawnSpec {
         drive_kind: match spec.drive_kind {
             DriveKind::Wheeled => PhysDriveKind::Wheeled,
@@ -1035,7 +1245,7 @@ fn to_phys_spawn_spec(spec: &VehicleSpec, pos: [f32; 3], rot: [f32; 4]) -> Vehic
             DriveKind::HoverBoat => PhysDriveKind::HoverBoat,
             DriveKind::VtolAircraft => PhysDriveKind::VtolAircraft,
         },
-        mass: spec.mass,
+        mass: spec.mass * armor_mass_mult,
         half_extents: spec.half_extents,
         com_offset: spec.com_offset,
         wheels: spec
@@ -1053,20 +1263,7 @@ fn to_phys_spawn_spec(spec: &VehicleSpec, pos: [f32; 3], rot: [f32; 4]) -> Vehic
                 grip: w.grip,
             })
             .collect(),
-        tuning: PhysVehicleTuning {
-            engine_force: t.engine_force,
-            brake_force: t.brake_force,
-            max_speed_units: t.max_speed_units,
-            anti_roll: t.anti_roll,
-            bike_lean_max_rad: t.bike_lean_max_rad,
-            hover_height: t.hover_height,
-            buoyancy_strength: t.buoyancy_strength,
-            vtol_lift_force: t.vtol_lift_force,
-            vtol_torque: t.vtol_torque,
-            linear_drag: t.linear_drag,
-            angular_drag: t.angular_drag,
-            impact_threshold: fnv_phys::vehicles::DEFAULT_IMPACT_IMPULSE_NS,
-        },
+        tuning: phys_tuning_for(spec, engine_stage, armor_tier),
         position: pos,
         rotation: rot,
     }
@@ -1144,10 +1341,17 @@ pub(crate) fn pre_physics_vehicles(
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
         let mut just_spawned = false;
         if !v.spawned_in_phys {
-            let spawn_spec = to_phys_spawn_spec(&v.spec, v.last_state.pos, v.last_state.rot);
+            let spawn_spec = to_phys_spawn_spec(
+                &v.spec,
+                v.last_state.pos,
+                v.last_state.rot,
+                v.engine_stage,
+                v.armor_tier,
+            );
             match phys.world.add_vehicle(v.phys_id, spawn_spec) {
                 Ok(()) => {
                     v.spawned_in_phys = true;
+                    v.tuning_dirty = false;
                     just_spawned = true;
                 }
                 Err(e) => {
@@ -1158,6 +1362,10 @@ pub(crate) fn pre_physics_vehicles(
                     continue;
                 }
             }
+        } else if v.tuning_dirty {
+            v.tuning_dirty = false;
+            let upgraded = phys_tuning_for(&v.spec, v.engine_stage, v.armor_tier);
+            phys.world.set_vehicle_tuning(v.phys_id, upgraded);
         }
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;
@@ -1909,6 +2117,9 @@ mod tests {
             version: 1, vehicles: vec![SavedCodemodVehicle {
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(), pos: [0.0; 3],
                 rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9 }],
+                owner_kind: None, owner_id: None, engine_stage: 0, bobblehead: false,
+                armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
+                paint_material: None, paint_dir: None,
             }],
         }));
         world.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
@@ -1957,6 +2168,9 @@ mod tests {
                 mod_id: "vehicle-a".into(), vehicle_key: "buggy".into(),
                 pos: [1.0, 2.0, 3.0], rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7 }],
+                owner_kind: None, owner_id: None, engine_stage: 0, bobblehead: false,
+                armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
+                paint_material: None, paint_dir: None,
             }],
         }));
         for (scope, tok) in [(own.clone(), token), (other.clone(), other_token)] {
@@ -2102,6 +2316,16 @@ mod tests {
                 pos: [10.0, 20.0, 30.0],
                 rot: [0.0, 0.0, 0.0, 1.0],
                 trunk_items: vec![SavedVehicleTrunkItem { item: 0x00015169, count: 7 }],
+                owner_kind: None,
+                owner_id: None,
+                engine_stage: 0,
+                bobblehead: false,
+                armor_tier: 0,
+                storage_tier: 0,
+                paint_rgb: None,
+                paint_stage: 0,
+                paint_material: None,
+                paint_dir: None,
             }],
         }));
         bridge.apply_actions(&[
@@ -2185,6 +2409,16 @@ mod tests {
                 trunk_items: (1..=300u32)
                     .map(|item| SavedVehicleTrunkItem { item, count: 1 })
                     .collect(),
+                owner_kind: None,
+                owner_id: None,
+                engine_stage: 0,
+                bobblehead: false,
+                armor_tier: 0,
+                storage_tier: 0,
+                paint_rgb: None,
+                paint_stage: 0,
+                paint_material: None,
+                paint_dir: None,
             });
         }
         bridge.restore_from_save(Some(CodemodVehiclesSection {

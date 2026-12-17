@@ -2075,6 +2075,34 @@ pub(crate) struct PlacedScripted<'a> {
     refs: Vec<FormId>,
 }
 
+/// Queued vehicle ownership / upgrade / attachment update sent from a code mod
+/// via `script.call("SetVehicleCustomization", ...)` for the engine's vehicle
+/// customization bridge to apply.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VehicleCustomCmd {
+    pub target: String,
+    pub owner_kind: String,
+    pub owner_id: u32,
+    pub engine_stage: u8,
+    pub bobble_asset: String,
+    pub bobble_marker: String,
+    pub armor_tier: u8,
+    pub storage_tier: u8,
+}
+
+/// Queued vehicle paint update sent from a code mod via `script.call("SetVehiclePaint", ...)`.
+///
+/// `target` is `"handle:<token>"`, `"key:<vehicle_key>"`, or `"preview:<panel_key>:<widget_id>"`.
+/// Empty `color` (or `"off"`/`"clear"`/`"default"`) removes paint and restores factory textures.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VehiclePaintCmd {
+    pub target: String,
+    pub color: String,
+    pub stage: u8,
+    pub material: String,
+    pub dir: String,
+}
+
 pub struct Game<'a> {
     pub data: &'a GameData,
     pub(crate) code_mod_events: Option<crate::code_mod::State>,
@@ -2547,6 +2575,12 @@ pub struct Game<'a> {
     /// Crimes being reported, trespass warnings and karma changes for the engine
     /// (`crate::crime`); what lasts is in [`PlayerState`]. Not part of the saved state.
     pub crimes: crate::crime::Crimes,
+    /// Queued general vehicle ownership/upgrade/attachment updates from code mods,
+    /// drained by the engine's vehicle customization bridge each frame. Not saved here.
+    pub vehicle_custom_cmds: Vec<VehicleCustomCmd>,
+    /// Queued vehicle paint updates from code mods (`SetVehiclePaint`), drained by the
+    /// engine's vehicle customization / paint bridge each frame. Not saved here.
+    pub vehicle_paint_cmds: Vec<VehiclePaintCmd>,
     /// Pickpocketing: who caught the player, planted explosives (`crate::pickpocket`).
     pub pickpocket: crate::pickpocket::State,
     pub world: World<'a>,
@@ -4259,6 +4293,8 @@ impl<'a> Game<'a> {
             console_requests: Vec::new(),
             mfg: Default::default(),
             crimes: Default::default(),
+            vehicle_custom_cmds: Vec::new(),
+            vehicle_paint_cmds: Vec::new(),
             pickpocket: Default::default(),
             world,
             cfg,

@@ -51,6 +51,7 @@ pub mod codemod_p2c1;
 pub mod codemod_p2d;
 pub mod codemod_ride;
 pub mod vehicle_hits;
+pub mod vehicle_custom;
 pub mod codemod_p3a;
 pub mod codemod_p3_1_assets;
 pub mod codemod_p3b;
@@ -731,7 +732,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2c::Phase2cPlugin)
             .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
             .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
-            .add_plugins(codemod_ride::CodemodRidePlugin);
+            .add_plugins(codemod_ride::CodemodRidePlugin)
+            .add_plugins(vehicle_custom::VehicleCustomPlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

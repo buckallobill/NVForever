@@ -1115,6 +1115,8 @@ pub fn drive_vfx(
                                                     wheel_r: named.get("wheel_r").map(|n| n.0),
                                                 },
                                                 crate::vehicle_lights::VehicleAssetName(spec.asset.clone()),
+                                                crate::vehicle_paint::VehicleOwnerMod(owner.mod_id.to_string()),
+                                                nvf_play::vehicle_custom::VehicleHandleToken(token.get()),
                                             ));
                                         }
                                         root

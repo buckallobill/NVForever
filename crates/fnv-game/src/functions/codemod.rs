@@ -225,6 +225,7 @@ impl Game<'_> {
             .or_else(|| crate::nvse_faction_modifiers::call(self, &name, args))
             .or_else(|| crate::nvse_refs::call(self, &name, subject, args))
             .or_else(|| crate::nvse_leveled::call(self, &name, args))
+            .or_else(|| call_vehicle_custom(self, &name, args))
     }
 
     pub fn invoke_named<E>(
@@ -491,5 +492,84 @@ fn script_arg(
         }
         (_, XVal::Ref(r)) => Ok(ArgValue::Value(Value::Ref(r))),
         (_, _) => Err(format!("invalid argument {}", index + 1)),
+    }
+}
+
+fn xval_u32(val: Option<&XVal>) -> Option<u32> {
+    match val? {
+        XVal::Ref(r) => Some(*r),
+        XVal::Num(n) if n.is_finite() && *n >= 0.0 && *n <= f64::from(u32::MAX) => Some(*n as u32),
+        _ => None,
+    }
+}
+
+fn xval_str(val: Option<&XVal>) -> Option<&str> {
+    match val? {
+        XVal::Str(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+/// General gameplay extension functions callable via `script.call` from code mods
+/// for owned-object theft reporting and live vehicle customization sync.
+fn call_vehicle_custom(
+    game: &mut Game<'_>,
+    name: &str,
+    args: &[XVal],
+) -> Option<Result<XVal, String>> {
+    match name {
+        "reportownedtheft" => {
+            let Some(owner_raw) = xval_u32(args.first()) else {
+                return Some(Err("ReportOwnedTheft requires numeric/form owner id".into()));
+            };
+            let label = xval_str(args.get(1)).unwrap_or("vehicle");
+            let witnesses = game.player_stole_from_owner(fnv_sim::FormId(owner_raw), label);
+            Some(Ok(XVal::Num(witnesses as f64)))
+        }
+        "setvehiclecustomization" => {
+            let Some(target) = xval_str(args.first()) else {
+                return Some(Err("SetVehicleCustomization requires target string".into()));
+            };
+            let owner_kind = xval_str(args.get(1)).unwrap_or("none");
+            let owner_id = xval_u32(args.get(2)).unwrap_or(0);
+            let engine_stage = xval_u32(args.get(3)).unwrap_or(0).min(2) as u8;
+            let bobble_asset = xval_str(args.get(4)).unwrap_or("");
+            let bobble_marker = xval_str(args.get(5)).unwrap_or("");
+            let armor_tier = xval_u32(args.get(6)).unwrap_or(0).min(3) as u8;
+            let storage_tier = xval_u32(args.get(7)).unwrap_or(0).min(3) as u8;
+            if game.vehicle_custom_cmds.len() < 128 {
+                game.vehicle_custom_cmds.push(crate::game::VehicleCustomCmd {
+                    target: target.to_owned(),
+                    owner_kind: owner_kind.to_owned(),
+                    owner_id,
+                    engine_stage,
+                    bobble_asset: bobble_asset.to_owned(),
+                    bobble_marker: bobble_marker.to_owned(),
+                    armor_tier,
+                    storage_tier,
+                });
+            }
+            Some(Ok(XVal::Num(1.0)))
+        }
+        "setvehiclepaint" => {
+            let Some(target) = xval_str(args.first()) else {
+                return Some(Err("SetVehiclePaint requires target string".into()));
+            };
+            let color = xval_str(args.get(1)).unwrap_or("");
+            let stage = xval_u32(args.get(2)).unwrap_or(1).clamp(0, 4) as u8;
+            let material = xval_str(args.get(3)).unwrap_or("");
+            let dir = xval_str(args.get(4)).unwrap_or("");
+            if game.vehicle_paint_cmds.len() < 128 {
+                game.vehicle_paint_cmds.push(crate::game::VehiclePaintCmd {
+                    target: target.to_owned(),
+                    color: color.to_owned(),
+                    stage,
+                    material: material.to_owned(),
+                    dir: dir.to_owned(),
+                });
+            }
+            Some(Ok(XVal::Num(1.0)))
+        }
+        _ => None,
     }
 }

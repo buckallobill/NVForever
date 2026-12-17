@@ -811,6 +811,8 @@ pub struct PassengerWorldParams<'w, 's> {
     pub player: Option<ResMut<'w, Player>>,
     pub player_seat: Option<ResMut<'w, PlayerSeat>>,
     pub tables: Option<ResMut<'w, Tables>>,
+    pub custom: Option<Res<'w, nvf_play::vehicle_custom::VehicleCustomState>>,
+    pub handle_tokens: Query<'w, 's, &'static nvf_play::vehicle_custom::VehicleHandleToken>,
 }
 
 #[derive(SystemParam)]
@@ -1032,7 +1034,7 @@ pub fn drive_passengers(
 
     // 1. Handle co-op network messages (`game::VEHICLE_SEATS`).
     if is_host {
-        handle_host_coop_messages(&mut state, &mut world_p, &mut vehicles, dt);
+        handle_host_coop_messages(&mut state, &mut world_p, &mut actor_p, &mut vehicles, dt);
     } else if is_guest {
         handle_guest_coop_sync(&mut state, &mut world_p, &mut q.transforms, &mut vehicles, dt);
     }
@@ -1058,6 +1060,7 @@ pub fn drive_passengers(
 fn handle_host_coop_messages(
     state: &mut VehiclePassengersState,
     world_p: &mut PassengerWorldParams,
+    actor_p: &mut PassengerActorParams,
     vehicles: &mut [LiveVehicleInfo],
     dt: f32,
 ) {
@@ -1188,6 +1191,48 @@ fn handle_host_coop_messages(
                         "vehicle seat: {} took seat {} of {}",
                         guest_name, chosen, v.label
                     );
+                    let owner = match v.kind {
+                        LiveVehicleRef::Car(tok) => world_p
+                            .bridge2d
+                            .as_deref()
+                            .map(|b| b.vehicle_owner(tok))
+                            .unwrap_or(nvf_play::vehicle_custom::VehicleOwner::None),
+                        LiveVehicleRef::Bike(root) => world_p
+                            .custom
+                            .as_deref()
+                            .and_then(|cs| {
+                                world_p
+                                    .handle_tokens
+                                    .get(root)
+                                    .ok()
+                                    .and_then(|t| cs.get_by_token(t.0))
+                                    .or_else(|| cs.get_by_key("moto-bike"))
+                                    .map(|r| r.owner)
+                            })
+                            .unwrap_or(nvf_play::vehicle_custom::VehicleOwner::None),
+                    };
+                    if let nvf_play::vehicle_custom::StealDecision::Steal { victim } =
+                        nvf_play::vehicle_custom::decide_vehicle_entry(
+                            owner,
+                            Some(from_peer),
+                            true,
+                        )
+                    {
+                        let witnesses = if let (Some(rt), Some(sim)) = (
+                            actor_p.script.as_deref_mut().and_then(|s| s.rt.as_mut()),
+                            actor_p.sim.as_deref_mut(),
+                        ) {
+                            nvf_play::script::with_world(rt, sim, |rt| {
+                                rt.game.player_stole_from_owner(FormId(victim), &v.label)
+                            })
+                        } else {
+                            0
+                        };
+                        info!(
+                            "vehicle: steal vehicle={} guest={} owner=0x{:08X} witnesses={}",
+                            v.label, guest_name, victim, witnesses
+                        );
+                    }
                 }
             }
             SeatWireMsg::Leave { vehicle_id } => {

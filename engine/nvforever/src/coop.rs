@@ -2165,9 +2165,10 @@ fn send(
     loading: Option<Res<Loading>>,
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
     doing: Doing,
-    (vehicle_lights, vehicle_passengers): (
+    (vehicle_lights, vehicle_passengers, vehicle_paint): (
         Option<Res<crate::vehicle_lights::VehicleLightsState>>,
         Option<Res<crate::vehicle_passengers::VehiclePassengersState>>,
+        Option<Res<crate::vehicle_paint::VehiclePaintState>>,
     ),
     (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>),
 ) {
@@ -2243,6 +2244,10 @@ fn send(
         if let Some(vp) = vehicle_passengers.as_deref() {
             let seats = vp.wire_seat_entries();
             s.set_vehicle_seats(&seats);
+        }
+        if let Some(vpaint) = vehicle_paint.as_deref() {
+            let paints = vpaint.wire_paint_entries();
+            s.set_vehicle_paints(&paints);
         }
     }
     s.flags = flags;
@@ -4948,6 +4953,7 @@ fn vehicle_lights_offline(
     coop: Res<Coop>,
     mut vl: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
     mut vp: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+    mut vpaint: Option<ResMut<crate::vehicle_paint::VehiclePaintState>>,
 ) {
     if coop.link.is_none() {
         if let Some(vl) = vl.as_deref_mut() {
@@ -4956,13 +4962,16 @@ fn vehicle_lights_offline(
         if let Some(vp) = vp.as_deref_mut() {
             vp.set_coop_role(false, false, 0);
         }
+        if let Some(vpaint) = vpaint.as_deref_mut() {
+            vpaint.set_coop_role(false, false);
+        }
     }
 }
 
 /// Each other player's flashlight, on their puppet where its eyes are (`flashlight.rs`),
 /// while it is on and the player is in this place, with their own look
-/// (`PlayerState::light`; made again when it changes). Also syncs mod vehicle lights
-/// and seat assignments carried on the same `PlayerState` message (host-authoritative).
+/// (`PlayerState::light`; made again when it changes). Also syncs mod vehicle lights,
+/// seat assignments, and paint carried on the same `PlayerState` message (host-authoritative).
 fn peer_lights(
     mut commands: Commands,
     time: Res<Time>,
@@ -4971,9 +4980,10 @@ fn peer_lights(
     mut lights: Query<(&mut Transform, &crate::flashlight::PeerFlashlight)>,
     mut lit: Local<HashMap<u8, Entity>>,
     mut puppets: ResMut<LitPuppets>,
-    (mut vehicle_lights, mut vehicle_passengers): (
+    (mut vehicle_lights, mut vehicle_passengers, mut vehicle_paint): (
         Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
         Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+        Option<ResMut<crate::vehicle_paint::VehiclePaintState>>,
     ),
 ) {
     if let Some(vl) = vehicle_lights.as_deref_mut() {
@@ -5014,6 +5024,18 @@ fn peer_lights(
                     if let Some((_, host_state)) = host_peer.samples.back() {
                         vp.guest_apply_host_seats(host_state.vehicle_seats());
                     }
+                }
+            }
+        }
+    }
+    if let Some(vpaint) = vehicle_paint.as_deref_mut() {
+        let connected = coop.link.is_some();
+        let is_host = coop.is_host();
+        vpaint.set_coop_role(connected, is_host);
+        if connected && !is_host {
+            if let Some(host_peer) = coop.peers.get(&0).filter(|p| !p.lost) {
+                if let Some((_, host_state)) = host_peer.samples.back() {
+                    vpaint.guest_apply_host_paints(host_state.vehicle_paints());
                 }
             }
         }

@@ -48,9 +48,29 @@ struct CodemodPbrUniform {
     // bit 2 (4): occlusion custom uv / strength
     // bit 3 (8): emissive custom uv
     scalars: vec4<f32>,
+    // Vehicle paint shader uniform: xyz = sRGB 0..255 paint color, w > 0.5 when painted (0.0 = off).
+    paint: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> codemod_pbr: CodemodPbrUniform;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var paint_kw_texture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var paint_kw_sampler: sampler;
+
+fn srgb_to_linear_channel(u: f32) -> f32 {
+    let c = clamp(u, 0.0, 1.0);
+    if c <= 0.04045 {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear_vec3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(c.x),
+        srgb_to_linear_channel(c.y),
+        srgb_to_linear_channel(c.z),
+    );
+}
 
 fn select_raw_uv(in: VertexOutput, channel: f32) -> vec2<f32> {
 @if(VERTEX_UVS && VERTEX_UVS_B)
@@ -89,6 +109,33 @@ fn fragment(
     let mip_bias = view.mip_bias;
 
 @if(VERTEX_UVS) {
+    // Vehicle paint pass: sRGB-space recolor with color-independent wear/rust/steel (K) and paint weight (W).
+    // Off (paint.w <= 0.5) leaves base_color bit-for-bit untouched.
+    if codemod_pbr.paint.w > 0.5
+        && (flags & pbr_types::STANDARD_MATERIAL_FLAGS_METALLIC_ROUGHNESS_TEXTURE_BIT) != 0u
+    {
+        @if(BINDLESS)
+        let std_mat = pbr_bindings::material_array[material_indices[slot].material];
+        @else
+        let std_mat = pbr_bindings::material;
+        let raw_paint_uv = select_raw_uv(in, 0.0);
+        let paint_uv = (std_mat.uv_transform * vec3<f32>(raw_paint_uv, 1.0)).xy;
+        let kw = textureSampleBias(paint_kw_texture, paint_kw_sampler, paint_uv, mip_bias);
+        @if(BINDLESS)
+        let mr_tex = bindless_textures_2d[material_indices[slot].metallic_roughness_texture];
+        @else
+        let mr_tex = pbr_bindings::metallic_roughness_texture;
+        @if(BINDLESS)
+        let mr_smp = bindless_samplers_filtering[material_indices[slot].metallic_roughness_sampler];
+        @else
+        let mr_smp = pbr_bindings::metallic_roughness_sampler;
+        let shade = textureSampleBias(mr_tex, mr_smp, paint_uv, mip_bias).a * 1.45;
+        let tinted = clamp(shade * codemod_pbr.paint.xyz, vec3<f32>(0.0), vec3<f32>(255.0));
+        let srgb255 = clamp(kw.rgb * 255.0 + kw.a * tinted, vec3<f32>(0.0), vec3<f32>(255.0));
+        let painted_lin = srgb_to_linear_vec3(srgb255 / 255.0);
+        pbr_input.material.base_color = vec4<f32>(painted_lin * std_mat.base_color.rgb, 1.0);
+    }
+
     // Emissive custom UV transform
     if (extra_flags & 8u) != 0u
         && (flags & pbr_types::STANDARD_MATERIAL_FLAGS_EMISSIVE_TEXTURE_BIT) != 0u

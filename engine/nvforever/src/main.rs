@@ -77,6 +77,7 @@ mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
 mod vehicle_lights;
+mod vehicle_paint;
 mod vehicle_passengers;
 mod codemod_visual;
 mod codemod_weather;
@@ -1688,6 +1689,10 @@ fn register_codemod_asset_consumers(app: &mut App) {
             vehicle_lights::sync_vehicle_lights
                 .after(codemod_vehicles::drive_vehicles)
                 .after(nvf_play::PlaySet::Sync),
+            vehicle_paint::sync_vehicle_paint
+                .after(codemod_vehicles::drive_vehicles)
+                .after(codemod_vfx::drive_vfx)
+                .after(nvf_play::PlaySet::Sync),
             vehicle_passengers::drive_passengers
                 .after(codemod_vehicles::drive_vehicles)
                 .after(nvf_play::PlaySet::Sync)
@@ -2972,6 +2977,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_vfx::CodemodVfxState>()
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
     .init_resource::<vehicle_lights::VehicleLightsState>()
+    .init_resource::<vehicle_paint::VehiclePaintState>()
     .init_resource::<vehicle_passengers::VehiclePassengersState>()
     .init_resource::<codemod_hud::CodemodHudState>()
     .init_resource::<codemod_projectiles::CodemodProjectileState>()

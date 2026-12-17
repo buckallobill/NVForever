@@ -566,6 +566,28 @@ impl PhysWorld {
         true
     }
 
+    /// Update a live vehicle's drive tuning (e.g. engine upgrades modifying top speed or torque).
+    pub fn set_vehicle_tuning(&mut self, vehicle_id: u32, tuning: VehicleTuning) -> bool {
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        if !tuning.engine_force.is_finite()
+            || !tuning.brake_force.is_finite()
+            || !tuning.max_speed_units.is_finite()
+            || !tuning.linear_drag.is_finite()
+            || !tuning.angular_drag.is_finite()
+        {
+            return false;
+        }
+        v.spec.tuning = tuning;
+        if let Some(b) = self.w.bodies.get_mut(v.body) {
+            b.set_linear_damping(tuning.linear_drag.clamp(0.0, 20.0));
+            b.set_angular_damping(tuning.angular_drag.clamp(0.0, 20.0));
+            b.wake_up(true);
+        }
+        true
+    }
+
     /// Assign an autonomous waypoint route to a vehicle.
     pub fn set_vehicle_ai_drive(
         &mut self,

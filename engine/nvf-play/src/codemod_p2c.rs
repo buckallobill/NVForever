@@ -780,6 +780,20 @@ impl Phase2cBridge {
         None
     }
 
+    /// Return `(world_npc_form_id, speaker_name, is_speaking)` when a programmatic dialogue
+    /// conversation is active, resolving the guest/bridge ref to the live world FormID so
+    /// `dialogue_look`, `dialogue_zoom`, and `dialogue::sync_state` frame the real NPC.
+    pub fn active_dialogue_world_npc(&self) -> Option<(u32, String, bool)> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let active = st.active_dialogue.as_ref()?;
+        let world_npc = st
+            .bridge_to_world
+            .get(&active.npc)
+            .copied()
+            .unwrap_or(active.npc);
+        Some((world_npc, active.speaker_name.clone(), active.line_remaining > 0.0))
+    }
+
     /// Return a clone of the active programmatic dialogue conversation, if any.
     pub fn active_dialogue(&self) -> Option<ActiveCodemodDialogue> {
         self.state
@@ -2194,6 +2208,7 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
 fn codemod_dialogue_input(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
+    gamepads: Query<&Gamepad>,
     bridge: Res<Phase2cBridge>,
     mut sim: ResMut<crate::sim::SimState>,
     mut script: ResMut<crate::script::ScriptState>,
@@ -2201,6 +2216,10 @@ fn codemod_dialogue_input(
     clicks: Query<(&crate::ui_pointer::PointerState, &crate::dialogue::ChoiceButton), Changed<crate::ui_pointer::PointerState>>,
 ) {
     let dt = time.delta_secs().clamp(0.0, 0.25);
+    let pad_up = gamepads.iter().any(|g| g.just_pressed(GamepadButton::DPadUp));
+    let pad_down = gamepads.iter().any(|g| g.just_pressed(GamepadButton::DPadDown));
+    let pad_south = gamepads.iter().any(|g| g.just_pressed(GamepadButton::South));
+    let pad_east = gamepads.iter().any(|g| g.just_pressed(GamepadButton::East));
     // 1. Open any pending `open-dialogue(npc, node_id)` request (strictly scoped to caller mod).
     if let Some((owner_mod_id, npc, node_id)) = bridge.take_pending_open_dialogue() {
         let world_npc = bridge.resolve_world_ref(npc);
@@ -2231,6 +2250,8 @@ fn codemod_dialogue_input(
                     selected: 0,
                     close_after_line: false,
                 }));
+                // Skip choice-pick input on the opening frame so the activate key (`E`) doesn't auto-pick choice 0.
+                return;
             }
         }
     }
@@ -2239,9 +2260,17 @@ fn codemod_dialogue_input(
         return;
     };
 
-    // 2. Advance spoken line timer if a voiced response line is playing.
+    // 2. Advance spoken line timer if a voiced response line is playing (allow skip on confirm/cancel).
     if active.line_remaining > 0.0 {
-        active.line_remaining = (active.line_remaining - dt).max(0.0);
+        let skip = keys.just_pressed(KeyCode::Space)
+            || keys.just_pressed(KeyCode::Enter)
+            || keys.just_pressed(KeyCode::NumpadEnter)
+            || keys.just_pressed(KeyCode::KeyE)
+            || keys.just_pressed(KeyCode::Tab)
+            || keys.just_pressed(KeyCode::Escape)
+            || pad_south
+            || pad_east;
+        active.line_remaining = if skip { 0.0 } else { (active.line_remaining - dt).max(0.0) };
         if active.line_remaining <= 0.0 {
             if active.close_after_line {
                 bridge.set_active_dialogue(None);
@@ -2254,18 +2283,18 @@ fn codemod_dialogue_input(
         return;
     }
 
-    // 3. Handle Escape / Tab to close, Up/Down to navigate, Enter/Space or click to pick.
-    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) {
+    // 3. Handle Escape / Tab / Pad East to close, Up/Down to navigate, Enter/Space/E/Pad South or click to pick.
+    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Tab) || pad_east {
         bridge.set_active_dialogue(None);
         menu.view = None;
         return;
     }
     let count = active.choices.len();
     if count > 0 {
-        if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) {
+        if keys.just_pressed(KeyCode::ArrowUp) || keys.just_pressed(KeyCode::KeyW) || pad_up {
             active.selected = active.selected.saturating_sub(1);
         }
-        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) {
+        if keys.just_pressed(KeyCode::ArrowDown) || keys.just_pressed(KeyCode::KeyS) || pad_down {
             active.selected = (active.selected + 1).min(count - 1);
         }
     }
@@ -2279,7 +2308,9 @@ fn codemod_dialogue_input(
         && count > 0
         && (keys.just_pressed(KeyCode::Enter)
             || keys.just_pressed(KeyCode::NumpadEnter)
-            || keys.just_pressed(KeyCode::Space))
+            || keys.just_pressed(KeyCode::Space)
+            || keys.just_pressed(KeyCode::KeyE)
+            || pad_south)
     {
         picked = Some(active.selected);
     }
@@ -2384,6 +2415,13 @@ fn codemod_dialogue_draw(
     });
 }
 
+fn in_playing_or_dialogue(state: Res<State<crate::PlayState>>) -> bool {
+    matches!(
+        state.get(),
+        crate::PlayState::Playing | crate::PlayState::Dialogue
+    )
+}
+
 pub struct Phase2cPlugin;
 
 impl Plugin for Phase2cPlugin {
@@ -2395,7 +2433,7 @@ impl Plugin for Phase2cPlugin {
                 (sync_phase2c_world, codemod_dialogue_input)
                     .chain()
                     .in_set(crate::ScriptStep::CodeModForms)
-                    .run_if(in_state(crate::PlayState::Playing))
+                    .run_if(in_playing_or_dialogue)
                     .run_if(crate::codemods::host_active_or_standalone),
             )
             .add_systems(
