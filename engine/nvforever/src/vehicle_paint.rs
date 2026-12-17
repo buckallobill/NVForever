@@ -176,6 +176,8 @@ pub fn build_paint_stage_images(
 #[derive(Resource, Default)]
 pub struct VehiclePaintState {
     stage_cache: BTreeMap<PaintStageKey, CachedPaintStage>,
+    /// Bikes already logged once (diagnostics).
+    logged_bikes: BTreeSet<(Entity, Option<u64>)>,
     failed_stages: BTreeSet<PaintStageKey>,
     access_seq: u64,
     coop_connected: bool,
@@ -626,6 +628,19 @@ pub fn sync_vehicle_paint(
                 .and_then(|r| r.paint.clone())
         });
 
+        if local_paint.is_some() && state.logged_bikes.insert((root, handle_tok.map(|t| t.0))) {
+            info!(
+                "vehicle_paint: bike root={root:?} token={:?} id={vehicle_id:08X} paint={:?}",
+                handle_tok.map(|t| t.0),
+                local_paint.as_ref().map(|p| (p.rgb, p.stage, p.material.clone()))
+            );
+        }
+        if local_paint.is_none() && handle_tok.is_some() && state.logged_bikes.insert((root, None)) {
+            info!(
+                "vehicle_paint: bike root={root:?} token={:?} has no paint entry",
+                handle_tok.map(|t| t.0)
+            );
+        }
         let desired = if is_guest {
             state.host_paint_for(vehicle_id).map(|sync| {
                 let mat = local_paint

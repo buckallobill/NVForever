@@ -860,6 +860,10 @@ fn sync_vehicle_custom_cmds(
     if !rt.game.vehicle_paint_cmds.is_empty() {
         let pcmds = std::mem::take(&mut rt.game.vehicle_paint_cmds);
         for cmd in pcmds {
+            info!(
+                "vehicle_paint: cmd target={} color={:?} stage={} material={:?} dir={:?}",
+                cmd.target, cmd.color, cmd.stage, cmd.material, cmd.dir
+            );
             let color_trim = cmd.color.trim();
             let clear_paint = color_trim.is_empty()
                 || color_trim.eq_ignore_ascii_case("off")
