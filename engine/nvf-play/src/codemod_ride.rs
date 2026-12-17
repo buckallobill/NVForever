@@ -1,4 +1,4 @@
-//! Opt-in kinematic rides for Phase 2A mesh instances. The mesh root owns the
+//! Kinematic rides for Phase 2A meshes with a rider marker. The mesh root owns the
 //! pose. As with Phase 2D, the character controller follows a world-space hold,
 //! so neither the player nor the camera becomes a child of the mod's scene.
 
@@ -557,6 +557,8 @@ impl CrashMonitor {
 pub struct RideToggle {
     fov: Option<(f32, f32)>,
     enabled: bool,
+    explicitly_disabled: bool,
+    parked: std::collections::HashMap<Entity, Suspension>,
     speed_limit: Option<f32>,
     orbit: Option<(f32, f32)>, // radians, game units
     chassis: std::collections::HashMap<Entity, u32>,
@@ -1012,6 +1014,7 @@ impl RideToggle {
 
     pub(crate) fn toggle(&mut self, commands: &mut Commands) -> bool {
         self.enabled = !self.enabled;
+        self.explicitly_disabled = !self.enabled;
         if self.enabled {
             commands.queue(|world: &mut World| {
                 let _ = world.run_system_cached(sync_chassis);
@@ -1039,9 +1042,13 @@ impl Plugin for CodemodRidePlugin {
         app.init_resource::<RideToggle>()
             .add_systems(
                 FixedUpdate,
-                (step_downed, drive, sync_chassis)
+                (
+                    register_parked,
+                    (step_parked, step_downed, drive, sync_chassis)
+                        .chain()
+                        .run_if(enabled),
+                )
                     .chain()
-                    .run_if(enabled)
                     .run_if(in_state(PlayState::Playing)),
             )
             .add_systems(
@@ -1335,6 +1342,83 @@ const CHASSIS_BOXES: [([f32; 3], [f32; 3]); 3] = [
     ([31.5, 0.0, 51.8], [28.0, 11.2, 14.0]),
     ([33.25, 0.0, 70.7], [8.75, 28.0, 6.3]),
 ];
+
+// A rider marker opts a mesh into riding. Respect a manual TMR off even on respawn.
+fn register_parked(
+    mut ride: ResMut<RideToggle>,
+    added: Query<Entity, Added<RideMesh>>,
+    bikes: Bikes,
+) {
+    for root in &added {
+        if !ride.explicitly_disabled {
+            ride.enabled = true;
+        }
+        // Console mount can run before the first physics tick.
+        if ride.mounted.as_ref().is_some_and(|m| m.root == root) || ride.downed.contains_key(&root)
+        {
+            continue;
+        }
+        let Ok((_, mesh, tf, _)) = bikes.roots.get(root) else {
+            continue;
+        };
+        let pitch = (tf.rotation * Vec3::X).y.clamp(-1.0, 1.0).asin();
+        ride.parked.insert(
+            root,
+            Suspension {
+                wheelbase_m: bikes.wheelbase_m(root, mesh, tf),
+                pitch,
+                grade: pitch,
+                ..default()
+            },
+        );
+    }
+    ride.parked.retain(|root, _| bikes.roots.contains(*root));
+}
+
+fn step_parked(
+    time: Res<Time<Fixed>>,
+    mut ride: ResMut<RideToggle>,
+    mut roots: Query<(&mut Transform, &Visibility), With<RideMesh>>,
+    phys: Option<ResMut<PhysState>>,
+) {
+    let Some(mut phys) = phys else { return };
+    let RideToggle {
+        parked, chassis, ..
+    } = &mut *ride;
+    for (&root, suspension) in parked {
+        let Ok((mut tf, vis)) = roots.get_mut(root) else {
+            continue;
+        };
+        if *vis == Visibility::Hidden {
+            continue;
+        }
+        let forward = tf.rotation * Vec3::X;
+        let yaw = (-forward.z).atan2(forward.x);
+        let pos = Vec3::from_array(space::to_game(tf.translation));
+        let road = probe_axles(
+            &mut phys,
+            pos,
+            yaw,
+            suspension.pitch,
+            suspension.half_wheelbase_u(),
+            chassis.get(&root).copied(),
+            4096.0,
+        );
+        // The mesh can arrive before collision streams in. Don't fall through an unloaded cell.
+        if road == [None; 2] {
+            suspension.vz = 0.0;
+            continue;
+        }
+        suspension.step(
+            &mut tf.translation.y,
+            road,
+            0.0,
+            phys.world.params.gravity,
+            time.delta_secs(),
+        );
+        tf.rotation = bike_rotation(yaw, suspension.pitch, 0.0);
+    }
+}
 
 fn sync_chassis(
     mut ride: ResMut<RideToggle>,
@@ -2174,6 +2258,18 @@ fn axle_road(
     half_wb_u: f32,
     bike: Option<u32>,
 ) -> Road {
+    probe_axles(phys, pos, yaw, pitch, half_wb_u, bike, 140.0)
+}
+
+fn probe_axles(
+    phys: &mut PhysState,
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+    half_wb_u: f32,
+    bike: Option<u32>,
+    depth: f32,
+) -> Road {
     let filter = road_filter(phys, bike);
     let queries = phys.world.queries_no_hitvol();
     let ground = |at: Vec3| {
@@ -2181,7 +2277,7 @@ fn axle_road(
             queries.ray(
                 (at + Vec3::Z * above).to_array(),
                 Vec3::NEG_Z.to_array(),
-                above + 140.0,
+                above + depth,
                 &filter,
             )
         };
@@ -3516,6 +3612,16 @@ impl Rider<'_, '_> {
     fn dismount(&mut self, ride: &mut RideToggle) {
         let Some(m) = ride.mounted.take() else { return };
         let (root, yaw) = (m.root, m.yaw);
+        ride.parked.insert(
+            root,
+            Suspension {
+                wheelbase_m: m.suspension.wheelbase_m,
+                pitch: m.suspension.pitch,
+                grade: m.suspension.grade,
+                vz: m.suspension.vz,
+                ..default()
+            },
+        );
         self.commands.queue(move |world: &mut World| {
             if let Some(mut tf) = world.get_mut::<Transform>(root) {
                 tf.rotation = bike_rotation(yaw, m.suspension.pitch, 0.0);
@@ -3750,12 +3856,12 @@ fn mount(
         wheels,
         assist: default(),
         flight_yaw: None,
-        suspension: Suspension {
+        suspension: ride.parked.remove(&root).unwrap_or(Suspension {
             wheelbase_m,
             pitch,
             grade: pitch,
             ..default()
-        },
+        }),
         wheel_spin: [0.0; 2],
         wheel_speed: [0.0; 2],
         stunt_log_timer: 1.0,
@@ -3841,6 +3947,7 @@ fn bike_command(
                 return "bike: seat or player unavailable".into();
             }
             ride.enabled = true;
+            ride.explicitly_disabled = false;
             rider.commands.queue(|world: &mut World| {
                 let _ = world.run_system_cached(sync_chassis);
             });
@@ -3965,6 +4072,138 @@ fn consume_activate(In(handled): In<bool>, mut consumed: ResMut<ControlConsumeSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn owner_drive_scene() -> (App, Entity) {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .add_plugins(CodemodRidePlugin)
+            .init_resource::<Time<Fixed>>()
+            .init_resource::<PlayerSeat>()
+            .init_resource::<PhysState>();
+        let w = app.world_mut();
+        assert!(w.resource_mut::<PhysState>().world.add_static_box(
+            500,
+            [0., 0., -5.],
+            [500., 500., 5.]
+        ));
+        let tf = Transform::from_xyz(0., 100., 0.)
+            .with_rotation(Quat::from_rotation_y(FRAC_PI_2))
+            .with_scale(Vec3::splat(70.));
+        let root = w.spawn((tf, Visibility::Inherited)).id();
+        let rider = w
+            .spawn((Transform::from_xyz(0., 40. / 70., 0.), ChildOf(root)))
+            .id();
+        w.entity_mut(root).insert(RideMesh {
+            rider,
+            steer: None,
+            grip_l: None,
+            grip_r: None,
+            peg_l: None,
+            peg_r: None,
+            wheel_f: None,
+            wheel_r: None,
+        });
+        (app, root)
+    }
+
+    #[test]
+    fn owner_drive_parked_drop() {
+        let (mut app, root) = owner_drive_scene();
+        let w = app.world_mut();
+        w.resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+        w.run_schedule(FixedUpdate);
+        let first = w.get::<Transform>(root).unwrap().translation.y;
+        assert!((0.0..100.0).contains(&first), "first tick height {first}");
+        settle_owner_bike(w);
+        let height = w.get::<Transform>(root).unwrap().translation.y;
+        assert!(height.abs() < 1., "parked height {height}");
+    }
+
+    fn settle_owner_bike(w: &mut World) {
+        for _ in 0..180 {
+            w.resource_mut::<Time<Fixed>>()
+                .advance_by(std::time::Duration::from_secs_f32(1. / 60.));
+            w.run_schedule(FixedUpdate);
+        }
+    }
+
+    #[test]
+    fn owner_drive_activate_after_spawn() {
+        let (mut app, root) = owner_drive_scene();
+        app.init_resource::<PlayerControl>()
+            .init_resource::<Target>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<crate::bindings::Bindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(Player {
+                heading: 0.0,
+                pitch: 0.0,
+                eye_height: 40.0,
+                feet: [0., -110., 0.],
+                body_eye: None,
+                body_view: None,
+                placed: None,
+            });
+        let w = app.world_mut();
+        settle_owner_bike(w);
+        let at = w.get::<Transform>(root).unwrap().translation;
+        w.spawn((
+            ChildOf(root),
+            Aabb {
+                center: Vec3::ZERO.into(),
+                half_extents: Vec3::splat(10.).into(),
+            },
+            GlobalTransform::from_translation(at + Vec3::Y * 40.),
+            InheritedVisibility::VISIBLE,
+            Visibility::Inherited,
+        ));
+        assert!(w.resource_mut::<PhysState>().world.add_static_box(
+            501,
+            [0., -60., 40.],
+            [40., 2., 40.]
+        ));
+        w.resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyE);
+        app.update();
+        assert!(app.world().resource::<RideToggle>().mounted.is_none());
+        app.world_mut()
+            .resource_mut::<PhysState>()
+            .world
+            .remove_ref(501);
+        // This minimal app keeps the E edge until input is explicitly cleared.
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<RideToggle>()
+                .mounted
+                .as_ref()
+                .map(|m| m.root),
+            Some(root)
+        );
+    }
+
+    #[test]
+    fn owner_drive_parked_controller_contact() {
+        let (mut app, root) = owner_drive_scene();
+        let w = app.world_mut();
+        settle_owner_bike(w);
+        let id = w.resource::<RideToggle>().chassis[&root];
+        let mut p = w.resource_mut::<PhysState>();
+        let params = fnv_phys::CharacterParams::default();
+        let feet = [params.radius + CHASSIS_BOXES[0].1[1] - 0.5, 0., 0.];
+        let c = p.world.add_character(0, params, feet);
+        let _ = p.world.queries_no_hitvol();
+        let mut touched = false;
+        p.world.visit_character_contacts(
+            &c,
+            |owner| owner.key() == fnv_phys::Key::Ref(id),
+            |_, _| touched = true,
+        );
+        assert!(touched);
+    }
 
     #[test]
     fn parked_chassis_contacts_only_unmounted_controller() {
@@ -4904,7 +5143,7 @@ mod tests {
     }
 
     #[test]
-    fn activate_requires_toggle_then_mounts_dismounts_and_remounts() {
+    fn activate_respects_disabled_state_then_mounts_dismounts_and_remounts() {
         let mut app = App::new();
         app.add_plugins(bevy::state::app::StatesPlugin)
             .insert_state(PlayState::Playing)
