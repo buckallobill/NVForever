@@ -155,6 +155,10 @@ pub struct WheelTelemetry {
     pub travel: f32,
     pub contact_pos: [f32; 3],
     pub spin_rad: f32,
+    /// Vertical normal load on the tire contact patch in Newtons.
+    pub normal_load: f32,
+    /// Tire lateral slip angle in radians (signed).
+    pub slip_angle: f32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -165,6 +169,10 @@ pub struct VehicleTelemetry {
     pub angular_vel: [f32; 3],
     pub speed_kmh: f32,
     pub rpm: f32,
+    /// Current automatic gear (`-1` = R, `0` = N, `1..=5` = forward).
+    pub gear: i8,
+    /// Smoothed effective steering input (`-1..=1`).
+    pub steer_smoothed: f32,
     pub altitude: f32,
     pub submerged: f32,
     pub wheels: Vec<WheelTelemetry>,
@@ -281,11 +289,59 @@ pub(crate) struct VehicleBody {
     pub occupants: BTreeSet<u32>,
     pub wheel_state: Vec<WheelTelemetry>,
     prev_compression_m: Vec<f32>,
+    wheel_omega: Vec<f32>,
     pub rpm: f32,
+    pub gear: i8,
+    shift_timer: f32,
+    smoothed_steer: f32,
     pub altitude: f32,
     pub submerged: f32,
     pending_forces: Vec<PendingForce>,
     pending_torques: Vec<[f32; 3]>,
+}
+
+const GEAR_RATIOS: [f32; 5] = [3.40, 2.20, 1.52, 1.12, 0.86];
+const GEAR_FORCE_MULT: [f32; 5] = [1.00, 0.74, 0.56, 0.44, 0.35];
+const REVERSE_RATIO: f32 = 3.10;
+const IDLE_RPM: f32 = 850.0;
+const REDLINE_RPM: f32 = 6200.0;
+
+/// Simplified Pacejka Magic Formula normalized lateral grip curve in `[-1, 1]`.
+/// Peaks near `|slip_rad| ≈ 0.19 rad` (~11°), then falls off smoothly past the peak
+/// so wheeled vehicles break into controllable, catchable slides instead of rails.
+pub fn pacejka_lateral(slip_rad: f32) -> f32 {
+    const B: f32 = 7.0;
+    const C: f32 = 1.65;
+    const E: f32 = -0.20;
+    let s = slip_rad.clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+    let bx = B * s;
+    let inner = bx - E * (bx - bx.atan());
+    (C * inner.atan()).sin()
+}
+
+/// Load-sensitive friction multiplier: marginal tire grip drops slightly as vertical
+/// load rises above nominal static wheel load, giving authentic weight-transfer balance.
+fn load_sensitive_mu(base_grip: f32, normal_load: f32, nominal_load: f32) -> f32 {
+    let ratio = (normal_load / nominal_load.max(1.0)).clamp(0.0, 3.0);
+    let sens = (1.0 - 0.12 * (ratio - 1.0)).clamp(0.65, 1.15);
+    base_grip.clamp(0.1, 5.0) * sens
+}
+
+/// Normalized engine torque curve (`0..=1`) peaking at mid-range RPM (~4200 RPM)
+/// with soft rev-limiter roll-off past `REDLINE_RPM`.
+fn engine_torque_curve(rpm: f32) -> f32 {
+    if rpm <= IDLE_RPM {
+        0.74
+    } else if rpm <= 4200.0 {
+        let t = (rpm - IDLE_RPM) / (4200.0 - IDLE_RPM);
+        0.74 + 0.26 * (1.0 - (1.0 - t) * (1.0 - t))
+    } else if rpm <= REDLINE_RPM {
+        let t = (rpm - 4200.0) / (REDLINE_RPM - 4200.0);
+        1.0 - 0.20 * t * t
+    } else {
+        let over = ((rpm - REDLINE_RPM) / 450.0).clamp(0.0, 1.0);
+        0.80 * (1.0 - over)
+    }
 }
 
 fn finite3(v: [f32; 3]) -> bool {
@@ -413,7 +469,16 @@ impl PhysWorld {
             Group::ALL.difference(crate::character::CHARACTER_SOLVER),
             InteractionTestMode::And,
         );
+        // Ground-origin models (e.g. Blender exports with tire bottom at local z = 0)
+        // have positive wheel mounts and positive CoM Z: lift the chassis cuboid so its
+        // underside clears flat ground while protecting the body shell.
+        let collider_z_m = if spec.wheels.iter().any(|w| w.mount[2] > 0.0) {
+            (spec.com_offset[2] * k).max(hz + 0.28)
+        } else {
+            0.0
+        };
         let collider = ColliderBuilder::cuboid(hx, hy, hz)
+            .translation(Vector::new(0.0, 0.0, collider_z_m))
             .density(0.0)
             .friction(0.35)
             .restitution(0.05)
@@ -437,7 +502,11 @@ impl PhysWorld {
                 occupants: BTreeSet::new(),
                 wheel_state: vec![WheelTelemetry::default(); wheel_count],
                 prev_compression_m: vec![0.0; wheel_count],
-                rpm: 800.0,
+                wheel_omega: vec![0.0; wheel_count],
+                rpm: IDLE_RPM,
+                gear: 1,
+                shift_timer: 0.0,
+                smoothed_steer: 0.0,
                 altitude: 0.0,
                 submerged: 0.0,
                 pending_forces: Vec::new(),
@@ -785,6 +854,8 @@ impl PhysWorld {
             angular_vel,
             speed_kmh,
             rpm: v.rpm,
+            gear: v.gear,
+            steer_smoothed: v.smoothed_steer,
             altitude: v.altitude,
             submerged: v.submerged,
             wheels: v.wheel_state.clone(),
@@ -812,7 +883,7 @@ impl PhysWorld {
         let vehicle_ids: Vec<u32> = self.vehicles.keys().copied().collect();
 
         for vid in vehicle_ids {
-            let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, pending_forces, pending_torques)) =
+            let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
                 self.vehicles.get_mut(&vid).map(|v| {
                     let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
                     (
@@ -827,6 +898,11 @@ impl PhysWorld {
                         v.occupants.clone(),
                         v.prev_compression_m.clone(),
                         spins,
+                        v.wheel_omega.clone(),
+                        v.gear,
+                        v.shift_timer,
+                        v.smoothed_steer,
+                        v.rpm,
                         std::mem::take(&mut v.pending_forces),
                         std::mem::take(&mut v.pending_torques),
                     )
@@ -966,7 +1042,7 @@ impl PhysWorld {
                     } else {
                         let steer = (heading_err / 0.55).clamp(-1.0, 1.0);
                         let turn_factor =
-                            1.0 - 0.55 * (heading_err.abs() / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
+                            1.0 - 0.72 * (heading_err.abs() / std::f32::consts::FRAC_PI_2).clamp(0.0, 1.0);
                         let is_final = !ai.loop_route && ai.current_waypoint + 1 >= ai.waypoints.len();
                         let approach_factor = if is_final {
                             let brake_dist = (ai.arrival_radius * 3.0).max(200.0);
@@ -1029,30 +1105,135 @@ impl PhysWorld {
             let mut total_torque_impulse = Vector::ZERO;
             let mut new_wheel_state = Vec::with_capacity(wheels.len());
             let mut new_prev_comp = vec![0.0f32; wheels.len()];
+            if prev_omega.len() != wheels.len() {
+                prev_omega.resize(wheels.len(), 0.0);
+            }
             let mut grounded_count = 0usize;
             let mut driven_count = 0usize;
+            let mut steerable_count = 0usize;
+            let mut wheel_r_sum = 0.0f32;
             for w in &wheels {
                 if w.driven {
                     driven_count += 1;
                 }
+                if w.steerable {
+                    steerable_count += 1;
+                }
+                wheel_r_sum += (w.radius * k).max(0.05);
             }
+            let wheel_r_avg = if !wheels.is_empty() {
+                wheel_r_sum / (wheels.len() as f32)
+            } else {
+                0.35
+            };
             for h in &wheel_hits {
                 if h.is_some() {
                     grounded_count += 1;
                 }
             }
 
-            // 1. Raycast N-wheel suspension + combined-traction tire solver.
+            // Smooth steering actuator + speed-sensitive steering lock (pure momentum, no snaps).
+            let steer_target = controls.steer.clamp(-1.0, 1.0);
+            let returning = steer_target.abs() < smoothed_steer.abs()
+                || (steer_target * smoothed_steer < 0.0);
+            let steer_rate = if ai_drive.is_some() {
+                8.5
+            } else if returning {
+                7.5
+            } else {
+                4.4
+            };
+            smoothed_steer += (steer_target - smoothed_steer).clamp(-steer_rate * dt, steer_rate * dt);
+
+            let speed_abs = linvel.length();
+            let v_fwd_abs = fwd_speed_mps.abs();
+            let base_speed_lock = if matches!(drive_kind, DriveKind::Wheeled) {
+                let v_excess = (v_fwd_abs - 6.0).max(0.0);
+                let mut lock = (1.0 / (1.0 + (v_excess / 16.0).powi(2))).clamp(0.24, 1.0);
+                // Allow extra lock when countersteering into a slide so slides can be caught.
+                let countersteering = smoothed_steer * angvel.z > 0.04;
+                if countersteering && v_fwd_abs > 5.0 {
+                    lock = lock.max(0.58);
+                }
+                lock
+            } else {
+                1.0
+            };
+
+            // Automatic 5-speed gearbox + Reverse for wheeled vehicles.
+            let final_drive = {
+                let omega_top = (max_speed_mps / wheel_r_avg).max(1.0);
+                (5900.0 * std::f32::consts::TAU / 60.0) / (omega_top * GEAR_RATIOS[4])
+            };
+            let is_wheeled = matches!(drive_kind, DriveKind::Wheeled) && !wheels.is_empty();
+            if is_wheeled {
+                shift_timer = (shift_timer - dt).max(0.0);
+                if controls.throttle < -0.05 && fwd_speed_mps < 1.2 {
+                    gear = -1;
+                } else if gear <= 0 && (controls.throttle > 0.05 || fwd_speed_mps > 0.5) {
+                    gear = 1;
+                } else if gear >= 1 {
+                    let g_idx = (gear as usize).saturating_sub(1).min(GEAR_RATIOS.len() - 1);
+                    let wheel_omega_est = (fwd_speed_mps.max(0.0) / wheel_r_avg).max(0.0);
+                    let implied_rpm =
+                        wheel_omega_est * GEAR_RATIOS[g_idx] * final_drive * (60.0 / std::f32::consts::TAU);
+                    if shift_timer <= 0.0 {
+                        if g_idx + 1 < GEAR_RATIOS.len() && implied_rpm > 5600.0 && controls.throttle > 0.1 {
+                            gear += 1;
+                            shift_timer = 0.15;
+                        } else if g_idx > 0
+                            && implied_rpm < if controls.throttle > 0.75 { 2900.0 } else { 2200.0 }
+                        {
+                            gear -= 1;
+                            shift_timer = 0.11;
+                        }
+                    }
+                }
+            }
+            let (gear_ratio, gear_force_mult) = if gear < 0 {
+                (REVERSE_RATIO, 0.72)
+            } else {
+                let idx = (gear.max(1) as usize - 1).min(GEAR_RATIOS.len() - 1);
+                (GEAR_RATIOS[idx], GEAR_FORCE_MULT[idx])
+            };
+            let wheel_omega_ref = (fwd_speed_mps.abs() / wheel_r_avg).max(0.0);
+            let coupled_rpm =
+                wheel_omega_ref * gear_ratio * final_drive * (60.0 / std::f32::consts::TAU);
+            let target_rpm_wheeled = if is_wheeled {
+                let slip_rev = if controls.throttle.abs() > 0.05 && !controls.handbrake {
+                    controls.throttle.abs() * 1150.0 * (1.0 - (v_fwd_abs / 12.0).clamp(0.0, 1.0))
+                } else {
+                    0.0
+                };
+                (IDLE_RPM + slip_rev).max(coupled_rpm).clamp(IDLE_RPM, REDLINE_RPM + 350.0)
+            } else {
+                IDLE_RPM
+                    + (controls.throttle.abs() * 2400.0)
+                    + ((speed_abs / max_speed_mps).clamp(0.0, 1.2) * 3800.0)
+            };
+            rpm_cur += (target_rpm_wheeled - rpm_cur) * (10.0 * dt).clamp(0.0, 1.0);
+
+            let torque_norm = engine_torque_curve(rpm_cur);
+            let shift_cut = if is_wheeled && shift_timer > 0.06 { 0.25 } else { 1.0 };
+            let nominal_load = (mass * gravity_mps2) / (wheels.len().max(1) as f32);
+
+            // 1. Raycast N-wheel suspension + load-sensitive Pacejka tire solver.
             for (idx, w) in wheels.iter().enumerate() {
                 let prev_c = prev_comp.get(idx).copied().unwrap_or(0.0);
                 let prev_spin = prev_spins.get(idx).copied().unwrap_or(0.0);
+                let wheel_r_m = (w.radius * k).max(0.05);
                 let Some(hit) = wheel_hits[idx] else {
+                    // Free-spinning airborne wheel decays angular speed gently.
+                    prev_omega[idx] *= (-0.8 * dt).exp();
+                    let spin_rad = (prev_spin + prev_omega[idx] * dt) % std::f32::consts::TAU;
                     new_wheel_state.push(WheelTelemetry {
                         grounded: false,
                         slip: 0.0,
                         travel: 0.0,
                         contact_pos: [0.0; 3],
-                        spin_rad: prev_spin,
+                        spin_rad,
+                        normal_load: 0.0,
+                        slip_angle: 0.0,
                     });
                     continue;
                 };
@@ -1062,7 +1243,21 @@ impl PhysWorld {
                 new_prev_comp[idx] = comp_m;
                 let comp_vel = (comp_m - prev_c) / dt;
 
-                let spring_f = w.stiffness * comp_m + w.damping * comp_vel;
+                // Asymmetric bump/rebound damping + progressive bump stop near full travel
+                // for heavy GTA-style body roll/dive without harsh bottom-out flips.
+                let damp_scale = if is_wheeled {
+                    if comp_vel >= 0.0 { 0.90 } else { 1.18 }
+                } else {
+                    1.0
+                };
+                let travel_m = (w.travel * k).max(0.02);
+                let bump_excess = (comp_m - travel_m * 0.75).max(0.0);
+                let bump_stop_f = if is_wheeled {
+                    3.0 * w.stiffness * bump_excess
+                } else {
+                    0.0
+                };
+                let spring_f = w.stiffness * comp_m + bump_stop_f + w.damping * damp_scale * comp_vel;
                 let f_n = spring_f.clamp(0.0, mass * gravity_mps2 * 4.0);
 
                 let contact_m = Vector::new(hit.point[0] * k, hit.point[1] * k, hit.point[2] * k);
@@ -1079,7 +1274,7 @@ impl PhysWorld {
 
                 // Steered wheel basis on the contact plane.
                 let steer_angle = if w.steerable {
-                    -controls.steer * w.max_steer_rad.clamp(0.0, 1.2)
+                    -smoothed_steer * w.max_steer_rad.clamp(0.0, 1.2) * base_speed_lock
                 } else {
                     0.0
                 };
@@ -1092,64 +1287,163 @@ impl PhysWorld {
 
                 let v_long = v_pt.dot(wheel_fwd);
                 let v_lat = v_pt.dot(wheel_right);
+                let wheel_speed = v_long.hypot(v_lat);
 
-                let grip_eff = if controls.handbrake && !w.steerable {
-                    w.grip * 0.3
+                let is_rear_handbrake = controls.handbrake && !w.steerable;
+                let mu_load = load_sensitive_mu(w.grip, f_n, nominal_load);
+                let lat_mu = if is_rear_handbrake {
+                    mu_load * 0.26
                 } else {
-                    w.grip
+                    mu_load
                 };
-                let max_tire_f = f_n * grip_eff.clamp(0.1, 5.0);
-
-                // Lateral friction.
-                let denom = (grounded_count.max(1) as f32) * dt;
-                let raw_lat = (-v_lat * mass / denom) * 0.7;
-                let mut f_lat = raw_lat.clamp(-max_tire_f, max_tire_f);
-
-                // Longitudinal drive, brake & rolling resistance.
-                let mut f_long = 0.0f32;
-                if w.driven && controls.throttle.abs() > 1e-3 && !controls.handbrake {
-                    let speed_ratio = (fwd_speed_mps.abs() / max_speed_mps).clamp(0.0, 1.0);
-                    let same_dir = controls.throttle * fwd_speed_mps >= 0.0;
-                    let taper = if same_dir { (1.0 - speed_ratio).max(0.05) } else { 1.0 };
-                    f_long += controls.throttle * (tuning.engine_force / (driven_count.max(1) as f32)) * taper;
-                }
-                let brake_eff = if controls.handbrake { 1.0 } else { controls.brake };
-                if brake_eff > 1e-3 {
-                    let brake_cap = (tuning.brake_force / (wheels.len().max(1) as f32)) * brake_eff;
-                    let stop_f = (-v_long * mass / denom).clamp(-brake_cap, brake_cap);
-                    f_long += stop_f;
+                let long_mu = if is_rear_handbrake {
+                    mu_load * 0.62
                 } else {
-                    // Gentle rolling resistance when coasting.
-                    f_long += (-v_long * 0.15 * f_n).clamp(-max_tire_f * 0.25, max_tire_f * 0.25);
+                    mu_load
+                };
+                let max_lat_f = f_n * lat_mu;
+                let max_long_f = f_n * long_mu;
+
+                // Lateral force: Pacejka slip-angle curve with low-speed static blend.
+                let slip_angle = if wheel_speed > 0.25 {
+                    (-v_lat / v_long.abs().max(1.5)).atan()
+                } else {
+                    0.0
+                };
+                let denom = (grounded_count.max(1) as f32) * dt;
+                let mut f_lat = if is_wheeled {
+                    let pacejka_f = max_lat_f * pacejka_lateral(slip_angle);
+                    let static_f = (-v_lat * mass / denom * 0.45).clamp(-max_lat_f, max_lat_f);
+                    let blend = ((wheel_speed - 0.5) / 1.5).clamp(0.0, 1.0);
+                    static_f + (pacejka_f - static_f) * blend
+                } else {
+                    (-v_lat * mass / denom * 0.7).clamp(-max_lat_f, max_lat_f)
+                };
+
+                // Longitudinal drive (torque curve + gearbox), service brake (front-biased),
+                // handbrake (rear lock only), engine braking, and rolling resistance.
+                let mut f_long = 0.0f32;
+                let mut wheelspin_ratio = 0.0f32;
+                if is_rear_handbrake {
+                    // Handbrake locks only rear wheels: moderate sliding drag, zero throttle.
+                    let rear_count = (wheels.len().saturating_sub(steerable_count)).max(1) as f32;
+                    let hb_cap = (tuning.brake_force * 0.42 / rear_count).min(max_long_f);
+                    let stop_f = (-v_long * mass / denom * 0.65).clamp(-hb_cap, hb_cap);
+                    f_long += stop_f;
+                    wheelspin_ratio = if v_long.abs() > 1.0 { 0.85 } else { 0.0 };
+                } else {
+                    if w.driven && controls.throttle.abs() > 1e-3 {
+                        let drive_force = if is_wheeled {
+                            let desired_dir = controls.throttle.signum();
+                            let over_top = (v_long * desired_dir > max_speed_mps)
+                                || (gear < 0 && v_long < -(max_speed_mps * 0.28).max(8.0));
+                            if over_top {
+                                0.0
+                            } else {
+                                let per_wheel = tuning.engine_force / (driven_count.max(1) as f32);
+                                controls.throttle * per_wheel * gear_force_mult * torque_norm * shift_cut
+                            }
+                        } else {
+                            let speed_ratio = (fwd_speed_mps.abs() / max_speed_mps).clamp(0.0, 1.0);
+                            let same_dir = controls.throttle * fwd_speed_mps >= 0.0;
+                            let taper = if same_dir { (1.0 - speed_ratio).max(0.05) } else { 1.0 };
+                            controls.throttle * (tuning.engine_force / (driven_count.max(1) as f32)) * taper
+                        };
+                        if max_long_f > 1.0 && drive_force.abs() > max_long_f {
+                            wheelspin_ratio =
+                                ((drive_force.abs() - max_long_f) / max_long_f).clamp(0.0, 1.0);
+                        }
+                        f_long += drive_force;
+                    } else if w.driven && is_wheeled && controls.brake < 0.05 && v_long.abs() > 0.3 {
+                        // Off-throttle engine braking proportional to gear ratio and RPM.
+                        let eng_brake_mag = (0.045 * tuning.engine_force / (driven_count.max(1) as f32))
+                            * (gear_ratio / 2.2)
+                            * (rpm_cur / REDLINE_RPM).clamp(0.15, 1.0)
+                            * (v_long.abs() / 2.0).clamp(0.0, 1.0);
+                        f_long -= v_long.signum() * eng_brake_mag;
+                    }
+
+                    if controls.brake > 1e-3 {
+                        // Front-biased braking (62/38) pairs with forward weight transfer.
+                        let bias = if is_wheeled && steerable_count > 0 && steerable_count < wheels.len() {
+                            if w.steerable { 1.24 } else { 0.76 }
+                        } else {
+                            1.0
+                        };
+                        let brake_cap =
+                            (tuning.brake_force / (wheels.len().max(1) as f32)) * bias * controls.brake;
+                        let stop_f = (-v_long * mass / denom).clamp(-brake_cap, brake_cap);
+                        f_long += stop_f;
+                    } else if is_wheeled {
+                        // Physical tire rolling resistance (`C_rr ≈ 0.015`).
+                        let c_rr = 0.015 * f_n * (v_long.abs() / 0.5).clamp(0.0, 1.0);
+                        f_long -= v_long.signum() * c_rr;
+                    } else {
+                        f_long += (-v_long * 0.15 * f_n).clamp(-max_long_f * 0.25, max_long_f * 0.25);
+                    }
                 }
 
-                // Combined traction circle clamp.
-                let combined = f_long.hypot(f_lat);
-                let mut slip = 0.0f32;
-                if combined > max_tire_f && combined > 1e-4 {
-                    let scale = max_tire_f / combined;
+                // Combined traction ellipse & longitudinal slip coupling into lateral grip.
+                if wheelspin_ratio > 0.0 && is_wheeled {
+                    // RWD wheelspin / lockup reduces available lateral grip -> natural power oversteer!
+                    let lat_drop = (1.0 - 0.55 * wheelspin_ratio).max(0.35);
+                    f_lat *= lat_drop;
+                }
+                let eff_max_long = max_long_f.max(1.0);
+                let eff_max_lat = max_lat_f.max(1.0);
+                let ellipse = (f_long / eff_max_long).hypot(f_lat / eff_max_lat);
+                let mut slip = (slip_angle.abs() / 0.35).clamp(0.0, 1.0).max(wheelspin_ratio);
+                if ellipse > 1.0 && ellipse.is_finite() {
+                    let scale = 1.0 / ellipse;
                     f_long *= scale;
                     f_lat *= scale;
-                    slip = ((combined - max_tire_f) / max_tire_f.max(1.0)).clamp(0.0, 1.0);
-                } else if v_lat.abs() > 1.0 {
-                    slip = (v_lat.abs() / (v_long.abs() + 4.0)).clamp(0.0, 1.0);
+                    slip = slip.max((ellipse - 1.0).clamp(0.0, 1.0));
                 }
 
                 let tire_imp = (wheel_fwd * f_long + wheel_right * f_lat) * dt;
-                // Apply slightly closer to COM height to keep high-grip cornering from flipping cars.
-                let tire_arm = Vector::new(r_arm.x, r_arm.y, r_arm.z * 0.35);
+                // Real weight transfer: 0.78 Z arm gives visible brake dive, throttle squat,
+                // and body roll in corners while progressive bump stops + anti-roll prevent flips.
+                let z_arm_scale = if is_wheeled { 0.78 } else { 0.35 };
+                let tire_arm = Vector::new(r_arm.x, r_arm.y, r_arm.z * z_arm_scale);
                 total_impulse += tire_imp;
                 total_torque_impulse += tire_arm.cross(tire_imp);
 
-                let wheel_r_m = (w.radius * k).max(0.05);
-                let spin_rad = (prev_spin + (v_long / wheel_r_m) * dt) % std::f32::consts::TAU;
+                // Wheel angular velocity (locks to 0 on handbrake, spins faster on wheelspin).
+                let target_omega = if is_rear_handbrake {
+                    0.0
+                } else {
+                    (v_long / wheel_r_m)
+                        + if wheelspin_ratio > 0.0 && controls.throttle.abs() > 0.05 {
+                            controls.throttle.signum() * wheelspin_ratio * 22.0
+                        } else {
+                            0.0
+                        }
+                };
+                let omega_blend = if is_rear_handbrake { 18.0 * dt } else { 14.0 * dt };
+                prev_omega[idx] += (target_omega - prev_omega[idx]) * omega_blend.clamp(0.0, 1.0);
+                let spin_rad = (prev_spin + prev_omega[idx] * dt) % std::f32::consts::TAU;
                 new_wheel_state.push(WheelTelemetry {
                     grounded: true,
                     slip,
                     travel: comp_u,
                     contact_pos: hit.point,
                     spin_rad,
+                    normal_load: f_n,
+                    slip_angle,
                 });
+            }
+
+            // Quadratic aerodynamic drag for wheeled vehicles (calibrated so top-gear power
+            // balances drag cleanly near `max_speed_mps`, preserving momentum at low speed).
+            if is_wheeled && speed_abs > 0.5 {
+                let top_drive = tuning.engine_force * GEAR_FORCE_MULT[4] * 0.84;
+                let roll_at_top = 0.015 * mass * gravity_mps2;
+                let lin_at_top = tuning.linear_drag.clamp(0.0, 20.0) * mass * max_speed_mps;
+                let c_aero = ((top_drive - roll_at_top - lin_at_top) / (max_speed_mps * max_speed_mps))
+                    .clamp(0.35, 12.0);
+                let aero_f = c_aero * speed_abs * speed_abs;
+                let drag_dir = -linvel / speed_abs;
+                total_impulse += drag_dir * (aero_f * dt);
             }
 
             // Anti-roll bar for multi-wheel vehicles.
@@ -1340,16 +1634,17 @@ impl PhysWorld {
                 body.set_angvel(av, false);
             }
 
-            // Update telemetry (RPM, altitude, submerged, wheels).
-            let target_rpm = 800.0
-                + (controls.throttle.abs() * 2400.0)
-                + ((linvel.length() / max_speed_mps).clamp(0.0, 1.2) * 3800.0);
+            // Update telemetry (RPM, gear, smoothed steer, altitude, submerged, wheels).
             if let Some(v) = self.vehicles.get_mut(&vid) {
                 v.controls = controls;
                 v.ai_drive = ai_drive;
                 v.wheel_state = new_wheel_state;
                 v.prev_compression_m = new_prev_comp;
-                v.rpm = v.rpm + (target_rpm - v.rpm) * (8.0 * dt).clamp(0.0, 1.0);
+                v.wheel_omega = prev_omega;
+                v.gear = gear;
+                v.shift_timer = shift_timer;
+                v.smoothed_steer = smoothed_steer;
+                v.rpm = rpm_cur;
                 v.altitude = chassis_altitude;
                 v.submerged = submerged_frac;
             }
@@ -2431,6 +2726,202 @@ mod tests {
         assert!(
             end_dist < start_dist - 100.0,
             "winch with winch_speed==0 should snap rest length and reel body closer: start={start_dist}, end={end_dist}"
+        );
+    }
+
+    fn highwayman_spec(position: [f32; 3]) -> VehicleSpawnSpec {
+        // Highwayman: 1750 kg RWD, 70 game units per metre, ground-origin model coordinates.
+        let mk_wheel = |x_m: f32, y_m: f32, steerable: bool, driven: bool, stiffness: f32, damping: f32, grip: f32| WheelSpec {
+            mount: [x_m * 70.0, y_m * 70.0, (0.34293 + 0.28 - 0.130) * 70.0],
+            radius: 0.34293 * 70.0,
+            travel: 0.28 * 70.0,
+            stiffness,
+            damping,
+            steerable,
+            driven,
+            max_steer_rad: 0.56,
+            grip,
+        };
+        VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 1750.0,
+            half_extents: [1.05 * 70.0, 2.70 * 70.0, 0.42 * 70.0],
+            com_offset: [0.0, 0.20 * 70.0, 0.50 * 70.0],
+            wheels: vec![
+                mk_wheel(-0.854, 1.924, true, false, 34_000.0, 4_200.0, 1.32),
+                mk_wheel(0.853, 1.925, true, false, 34_000.0, 4_200.0, 1.32),
+                mk_wheel(-0.854, -1.111, false, true, 32_000.0, 4_000.0, 1.24),
+                mk_wheel(0.853, -1.111, false, true, 32_000.0, 4_000.0, 1.24),
+            ],
+            tuning: VehicleTuning {
+                engine_force: 17_800.0,
+                brake_force: 28_000.0,
+                max_speed_units: 40.0 * 70.0,
+                anti_roll: 11_000.0,
+                linear_drag: 0.02,
+                angular_drag: 0.90,
+                ..VehicleTuning::default()
+            },
+            position,
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    fn quat_yaw(q: [f32; 4]) -> f32 {
+        let siny_cosp = 2.0 * (q[3] * q[2] + q[0] * q[1]);
+        let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
+        siny_cosp.atan2(cosy_cosp)
+    }
+
+    #[test]
+    fn wheeled_braking_transfers_weight_to_front_axle() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 51;
+        w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+        for _ in 0..90 {
+            w.step();
+        }
+        // Accelerate to cruising speed.
+        w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+        for _ in 0..180 {
+            w.step();
+        }
+        let cruise = w.vehicle_state(vid).expect("cruise");
+        assert!(cruise.speed_kmh > 50.0, "expected >50 km/h cruise, got {}", cruise.speed_kmh);
+
+        // Apply hard braking and sample mid-dive load distribution.
+        w.set_vehicle_controls(vid, VehicleControls { brake: 1.0, ..Default::default() });
+        for _ in 0..18 {
+            w.step();
+        }
+        let braking = w.vehicle_state(vid).expect("braking");
+        let front_load = braking.wheels[0].normal_load + braking.wheels[1].normal_load;
+        let rear_load = braking.wheels[2].normal_load + braking.wheels[3].normal_load;
+        assert!(
+            front_load > rear_load * 1.15,
+            "braking must transfer weight onto front axle: front={front_load:.1} N, rear={rear_load:.1} N"
+        );
+    }
+
+    #[test]
+    fn wheeled_handbrake_turn_yaws_more_than_normal_turn() {
+        let run_turn = |handbrake: bool| -> f32 {
+            let mut w = flat_ground_world();
+            let vid = VEHICLE_PHYS_ID_BASE + 52;
+            w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+            for _ in 0..90 {
+                w.step();
+            }
+            w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+            for _ in 0..180 {
+                w.step();
+            }
+            let before = w.vehicle_state(vid).expect("before turn");
+            let yaw0 = quat_yaw(before.rot);
+            w.set_vehicle_controls(
+                vid,
+                VehicleControls {
+                    throttle: if handbrake { 0.0 } else { 0.25 },
+                    steer: 0.85,
+                    brake: 0.0,
+                    handbrake,
+                    ..Default::default()
+                },
+            );
+            for _ in 0..55 {
+                w.step();
+            }
+            let after = w.vehicle_state(vid).expect("after turn");
+            let mut dyaw = quat_yaw(after.rot) - yaw0;
+            while dyaw > std::f32::consts::PI {
+                dyaw -= std::f32::consts::TAU;
+            }
+            while dyaw < -std::f32::consts::PI {
+                dyaw += std::f32::consts::TAU;
+            }
+            dyaw.abs()
+        };
+
+        let normal_yaw = run_turn(false);
+        let handbrake_yaw = run_turn(true);
+        assert!(
+            handbrake_yaw > normal_yaw * 1.15,
+            "handbrake turn must yaw more than normal turn at the same speed: handbrake={handbrake_yaw:.3} rad, normal={normal_yaw:.3} rad"
+        );
+    }
+
+    #[test]
+    fn wheeled_momentum_no_instant_stop_or_turn_at_30_mps() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 53;
+        w.add_vehicle(vid, highwayman_spec([0.0, -3500.0, 8.0])).expect("spawn highwayman");
+        for _ in 0..60 {
+            w.step();
+        }
+        // Set vehicle body to 30 m/s along +Y directly before testing braking/turning momentum.
+        if let Some(vb) = w.vehicles.get(&vid).map(|v| v.body) {
+            if let Some(body) = w.w.bodies.get_mut(vb) {
+                body.set_linvel(Vector::new(0.0, 30.0, 0.0), true);
+            }
+        }
+        let start = w.vehicle_state(vid).expect("start");
+        let yaw0 = quat_yaw(start.rot);
+
+        // Slam full brake + full steer + handbrake.
+        w.set_vehicle_controls(
+            vid,
+            VehicleControls {
+                throttle: 0.0,
+                steer: 1.0,
+                brake: 1.0,
+                handbrake: true,
+                ..Default::default()
+            },
+        );
+        w.step();
+        let after_1 = w.vehicle_state(vid).expect("after 1 tick");
+        let speed_1_mps = after_1.speed_kmh / 3.6;
+        let dyaw_1 = (quat_yaw(after_1.rot) - yaw0).abs();
+        assert!(
+            speed_1_mps > 28.0,
+            "car at 30 m/s must not stop instantly in 1 tick: speed={speed_1_mps:.2} m/s"
+        );
+        assert!(
+            dyaw_1 < 0.08,
+            "car at 30 m/s must not snap yaw instantly in 1 tick: dyaw={dyaw_1:.4} rad"
+        );
+
+        for _ in 0..5 {
+            w.step();
+        }
+        let after_6 = w.vehicle_state(vid).expect("after 6 ticks");
+        let speed_6_mps = after_6.speed_kmh / 3.6;
+        assert!(
+            speed_6_mps > 24.0 && speed_6_mps < 29.8,
+            "car at 30 m/s should decelerate smoothly with momentum: speed={speed_6_mps:.2} m/s"
+        );
+    }
+
+    #[test]
+    fn wheeled_pacejka_slip_angle_past_peak_lowers_grip() {
+        let g_small = pacejka_lateral(0.05).abs();
+        let g_peak = pacejka_lateral(0.19).abs();
+        let g_slide = pacejka_lateral(0.50).abs();
+        let g_deep = pacejka_lateral(0.95).abs();
+        assert!(
+            g_peak > g_small && g_peak > 0.98,
+            "Pacejka curve should rise to peak near 0.19 rad: small={g_small:.3}, peak={g_peak:.3}"
+        );
+        assert!(
+            g_slide < g_peak * 0.90 && g_deep < g_slide,
+            "slip angle past peak must lower grip progressively: peak={g_peak:.3}, slide={g_slide:.3}, deep={g_deep:.3}"
+        );
+        // Load sensitivity: heavier normal load lowers marginal friction coefficient.
+        let mu_light = load_sensitive_mu(1.2, 2000.0, 4000.0);
+        let mu_heavy = load_sensitive_mu(1.2, 7000.0, 4000.0);
+        assert!(
+            mu_heavy < mu_light,
+            "load-sensitive mu should decrease at higher vertical load: light={mu_light:.3}, heavy={mu_heavy:.3}"
         );
     }
 }

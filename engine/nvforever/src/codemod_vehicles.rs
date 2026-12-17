@@ -18,11 +18,35 @@ struct RenderedVehicle {
     root: Entity,
     asset: String,
     parts: BTreeMap<String, (Entity, Transform)>,
+    /// Extra local rotation mapping the `.glb`'s forward axis to engine `+Y` (Bevy `-Z`).
+    /// For `+X`-forward Blender exports (`truck.glb`, `highwayman.glb`) this is `Ry(+90°)`;
+    /// for legacy `-Z`-forward game-unit exports (`mojave_buggy.glb`) this is `Quat::IDENTITY`.
+    model_rot: Quat,
+    /// Uniform scale from `.glb` units to game units (`70.0` for metre exports, `1.0` for game units).
+    model_scale: f32,
 }
 
 #[derive(Resource, Default)]
 pub struct CodemodVehiclesRenderState {
     vehicles: BTreeMap<HandleToken, RenderedVehicle>,
+}
+
+/// Detect `.glb` axis orientation and metre-vs-game-unit scale ONCE from wheel hub markers.
+fn detect_model_convention(parts: &BTreeMap<String, (Entity, Transform)>) -> (Quat, f32) {
+    if let (Some((_, fl)), Some((_, rl))) = (parts.get("wheel_fl"), parts.get("wheel_rl")) {
+        let dx = fl.translation.x - rl.translation.x;
+        let dz = fl.translation.z - rl.translation.z;
+        let span = dx.abs().max(dz.abs());
+        let rot = if dx.abs() > dz.abs() && dx > 0.0 {
+            // +X forward in glTF -> rotate +90 deg around Bevy +Y to align with Bevy -Z (engine +Y).
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)
+        } else {
+            Quat::IDENTITY
+        };
+        let scale = if span > 0.2 && span < 15.0 { 70.0 } else { 1.0 };
+        return (rot, scale);
+    }
+    (Quat::IDENTITY, 1.0)
 }
 
 fn view_rotation(q: [f32; 4]) -> Quat {
@@ -36,17 +60,24 @@ fn view_rotation(q: [f32; 4]) -> Quat {
     (z_to_y * game_q * z_to_y.conjugate()).normalize()
 }
 
-fn chassis_transform(pos: [f32; 3], rot: [f32; 4]) -> Transform {
+fn chassis_transform(pos: [f32; 3], rot: [f32; 4], model_rot: Quat, model_scale: f32) -> Transform {
     Transform {
         translation: nvf_play::space::to_bevy(pos),
-        rotation: view_rotation(rot),
-        scale: Vec3::ONE,
+        rotation: (view_rotation(rot) * model_rot).normalize(),
+        scale: Vec3::splat(model_scale),
     }
 }
 
-fn apply_part_override(base: Transform, ov: PartTransform) -> Transform {
-    let delta_pos = nvf_play::space::to_bevy(ov.local_pos);
-    let delta_rot = view_rotation(ov.local_rot);
+fn apply_part_override(
+    base: Transform,
+    ov: PartTransform,
+    model_rot: Quat,
+    model_scale: f32,
+) -> Transform {
+    let inv_rot = model_rot.conjugate();
+    let inv_scale = if model_scale > 1e-4 { 1.0 / model_scale } else { 1.0 };
+    let delta_pos = (inv_rot * nvf_play::space::to_bevy(ov.local_pos)) * inv_scale;
+    let delta_rot = (inv_rot * view_rotation(ov.local_rot) * model_rot).normalize();
     let scale = Vec3::new(
         base.scale.x * ov.local_scale[0],
         base.scale.y * ov.local_scale[1],
@@ -56,6 +87,74 @@ fn apply_part_override(base: Transform, ov: PartTransform) -> Transform {
         translation: base.translation + delta_pos,
         rotation: (base.rotation * delta_rot).normalize(),
         scale,
+    }
+}
+
+impl CodemodVehiclesRenderState {
+    /// Build a seated `RidePose` when the player occupies a Phase 2D vehicle that provides
+    /// seat/grip/pedal markers (`seat_driver`, `grip_l`/`grip_r`, `pedal_l`/`pedal_r`), reusing
+    /// the bike's seated IK pose pipeline cleanly.
+    pub fn player_ride_pose(
+        &self,
+        bridge: &Phase2dBridge,
+        globals: &Query<&GlobalTransform>,
+    ) -> Option<nvf_play::codemod_ride::RidePose> {
+        let (token, seat_idx) = bridge.player_seat_info()?;
+        let rv = self.vehicles.get(&token)?;
+        let seat_name = match seat_idx {
+            0 => "seat_driver",
+            1 => "seat_passenger",
+            2 => "seat_rear_l",
+            3 => "seat_rear_r",
+            _ => "seat_driver",
+        };
+        let &(seat_entity, _) = rv.parts.get(seat_name)?;
+        let root_gt = globals.get(rv.root).ok()?;
+        let seat_gt = globals.get(seat_entity).ok()?;
+        let (_, root_rot, root_pos) = root_gt.to_scale_rotation_translation();
+        let rider = Vec3::from_array(nvf_play::space::to_game(seat_gt.translation()));
+        let origin = Vec3::from_array(nvf_play::space::to_game(root_pos));
+
+        // If the `.glb` is +X forward (matching moto.glb), `bike_frame_from_rotation` maps
+        // Bevy (+Z, +X, +Y) -> game (right, forward, up). Otherwise derive directly from -Z fwd.
+        let bike_frame = if rv.model_rot != Quat::IDENTITY {
+            nvf_play::codemod_ride::bike_frame_from_rotation(root_rot)
+        } else {
+            Quat::from_mat3(&Mat3::from_cols(
+                Vec3::from_array(nvf_play::space::to_game(root_rot * Vec3::X)),
+                Vec3::from_array(nvf_play::space::to_game(root_rot * Vec3::NEG_Z)),
+                Vec3::from_array(nvf_play::space::to_game(root_rot * Vec3::Y)),
+            ))
+        };
+        let fwd = bike_frame * Vec3::Y;
+        let up = bike_frame * Vec3::Z;
+        let heading = fwd.x.atan2(fwd.y).rem_euclid(std::f32::consts::TAU);
+        let marker_game = |name: &str| -> Option<Vec3> {
+            let &(e, _) = rv.parts.get(name)?;
+            let gt = globals.get(e).ok()?;
+            Some(Vec3::from_array(nvf_play::space::to_game(gt.translation())))
+        };
+        let grips = if seat_idx == 0 {
+            [marker_game("grip_l"), marker_game("grip_r")]
+        } else {
+            [None, None]
+        };
+        let pegs = if seat_idx == 0 {
+            [marker_game("pedal_l"), marker_game("pedal_r")]
+        } else {
+            [None, None]
+        };
+        Some(nvf_play::codemod_ride::RidePose {
+            bike_origin: origin,
+            rider,
+            heading,
+            lean: 0.0,
+            bike_frame,
+            eye: rider + up * 49.0,
+            grips,
+            pegs,
+            ..Default::default()
+        })
     }
 }
 
@@ -90,7 +189,7 @@ pub fn drive_vehicles(
 
     // 2. Spawn new vehicles and sync chassis + articulated part transforms.
     for item in snapshot {
-        let tf = chassis_transform(item.pos, item.rot);
+        let initial_tf = chassis_transform(item.pos, item.rot, Quat::IDENTITY, 1.0);
         let needs_spawn = match state.vehicles.get(&item.token) {
             Some(existing) => existing.asset != item.asset,
             None => true,
@@ -110,7 +209,7 @@ pub fn drive_vehicles(
                     &item.mod_id,
                     &item.asset,
                     None,
-                    tf,
+                    initial_tf,
                     Visibility::Visible,
                     asset_cache.as_deref_mut(),
                     &mut meshes,
@@ -140,28 +239,36 @@ pub fn drive_vehicles(
                     ..default()
                 });
                 let e = commands
-                    .spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h), tf, Visibility::Visible))
+                    .spawn((Mesh3d(mesh_h), MeshMaterial3d(mat_h), initial_tf, Visibility::Visible))
                     .id();
                 (e, BTreeMap::new())
             };
+            let (model_rot, model_scale) = detect_model_convention(&parts);
+            if model_rot != Quat::IDENTITY || (model_scale - 1.0).abs() > 1e-3 {
+                let adjusted_tf = chassis_transform(item.pos, item.rot, model_rot, model_scale);
+                commands.entity(root).insert(adjusted_tf);
+            }
             state.vehicles.insert(
                 item.token,
                 RenderedVehicle {
                     root,
                     asset: item.asset,
                     parts,
+                    model_rot,
+                    model_scale,
                 },
             );
         }
 
         if let Some(rv) = state.vehicles.get(&item.token) {
+            let tf = chassis_transform(item.pos, item.rot, rv.model_rot, rv.model_scale);
             if let Ok(mut root_tf) = transforms.get_mut(rv.root) {
                 *root_tf = tf;
             }
             for (part_name, (entity, base_tf)) in &rv.parts {
                 if let Some(ov) = item.part_transforms.get(part_name) {
                     if let Ok(mut part_tf) = transforms.get_mut(*entity) {
-                        *part_tf = apply_part_override(*base_tf, *ov);
+                        *part_tf = apply_part_override(*base_tf, *ov, rv.model_rot, rv.model_scale);
                     }
                 }
             }

@@ -72,6 +72,7 @@ struct LiveVehicle {
     seats: Vec<Option<u32>>,
     part_transforms: BTreeMap<String, PartTransform>,
     last_state: VehicleState,
+    last_gear: i8,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +270,7 @@ impl Phase2dState {
                             wheels: vec![WheelState::default(); wheel_count],
                             ..VehicleState::default()
                         },
+                        last_gear: 1,
                     },
                 );
             }
@@ -444,6 +446,19 @@ impl Phase2dBridge {
 
     pub(crate) fn holds_player(&self) -> bool {
         self.lock().holding_player_seat
+    }
+
+    /// Return `(vehicle_token, seat_index)` if the player is currently seated in a live vehicle.
+    pub fn player_seat_info(&self) -> Option<(HandleToken, usize)> {
+        let st = self.lock();
+        for (&token, v) in &st.vehicles {
+            for (idx, occ) in v.seats.iter().enumerate() {
+                if *occ == Some(PLAYER_REF) {
+                    return Some((token, idx));
+                }
+            }
+        }
+        None
     }
 
     pub fn render_snapshot(&self) -> Vec<VehicleRenderItem> {
@@ -983,6 +998,14 @@ pub(crate) fn pre_physics_vehicles(
                     seat.seated = true;
                     seat.leave = false;
                     player.feet = world_seat;
+                    info!(
+                        "mod car: enter vehicle={} seat={} pos=({:.0},{:.0},{:.0})",
+                        v.vehicle_key,
+                        seat_idx,
+                        v.last_state.pos[0],
+                        v.last_state.pos[1],
+                        v.last_state.pos[2]
+                    );
                     st.holding_player_seat = true;
                 }
             }
@@ -995,9 +1018,20 @@ pub(crate) fn pre_physics_vehicles(
         let actor = resolve_actor(raw_actor);
         if let Some(v) = st.vehicles.get_mut(&tok).filter(|v| v.owner == owner) {
             let mut found_exit = None;
+            let key_for_log = v.vehicle_key.clone();
             for (idx, slot) in v.seats.iter_mut().enumerate() {
                 if *slot == Some(actor) {
                     *slot = None;
+                    if actor == PLAYER_REF {
+                        info!(
+                            "mod car: exit vehicle={} seat={} pos=({:.0},{:.0},{:.0})",
+                            key_for_log,
+                            idx,
+                            v.last_state.pos[0],
+                            v.last_state.pos[1],
+                            v.last_state.pos[2]
+                        );
+                    }
                     found_exit = Some((
                         v.last_state.pos,
                         v.last_state.rot,
@@ -1084,10 +1118,12 @@ pub(crate) fn post_physics_vehicles(
     mut active_menu: Option<ResMut<crate::menu::ActiveMenu>>,
     state: Res<State<crate::PlayState>>,
     mut next_state: ResMut<NextState<crate::PlayState>>,
+    mut car_log_timer: Local<f32>,
 ) {
     let Some(bridge) = bridge else { return };
     let mut impacts_to_dispatch: Vec<EventV02> = Vec::new();
     let mut seated_player_tick: Option<([f32; 3], [f32; 3], bool)> = None;
+    let mut car_log_sample: Option<(f32, i8, f32, f32, f32, f32, f32, bool)> = None;
     let mut trunks_to_open: Vec<(OwnerScope, HandleToken)> = Vec::new();
     let trunks_to_cleanup: Vec<(u32, Option<u32>, Option<u64>)>;
     let mut npc_seat_updates: Vec<(u32, [f32; 3])> = Vec::new();
@@ -1102,6 +1138,7 @@ pub(crate) fn post_physics_vehicles(
                     continue;
                 }
                 if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
+                    v.last_gear = tel.gear;
                     v.last_state = VehicleState {
                         pos: tel.pos,
                         rot: tel.rot,
@@ -1137,6 +1174,11 @@ pub(crate) fn post_physics_vehicles(
                     if *actor == PLAYER_REF {
                         seat.hold = Some(world_pos);
                         player.feet = world_pos;
+                        let fwd = rotate_vec3_by_quat(v.last_state.rot, [0.0, 1.0, 0.0]);
+                        let right = rotate_vec3_by_quat(v.last_state.rot, [1.0, 0.0, 0.0]);
+                        if fwd[0].hypot(fwd[1]) > 1e-4 {
+                            player.heading = fwd[0].atan2(fwd[1]).rem_euclid(std::f32::consts::TAU);
+                        }
                         let p = &mut *phys;
                         if let Some(c) = p.player.as_mut() {
                             p.world.place_character(c, world_pos);
@@ -1144,6 +1186,41 @@ pub(crate) fn post_physics_vehicles(
                         p.prev_feet = world_pos;
                         let grounded = v.last_state.wheels.iter().any(|w| w.grounded);
                         seated_player_tick = Some((world_pos, v.last_state.linear_vel, grounded));
+                        if matches!(v.spec.drive_kind, DriveKind::Wheeled) {
+                            let mut f_sum = 0.0f32;
+                            let mut f_cnt = 0u32;
+                            let mut r_sum = 0.0f32;
+                            let mut r_cnt = 0u32;
+                            for (wi, ws) in v.last_state.wheels.iter().enumerate() {
+                                let is_front = v
+                                    .spec
+                                    .wheels
+                                    .get(wi)
+                                    .map(|w| w.steerable)
+                                    .unwrap_or(wi < 2);
+                                if is_front {
+                                    f_sum += ws.slip;
+                                    f_cnt += 1;
+                                } else {
+                                    r_sum += ws.slip;
+                                    r_cnt += 1;
+                                }
+                            }
+                            let slip_f = if f_cnt > 0 { f_sum / f_cnt as f32 } else { 0.0 };
+                            let slip_r = if r_cnt > 0 { r_sum / r_cnt as f32 } else { 0.0 };
+                            let pitch_deg = fwd[2].clamp(-1.0, 1.0).asin().to_degrees();
+                            let roll_deg = (-right[2]).clamp(-1.0, 1.0).asin().to_degrees();
+                            car_log_sample = Some((
+                                v.last_state.speed_kmh / 3.6,
+                                v.last_gear,
+                                v.last_state.rpm,
+                                slip_f,
+                                slip_r,
+                                roll_deg,
+                                pitch_deg,
+                                v.controls.handbrake,
+                            ));
+                        }
                     } else {
                         npc_seat_updates.push((*actor, world_pos));
                     }
@@ -1202,6 +1279,29 @@ pub(crate) fn post_physics_vehicles(
         trunks_to_open.extend(pending_trunks);
         trunks_to_cleanup = std::mem::take(&mut st.pending_cleanup_trunks);
         npc_dismount_updates = std::mem::take(&mut st.pending_npc_dismount_poses);
+    }
+
+    // 3b. Emit 2 Hz telemetry log while the player drives a wheeled car.
+    if let Some((speed_mps, gear, rpm, slip_f, slip_r, roll_deg, pitch_deg, handbrake)) =
+        car_log_sample
+    {
+        *car_log_timer += time.delta_secs();
+        if *car_log_timer >= 0.5 {
+            *car_log_timer -= 0.5;
+            info!(
+                "mod car: speed={:.2} gear={} rpm={:.0} slip_f={:.3} slip_r={:.3} roll={:.1} pitch={:.1} handbrake={}",
+                speed_mps,
+                gear,
+                rpm,
+                slip_f,
+                slip_r,
+                roll_deg,
+                pitch_deg,
+                if handbrake { 1 } else { 0 }
+            );
+        }
+    } else {
+        *car_log_timer = 0.5;
     }
 
     // 4. Apply NPC seat/dismount positions, trunk creation/opening, and trunk cleanup in SimState.

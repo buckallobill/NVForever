@@ -121,14 +121,16 @@ pub struct RideMesh {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
 struct RideControls {
-    /// Gas in `[0, 1]` from `Control::Use` (Attack: LMB / RT, analog on pad).
+    /// Gas in `[0, 1]` from `Control::Use` (Attack: LMB / RT, analog on pad) or forward key fallback.
     gas: f32,
-    /// Brake in `[0, 1]` from `Control::Block` (Zoom/aim: RMB / LT, analog on pad).
+    /// Brake in `[0, 1]` from `Control::Block` (Zoom/aim: RMB / LT, analog on pad) or back key fallback.
     brake: f32,
     /// Steering in `[-1, 1]`, positive turns left (+Z game yaw).
     steer: f32,
     /// Rider weight shift in `[-1, 1]`: `+1` lean forward (W / stick up), `-1` lean back (S / stick down).
     weight_shift: f32,
+    /// Rear-wheel handbrake from `Space` (keyboard) or `RB` (`GamepadButton::RightTrigger` on pad).
+    handbrake: bool,
 }
 
 /// Bike-local surface profile sampled from the bike's `RideMesh` triangles at mount.
@@ -1193,12 +1195,35 @@ fn control_analog(input: &ControlInput, c: Control) -> f32 {
 impl RideControls {
     fn read(input: &ControlInput) -> Self {
         let (right, forward) = movement_axes(input);
+        let gas_trigger = control_analog(input, Control::Use);
+        let brake_trigger = control_analog(input, Control::Block);
+        // Shared vehicle controls: gas = forward/RT, brake/reverse = back/LT, handbrake = Space/RB.
+        // Holding mouse attack/block keeps W/S as pure weight shift for keyboard wheelies/stoppies.
+        let triggers_active = gas_trigger > 0.0 || brake_trigger > 0.0 || input.controller();
+        let gas = if triggers_active {
+            gas_trigger
+        } else {
+            forward.max(0.0)
+        };
+        let brake = if triggers_active {
+            brake_trigger
+        } else {
+            (-forward).max(0.0)
+        };
+        let handbrake = !input.suppressed()
+            && (input.keys.pressed(KeyCode::Space)
+                || (input.controller()
+                    && input
+                        .pads
+                        .iter()
+                        .any(|g| g.pressed(GamepadButton::RightTrigger))));
         Self {
-            gas: control_analog(input, Control::Use),
-            brake: control_analog(input, Control::Block),
+            gas,
+            brake,
             // Positive game Z rotation turns +X left.
             steer: (-right).clamp(-1.0, 1.0),
             weight_shift: forward.clamp(-1.0, 1.0),
+            handbrake,
         }
     }
 }
@@ -3214,17 +3239,35 @@ fn drive(
         } else {
             m.flight_yaw = None;
             let gravity = phys.as_deref().map_or(686.0, |p| p.world.params.gravity);
+            let mut drive_controls = controls;
+            if controls.handbrake {
+                // Rear handbrake locks only the rear wheel: cut throttle, avoid front stoppie.
+                drive_controls.gas = 0.0;
+            }
             m.bank.integrate(
                 gravity,
                 &mut m.pos,
                 &mut m.yaw,
                 &mut m.speed,
-                controls,
+                drive_controls,
                 reversing,
                 is_up,
                 top,
                 dt,
             );
+            // Rear-wheel handbrake slide: moderate rear braking, yaw kick for sharp turns,
+            // rear slip angle sliding out smoothly (no low-speed crash).
+            if controls.handbrake && m.speed > 40.0 {
+                const HANDBRAKE_DECEL: f32 = 520.0;
+                const HANDBRAKE_YAW_KICK: f32 = 1.45;
+                const HANDBRAKE_MAX_SLIP: f32 = 0.34;
+                m.speed = (m.speed - HANDBRAKE_DECEL * dt).max(0.0);
+                let speed_factor = ((m.speed - 40.0) / 280.0).clamp(0.0, 1.0);
+                let yaw_kick = controls.steer * HANDBRAKE_YAW_KICK * speed_factor;
+                m.yaw += yaw_kick * dt;
+                let target_slip = -controls.steer * HANDBRAKE_MAX_SLIP * speed_factor;
+                m.slip += (target_slip - m.slip) * (8.0 * dt).clamp(0.0, 1.0);
+            }
         }
         let pre_yaw = m.yaw;
         let pre_speed = m.speed;
@@ -3516,7 +3559,10 @@ fn drive(
                 ON.call_once(|| info!("mod ride: animation on"));
             }
             for i in 0..2 {
-                if m.suspension.comp[i] > 0.0 {
+                if i == 1 && controls.handbrake && m.suspension.comp[i] > 0.0 {
+                    // Handbrake locks the rear wheel.
+                    m.wheel_speed[i] = 0.0;
+                } else if m.suspension.comp[i] > 0.0 {
                     m.wheel_speed[i] = m.speed;
                     m.wheel_spin[i] = wheel_angle(m.wheel_spin[i], direction * travel);
                 } else {
@@ -4868,6 +4914,7 @@ mod tests {
                     brake,
                     steer: 1.0,
                     weight_shift: 0.0,
+                    handbrake: false,
                 },
                 MAX_SPEED,
                 MAX_DT,
@@ -6857,7 +6904,7 @@ mod tests {
         let v_coast = next_speed(400.0, 0.0, 0.0, false, MAX_SPEED, MAX_DT);
         assert!(v_braked < v_coast, "zoom/block must brake mounted bike");
 
-        // W/S pitch rider weight instead of driving.
+        // Shared vehicle keyboard controls: W = gas, S = brake/reverse, Space = handbrake.
         app.world_mut()
             .resource_mut::<ButtonInput<MouseButton>>()
             .release(MouseButton::Right);
@@ -6872,7 +6919,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .controls;
-        assert_eq!(ctrl.gas, 0.0);
+        assert_eq!(ctrl.gas, 1.0);
         assert_eq!(ctrl.brake, 0.0);
         assert_eq!(ctrl.weight_shift, 1.0);
 
@@ -6883,21 +6930,58 @@ mod tests {
             .resource_mut::<ButtonInput<KeyCode>>()
             .press(KeyCode::KeyS);
         app.update();
-        assert_eq!(
+        let ctrl = app
+            .world()
+            .resource::<RideToggle>()
+            .mounted
+            .as_ref()
+            .unwrap()
+            .controls;
+        assert_eq!(ctrl.gas, 0.0);
+        assert_eq!(ctrl.brake, 1.0);
+        assert_eq!(ctrl.weight_shift, -1.0);
+
+        // LMB + S keeps W/S as pure weight shift (no brake interference during wheelies).
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        app.update();
+        let ctrl = app
+            .world()
+            .resource::<RideToggle>()
+            .mounted
+            .as_ref()
+            .unwrap()
+            .controls;
+        assert_eq!(ctrl.gas, 1.0);
+        assert_eq!(ctrl.brake, 0.0);
+        assert_eq!(ctrl.weight_shift, -1.0);
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .release(MouseButton::Left);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .release(KeyCode::KeyS);
+
+        // Space engages rear handbrake on keyboard.
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::Space);
+        app.update();
+        assert!(
             app.world()
                 .resource::<RideToggle>()
                 .mounted
                 .as_ref()
                 .unwrap()
                 .controls
-                .weight_shift,
-            -1.0
+                .handbrake
         );
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .release(KeyCode::KeyS);
+            .release(KeyCode::Space);
 
-        // Analog gamepad triggers (RT=gas, LT=brake) and left stick Y (weight shift).
+        // Analog gamepad triggers (RT=gas, LT=brake), RB=handbrake, and left stick Y (weight shift).
         app.world_mut()
             .resource_mut::<crate::bindings::Bindings>()
             .device = crate::bindings::InputDevice::Controller;
@@ -6906,6 +6990,7 @@ mod tests {
             let mut g = app.world_mut().get_mut::<Gamepad>(pad).unwrap();
             g.analog_mut().set(GamepadButton::RightTrigger2, 0.45);
             g.analog_mut().set(GamepadButton::LeftTrigger2, 0.60);
+            g.digital_mut().press(GamepadButton::RightTrigger);
             g.analog_mut().set(GamepadAxis::LeftStickY, -0.5);
         }
         app.update();
@@ -6918,6 +7003,7 @@ mod tests {
             .controls;
         assert!((ctrl.gas - 0.45).abs() < 1e-4, "gas={}", ctrl.gas);
         assert!((ctrl.brake - 0.60).abs() < 1e-4, "brake={}", ctrl.brake);
+        assert!(ctrl.handbrake, "RB must engage handbrake on gamepad");
         assert!(ctrl.weight_shift < -0.2, "weight_shift={}", ctrl.weight_shift);
     }
 

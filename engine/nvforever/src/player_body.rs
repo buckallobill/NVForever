@@ -5863,11 +5863,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log, ride_clips), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, mut knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log, ride_clips, phase2d, vehicle_render, global_tfs, cam_tfs), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, mut knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>, Query<&ride::BasePose>),
+        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>, Query<&ride::BasePose>, Option<Res<nvf_play::codemod_p2d::Phase2dBridge>>, Option<Res<crate::codemod_vehicles::CodemodVehiclesRenderState>>, Query<&GlobalTransform>, Query<&GlobalTransform, With<nvf_play::PlayerCamera>>),
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
@@ -5909,7 +5909,16 @@ fn drive_body(
     // A footfall since the body was last posed is used this frame or dropped, never kept
     // through furniture, death or a missing body to arrive after.
     let third_step = std::mem::take(&mut state.motion.third_step);
-    let ride = ride_toggle.as_deref().and_then(|r| r.pose());
+    let bike_ride = ride_toggle.as_deref().and_then(|r| r.pose());
+    let car_ride = if bike_ride.is_none() {
+        phase2d
+            .as_deref()
+            .zip(vehicle_render.as_deref())
+            .and_then(|(bridge, render)| render.player_ride_pose(bridge, &global_tfs))
+    } else {
+        None
+    };
+    let ride = bike_ride.or(car_ride);
     let mut log_ride = |rig: Option<&Rig>, check: Option<ride::BodyCheck>| {
         if ride.is_none() || last_ride_log.is_some_and(|t| t.elapsed().as_secs() < 1) {
             return;
@@ -6065,7 +6074,18 @@ fn drive_body(
     // From outside throughout a knockdown too (fall, lie and get-up, in solo and co-op),
     // even while `ControlLocks::ALL` holds `control.pov` in first person
     // (`PlayerKnockdown::camera_outside`): no first-person arms drawn over the rising body.
-    let third_view = knock.third_person_view(&control);
+    let third_view = if let Some(car_pose) = car_ride {
+        cam_tfs
+            .iter()
+            .next()
+            .map(|gt| {
+                let cam_game = Vec3::from_array(nvf_play::space::to_game(gt.translation()));
+                cam_game.distance_squared(car_pose.eye) > 55.0 * 55.0
+            })
+            .unwrap_or_else(|| knock.third_person_view(&control))
+    } else {
+        knock.third_person_view(&control)
+    };
     if ride.is_some() || (seat.seated && furniture.0.is_none()) {
         // Other vehicle seats have no pose. Ride rigs use world scale, including
         // the first-person arms, so changing FOV cannot pull hands off the bars.
