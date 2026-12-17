@@ -302,6 +302,11 @@ pub struct Config {
 
 pub struct CoopPlugin(pub Config);
 
+/// System set containing co-op puppet drawing (`stand_ins`, `draw`, `peer_lights`, etc.)
+/// so vehicle passenger locking runs strictly after puppets are placed and before locomotion.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct CoopDrawSet;
+
 #[derive(Resource)]
 pub(crate) struct Coop {
     /// None while no lobby is open or joined.
@@ -763,6 +768,7 @@ impl Plugin for CoopPlugin {
                 Update,
                 (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes)
                     .chain()
+                    .in_set(CoopDrawSet)
                     .after(nvf_play::PlaySet::Sync)
                     .before(crate::locomotion::walk_test)
                     .run_if(coop_runs),
@@ -2151,7 +2157,20 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, vehicle_lights: Option<Res<crate::vehicle_lights::VehicleLightsState>>, (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>)) {
+fn send(
+    coop: Res<Coop>,
+    player: Option<Res<Player>>,
+    loc: Option<Res<Location>>,
+    state: Option<Res<State<PlayState>>>,
+    loading: Option<Res<Loading>>,
+    main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
+    doing: Doing,
+    (vehicle_lights, vehicle_passengers): (
+        Option<Res<crate::vehicle_lights::VehicleLightsState>>,
+        Option<Res<crate::vehicle_passengers::VehiclePassengersState>>,
+    ),
+    (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>),
+) {
     // No link (none yet, or the session ended): no state of an earlier session is kept to send.
     if coop.link.is_none() {
         *last = None;
@@ -2219,6 +2238,12 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     if let Some(vl) = vehicle_lights.as_deref() {
         let entries = vl.wire_entries(coop.is_host());
         s.set_vehicle_lights(&entries);
+    }
+    if coop.is_host() {
+        if let Some(vp) = vehicle_passengers.as_deref() {
+            let seats = vp.wire_seat_entries();
+            s.set_vehicle_seats(&seats);
+        }
     }
     s.flags = flags;
     s.pipboy = if doing.pipboy.as_deref().is_some_and(|p| p.open()) { PIPBOY_UP } else { 0 };
@@ -4917,11 +4942,19 @@ fn peer_emotes(coop: Res<Coop>, loc: Option<Res<Location>>, out: Option<ResMut<c
     }
 }
 
-/// Keep [`crate::vehicle_lights::VehicleLightsState`] in solo mode whenever no co-op link is active.
-fn vehicle_lights_offline(coop: Res<Coop>, mut vl: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>) {
+/// Keep [`crate::vehicle_lights::VehicleLightsState`] and
+/// [`crate::vehicle_passengers::VehiclePassengersState`] in solo mode whenever no co-op link is active.
+fn vehicle_lights_offline(
+    coop: Res<Coop>,
+    mut vl: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
+    mut vp: Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+) {
     if coop.link.is_none() {
         if let Some(vl) = vl.as_deref_mut() {
             vl.set_coop_role(false, false);
+        }
+        if let Some(vp) = vp.as_deref_mut() {
+            vp.set_coop_role(false, false, 0);
         }
     }
 }
@@ -4929,7 +4962,7 @@ fn vehicle_lights_offline(coop: Res<Coop>, mut vl: Option<ResMut<crate::vehicle_
 /// Each other player's flashlight, on their puppet where its eyes are (`flashlight.rs`),
 /// while it is on and the player is in this place, with their own look
 /// (`PlayerState::light`; made again when it changes). Also syncs mod vehicle lights
-/// carried on the same `PlayerState` message (host-authoritative).
+/// and seat assignments carried on the same `PlayerState` message (host-authoritative).
 fn peer_lights(
     mut commands: Commands,
     time: Res<Time>,
@@ -4938,7 +4971,10 @@ fn peer_lights(
     mut lights: Query<(&mut Transform, &crate::flashlight::PeerFlashlight)>,
     mut lit: Local<HashMap<u8, Entity>>,
     mut puppets: ResMut<LitPuppets>,
-    mut vehicle_lights: Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
+    (mut vehicle_lights, mut vehicle_passengers): (
+        Option<ResMut<crate::vehicle_lights::VehicleLightsState>>,
+        Option<ResMut<crate::vehicle_passengers::VehiclePassengersState>>,
+    ),
 ) {
     if let Some(vl) = vehicle_lights.as_deref_mut() {
         let connected = coop.link.is_some();
@@ -4957,6 +4993,27 @@ fn peer_lights(
             } else if let Some(host_peer) = coop.peers.get(&0).filter(|p| !p.lost) {
                 if let Some((_, host_state)) = host_peer.samples.back() {
                     vl.guest_apply_host_snapshot(host_state.vehicle_lights());
+                }
+            }
+        }
+    }
+    if let Some(vp) = vehicle_passengers.as_deref_mut() {
+        let connected = coop.link.is_some();
+        let is_host = coop.is_host();
+        let local_id = coop.link.as_ref().and_then(Link::id).unwrap_or(0);
+        vp.set_coop_role(connected, is_host, local_id);
+        if connected {
+            let peer_refs: HashMap<u8, u32> = coop
+                .peers
+                .iter()
+                .map(|(&id, p)| (id, p.reference(id)))
+                .collect();
+            vp.set_peer_refs(peer_refs);
+            if !is_host {
+                if let Some(host_peer) = coop.peers.get(&0).filter(|p| !p.lost) {
+                    if let Some((_, host_state)) = host_peer.samples.back() {
+                        vp.guest_apply_host_seats(host_state.vehicle_seats());
+                    }
                 }
             }
         }

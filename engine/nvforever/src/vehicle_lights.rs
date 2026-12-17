@@ -1248,6 +1248,7 @@ mod tests {
                 GlobalTransform::IDENTITY,
                 RideMesh {
                     rider,
+                    seat_rear: None,
                     steer: Some(steer),
                     grip_l: None,
                     grip_r: None,

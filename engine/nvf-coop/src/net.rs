@@ -565,8 +565,54 @@ pub mod attack {
 /// Maximum synced vehicle light entries carried in one [`PlayerState`].
 pub const MAX_VEHICLE_LIGHTS: usize = 8;
 
+/// Maximum synced vehicle seat assignments carried in one [`PlayerState`].
+pub const MAX_VEHICLE_SEATS: usize = 16;
+
+/// Maximum seat index supported by [`VehicleSeatSync`].
+pub const MAX_VEHICLE_SEAT_INDEX: u8 = 7;
+
 /// Trailing tag byte marking optional vehicle light state at the end of `Msg::State`.
 const VEHICLE_LIGHTS_TAG: u8 = 0x56;
+
+/// Trailing tag byte marking optional vehicle seat assignments at the end of `Msg::State`.
+const VEHICLE_SEATS_TAG: u8 = 0x57;
+
+/// [`VehicleSeatSync::occupant_kind`] values.
+pub mod vehicle_occupant_kind {
+    /// A co-op player (`occupant_id` is the peer id: `0` = host, `1..=MAX_GUESTS` = guest).
+    pub const PLAYER: u8 = 0;
+    /// A world NPC or companion (`occupant_id` is its non-zero FormID).
+    pub const NPC: u8 = 1;
+}
+
+/// Synced seat assignment for one occupant in a mod vehicle (car or bike), carried on
+/// [`PlayerState`] so every client and late joiner receives the host-authoritative seat
+/// table automatically over the player-state channel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VehicleSeatSync {
+    /// Stable non-zero vehicle identifier (`vehicle_id_for(label, ordinal)`).
+    pub vehicle_id: u32,
+    /// Zero-based seat index (`0` = driver/rider, `1..` = passenger/pillion).
+    pub seat_index: u8,
+    /// [`vehicle_occupant_kind`] value.
+    pub occupant_kind: u8,
+    /// Player peer ID (for [`vehicle_occupant_kind::PLAYER`]) or NPC FormID (for [`vehicle_occupant_kind::NPC`]).
+    pub occupant_id: u32,
+}
+
+impl VehicleSeatSync {
+    /// Whether this entry satisfies the protocol's wire bounds.
+    pub fn is_valid(self) -> bool {
+        if self.vehicle_id == 0 || self.seat_index > MAX_VEHICLE_SEAT_INDEX {
+            return false;
+        }
+        match self.occupant_kind {
+            vehicle_occupant_kind::PLAYER => self.occupant_id <= MAX_GUESTS as u32,
+            vehicle_occupant_kind::NPC => self.occupant_id != 0,
+            _ => false,
+        }
+    }
+}
 
 /// [`VehicleLightSync::mask`] bits.
 pub mod vehicle_light_mask {
@@ -644,6 +690,11 @@ pub struct PlayerState {
     /// sees the current state. Omitted on the wire when `vehicle_lights_len == 0`.
     pub vehicle_lights: [VehicleLightSync; MAX_VEHICLE_LIGHTS],
     pub vehicle_lights_len: u8,
+    /// Synced host-authoritative vehicle seat assignments (first `vehicle_seats_len` entries).
+    /// Carried on `Msg::State` so every client and late joiner sees who sits in each car and
+    /// motorcycle seat. Omitted on the wire when `vehicle_seats_len == 0`.
+    pub vehicle_seats: [VehicleSeatSync; MAX_VEHICLE_SEATS],
+    pub vehicle_seats_len: u8,
 }
 
 /// A player's flashlight as it goes to the others: the light the sender's own game draws
@@ -752,6 +803,8 @@ impl PlayerState {
             light: LightLook::default(),
             vehicle_lights: [VehicleLightSync::default(); MAX_VEHICLE_LIGHTS],
             vehicle_lights_len: 0,
+            vehicle_seats: [VehicleSeatSync::default(); MAX_VEHICLE_SEATS],
+            vehicle_seats_len: 0,
         }
     }
 
@@ -773,6 +826,23 @@ impl PlayerState {
             n += 1;
         }
         self.vehicle_lights_len = n as u8;
+    }
+
+    pub fn vehicle_seats(&self) -> &[VehicleSeatSync] {
+        &self.vehicle_seats[..(self.vehicle_seats_len as usize).min(MAX_VEHICLE_SEATS)]
+    }
+
+    pub fn set_vehicle_seats(&mut self, entries: &[VehicleSeatSync]) {
+        self.vehicle_seats = [VehicleSeatSync::default(); MAX_VEHICLE_SEATS];
+        let mut n = 0usize;
+        for &entry in entries {
+            if !entry.is_valid() || n >= MAX_VEHICLE_SEATS {
+                continue;
+            }
+            self.vehicle_seats[n] = entry;
+            n += 1;
+        }
+        self.vehicle_seats_len = n as u8;
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -3178,6 +3248,17 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                     b.push(vl.mask);
                 }
             }
+            let vseats = state.vehicle_seats();
+            if !vseats.is_empty() {
+                b.push(VEHICLE_SEATS_TAG);
+                b.push(vseats.len() as u8);
+                for vs in vseats {
+                    b.extend_from_slice(&vs.vehicle_id.to_le_bytes());
+                    b.push(vs.seat_index);
+                    b.push(vs.occupant_kind);
+                    b.extend_from_slice(&vs.occupant_id.to_le_bytes());
+                }
+            }
         }
         Msg::Bye { id } => b.extend_from_slice(&[5, *id]),
         // An empty body on the host-restart lane (#5908).
@@ -3439,23 +3520,48 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 }
                 state.light = LightLook { kind, shadows: shadows == 1, rgb, range, brightness, outer_deg, softness };
             }
-            if !r.0.is_empty() {
-                if r.u8()? != VEHICLE_LIGHTS_TAG {
-                    return None;
-                }
-                let vn = r.u8()? as usize;
-                if vn == 0 || vn > MAX_VEHICLE_LIGHTS {
-                    return None;
-                }
-                for vl in &mut state.vehicle_lights[..vn] {
-                    let vehicle_id = r.u32()?;
-                    let mask = r.u8()?;
-                    if vehicle_id == 0 || mask & !vehicle_light_mask::KNOWN != 0 {
-                        return None;
+            let mut seen_vlights = false;
+            let mut seen_vseats = false;
+            while !r.0.is_empty() {
+                match r.u8()? {
+                    VEHICLE_LIGHTS_TAG if !seen_vlights => {
+                        seen_vlights = true;
+                        let vn = r.u8()? as usize;
+                        if vn == 0 || vn > MAX_VEHICLE_LIGHTS {
+                            return None;
+                        }
+                        for vl in &mut state.vehicle_lights[..vn] {
+                            let vehicle_id = r.u32()?;
+                            let mask = r.u8()?;
+                            if vehicle_id == 0 || mask & !vehicle_light_mask::KNOWN != 0 {
+                                return None;
+                            }
+                            *vl = VehicleLightSync { vehicle_id, mask };
+                        }
+                        state.vehicle_lights_len = vn as u8;
                     }
-                    *vl = VehicleLightSync { vehicle_id, mask };
+                    VEHICLE_SEATS_TAG if !seen_vseats => {
+                        seen_vseats = true;
+                        let sn = r.u8()? as usize;
+                        if sn == 0 || sn > MAX_VEHICLE_SEATS {
+                            return None;
+                        }
+                        for vs in &mut state.vehicle_seats[..sn] {
+                            let entry = VehicleSeatSync {
+                                vehicle_id: r.u32()?,
+                                seat_index: r.u8()?,
+                                occupant_kind: r.u8()?,
+                                occupant_id: r.u32()?,
+                            };
+                            if !entry.is_valid() {
+                                return None;
+                            }
+                            *vs = entry;
+                        }
+                        state.vehicle_seats_len = sn as u8;
+                    }
+                    _ => return None,
                 }
-                state.vehicle_lights_len = vn as u8;
             }
             Msg::State { id, seq, state }
         }
@@ -4691,6 +4797,65 @@ mod tests {
             },
         });
         assert!(decode(&bad_id).is_none(), "zero vehicle id rejected");
+    }
+
+    #[test]
+    fn vehicle_seats_round_trip_on_player_state() {
+        let mut s = state(1.0);
+        let driver = VehicleSeatSync {
+            vehicle_id: 0x1122_3344,
+            seat_index: 0,
+            occupant_kind: vehicle_occupant_kind::PLAYER,
+            occupant_id: 0,
+        };
+        let companion = VehicleSeatSync {
+            vehicle_id: 0x1122_3344,
+            seat_index: 1,
+            occupant_kind: vehicle_occupant_kind::NPC,
+            occupant_id: 0x0010_C1DB,
+        };
+        let guest = VehicleSeatSync {
+            vehicle_id: 0x5566_7788,
+            seat_index: 1,
+            occupant_kind: vehicle_occupant_kind::PLAYER,
+            occupant_id: 2,
+        };
+        s.set_vehicle_seats(&[driver, companion, guest]);
+        let msg = Msg::State { id: 0, seq: 21, state: s };
+        let encoded = encode(&msg);
+        assert_eq!(decode(&encoded), Some(msg));
+
+        // Combined with lights and flashlight on the same PlayerState.
+        let mut combined = PlayerState { flags: flag::LIGHT, light: YELLOW_SPOT, ..state(2.0) };
+        combined.set_vehicle_lights(&[VehicleLightSync {
+            vehicle_id: 0x1122_3344,
+            mask: vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL,
+        }]);
+        combined.set_vehicle_seats(&[driver, companion]);
+        let combined_msg = Msg::State { id: 0, seq: 22, state: combined };
+        assert_eq!(decode(&encode(&combined_msg)), Some(combined_msg));
+
+        // Rejects truncated trailer, invalid occupant kind, and out-of-range seat index.
+        assert!(decode(&encoded[..encoded.len() - 1]).is_none(), "truncated seat trailer rejected");
+        let mut bad_kind = state(1.0);
+        bad_kind.vehicle_seats[0] = VehicleSeatSync {
+            vehicle_id: 0x1122_3344,
+            seat_index: 0,
+            occupant_kind: 9,
+            occupant_id: 1,
+        };
+        bad_kind.vehicle_seats_len = 1;
+        assert!(decode(&encode(&Msg::State { id: 0, seq: 23, state: bad_kind })).is_none());
+
+        let mut bad_seat = state(1.0);
+        bad_seat.vehicle_seats[0] = VehicleSeatSync {
+            vehicle_id: 0x1122_3344,
+            seat_index: MAX_VEHICLE_SEAT_INDEX + 1,
+            occupant_kind: vehicle_occupant_kind::PLAYER,
+            occupant_id: 1,
+        };
+        bad_seat.vehicle_seats_len = 1;
+        assert!(decode(&encode(&Msg::State { id: 0, seq: 24, state: bad_seat })).is_none());
     }
 
     #[test]

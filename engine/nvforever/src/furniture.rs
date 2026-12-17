@@ -434,6 +434,44 @@ impl Furnishings {
         gone
     }
 
+    /// Pick the chair sitting idle loop from the load order's furniture IDLE tree (falling
+    /// back to `dynamicidle_chairsit.kf`), returning `(clip, bip01_z)` where `bip01_z` is
+    /// the seated pelvis height above the actor's root in game units.
+    pub fn vehicle_sit_clip(&self, ctx: &mut ActorCtx, base: u32, female: bool) -> Option<(Arc<Clip>, f32)> {
+        let no_world = |_: u16, _: Option<FormId>| None;
+        for marker_id in [14u8, 15, 11, 12, 13] {
+            let user = User {
+                state: state::LOOP,
+                marker_id,
+                furniture_ref: FormId(0),
+                furniture_base: FormId(0),
+                actor_base: FormId(base),
+                first_person: false,
+                female,
+                child: false,
+                alerted: false,
+                attacked: false,
+                random_percent: 50,
+            };
+            if let Some(pick) = self.tree.pick_in(&user, &no_world) {
+                if let Some(clip) = ctx.clip(&pick.clip) {
+                    let bip01_z = clip_body(&clip, clip.start).bip01[2].clamp(0.0, 60.0);
+                    return Some((clip, bip01_z));
+                }
+            }
+        }
+        for fallback in [
+            r"meshes\characters\_male\idleanims\dynamicidle_chairsit.kf",
+            r"meshes\characters\_male\idleanims\specialidle_chairsit.kf",
+        ] {
+            if let Some(clip) = ctx.clip(fallback) {
+                let bip01_z = clip_body(&clip, clip.start).bip01[2].clamp(0.0, 60.0);
+                return Some((clip, bip01_z));
+            }
+        }
+        None
+    }
+
     fn release(&mut self, furniture: u32, user: u32) {
         if let Some(u) = self.users.get_mut(&furniture) {
             u.retain(|(_, who)| *who != user);

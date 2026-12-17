@@ -77,6 +77,7 @@ mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
 mod vehicle_lights;
+mod vehicle_passengers;
 mod codemod_visual;
 mod codemod_weather;
 mod codemod_world_builder;
@@ -1683,9 +1684,21 @@ fn register_codemod_asset_consumers(app: &mut App) {
     );
     app.add_systems(
         Update,
-        vehicle_lights::sync_vehicle_lights
-            .after(codemod_vehicles::drive_vehicles)
-            .after(nvf_play::PlaySet::Sync),
+        (
+            vehicle_lights::sync_vehicle_lights
+                .after(codemod_vehicles::drive_vehicles)
+                .after(nvf_play::PlaySet::Sync),
+            vehicle_passengers::drive_passengers
+                .after(codemod_vehicles::drive_vehicles)
+                .after(nvf_play::PlaySet::Sync)
+                .after(residents::drive)
+                .after(nav::drive)
+                .after(coop::CoopDrawSet)
+                .before(locomotion::walk_test)
+                .run_if(resource_exists::<vehicle_passengers::VehiclePassengersState>)
+                .run_if(resource_exists::<nvf_assets::actor::ActorParts>)
+                .run_if(resource_exists::<GameData>),
+        ),
     );
 }
 
@@ -2959,6 +2972,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<codemod_vfx::CodemodVfxState>()
     .init_resource::<codemod_vehicles::CodemodVehiclesRenderState>()
     .init_resource::<vehicle_lights::VehicleLightsState>()
+    .init_resource::<vehicle_passengers::VehiclePassengersState>()
     .init_resource::<codemod_hud::CodemodHudState>()
     .init_resource::<codemod_projectiles::CodemodProjectileState>()
     .init_resource::<codemod_content::CodemodContentState>()

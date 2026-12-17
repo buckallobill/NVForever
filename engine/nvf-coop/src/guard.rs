@@ -57,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, vehicle_light_mask, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_VEHICLE_LIGHTS, MAX_VEHICLE_SEATS, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -663,6 +663,14 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
             return Err(Reason::Bounds);
         }
     }
+    if s.vehicle_seats_len as usize > MAX_VEHICLE_SEATS {
+        return Err(Reason::Bounds);
+    }
+    for vs in s.vehicle_seats() {
+        if !vs.is_valid() {
+            return Err(Reason::Bounds);
+        }
+    }
     s.yaw = s.yaw.rem_euclid(TAU);
     // rem_euclid can round up to TAU itself.
     if s.yaw >= TAU {
@@ -883,6 +891,49 @@ mod tests {
         bad_id.vehicle_lights[0] = VehicleLightSync { vehicle_id: 0, mask: vehicle_light_mask::TAIL };
         bad_id.vehicle_lights_len = 1;
         assert_eq!(check(&mut g, &mut state(bad_id), now), refused(Reason::Bounds));
+    }
+
+    #[test]
+    fn vehicle_seat_bounds_accept_valid_and_reject_invalid() {
+        use crate::net::{vehicle_occupant_kind, VehicleSeatSync, MAX_VEHICLE_SEAT_INDEX};
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let mut good = at(0.0, 0.0);
+        good.set_vehicle_seats(&[
+            VehicleSeatSync {
+                vehicle_id: 99,
+                seat_index: 0,
+                occupant_kind: vehicle_occupant_kind::PLAYER,
+                occupant_id: 1,
+            },
+            VehicleSeatSync {
+                vehicle_id: 99,
+                seat_index: 1,
+                occupant_kind: vehicle_occupant_kind::NPC,
+                occupant_id: 0x0010_C1DB,
+            },
+        ]);
+        assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+
+        let mut bad_seat = at(0.0, 0.0);
+        bad_seat.vehicle_seats[0] = VehicleSeatSync {
+            vehicle_id: 99,
+            seat_index: MAX_VEHICLE_SEAT_INDEX + 1,
+            occupant_kind: vehicle_occupant_kind::PLAYER,
+            occupant_id: 1,
+        };
+        bad_seat.vehicle_seats_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_seat), now), refused(Reason::Bounds));
+
+        let mut bad_npc = at(0.0, 0.0);
+        bad_npc.vehicle_seats[0] = VehicleSeatSync {
+            vehicle_id: 99,
+            seat_index: 1,
+            occupant_kind: vehicle_occupant_kind::NPC,
+            occupant_id: 0,
+        };
+        bad_npc.vehicle_seats_len = 1;
+        assert_eq!(check(&mut g, &mut state(bad_npc), now), refused(Reason::Bounds));
     }
 
     #[test]

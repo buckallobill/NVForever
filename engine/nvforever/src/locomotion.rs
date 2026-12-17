@@ -1084,6 +1084,7 @@ type ActorAnimParts = (
     Option<&'static Name>,
     Option<&'static crate::talk_clips::TalkClip>,
     Option<&'static crate::limbs::ActorRig>,
+    Option<&'static crate::vehicle_passengers::VehicleSeatedPose>,
 );
 
 /// Actors posed in one task of [`drive`] on the compute pool.
@@ -1143,8 +1144,8 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 /// one. Only the actor's own components are touched.
 #[allow(clippy::too_many_arguments)]
 fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
-    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig) = item;
-    let (flinch, seated, idle, name, talk, rig) = (*flinch, *seated, *idle, *name, *talk, *rig);
+    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig, vehicle_seat) = item;
+    let (flinch, seated, idle, name, talk, rig, vehicle_seat) = (*flinch, *seated, *idle, *name, *talk, *rig, *vehicle_seat);
     let dt = match (target_scale, rig) {
         (Some((target, scale)), Some(rig)) if rig.reference == target => dt * scale,
         _ => dt,
@@ -1191,7 +1192,10 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
         }
         return;
     }
-    if let Some((clip, phase)) = seated.and_then(|s| s.pose.clone()) {
+    if let Some((clip, phase)) = seated
+        .and_then(|s| s.pose.clone())
+        .or_else(|| vehicle_seat.and_then(|v| v.pose()))
+    {
         // Getting onto, on, or getting off furniture (`furniture.rs`): its clip, and
         // over it the idle the actor plays there (a seated speaker's gesture). The
         // weapon stays where its stance hangs it, following that bone.

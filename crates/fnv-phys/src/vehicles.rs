@@ -187,6 +187,27 @@ pub struct VehicleImpact {
     pub normal: [f32; 3],
 }
 
+/// A vehicle-vs-actor hit detected during physics stepping, carrying vehicle speed and mass
+/// for impact-band, knockback/ragdoll, gore, and momentum-exchange resolution.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehicleActorHit {
+    pub vehicle_id: u32,
+    pub actor_id: u32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub vehicle_vel_mps: [f32; 3],
+    pub vehicle_mass_kg: f32,
+}
+
+/// An actor hit found by [`PhysWorld::sweep_actors_box`] (used by the kinematic motorcycle).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SweptActorHit {
+    pub actor_id: u32,
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub t: f32,
+}
+
 /// Autonomous waypoint-following plan for a vehicle (Phase 2D.1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct VehicleAiDrive {
@@ -865,6 +886,112 @@ impl PhysWorld {
     /// Drain collected vehicle impact events since the last call.
     pub fn drain_vehicle_impacts(&mut self) -> Vec<VehicleImpact> {
         std::mem::take(&mut self.vehicle_impacts)
+    }
+
+    /// Drain collected vehicle-vs-actor hits since the last call.
+    pub fn drain_vehicle_actor_hits(&mut self) -> Vec<VehicleActorHit> {
+        std::mem::take(&mut self.vehicle_actor_hits)
+    }
+
+    /// Apply momentum exchange and a small angular jolt to a dynamic vehicle body after an
+    /// actor impact (no instant stop).
+    pub fn apply_vehicle_hit_response(
+        &mut self,
+        vehicle_id: u32,
+        new_linvel_mps: [f32; 3],
+        jolt_angvel: [f32; 3],
+    ) -> bool {
+        if !finite3(new_linvel_mps) || !finite3(jolt_angvel) {
+            return false;
+        }
+        let Some(v) = self.vehicles.get(&vehicle_id) else {
+            return false;
+        };
+        let Some(body) = self.w.bodies.get_mut(v.body) else {
+            return false;
+        };
+        let lv = clamp_vec3(
+            Vector::new(new_linvel_mps[0], new_linvel_mps[1], new_linvel_mps[2]),
+            MAX_VEHICLE_LINVEL_MPS,
+        );
+        let av_cur = body.angvel();
+        let av = clamp_vec3(
+            av_cur + Vector::new(jolt_angvel[0], jolt_angvel[1], jolt_angvel[2]),
+            MAX_VEHICLE_ANGVEL_RAD,
+        );
+        body.set_linvel(lv, true);
+        body.set_angvel(av, true);
+        true
+    }
+
+    /// Sweep a horizontally oriented box from `start` to `end` (game units) against registered
+    /// actor hit volumes (`self.actors`), excluding `exclude_actor` (e.g. the rider).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sweep_actors_box(
+        &self,
+        start: [f32; 3],
+        end: [f32; 3],
+        forward_xy: [f32; 2],
+        half_forward: f32,
+        half_right: f32,
+        half_up: f32,
+        exclude_actor: Option<u32>,
+    ) -> Vec<SweptActorHit> {
+        if !finite3(start) || !finite3(end) || self.actors.is_empty() {
+            return Vec::new();
+        }
+        let flen = forward_xy[0].hypot(forward_xy[1]);
+        let fwd = if flen > 1e-4 {
+            [forward_xy[0] / flen, forward_xy[1] / flen]
+        } else {
+            [0.0, 1.0]
+        };
+        let right = [fwd[1], -fwd[0]];
+        let delta = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let dist = (delta[0] * delta[0] + delta[1] * delta[1] + delta[2] * delta[2]).sqrt();
+        let steps = ((dist / 12.0).ceil() as usize).clamp(1, 16);
+
+        let mut hits = Vec::new();
+        for (&actor_id, ab) in &self.actors {
+            if exclude_actor == Some(actor_id) {
+                continue;
+            }
+            let r = ab.volume.radius.max(1.0);
+            let h = ab.volume.height.max(r * 2.0);
+            let a_z0 = ab.volume.feet[2];
+            let a_z1 = a_z0 + h;
+            for step in 0..=steps {
+                let t = step as f32 / steps as f32;
+                let bx = start[0] + delta[0] * t;
+                let by = start[1] + delta[1] * t;
+                let bz = start[2] + delta[2] * t;
+                if bz + half_up < a_z0 || bz - half_up > a_z1 {
+                    continue;
+                }
+                let dx = ab.volume.feet[0] - bx;
+                let dy = ab.volume.feet[1] - by;
+                let pf = dx * fwd[0] + dy * fwd[1];
+                let pr = dx * right[0] + dy * right[1];
+                if pf.abs() <= half_forward + r && pr.abs() <= half_right + r {
+                    let pz = bz.clamp(a_z0, a_z1);
+                    let d_len = dx.hypot(dy);
+                    let normal = if d_len > 1e-3 {
+                        [-dx / d_len, -dy / d_len, 0.0]
+                    } else {
+                        [-fwd[0], -fwd[1], 0.0]
+                    };
+                    hits.push(SweptActorHit {
+                        actor_id,
+                        point: [ab.volume.feet[0], ab.volume.feet[1], pz],
+                        normal,
+                        t,
+                    });
+                    break;
+                }
+            }
+        }
+        hits.sort_by(|a, b| a.t.total_cmp(&b.t));
+        hits
     }
 
     /// Solve suspension, tires, bike gyro, hover/buoyancy, VTOL flight, and queued
@@ -1811,8 +1938,18 @@ impl PhysWorld {
         }
         let k = self.k;
         let mut events = Vec::new();
+        let mut actor_hits = Vec::new();
+        let mut seen_actors: BTreeSet<(u32, u32)> = BTreeSet::new();
         for (&vid, v) in &self.vehicles {
             let threshold = v.spec.tuning.impact_threshold.max(10.0);
+            let linvel = self
+                .w
+                .bodies
+                .get(v.body)
+                .map(|b| b.linvel())
+                .unwrap_or(Vector::ZERO);
+            let speed_mps = linvel.length();
+
             for pair in self.w.contact_pairs_with(v.collider) {
                 let other_c = if pair.collider1 == v.collider {
                     pair.collider2
@@ -1824,19 +1961,22 @@ impl PhysWorld {
                     .colliders
                     .get(other_c)
                     .and_then(|co| Owner::decode(co.user_data));
+                let mut actor_id_hit: Option<u32> = None;
                 let hit_ref = match other_owner {
                     Some(Owner::Ref { form_id, .. }) if form_id == vid => continue,
                     Some(Owner::Ref { form_id, .. }) => Some(form_id),
-                    Some(Owner::Actor { form_id, .. }) => {
-                        if v.occupants.contains(&form_id) {
+                    Some(Owner::Actor { form_id, part, .. }) => {
+                        if v.occupants.contains(&form_id) || part == crate::gore::GORE_PART {
                             continue;
                         }
+                        actor_id_hit = Some(form_id);
                         Some(form_id)
                     }
                     Some(Owner::Character { id }) => {
                         if v.occupants.contains(&id) {
                             continue;
                         }
+                        actor_id_hit = Some(id);
                         Some(id)
                     }
                     _ => None,
@@ -1875,11 +2015,97 @@ impl PhysWorld {
                         normal: best_normal,
                     });
                 }
+                if let Some(aid) = actor_id_hit {
+                    if speed_mps >= 0.75 && seen_actors.insert((vid, aid)) {
+                        actor_hits.push(VehicleActorHit {
+                            vehicle_id: vid,
+                            actor_id: aid,
+                            point: best_point,
+                            normal: best_normal,
+                            vehicle_vel_mps: [linvel.x, linvel.y, linvel.z],
+                            vehicle_mass_kg: v.spec.mass,
+                        });
+                    }
+                }
+            }
+
+            // Living actor hit volumes (`self.actors`) use `NO_CONTACTS` for Rapier solver
+            // isolation (and characters sit in `CHARACTER_SOLVER`), so detect chassis-vs-actor
+            // overlaps explicitly without creating an infinite-mass kinematic bounce.
+            if speed_mps >= 0.75 && !self.actors.is_empty() {
+                if let Some(col_pose) = self.w.colliders.get(v.collider).map(|c| *c.position()) {
+                    let pos_m = col_pose.translation;
+                    let rot = col_pose.rotation;
+                    let right_w = rot * Vector::new(1.0, 0.0, 0.0);
+                    let fwd_w = rot * Vector::new(0.0, 1.0, 0.0);
+                    let up_w = rot * Vector::new(0.0, 0.0, 1.0);
+                    let hx = v.spec.half_extents[0] * k;
+                    let hy = v.spec.half_extents[1] * k;
+                    let hz = v.spec.half_extents[2] * k;
+                    for (&aid, ab) in &self.actors {
+                        if v.occupants.contains(&aid) || seen_actors.contains(&(vid, aid)) {
+                            continue;
+                        }
+                        let r_m = ab.volume.radius.max(1.0) * k;
+                        let h_m = ab.volume.height.max(ab.volume.radius * 2.0) * k;
+                        let z0 = ab.volume.feet[2] * k;
+                        let z1 = z0 + h_m;
+                        let p_m = Vector::new(
+                            ab.volume.feet[0] * k,
+                            ab.volume.feet[1] * k,
+                            pos_m.z.clamp(z0, z1),
+                        );
+                        let d = p_m - pos_m;
+                        let lx = d.dot(right_w);
+                        let ly = d.dot(fwd_w);
+                        let lz = d.dot(up_w);
+                        if lx.abs() > hx + r_m || ly.abs() > hy + r_m || lz.abs() > hz + r_m {
+                            continue;
+                        }
+                        let d_len = d.length();
+                        if d_len > 1e-3 && linvel.dot(d / d_len) < -0.25 * speed_mps {
+                            continue;
+                        }
+                        seen_actors.insert((vid, aid));
+                        let n = if d_len > 1e-4 {
+                            -d / d_len
+                        } else {
+                            -linvel / speed_mps
+                        };
+                        let point = [p_m.x / k, p_m.y / k, p_m.z / k];
+                        let normal = [n.x, n.y, n.z];
+                        actor_hits.push(VehicleActorHit {
+                            vehicle_id: vid,
+                            actor_id: aid,
+                            point,
+                            normal,
+                            vehicle_vel_mps: [linvel.x, linvel.y, linvel.z],
+                            vehicle_mass_kg: v.spec.mass,
+                        });
+                        // Estimate inelastic impulse against an 80 kg reference actor so
+                        // `events-v02::vehicle-impact` also fires for vehicle-actor collisions.
+                        let est_imp = v.spec.mass * speed_mps * (80.0 / (v.spec.mass + 80.0));
+                        if est_imp >= threshold.min(80.0) && est_imp.is_finite() {
+                            events.push(VehicleImpact {
+                                vehicle_id: vid,
+                                hit_ref: Some(aid),
+                                impulse: est_imp,
+                                point,
+                                normal,
+                            });
+                        }
+                    }
+                }
             }
         }
         for ev in events {
             if self.vehicle_impacts.len() < MAX_IMPACT_EVENTS_PER_WORLD {
                 self.vehicle_impacts.push(ev);
+            }
+        }
+        for hit in actor_hits {
+            if self.vehicle_actor_hits.len() < MAX_IMPACT_EVENTS_PER_WORLD {
+                self.vehicle_actor_hits.push(hit);
             }
         }
     }
@@ -2923,5 +3149,102 @@ mod tests {
             mu_heavy < mu_light,
             "load-sensitive mu should decrease at higher vertical load: light={mu_light:.3}, heavy={mu_heavy:.3}"
         );
+    }
+
+    #[test]
+    fn vehicle_actor_hit_detected_and_momentum_response_slows_vehicle() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 90;
+        let actor_id = 0x0001_0007;
+        w.add_vehicle(
+            vid,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 1900.0,
+                half_extents: [60.0, 140.0, 35.0],
+                com_offset: [0.0, 0.0, 20.0],
+                wheels: vec![
+                    WheelSpec { mount: [-50.0, 90.0, 20.0], radius: 22.0, travel: 20.0, stiffness: 35000.0, damping: 4500.0, steerable: true, driven: false, max_steer_rad: 0.5, grip: 1.2 },
+                    WheelSpec { mount: [50.0, 90.0, 20.0], radius: 22.0, travel: 20.0, stiffness: 35000.0, damping: 4500.0, steerable: true, driven: false, max_steer_rad: 0.5, grip: 1.2 },
+                    WheelSpec { mount: [-50.0, -90.0, 20.0], radius: 22.0, travel: 20.0, stiffness: 35000.0, damping: 4500.0, steerable: false, driven: true, max_steer_rad: 0.0, grip: 1.2 },
+                    WheelSpec { mount: [50.0, -90.0, 20.0], radius: 22.0, travel: 20.0, stiffness: 35000.0, damping: 4500.0, steerable: false, driven: true, max_steer_rad: 0.0, grip: 1.2 },
+                ],
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 35.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn truck");
+
+        // Place an actor directly ahead of the truck's front bumper.
+        w.set_actor_volume(
+            actor_id,
+            crate::actors::HitVolume {
+                feet: [0.0, 165.0, 0.0],
+                radius: 22.0,
+                height: 120.0,
+                dead: false,
+            },
+        );
+
+        // Give the truck 20 m/s forward velocity (+Y).
+        assert!(w.apply_vehicle_hit_response(vid, [0.0, 20.0, 0.0], [0.0; 3]));
+
+        let mut found_actor_hit = None;
+        let mut found_impact = false;
+        for _ in 0..8 {
+            w.step();
+            for h in w.drain_vehicle_actor_hits() {
+                if h.actor_id == actor_id {
+                    found_actor_hit = Some(h);
+                }
+            }
+            for imp in w.drain_vehicle_impacts() {
+                if imp.hit_ref == Some(actor_id) {
+                    found_impact = true;
+                }
+            }
+            if found_actor_hit.is_some() {
+                break;
+            }
+        }
+        let hit = found_actor_hit.expect("moving truck must detect actor hit");
+        assert!(found_impact, "actor hit should also emit VehicleImpact");
+        assert!(hit.vehicle_vel_mps[1] > 15.0);
+        assert_eq!(hit.vehicle_mass_kg, 1900.0);
+
+        let before = w.vehicle_state(vid).expect("before response").speed_kmh / 3.6;
+        let slowed_v = [hit.vehicle_vel_mps[0], hit.vehicle_vel_mps[1] * 0.94, hit.vehicle_vel_mps[2]];
+        assert!(w.apply_vehicle_hit_response(vid, slowed_v, [0.05, 0.0, 0.0]));
+        let after = w.vehicle_state(vid).expect("after response").speed_kmh / 3.6;
+        assert!(after < before, "momentum exchange must slow the vehicle: {before:.2} -> {after:.2}");
+        assert!(after > 14.0, "momentum exchange must not instant-stop the vehicle: {after:.2}");
+    }
+
+    #[test]
+    fn sweep_actors_box_finds_actor_in_motorcycle_path_and_skips_rider() {
+        let mut w = flat_ground_world();
+        let rider = 0x14;
+        let npc = 0x0010_0001;
+        w.set_actor_volume(
+            rider,
+            crate::actors::HitVolume { feet: [0.0, 0.0, 0.0], radius: 20.0, height: 120.0, dead: false },
+        );
+        w.set_actor_volume(
+            npc,
+            crate::actors::HitVolume { feet: [120.0, 0.0, 0.0], radius: 22.0, height: 120.0, dead: false },
+        );
+        let hits = w.sweep_actors_box(
+            [0.0, 0.0, 30.0],
+            [160.0, 0.0, 30.0],
+            [1.0, 0.0],
+            45.0,
+            18.0,
+            35.0,
+            Some(rider),
+        );
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].actor_id, npc);
+        assert!(hits[0].t > 0.0 && hits[0].t < 1.0);
     }
 }

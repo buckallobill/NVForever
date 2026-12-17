@@ -106,10 +106,38 @@ const CHASE_AIR_PITCH_MAX: f32 = 28.0_f32.to_radians();
 const CHASE_AIR_PITCH_TAU: f32 = 0.16;
 const CHASE_AIR_LEVEL_TAU: f32 = 0.22;
 
+/// Fallback pillion seat offset behind `rider` marker in bike-local metres (`-X`) when
+/// `moto.glb` lacks a `seat_rear` node.
+pub const PILLION_BEHIND_M: f32 = 0.28;
+/// Fallback pillion seat offset below `rider` marker in bike-local metres (`-Y`) when
+/// `moto.glb` lacks a `seat_rear` node.
+pub const PILLION_LOWER_M: f32 = 0.04;
+
+/// Compute the motorcycle pillion seat position in Bevy world space from the bike root
+/// transform, rider marker world position (Bevy space), and optional `seat_rear` marker
+/// world position (Bevy space).
+pub fn pillion_world_pos_bevy(
+    root_tf: &Transform,
+    rider_world_bevy: Vec3,
+    seat_rear_world_bevy: Option<Vec3>,
+) -> Vec3 {
+    if let Some(rear) = seat_rear_world_bevy {
+        return rear;
+    }
+    let scale = root_tf.scale;
+    let offset_local = Vec3::new(
+        -PILLION_BEHIND_M * scale.x,
+        -PILLION_LOWER_M * scale.y,
+        0.0,
+    );
+    rider_world_bevy + root_tf.rotation * offset_local
+}
+
 /// Attached only to mesh-instance roots whose glTF declared a rider marker.
 #[derive(Component)]
 pub struct RideMesh {
     pub rider: Entity,
+    pub seat_rear: Option<Entity>,
     pub steer: Option<Entity>,
     pub grip_l: Option<Entity>,
     pub grip_r: Option<Entity>,
@@ -592,6 +620,16 @@ pub struct RideToggle {
     downed: std::collections::HashMap<Entity, DownedBike>,
     pending_crash: Option<RideCrash>,
     crash_monitor: Option<CrashMonitor>,
+    /// Bike root -> seated pillion actor FormID (companion or co-op guest stand-in).
+    pillion: std::collections::HashMap<Entity, u32>,
+    /// True while this client is a co-op guest (Activating a bike requests pillion seat on host).
+    coop_guest: bool,
+    /// Pending co-op guest bike activate toggle (root entity) captured by `activate()`.
+    guest_bike_toggle: Option<Entity>,
+    /// Bike root this local player is riding as a pillion passenger (co-op guest).
+    local_pillion: Option<Entity>,
+    /// Seated pose when the local player is riding as a pillion passenger.
+    local_pillion_pose: Option<RidePose>,
 }
 
 // [design] Vertical field of view, fraction of bank, peak angular shake.
@@ -1091,6 +1129,58 @@ impl RideToggle {
             .as_ref()
             .filter(|_| self.enabled)
             .map(|m| m.pose)
+            .or(self.local_pillion_pose)
+    }
+
+    /// Mounted bike `(root, game_pos, yaw, speed_units_per_sec)` when the local player rides.
+    pub fn mounted_info(&self) -> Option<(Entity, Vec3, f32, f32)> {
+        self.mounted
+            .as_ref()
+            .filter(|_| self.enabled)
+            .map(|m| (m.root, m.pos, m.yaw, m.speed))
+    }
+
+    /// Set or clear the pillion occupant for a motorcycle root entity.
+    pub fn set_pillion(&mut self, root: Entity, actor: Option<u32>) {
+        match actor {
+            Some(id) => {
+                self.pillion.insert(root, id);
+            }
+            None => {
+                self.pillion.remove(&root);
+            }
+        }
+    }
+
+    /// Current pillion occupant on `root`, if any.
+    pub fn pillion(&self, root: Entity) -> Option<u32> {
+        self.pillion.get(&root).copied()
+    }
+
+    /// Mark whether this client is a co-op guest so bike activation routes through the host.
+    pub fn set_coop_guest(&mut self, guest: bool) {
+        self.coop_guest = guest;
+        if !guest {
+            self.guest_bike_toggle = None;
+            self.local_pillion = None;
+            self.local_pillion_pose = None;
+        }
+    }
+
+    /// Take a pending guest Activate toggle on a motorcycle root.
+    pub fn take_guest_bike_toggle(&mut self) -> Option<Entity> {
+        self.guest_bike_toggle.take()
+    }
+
+    /// Update the local player's pillion state & rendered `RidePose` (used for co-op guests).
+    pub fn set_local_pillion(&mut self, root: Option<Entity>, pose: Option<RidePose>) {
+        self.local_pillion = root;
+        self.local_pillion_pose = if root.is_some() { pose } else { None };
+    }
+
+    /// Whether the local player is currently seated on a motorcycle's pillion seat.
+    pub fn local_pillion_root(&self) -> Option<Entity> {
+        self.local_pillion
     }
 
     pub fn surface(&self) -> Option<&BikeSurface> {
@@ -1102,6 +1192,27 @@ impl RideToggle {
 
     pub fn take_crash(&mut self) -> Option<RideCrash> {
         self.pending_crash.take()
+    }
+
+    /// Apply momentum exchange and a small suspension/pitch jolt when the motorcycle hits an actor.
+    pub(crate) fn apply_bike_hit_response(&mut self, speed_retention: f32, jolt_intensity: f32) {
+        let Some(m) = self.mounted.as_mut() else {
+            return;
+        };
+        if speed_retention.is_finite() {
+            m.speed *= speed_retention.clamp(0.35, 1.0);
+        }
+        if jolt_intensity.is_finite() && jolt_intensity > 0.0 {
+            let jolt = jolt_intensity.clamp(0.0, 1.0);
+            m.pitch_rate = (m.pitch_rate + jolt * 1.4).clamp(-3.5, 3.5);
+            m.suspension.vz = (m.suspension.vz + jolt * 45.0).clamp(-300.0, 180.0);
+            let side = if m.bank.angle.abs() > 1e-3 {
+                m.bank.angle.signum()
+            } else {
+                1.0
+            };
+            m.bank.velocity = (m.bank.velocity + jolt * 0.45 * side).clamp(-3.0, 3.0);
+        }
     }
 
     pub(crate) fn toggle(&mut self, commands: &mut Commands) -> bool {
@@ -2493,6 +2604,21 @@ fn constrain(
     bike: Option<u32>,
     slip: &mut f32,
 ) -> Sweep {
+    constrain_with_pillion(phys, start, old, pos, yaw, speed, bike, None, slip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn constrain_with_pillion(
+    phys: &mut PhysState,
+    start: Vec3,
+    old: f32,
+    pos: &mut Vec3,
+    yaw: &mut f32,
+    speed: &mut f32,
+    bike: Option<u32>,
+    pillion: Option<u32>,
+    slip: &mut f32,
+) -> Sweep {
     // Leave the step clearance out of the sweep only. The parked box reaches the floor.
     let [length, width, half_height] = HALF;
     let height = half_height - STEP_HEIGHT * 0.5;
@@ -2509,6 +2635,10 @@ fn constrain(
         ..default()
     };
     filter.exclude.extend(bike.map(fnv_phys::Key::Ref));
+    if let Some(occ) = pillion {
+        filter.exclude.push(fnv_phys::Key::Character(occ));
+        filter.exclude.push(fnv_phys::Key::Actor(occ));
+    }
     let (ignore, passes) = if let Some(c) = &phys.player {
         filter.exclude.push(c.key());
         filter.exclude.extend(c.carrier);
@@ -3448,12 +3578,17 @@ fn drive(
     mut player: Option<ResMut<Player>>,
     mut script: Option<ResMut<ScriptState>>,
     mut fell: Option<ResMut<Messages<Fell>>>,
+    mut vehicle_hits: Option<ResMut<crate::vehicle_hits::VehicleHitQueue>>,
 ) {
     let top = ride.speed_limit.unwrap_or(MAX_SPEED);
     let bike = ride
         .mounted
         .as_ref()
         .and_then(|m| ride.chassis.get(&m.root).copied());
+    let pillion_occ = ride
+        .mounted
+        .as_ref()
+        .and_then(|m| ride.pillion.get(&m.root).copied());
     if seat.hold.is_none() || seat.on.is_some() {
         return;
     }
@@ -3553,7 +3688,7 @@ fn drive(
                 m.slip = 0.0;
             }
             let incoming = m.speed.abs();
-            m.sweep = constrain(
+            m.sweep = constrain_with_pillion(
                 p,
                 start,
                 old,
@@ -3561,8 +3696,41 @@ fn drive(
                 &mut m.yaw,
                 &mut m.speed,
                 bike,
+                pillion_occ,
                 &mut m.slip,
             );
+            // Sweep the motorcycle hull against NPCs/creatures along the step (excluding rider).
+            if m.speed.abs()
+                >= crate::vehicle_hits::MIN_IMPACT_SPEED_MPS
+                    * crate::vehicle_hits::UNITS_PER_METRE
+            {
+                if let Some(hits_q) = vehicle_hits.as_deref_mut() {
+                    let [half_f, half_r, half_u] = HALF;
+                    let z_off = Vec3::Z * half_u;
+                    let swept = p.world.sweep_actors_box(
+                        (start + z_off).to_array(),
+                        (m.pos + z_off).to_array(),
+                        [m.yaw.cos(), m.yaw.sin()],
+                        half_f,
+                        half_r,
+                        half_u,
+                        Some(fnv_sim::FormId::PLAYER_REF.0),
+                    );
+                    let vel_mps = (pre_linvel / crate::vehicle_hits::UNITS_PER_METRE).to_array();
+                    for hit in swept {
+                        hits_q.pending.push(crate::vehicle_hits::PendingVehicleHit {
+                            source: crate::vehicle_hits::VehicleHitSource::Motorcycle,
+                            vehicle_label: "motorcycle".to_owned(),
+                            vehicle_mass_kg: crate::vehicle_hits::BIKE_MASS_KG,
+                            vehicle_vel_mps: vel_mps,
+                            actor_id: hit.actor_id,
+                            attacker: Some(fnv_sim::FormId::PLAYER_REF),
+                            point: hit.point,
+                            normal: hit.normal,
+                        });
+                    }
+                }
+            }
             let mut kick = 0.0_f32;
             let mut impact_normal_loss = 0.0_f32;
             if let Sweep::Hit(_, normal_lost, hit) = &m.sweep {
@@ -4378,6 +4546,13 @@ fn activate(
     mut target: ResMut<Target>,
 ) -> bool {
     let pressed = input.just_pressed(Control::Activate);
+    if let Some(pillion_root) = ride.local_pillion {
+        if !pressed {
+            return false;
+        }
+        ride.guest_bike_toggle = Some(pillion_root);
+        return true;
+    }
     if ride.mounted.is_some() {
         if !pressed {
             return false;
@@ -4403,10 +4578,15 @@ fn activate(
     if !pressed {
         // find_target refreshes the native pick each frame before this system.
         // A newly spawned mesh may not have a chassis until the first physics tick.
+        let action_label = if ride.coop_guest {
+            "Ride Pillion"
+        } else {
+            "Ride"
+        };
         target.0 = Some(Targeted {
             form_id: ride.chassis.get(&root).copied().unwrap_or_default(),
             name: "Motorcycle".into(),
-            action: Action::Custom("Ride".into()),
+            action: Action::Custom(action_label.into()),
             distance,
             source: pick::Source::Bounds,
             crime: false,
@@ -4414,6 +4594,10 @@ fn activate(
             through: None,
         });
         return false;
+    }
+    if ride.coop_guest {
+        ride.guest_bike_toggle = Some(root);
+        return true;
     }
     mount(
         &mut ride,
@@ -4889,6 +5073,7 @@ mod tests {
             .id();
         w.entity_mut(root).insert(RideMesh {
             rider,
+            seat_rear: None,
             steer: None,
             grip_l: None,
             grip_r: None,
@@ -5925,6 +6110,7 @@ mod tests {
             let rider = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
             world.entity_mut(root).insert(RideMesh {
                 rider,
+                seat_rear: None,
                 steer: None,
                 grip_l: None,
                 grip_r: None,
@@ -6012,6 +6198,7 @@ mod tests {
             .id();
         world.entity_mut(root).insert(RideMesh {
             rider,
+            seat_rear: None,
             steer: Some(steer),
             grip_l: Some(grip),
             grip_r: None,
@@ -6254,6 +6441,7 @@ mod tests {
             .id();
         world.entity_mut(root).insert(RideMesh {
             rider,
+            seat_rear: None,
             steer: None,
             grip_l: None,
             grip_r: None,
@@ -6464,6 +6652,7 @@ mod tests {
 
         world.entity_mut(root).insert(RideMesh {
             rider,
+            seat_rear: None,
             steer: Some(steer),
             grip_l: None,
             grip_r: None,
@@ -7336,6 +7525,7 @@ mod tests {
             let wheel_r = world.spawn((Transform::from_xyz(-0.75, 0.33, 0.0), ChildOf(root))).id();
             world.entity_mut(root).insert(RideMesh {
                 rider,
+                seat_rear: None,
                 steer: None,
                 grip_l: None,
                 grip_r: None,
@@ -7638,6 +7828,7 @@ mod tests {
         let rider = world.spawn((Transform::from_xyz(0.0, 45.0, 0.0), ChildOf(root))).id();
         world.entity_mut(root).insert(RideMesh {
             rider,
+            seat_rear: None,
             steer: None,
             grip_l: None,
             grip_r: None,
@@ -7710,6 +7901,7 @@ mod tests {
             .id();
         w.entity_mut(root).insert(RideMesh {
             rider,
+            seat_rear: None,
             steer: None,
             grip_l: None,
             grip_r: None,

@@ -61,6 +61,10 @@ pub mod game {
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
     pub const COMPANION: u8 = 61;
+    /// Co-op vehicle seat enter/leave requests, guest driver controls, and host-authoritative
+    /// vehicle pose updates (`crate::coop_vehicle_seats`; table 0 to the host, [`EVERYONE`]
+    /// from the host).
+    pub const VEHICLE_SEATS: u8 = 62;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 

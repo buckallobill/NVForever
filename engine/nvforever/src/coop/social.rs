@@ -446,6 +446,24 @@ impl GameRule for Skip {
     }
 }
 
+/// A guest's vehicle seat request or driving input (`nvf_play::coop_vehicle_seats`):
+/// only to the host (table 0), and only Enter, Leave, or DriveInput; VehiclePose is host-only.
+struct VehicleSeats;
+
+impl GameRule for VehicleSeats {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        use nvf_play::coop_vehicle_seats::Msg as V;
+        if table != 0 {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        match V::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
+            Some(V::Enter { .. } | V::Leave { .. } | V::DriveInput { .. }) => Verdict::Accept,
+            Some(V::VehiclePose { .. }) => Verdict::Drop(Reason::HostOnly),
+        }
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
@@ -492,6 +510,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // [design: a message is one part, or up to 45 for the longest; the host's game keeps the
     // message budget (`nvf_play::coop_chat::SPAM_BURST`), this bounds the parts.]
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
+    // [design: guest enter/leave requests plus continuous driving controls at ~20-30 Hz.]
+    a.register(game::VEHICLE_SEATS, Rate { burst: 48.0, per_sec: 36.0 }, Box::new(VehicleSeats));
     a
 }
 
@@ -576,8 +596,11 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
-            // A guest's party-mode request and chat parts are the host's alone to take.
-            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY && a.game != game::CHAT) {
+            // A guest's party-mode request, chat parts, and vehicle seat requests are the host's alone to take.
+            if let Some(item) = a
+                .encode()
+                .filter(|_| a.game != game::PARTY && a.game != game::CHAT && a.game != game::VEHICLE_SEATS)
+            {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);
@@ -1369,5 +1392,55 @@ mod tests {
         g_app.update();
         assert!(!g_app.world().resource::<Tables>().chat);
         assert!(g_app.world().resource::<Tables>().chat_peers.is_empty());
+    }
+
+    #[test]
+    fn vehicle_seats_rule_accepts_guest_input_and_rejects_host_only_poses() {
+        use nvf_play::coop_vehicle_seats::Msg as SeatMsg;
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let enter = SeatMsg::Enter {
+            vehicle_id: 0x1234_5678,
+            pos: [100.0, -200.0, 50.0],
+        }
+        .encode();
+        let leave = SeatMsg::Leave {
+            vehicle_id: 0x1234_5678,
+        }
+        .encode();
+        let drive = SeatMsg::DriveInput {
+            vehicle_id: 0x1234_5678,
+            throttle: 0.75,
+            steer: -0.25,
+            brake: 0.0,
+            handbrake: false,
+        }
+        .encode();
+        let pose = SeatMsg::VehiclePose {
+            vehicle_id: 0x1234_5678,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            speed_kmh: 45.0,
+        }
+        .encode();
+
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, enter.clone(), now), Verdict::Accept);
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, drive, now + Duration::from_secs(1)), Verdict::Accept);
+        assert_eq!(check_forms(&acts, 1, game::VEHICLE_SEATS, 0, leave, now + Duration::from_secs(2)), Verdict::Accept);
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 99, enter, now + Duration::from_secs(3)),
+            Verdict::Drop(Reason::Bounds),
+            "guest vehicle seat messages must target table 0 (the host)"
+        );
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, pose, now + Duration::from_secs(4)),
+            Verdict::Drop(Reason::HostOnly),
+            "guests must not forge host-authoritative vehicle poses"
+        );
+        assert_eq!(
+            check_forms(&acts, 1, game::VEHICLE_SEATS, 0, vec![0xFF], now + Duration::from_secs(5)),
+            Verdict::Drop(Reason::Rule("vehicle seats: unreadable")),
+            "malformed seat wire blob is rejected"
+        );
     }
 }

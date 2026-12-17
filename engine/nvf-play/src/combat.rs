@@ -2828,6 +2828,8 @@ impl Plugin for CombatPlugin {
             .add_message::<ActorFire>()
             .add_message::<ActorStrike>()
             .init_resource::<crate::dismember::Dismemberment>()
+            .init_resource::<crate::vehicle_hits::VehicleHitQueue>()
+            .init_resource::<crate::vehicle_hits::VehicleHitState>()
             .add_message::<crate::dismember::Dismembered>()
             .add_systems(Startup, init_combat)
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Input).run_if(resource_exists::<Combat>))
@@ -2851,6 +2853,18 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, remote_impacts.in_set(CombatSteps).after(fly).after(fly_remote).before(remote_hits).run_if(remote_hits_land))
             .add_systems(Update, remote_hits.in_set(CombatSteps).after(fly).after(fly_remote).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
             .add_systems(Update, apply_codemod_projectile_impacts.in_set(CombatSteps).after(fly).before(crate::dismember::resolve).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(crate::codemods::host_active_or_standalone).run_if(resource_exists::<Combat>))
+            .add_systems(
+                Update,
+                crate::vehicle_hits::apply_vehicle_hits
+                    .in_set(CombatSteps)
+                    .after(fly_remote)
+                    .after(remote_hits)
+                    .after(apply_codemod_projectile_impacts)
+                    .before(crate::dismember::resolve)
+                    .run_if(crate::coop_hold::world_steps)
+                    .run_if(crate::seamless::world_runs)
+                    .run_if(resource_exists::<Combat>),
+            )
             .configure_sets(Update, CombatSteps.in_set(PlaySet::Activation))
             // Last in the frame's play: the marks of this frame's shots, the hit effects the
             // scripts ended (#7899).

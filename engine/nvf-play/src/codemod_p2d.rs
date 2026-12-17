@@ -41,6 +41,39 @@ pub struct PartTransform {
     pub local_scale: [f32; 3],
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuestSeatRequest {
+    Enter {
+        token: HandleToken,
+        preferred_seat: u32,
+    },
+    Leave {
+        token: HandleToken,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeatSnapshot {
+    pub index: usize,
+    pub role: fnv_codemod::phase2d::SeatRole,
+    pub local_pos: [f32; 3],
+    pub exit_offset: [f32; 3],
+    pub occupant: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+pub struct VehicleSeatSnapshot {
+    pub token: HandleToken,
+    pub mod_id: String,
+    pub vehicle_key: String,
+    pub asset: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub linear_vel: [f32; 3],
+    pub speed_kmh: f32,
+    pub seats: Vec<SeatSnapshot>,
+}
+
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
     pub token: HandleToken,
@@ -70,6 +103,8 @@ struct LiveVehicle {
     trunk_initialized: bool,
     restored_trunk_items: Vec<SavedVehicleTrunkItem>,
     controls: VehicleControls,
+    remote_controls: Option<VehicleControls>,
+    remote_pose_override: Option<([f32; 3], [f32; 4], f32)>,
     ai_drive: Option<AiDriveSpec>,
     ai_drive_dirty: bool,
     pending_forces: Vec<([f32; 3], [f32; 3])>,
@@ -117,6 +152,9 @@ struct Phase2dState {
     next_phys_offset: u32,
     next_trunk_offset: u32,
     holding_player_seat: bool,
+    coop_guest_mode: bool,
+    guest_seat_requests: Vec<GuestSeatRequest>,
+    guest_driver_controls: Option<(HandleToken, VehicleControls)>,
 }
 
 impl Phase2dState {
@@ -263,6 +301,8 @@ impl Phase2dState {
                         trunk_initialized: false,
                         restored_trunk_items,
                         controls: VehicleControls::default(),
+                        remote_controls: None,
+                        remote_pose_override: None,
                         ai_drive: None,
                         ai_drive_dirty: false,
                         pending_forces: Vec::new(),
@@ -280,6 +320,12 @@ impl Phase2dState {
                 );
             }
             Phase2dCommand::SetControls { token, controls } => {
+                if self.coop_guest_mode {
+                    if self.vehicles.get(&token).is_some_and(|v| v.owner == owner) {
+                        self.guest_driver_controls = Some((token, controls));
+                    }
+                    return;
+                }
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
                     v.controls = controls;
                     if v.ai_drive.is_some() {
@@ -331,11 +377,26 @@ impl Phase2dState {
                 seat_index,
                 actor,
             } => {
+                if self.coop_guest_mode && actor == PLAYER_REF {
+                    if self.guest_seat_requests.len() < MAX_PENDING_MOUNTS {
+                        self.guest_seat_requests.push(GuestSeatRequest::Enter {
+                            token,
+                            preferred_seat: seat_index,
+                        });
+                    }
+                    return;
+                }
                 if self.pending_mount.len() < MAX_PENDING_MOUNTS {
                     self.pending_mount.push((owner, token, seat_index, actor));
                 }
             }
             Phase2dCommand::DismountActor { token, actor } => {
+                if self.coop_guest_mode && actor == PLAYER_REF {
+                    if self.guest_seat_requests.len() < MAX_PENDING_DISMOUNTS {
+                        self.guest_seat_requests.push(GuestSeatRequest::Leave { token });
+                    }
+                    return;
+                }
                 if self.pending_dismount.len() < MAX_PENDING_DISMOUNTS {
                     self.pending_dismount.push((owner, token, actor));
                 }
@@ -453,6 +514,189 @@ impl Phase2dBridge {
         self.lock().holding_player_seat
     }
 
+    /// Enable or disable co-op guest mode: while true, local mod mount/dismount/control
+    /// commands for the local player are routed to the host via `vehicle_passengers`.
+    pub fn set_coop_guest_mode(&self, guest: bool) {
+        let mut st = self.lock();
+        if st.coop_guest_mode != guest {
+            st.coop_guest_mode = guest;
+            st.guest_seat_requests.clear();
+            st.guest_driver_controls = None;
+            if !guest {
+                for v in st.vehicles.values_mut() {
+                    v.remote_pose_override = None;
+                }
+            }
+        }
+    }
+
+    /// Drain pending local-player mount/dismount requests captured in co-op guest mode.
+    pub fn take_guest_seat_requests(&self) -> Vec<GuestSeatRequest> {
+        std::mem::take(&mut self.lock().guest_seat_requests)
+    }
+
+    /// Take the latest driving controls emitted by the local mod while in co-op guest mode.
+    pub fn take_guest_driver_controls(&self) -> Option<(HandleToken, VehicleControls)> {
+        self.lock().guest_driver_controls.take()
+    }
+
+    /// Snapshot all live vehicles with their seats and current occupants.
+    pub fn vehicles_snapshot(&self) -> Vec<VehicleSeatSnapshot> {
+        let st = self.lock();
+        st.vehicles
+            .values()
+            .map(|v| VehicleSeatSnapshot {
+                token: v.token,
+                mod_id: v.owner.mod_id.to_string(),
+                vehicle_key: v.vehicle_key.clone(),
+                asset: v.spec.asset.clone(),
+                pos: v.last_state.pos,
+                rot: v.last_state.rot,
+                linear_vel: v.last_state.linear_vel,
+                speed_kmh: v.last_state.speed_kmh,
+                seats: v
+                    .spec
+                    .seats
+                    .iter()
+                    .enumerate()
+                    .map(|(index, s)| SeatSnapshot {
+                        index,
+                        role: s.role,
+                        local_pos: s.local_pos,
+                        exit_offset: s.exit_offset,
+                        occupant: v.seats.get(index).copied().flatten(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Engine-internal mount for companions and co-op players (bypasses Lua owner-scope
+    /// transaction while preserving exclusive seat occupancy and `PhysWorld` occupant sync).
+    pub fn engine_mount_actor(
+        &self,
+        token: HandleToken,
+        seat_index: usize,
+        actor: u32,
+    ) -> Result<(), String> {
+        let mut st = self.lock();
+        let Some(v) = st.vehicles.get(&token) else {
+            return Err("vehicle not found".into());
+        };
+        let Some(slot) = v.seats.get(seat_index) else {
+            return Err(format!("seat {seat_index} out of range"));
+        };
+        if let Some(existing) = *slot {
+            if existing != actor {
+                return Err(format!("seat {seat_index} already occupied"));
+            }
+        }
+        // Remove actor from any other seat across all vehicles first.
+        for other in st.vehicles.values_mut() {
+            for s in &mut other.seats {
+                if *s == Some(actor) {
+                    *s = None;
+                }
+            }
+        }
+        if let Some(v) = st.vehicles.get_mut(&token) {
+            if let Some(slot) = v.seats.get_mut(seat_index) {
+                *slot = Some(actor);
+                if actor == PLAYER_REF {
+                    st.holding_player_seat = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Engine-internal dismount returning `(seat_index, veh_pos, veh_rot, exit_offset)` if
+    /// `actor` was seated in `token`.
+    pub fn engine_dismount_actor(
+        &self,
+        token: HandleToken,
+        actor: u32,
+    ) -> Option<(usize, [f32; 3], [f32; 4], [f32; 3])> {
+        let mut st = self.lock();
+        let v = st.vehicles.get_mut(&token)?;
+        let mut found = None;
+        for (idx, slot) in v.seats.iter_mut().enumerate() {
+            if *slot == Some(actor) {
+                *slot = None;
+                let exit = v
+                    .spec
+                    .seats
+                    .get(idx)
+                    .map(|s| s.exit_offset)
+                    .unwrap_or([-90.0, 0.0, 24.0]);
+                found = Some((idx, v.last_state.pos, v.last_state.rot, exit));
+                break;
+            }
+        }
+        if let Some((idx, _, _, _)) = found {
+            let is_driver = v.spec.seats.get(idx).map_or(idx == 0, |s| {
+                matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver)
+            });
+            if is_driver {
+                v.remote_controls = None;
+            }
+        }
+        found
+    }
+
+    /// Apply driving controls sent by a remote co-op guest occupying the driver seat on host.
+    pub fn set_remote_driver_controls(&self, token: HandleToken, controls: VehicleControls) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.remote_controls = Some(controls);
+        }
+    }
+
+    /// Clear remote driver controls on `token` (e.g. when the remote guest exits or disconnects).
+    pub fn clear_remote_driver_controls(&self, token: HandleToken) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.remote_controls = None;
+        }
+    }
+
+    /// On a co-op guest, override a vehicle's rendered/seat pose with the host-authoritative pose.
+    pub fn set_remote_vehicle_pose(
+        &self,
+        token: HandleToken,
+        pos: [f32; 3],
+        rot: [f32; 4],
+        speed_kmh: f32,
+    ) {
+        if let Some(v) = self.lock().vehicles.get_mut(&token) {
+            v.remote_pose_override = Some((pos, rot, speed_kmh));
+            v.last_state.pos = pos;
+            v.last_state.rot = rot;
+            v.last_state.speed_kmh = speed_kmh;
+        }
+    }
+
+    /// On a co-op guest, mirror host-authoritative seat occupancy onto `token` so local
+    /// `validate_mount`, collision exclusion, and impact filtering match the host exactly.
+    pub fn sync_remote_seats(&self, token: HandleToken, occupants: &[Option<u32>]) {
+        let mut st = self.lock();
+        if let Some(v) = st.vehicles.get_mut(&token) {
+            for (idx, slot) in v.seats.iter_mut().enumerate() {
+                *slot = occupants.get(idx).copied().flatten();
+            }
+        }
+        st.holding_player_seat = st
+            .vehicles
+            .values()
+            .any(|v| v.seats.iter().any(|s| *s == Some(PLAYER_REF)));
+    }
+
+    /// Whether `actor` is currently seated in any live Phase 2D vehicle.
+    pub fn is_actor_seated(&self, actor: u32) -> bool {
+        self.lock()
+            .vehicles
+            .values()
+            .any(|v| v.seats.iter().any(|s| *s == Some(actor)))
+    }
+
     /// Return `(vehicle_token, seat_index)` if the player is currently seated in a live vehicle.
     pub fn player_seat_info(&self) -> Option<(HandleToken, usize)> {
         let st = self.lock();
@@ -484,6 +728,27 @@ impl Phase2dBridge {
         false
     }
 
+    /// Return `(vehicle_name, mass_kg, driver_actor_id)` for a live `PhysWorld` vehicle.
+    pub(crate) fn vehicle_hit_info(&self, phys_id: u32) -> Option<(String, f32, Option<u32>)> {
+        let st = self.lock();
+        let tok = *st.phys_to_token.get(&phys_id)?;
+        let v = st.vehicles.get(&tok)?;
+        let driver = v
+            .spec
+            .seats
+            .iter()
+            .position(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver))
+            .and_then(|idx| v.seats.get(idx).copied().flatten())
+            .or_else(|| v.seats.first().copied().flatten())
+            .or_else(|| v.seats.iter().copied().flatten().next());
+        let name = if v.spec.name.trim().is_empty() {
+            v.vehicle_key.clone()
+        } else {
+            v.spec.name.clone()
+        };
+        Some((name, v.spec.mass, driver))
+    }
+
     pub fn render_snapshot(&self) -> Vec<VehicleRenderItem> {
         let st = self.lock();
         st.vehicles
@@ -498,8 +763,9 @@ impl Phase2dBridge {
                 let driver_actor = v.seats.get(driver_seat_idx).copied().flatten();
                 let has_driver = driver_actor.is_some();
                 let driver_is_player = driver_actor == Some(PLAYER_REF);
-                let braking = has_driver && v.controls.brake > 0.05;
-                let reversing = has_driver && (v.last_gear < 0 || v.controls.throttle < -0.05);
+                let active_controls = v.remote_controls.unwrap_or(v.controls);
+                let braking = has_driver && active_controls.brake > 0.05;
+                let reversing = has_driver && (v.last_gear < 0 || active_controls.throttle < -0.05);
                 VehicleRenderItem {
                     token: v.token,
                     mod_id: v.owner.mod_id.to_string(),
@@ -806,7 +1072,7 @@ fn to_phys_spawn_spec(spec: &VehicleSpec, pos: [f32; 3], rot: [f32; 4]) -> Vehic
     }
 }
 
-pub(crate) fn find_safe_dismount_spot(
+pub fn find_safe_dismount_spot(
     phys: &mut crate::phys::PhysState,
     veh_pos: [f32; 3],
     veh_rot: [f32; 4],
@@ -828,7 +1094,7 @@ pub(crate) fn find_safe_dismount_spot(
     candidates[0]
 }
 
-pub(crate) fn place_dismounted_player(
+pub fn place_dismounted_player(
     phys: &mut crate::phys::PhysState,
     player: &mut crate::player::Player,
     spot: [f32; 3],
@@ -913,18 +1179,24 @@ pub(crate) fn pre_physics_vehicles(
             }
         }
         if v.ai_drive.is_none() {
+            let src = v.remote_controls.unwrap_or(v.controls);
             let controls = PhysVehicleControls {
-                throttle: v.controls.throttle,
-                steer: v.controls.steer,
-                brake: v.controls.brake,
-                handbrake: v.controls.handbrake,
-                pitch: v.controls.pitch,
-                roll: v.controls.roll,
-                lift: v.controls.lift,
+                throttle: src.throttle,
+                steer: src.steer,
+                brake: src.brake,
+                handbrake: src.handbrake,
+                pitch: src.pitch,
+                roll: src.roll,
+                lift: src.lift,
             };
             phys.world.set_vehicle_controls(v.phys_id, controls);
         }
         let occ: Vec<u32> = v.seats.iter().flatten().copied().collect();
+        for &actor_id in &occ {
+            if actor_id != PLAYER_REF {
+                phys.remove_npc(actor_id);
+            }
+        }
         phys.world.set_vehicle_occupants(v.phys_id, occ);
         for (f, lp) in v.pending_forces.drain(..) {
             let _ = phys.world.apply_vehicle_force(v.phys_id, f, lp);
@@ -1178,7 +1450,11 @@ pub(crate) fn post_physics_vehicles(
                 if !v.spawned_in_phys {
                     continue;
                 }
-                if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
+                if let Some((rpos, rrot, rspeed)) = v.remote_pose_override {
+                    v.last_state.pos = rpos;
+                    v.last_state.rot = rrot;
+                    v.last_state.speed_kmh = rspeed;
+                } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
                     v.last_gear = tel.gear;
                     v.last_state = VehicleState {
                         pos: tel.pos,
@@ -1272,11 +1548,21 @@ pub(crate) fn post_physics_vehicles(
             for imp in phys.world.drain_vehicle_impacts() {
                 let Some(&tok) = st.phys_to_token.get(&imp.vehicle_id) else { continue };
                 let Some(v) = st.vehicles.get(&tok) else { continue };
+                if let Some(raw_hit) = imp.hit_ref {
+                    if v.seats.iter().flatten().any(|&occ| occ == raw_hit) {
+                        continue;
+                    }
+                }
                 let hit_ref = imp.hit_ref.map(|raw| {
                     p2c.as_deref()
                         .map(|b| b.resolve_bridge_ref(raw))
                         .unwrap_or(raw)
                 });
+                if let Some(resolved_hit) = hit_ref {
+                    if v.seats.iter().flatten().any(|&occ| occ == resolved_hit) {
+                        continue;
+                    }
+                }
                 impacts_to_dispatch.push(EventV02::VehicleImpact {
                     owner_mod_id: Some(v.owner.mod_id.to_string()),
                     handle_token: tok.get(),

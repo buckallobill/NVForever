@@ -1105,6 +1105,7 @@ pub fn drive_vfx(
                                             commands.entity(root).insert((
                                                 nvf_play::codemod_ride::RideMesh {
                                                     rider,
+                                                    seat_rear: named.get("seat_rear").map(|n| n.0),
                                                     steer: named.get("steer").map(|n| n.0),
                                                     grip_l: named.get("grip_l").map(|n| n.0),
                                                     grip_r: named.get("grip_r").map(|n| n.0),
