@@ -149,6 +149,10 @@ pub const LIFTED_TIME: f32 = 1.0;
 pub const LIFTED_SPEED: f32 = 1200.0;
 pub const LIFTED_SPIN: f32 = 20.0;
 
+/// Minimum surface clearance (metres) when pushing a freshly crashed ragdoll out of
+/// its bike's collision shapes before the first physics step [design].
+pub const CRASH_CLEAR_MARGIN: f32 = 0.02;
+
 /// The ragdoll data of skeletons, where corpses rest, and counts for the exit report.
 #[derive(Resource, Default)]
 pub struct Ragdolls {
@@ -357,7 +361,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], rigid: None, clear_ref: None, settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -405,6 +409,9 @@ pub struct Corpse {
     /// Optional rigid-body launch `(pivot, angvel)` (game units, rad/s) applied on top of
     /// [`Self::velocity`] via `PhysWorld::set_ragdoll_rigid_velocity`; used once.
     pub rigid: Option<([f32; 3], [f32; 3])>,
+    /// Optional reference `(form_id, push_dir)` (game space) to push overlapping ragdoll
+    /// bodies clear of before the first physics step (bike crash); used once.
+    pub clear_ref: Option<(u32, [f32; 3])>,
     /// The bones hold the pose the ragdoll went to sleep in.
     settled: bool,
     lifts: u8,
@@ -718,6 +725,7 @@ fn start(
         }
         let velocity = std::mem::take(&mut c.velocity);
         let rigid = c.rigid.take();
+        let clear_ref = c.clear_ref.take();
         let start = RagdollStart { form_id: rig.reference, ragdoll: &c.data, scale, nodes: &nodes, velocity, parts: &parts, asleep };
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the
@@ -749,8 +757,20 @@ fn start(
             }
             continue;
         }
+        let push_delta = if !asleep {
+            clear_ref.and_then(|(ref_id, dir)| {
+                phys.world.push_ragdoll_out_of_ref(rig.reference, ref_id, dir, CRASH_CLEAR_MARGIN)
+            })
+        } else {
+            None
+        };
         if let Some((mut pivot, angvel)) = rigid.filter(|_| !asleep) {
             pivot[2] += z_shift;
+            if let Some(delta) = push_delta {
+                for i in 0..3 {
+                    pivot[i] += delta[i];
+                }
+            }
             phys.world.set_ragdoll_rigid_velocity(rig.reference, pivot, velocity, angvel);
         }
         c.live = true;

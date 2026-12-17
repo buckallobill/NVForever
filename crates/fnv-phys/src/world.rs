@@ -693,6 +693,44 @@ impl PhysWorld {
         !self.refs.contains_key(&form_id) && self.insert_box(form_id, center, half_extents, true)
     }
 
+    /// Create a position-driven compound of boxes `(local_center, half_extents)` (game units)
+    /// placed at `origin` for `pose_ref_object`. Never replace a placed reference.
+    pub fn add_kinematic_boxes(
+        &mut self,
+        form_id: u32,
+        origin: [f32; 3],
+        boxes: &[([f32; 3], [f32; 3])],
+    ) -> bool {
+        if self.refs.contains_key(&form_id)
+            || boxes.is_empty()
+            || !origin.iter().all(|v| v.is_finite())
+            || !boxes.iter().all(|(c, h)| {
+                c.iter().all(|v| v.is_finite()) && h.iter().all(|v| v.is_finite() && *v > 0.0)
+            })
+        {
+            return false;
+        }
+        let owner = Owner::Ref { form_id, object: 0, layer: crate::layers::STATIC };
+        let k = self.k;
+        let pose = Pose::from_translation(Vec3::new(origin[0] * k, origin[1] * k, origin[2] * k));
+        let body = self.insert_body(
+            RigidBodyBuilder::kinematic_position_based()
+                .pose(pose)
+                .user_data(owner.encode()),
+        );
+        self.keyframed.entry(form_id).or_default().push(body);
+        self.refs.entry(form_id).or_default().push(body);
+        self.ref_nodes.entry(form_id).or_default().push(None);
+        for (i, &(center, half_extents)) in boxes.iter().enumerate() {
+            let local = Pose::from_translation(Vec3::new(center[0] * k, center[1] * k, center[2] * k));
+            let shape = SharedShape::cuboid(half_extents[0] * k, half_extents[1] * k, half_extents[2] * k);
+            let collider = ColliderBuilder::new(shape).position(local).user_data(owner.encode_segment(i as u16));
+            self.w.insert_collider(collider, Some(body));
+        }
+        self.mark_dirty(DirtyBy::Bodies);
+        true
+    }
+
     fn insert_box(&mut self, form_id: u32, center: [f32; 3], half_extents: [f32; 3], driven: bool) -> bool {
         if !center.iter().all(|v| v.is_finite())
             || !half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
@@ -936,6 +974,11 @@ impl PhysWorld {
     /// The actor whose ragdoll reference `form_id`'s bodies pass through, if any.
     pub fn ref_passes_ragdoll(&self, form_id: u32) -> Option<u32> {
         self.passes_ragdoll.get(&form_id).copied()
+    }
+
+    /// End any ragdoll pass-through previously set for reference `form_id`.
+    pub fn clear_ref_passes_ragdoll(&mut self, form_id: u32) -> bool {
+        self.passes_ragdoll.remove(&form_id).is_some()
     }
 
     /// The colliders changed (the scripts' layer and collision switches, `crate::script`).

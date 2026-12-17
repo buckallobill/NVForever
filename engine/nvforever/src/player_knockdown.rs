@@ -310,6 +310,7 @@ fn watch(
         }
         if let (Some((_, c, _)), Some(cr)) = (corpse.as_mut(), crash) {
             c.rigid = Some((cr.pivot, cr.angvel));
+            c.clear_ref = cr.chassis.map(|id| (id, cr.push_dir));
             kd.crash_pose = Some((cr.pose, cr.root));
         }
         let body = corpse.map(|(root, c, rig)| {

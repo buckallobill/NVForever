@@ -375,6 +375,10 @@ pub struct RideCrash {
     pub root: Entity,
     pub pivot: [f32; 3],
     pub angvel: [f32; 3],
+    /// Physics reference ID of the bike chassis to spawn clear of.
+    pub chassis: Option<u32>,
+    /// Unit forward/up direction (game space) for initial overlap push-out.
+    pub push_dir: [f32; 3],
 }
 
 #[derive(Default)]
@@ -458,6 +462,29 @@ struct DownedBike {
     steering: Option<(Entity, Quat)>,
 }
 
+const CRASH_LOG_WINDOW: f32 = 1.0;
+const CRASH_LOG_INTERVAL: f32 = 0.1;
+
+struct CrashMonitor {
+    chassis_id: u32,
+    elapsed: f32,
+    since_log: f32,
+    logged_first: bool,
+    window_min: f32,
+}
+
+impl CrashMonitor {
+    fn new(chassis_id: u32) -> Self {
+        Self {
+            chassis_id,
+            elapsed: 0.0,
+            since_log: 0.0,
+            logged_first: false,
+            window_min: f32::INFINITY,
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct RideToggle {
     fov: Option<(f32, f32)>,
@@ -468,6 +495,7 @@ pub struct RideToggle {
     mounted: Option<Mount>,
     downed: std::collections::HashMap<Entity, DownedBike>,
     pending_crash: Option<RideCrash>,
+    crash_monitor: Option<CrashMonitor>,
 }
 
 // [design] Vertical field of view, fraction of bank, peak angular shake.
@@ -785,6 +813,7 @@ impl Plugin for CodemodRidePlugin {
                         .in_set(PlaySet::Input)
                         .after(crate::player::mouse_look)
                         .after(crate::codemod_p2d::pre_physics_vehicles),
+                    log_crash_separation.after(PlaySet::Physics),
                     activate
                         .pipe(consume_activate)
                         .in_set(PlaySet::Activation)
@@ -934,6 +963,14 @@ const STEP_HEIGHT: f32 = 25.0;
 // Phase 2D uses 6000..7000 and its trunks use 7000..8000.
 const RIDE_IDS: std::ops::Range<u32> = 0xFE7F_F000..0xFE7F_F100;
 const HALF: [f32; 3] = [80.5, 28.0, 38.5]; // [design] 2.3 x 0.8 x 1.1 m
+// [design] Compound boxes in bike-local game units (+X forward, +Y left, +Z up; 70 u/m)
+// matching the motorcycle body (lower frame/wheels, tank/fairing, handlebars) while
+// staying within HALF.
+const CHASSIS_BOXES: [([f32; 3], [f32; 3]); 3] = [
+    ([0.0, 0.0, 23.1], [77.0, 10.5, 23.1]),
+    ([31.5, 0.0, 51.8], [28.0, 11.2, 14.0]),
+    ([33.25, 0.0, 70.7], [8.75, 28.0, 6.3]),
+];
 
 fn sync_chassis(
     mut ride: ResMut<RideToggle>,
@@ -962,13 +999,13 @@ fn sync_chassis(
         if *vis == Visibility::Hidden {
             continue;
         }
-        let position = space::to_game(tf.translation + tf.rotation * Vec3::Y * HALF[2]);
+        let position = space::to_game(tf.translation);
         let id = if let Some(&id) = ride.chassis.get(&root) {
             id
         } else {
             let Some(id) = RIDE_IDS.into_iter().find(|&id| {
                 !ride.chassis.values().any(|v| *v == id)
-                    && world.add_kinematic_box(id, position, HALF)
+                    && world.add_kinematic_boxes(id, position, &CHASSIS_BOXES)
             }) else {
                 continue;
             };
@@ -1143,6 +1180,9 @@ const TIP_TIME: f32 = 0.4;
 const TIP_ANGLE: f32 = 78_f32.to_radians();
 const SLIDE_DECEL: f32 = 600.0;
 const WHEEL_SPIN_DECEL: f32 = 450.0;
+const DOWNED_RAGDOLL_PUSH_CAP: f32 = 250.0;
+const DOWNED_RAGDOLL_PUSH_MIN_SPEED: f32 = 30.0;
+const DOWNED_TIP_STEP_DEG: f32 = 2.0;
 
 fn normal_loss(velocity: Vec3, normal: [f32; 3]) -> f32 {
     let n = Vec3::from_array(normal)
@@ -1236,9 +1276,13 @@ fn crash_throw(
 }
 
 impl DownedBike {
-    fn lean(&self) -> f32 {
-        let t = (self.tip_elapsed / TIP_TIME).clamp(0.0, 1.0);
+    fn lean_at(&self, tip_elapsed: f32) -> f32 {
+        let t = (tip_elapsed / TIP_TIME).clamp(0.0, 1.0);
         self.start_lean + (self.target_lean - self.start_lean) * (t * t)
+    }
+
+    fn lean(&self) -> f32 {
+        self.lean_at(self.tip_elapsed)
     }
 
     fn step_tip_and_spin(&mut self, dt: f32) -> f32 {
@@ -1511,6 +1555,314 @@ fn bike_frame_from_rotation(rotation: Quat) -> Quat {
     ))
 }
 
+fn crash_push_dir(throw_vel: Vec3, forward: Vec3) -> Vec3 {
+    let horiz = throw_vel
+        .with_z(0.0)
+        .try_normalize()
+        .or_else(|| forward.with_z(0.0).try_normalize())
+        .unwrap_or(Vec3::X);
+    // Bias upward as well as forward along the throw so overlapping limbs lift
+    // cleanly clear of the seat/tank without pushing into a front impact wall.
+    (horiz * 0.5 + Vec3::Z).normalize()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TipOutcome {
+    Clear,
+    BlockedRagdoll,
+    BlockedWall,
+}
+
+fn bike_iso(pos: Vec3, yaw: f32, pitch: f32, lean: f32) -> fnv_collide::Iso {
+    let rot = bike_rotation(yaw, pitch, lean);
+    let basis = |axis| Vec3::from_array(space::to_game(rot * axis));
+    let m = Mat3::from_cols(basis(Vec3::X), basis(Vec3::NEG_Z), basis(Vec3::Y));
+    fnv_collide::Iso {
+        translation: pos.to_array(),
+        rotation: m.transpose().to_cols_array(),
+    }
+}
+
+fn downed_boxes(pos: Vec3, yaw: f32, pitch: f32, lean: f32) -> [(fnv_collide::Iso, [f32; 3]); 3] {
+    let root = bike_iso(pos, yaw, pitch, lean);
+    CHASSIS_BOXES.map(|(center, half)| {
+        let local = fnv_collide::Iso {
+            translation: center,
+            rotation: fnv_collide::Iso::IDENTITY.rotation,
+        };
+        (root.compose(&local), half)
+    })
+}
+
+fn downed_world_filter(phys: &PhysState, bike: Option<u32>) -> fnv_phys::Filter {
+    let mut filter = fnv_phys::Filter {
+        no_terrain: true,
+        no_actors: true,
+        exclude_layers: bike_ignores(fnv_phys::layers::object_ignores()),
+        ..default()
+    };
+    filter.exclude.extend(bike.map(fnv_phys::Key::Ref));
+    if let Some(c) = &phys.player {
+        filter.exclude.push(c.key());
+    }
+    filter
+}
+
+fn sweep_downed_compound(
+    phys: &mut PhysState,
+    boxes: &[(fnv_collide::Iso, [f32; 3])],
+    motion: Vec3,
+    world_filter: &fnv_phys::Filter,
+    walkable: f32,
+) -> Result<Option<(Option<u32>, fnv_phys::SweepHit)>, fnv_phys::ConvertError> {
+    let world_hit = {
+        let queries = phys.world.queries_no_hitvol();
+        let mut best: Option<fnv_phys::SweepHit> = None;
+        for (iso, half) in boxes {
+            let shape = fnv_collide::Shape::Box { half_extents: *half };
+            if let Some(hit) =
+                queries.sweep_walls(&shape, iso, motion.to_array(), world_filter, walkable)?
+            {
+                if best.is_none_or(|b| hit.fraction < b.fraction) {
+                    best = Some(hit);
+                }
+            }
+        }
+        best
+    };
+    let rag_hit = phys
+        .world
+        .sweep_boxes_against_ragdolls(boxes, motion.to_array());
+    Ok(match (world_hit, rag_hit) {
+        (Some(w), Some((actor, r))) => {
+            if r.fraction <= w.fraction {
+                Some((Some(actor), r))
+            } else {
+                Some((None, w))
+            }
+        }
+        (Some(w), None) => Some((None, w)),
+        (None, Some((actor, r))) => Some((Some(actor), r)),
+        (None, None) => None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn constrain_downed_slide(
+    phys: &mut PhysState,
+    start: Vec3,
+    yaw: f32,
+    pitch: f32,
+    lean: f32,
+    pos: &mut Vec3,
+    speed: &mut f32,
+    slip: &mut f32,
+    bike: Option<u32>,
+    dt: f32,
+) {
+    let distance = speed.abs() * dt;
+    if distance <= 0.0 {
+        *pos = start;
+        return;
+    }
+    let forward = Quat::from_rotation_z(yaw) * Vec3::X;
+    let dir = Quat::from_rotation_z(*slip) * forward * speed.signum();
+    let motion = dir * distance;
+    let world_filter = downed_world_filter(phys, bike);
+    let walkable = MAX_GRADE_ANGLE.cos();
+    let start_boxes = downed_boxes(start, yaw, pitch, lean);
+    match sweep_downed_compound(phys, &start_boxes, motion, &world_filter, walkable) {
+        Ok(Some((rag_actor, hit))) => {
+            let travel = distance * hit.fraction;
+            let advance = (travel - 1.0).max(0.0);
+            *pos = start + dir * advance;
+            let initial = speed.abs();
+            let incoming_vel = dir * initial;
+            let mut outgoing = rebound(incoming_vel, hit.normal);
+            let mut hit_ragdoll = rag_actor.is_some();
+            if let Some(actor_id) = rag_actor {
+                let impact_speed = normal_loss(incoming_vel, hit.normal);
+                if impact_speed > DOWNED_RAGDOLL_PUSH_MIN_SPEED {
+                    let horiz_away = (-Vec3::from_array(hit.normal))
+                        .with_z(0.0)
+                        .try_normalize()
+                        .unwrap_or(dir);
+                    let away = (horiz_away + Vec3::Z * 0.25).normalize_or_zero();
+                    let dv = away * (impact_speed * 0.5).min(DOWNED_RAGDOLL_PUSH_CAP);
+                    phys.world.push_ragdoll(actor_id, hit.point, dv.to_array());
+                }
+            }
+            let tangent = Vec3::Z
+                .cross(Vec3::from_array(hit.normal))
+                .normalize_or_zero();
+            let slide = tangent * (dir.dot(tangent) * SLIDE_RETENTION * (distance - advance));
+            if slide.length_squared() > 0.0 {
+                let slide_boxes = downed_boxes(*pos, yaw, pitch, lean);
+                match sweep_downed_compound(phys, &slide_boxes, slide, &world_filter, walkable) {
+                    Ok(None) => *pos += slide,
+                    Ok(Some((rag2, block))) => {
+                        let free = (slide.length() * block.fraction - 1.0).max(0.0);
+                        *pos += slide.normalize() * free;
+                        outgoing = rebound(outgoing, block.normal);
+                        hit_ragdoll |= rag2.is_some();
+                    }
+                    Err(_) => {
+                        *speed = 0.0;
+                        return;
+                    }
+                }
+            }
+            let sign = outgoing.dot(forward).signum();
+            let min_speed = if hit_ragdoll {
+                0.0
+            } else {
+                initial * RESTITUTION
+            };
+            let damp = if hit_ragdoll { 0.5 } else { 1.0 };
+            *speed = sign * (outgoing.length() * damp).clamp(min_speed, initial);
+            let axis = outgoing * sign;
+            *slip = forward.cross(axis).z.atan2(forward.dot(axis));
+        }
+        Ok(None) => {
+            *pos = start + motion;
+        }
+        Err(_) => {
+            *pos = start;
+            *speed = 0.0;
+        }
+    }
+}
+
+fn sweep_downed_tip(
+    phys: &mut PhysState,
+    bike: &mut DownedBike,
+    prev_tip_elapsed: f32,
+    next_tip_elapsed: f32,
+    chassis_id: Option<u32>,
+) -> TipOutcome {
+    let prev_lean = bike.lean_at(prev_tip_elapsed);
+    let target_lean = bike.lean_at(next_tip_elapsed);
+    let delta_lean = target_lean - prev_lean;
+    if delta_lean.abs() <= 1e-4 {
+        return TipOutcome::Clear;
+    }
+    let steps = (delta_lean.abs().to_degrees() / DOWNED_TIP_STEP_DEG)
+        .ceil()
+        .max(1.0) as usize;
+    let world_filter = downed_world_filter(phys, chassis_id);
+    let walkable = MAX_GRADE_ANGLE.cos();
+    let mut safe_frac = 0.0_f32;
+    let mut prev_boxes = downed_boxes(bike.pos, bike.yaw, bike.suspension.pitch, prev_lean);
+    let mut outcome = TipOutcome::Clear;
+    for i in 1..=steps {
+        let frac = i as f32 / steps as f32;
+        let cand_t = prev_tip_elapsed + (next_tip_elapsed - prev_tip_elapsed) * frac;
+        let cand_lean = bike.lean_at(cand_t);
+        let cand_boxes = downed_boxes(bike.pos, bike.yaw, bike.suspension.pitch, cand_lean);
+        if phys
+            .world
+            .boxes_deeper_into_ragdolls(&prev_boxes, &cand_boxes)
+            .is_some()
+        {
+            outcome = TipOutcome::BlockedRagdoll;
+            break;
+        }
+        let blocked_wall = {
+            let queries = phys.world.queries_no_hitvol();
+            prev_boxes
+                .iter()
+                .zip(&cand_boxes)
+                .any(|((b_iso, half), (a_iso, _))| {
+                    let shape = fnv_collide::Shape::Box {
+                        half_extents: *half,
+                    };
+                    !matches!(
+                        queries.deeper_wall(&shape, b_iso, a_iso, &world_filter, walkable),
+                        Ok(None)
+                    )
+                })
+        };
+        if blocked_wall {
+            outcome = TipOutcome::BlockedWall;
+            break;
+        }
+        safe_frac = frac;
+        prev_boxes = cand_boxes;
+    }
+    if outcome != TipOutcome::Clear {
+        bike.tip_elapsed = prev_tip_elapsed + (next_tip_elapsed - prev_tip_elapsed) * safe_frac;
+    }
+    outcome
+}
+
+fn log_crash_separation(
+    time: Option<Res<Time>>,
+    mut ride: ResMut<RideToggle>,
+    phys: Option<Res<PhysState>>,
+) {
+    if ride.crash_monitor.is_none() {
+        return;
+    }
+    let Some(phys) = phys.as_deref() else {
+        ride.crash_monitor = None;
+        return;
+    };
+    let dt = time.map_or(0.0, |t| t.delta_secs());
+    let mut clear = false;
+    if let Some(monitor) = ride.crash_monitor.as_mut() {
+        match phys
+            .world
+            .ragdoll_ref_min_gap(FormId::PLAYER_REF.0, monitor.chassis_id)
+        {
+            None => {
+                if monitor.logged_first {
+                    if monitor.window_min.is_finite() {
+                        info!(
+                            "mod ride: crash separation min_gap={:.3}",
+                            monitor.window_min
+                        );
+                    }
+                    clear = true;
+                } else {
+                    monitor.elapsed += dt;
+                    if monitor.elapsed >= CRASH_LOG_WINDOW {
+                        clear = true;
+                    }
+                }
+            }
+            Some(gap) => {
+                if !monitor.logged_first {
+                    monitor.logged_first = true;
+                    monitor.elapsed = 0.0;
+                    monitor.since_log = 0.0;
+                    monitor.window_min = f32::INFINITY;
+                    info!("mod ride: crash separation min_gap={gap:.3}");
+                } else {
+                    monitor.elapsed += dt;
+                    monitor.since_log += dt;
+                    monitor.window_min = monitor.window_min.min(gap);
+                    if monitor.since_log >= CRASH_LOG_INTERVAL
+                        || monitor.elapsed >= CRASH_LOG_WINDOW
+                    {
+                        info!(
+                            "mod ride: crash separation min_gap={:.3}",
+                            monitor.window_min
+                        );
+                        monitor.since_log = 0.0;
+                        monitor.window_min = f32::INFINITY;
+                    }
+                    if monitor.elapsed >= CRASH_LOG_WINDOW {
+                        clear = true;
+                    }
+                }
+            }
+        }
+    }
+    if clear {
+        ride.crash_monitor = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn crash_mounted(
     ride: &mut RideToggle,
@@ -1534,12 +1886,13 @@ fn crash_mounted(
         kinematics.throw_vel.x, kinematics.throw_vel.y, kinematics.throw_vel.z
     );
     let gravity = phys.as_deref().map_or(686.0, |p| p.world.params.gravity);
+    let chassis_id = ride.chassis.get(&m.root).copied();
     if let Some(p) = phys.as_deref_mut() {
         if let Some(c) = p.player.as_mut() {
             c.carrier = None;
         }
-        if let Some(&chassis_id) = ride.chassis.get(&m.root) {
-            p.world.set_ref_passes_ragdoll(chassis_id, FormId::PLAYER_REF.0);
+        if let Some(id) = chassis_id {
+            p.world.clear_ref_passes_ragdoll(id);
         }
     }
     if let Some(player) = player.as_deref_mut() {
@@ -1566,7 +1919,10 @@ fn crash_mounted(
             root: m.root,
             pivot: kinematics.pivot.to_array(),
             angvel: kinematics.angvel.to_array(),
+            chassis: chassis_id,
+            push_dir: crash_push_dir(kinematics.throw_vel, forward).to_array(),
         });
+        ride.crash_monitor = chassis_id.map(CrashMonitor::new);
     }
     let height = equivalent_fall_height(lost, gravity);
     if height > 0.0 {
@@ -1620,26 +1976,29 @@ fn step_downed(
             done.push(root_entity);
             continue;
         };
-        let lean = bike.step_tip_and_spin(dt);
+        let prev_tip_elapsed = bike.tip_elapsed;
+        let prev_lean = bike.lean();
+        let _ = bike.step_tip_and_spin(dt);
+        let next_tip_elapsed = bike.tip_elapsed;
         let chassis_id = chassis.get(&root_entity).copied();
+        let mut tip_outcome = TipOutcome::Clear;
         if let Some(p) = phys.as_deref_mut() {
             let start = bike.pos;
             let old_yaw = bike.yaw;
             let pitch = bike.suspension.pitch;
             let initial = axle_road(p, start, old_yaw, pitch, chassis_id);
             if bike.speed != 0.0 {
-                let forward = Quat::from_rotation_z(bike.yaw) * Vec3::X;
-                let dir = Quat::from_rotation_z(bike.slip) * forward * bike.speed.signum();
-                bike.pos += dir * (bike.speed.abs() * dt);
-                let _ = constrain(
+                constrain_downed_slide(
                     p,
                     start,
-                    old_yaw,
+                    bike.yaw,
+                    pitch,
+                    prev_lean,
                     &mut bike.pos,
-                    &mut bike.yaw,
                     &mut bike.speed,
-                    chassis_id,
                     &mut bike.slip,
+                    chassis_id,
+                    dt,
                 );
             }
             let mut road = if bike.pos == start && bike.yaw == old_yaw {
@@ -1655,14 +2014,22 @@ fn step_downed(
             bike.suspension.step(
                 &mut bike.pos.z,
                 road,
-                lean.clamp(-BANK_LIMIT, BANK_LIMIT),
+                prev_lean.clamp(-BANK_LIMIT, BANK_LIMIT),
                 p.world.params.gravity,
                 dt,
+            );
+            tip_outcome = sweep_downed_tip(
+                p,
+                bike,
+                prev_tip_elapsed,
+                next_tip_elapsed,
+                chassis_id,
             );
         } else {
             bike.speed = 0.0;
             bike.suspension.comp = SAG;
         }
+        let lean = bike.lean();
         root.translation = space::to_bevy(bike.pos.to_array());
         root.rotation = bike_rotation(bike.yaw, bike.suspension.pitch, lean);
         for wheel in bike.wheels.iter().flatten() {
@@ -1671,7 +2038,12 @@ fn step_downed(
                 tf.translation = wheel.1.translation;
             }
         }
-        if bike.settled() {
+        if bike.settled()
+            || (tip_outcome == TipOutcome::BlockedWall
+                && bike.speed == 0.0
+                && bike.wheel_speed == 0.0
+                && !bike.suspension.airborne())
+        {
             done.push(root_entity);
         }
     }
@@ -2289,6 +2661,7 @@ impl Rider<'_, '_> {
 fn release(mut ride: ResMut<RideToggle>, mut rider: Rider) {
     rider.dismount(&mut ride);
     ride.pending_crash = None;
+    ride.crash_monitor = None;
     for (root, bike) in ride.downed.drain() {
         let upright = bike_rotation(bike.yaw, bike.suspension.pitch, 0.0);
         rider.commands.queue(move |world: &mut World| {
@@ -2412,6 +2785,7 @@ fn mount(
         return false;
     };
     let downed = ride.downed.remove(&root);
+    ride.crash_monitor = None;
     let forward = tf.rotation * Vec3::X;
     let pitch = forward.y.clamp(-1.0, 1.0).asin();
     let yaw = (-forward.z).atan2(forward.x);
@@ -3815,7 +4189,7 @@ mod tests {
                 .resource::<PhysState>()
                 .world
                 .ref_passes_ragdoll(chassis_id),
-            Some(FormId::PLAYER_REF.0)
+            None
         );
         // Game-side knockdown started with conserved speed + upward pitch-over.
         {
@@ -3831,6 +4205,8 @@ mod tests {
             .take_crash()
             .expect("rigid launch queued");
         assert_eq!(crash.root, root);
+        assert_eq!(crash.chassis, Some(chassis_id));
+        assert!(crash.push_dir[2] > 0.5);
         assert!(crash.angvel[1] > 0.0);
         // Downed bike tips onto the leaned right side and fall-damage message was emitted.
         assert!(world.resource::<RideToggle>().downed[&root].target_lean < 0.0);
@@ -3944,5 +4320,112 @@ mod tests {
         assert!((surface.half_width(0.45) - 0.18).abs() < 1e-4);
         let pose = ride.pose().expect("ride pose");
         assert!(pose.bike_origin.distance(Vec3::new(100.0, 0.0, 0.0)) < 1e-4);
+    }
+
+    #[test]
+    fn downed_bike_stops_slide_and_tip_at_ragdoll() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        use std::sync::Arc;
+        let mut phys = PhysState::default();
+        let make_rag = |pos: [f32; 3]| {
+            let body = RagdollBody {
+                object: CollisionObject {
+                    node: Some("Bip01 Pelvis".into()),
+                    node_block: 0,
+                    node_transform: Iso::IDENTITY,
+                    body_transform: Iso::IDENTITY,
+                    motion: Motion::Dynamic,
+                    layer: fnv_phys::layers::BIPED,
+                    mass: 15.0,
+                    friction: 0.5,
+                    restitution: 0.0,
+                    shape: Shape::Capsule {
+                        a: [0.0, 0.0, -7.0],
+                        b: [0.0, 0.0, 7.0],
+                        radius: 7.0,
+                    }
+                    .into(),
+                    shell: 0.0,
+                    material: None,
+                    wind: false,
+                },
+                linear_damping: 0.0,
+                angular_damping: 0.0,
+                stored: Iso::IDENTITY,
+                unit: 7.0,
+                inertia: None,
+            };
+            let rag = Arc::new(Ragdoll {
+                bodies: vec![body],
+                joints: vec![],
+                problems: vec![],
+            });
+            let node = Iso {
+                translation: pos,
+                rotation: Iso::IDENTITY.rotation,
+            };
+            (rag, node)
+        };
+        // Ragdoll lying directly ahead of the sliding bike (bike front at x = +77 u).
+        let (rag, node) = make_rag([95.0, 0.0, 20.0]);
+        phys.world.add_ragdoll(&fnv_phys::RagdollStart {
+            form_id: FormId::PLAYER_REF.0,
+            ragdoll: &rag,
+            scale: 1.0,
+            nodes: &[node],
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        });
+        let mut pos = Vec3::ZERO;
+        let mut speed = 600.0;
+        let mut slip = 0.0;
+        constrain_downed_slide(
+            &mut phys,
+            Vec3::ZERO,
+            0.0,
+            0.0,
+            0.0,
+            &mut pos,
+            &mut speed,
+            &mut slip,
+            None,
+            0.05,
+        );
+        // Bike front (77) + pos.x must stay short of ragdoll edge (95 - 7 = 88).
+        assert!(pos.x < 11.0, "bike slid into ragdoll: pos={pos:?}");
+
+        // Ragdoll lying to the left (+Y) of the bike under its tipping arc: tip must stop before contact.
+        let (rag2, node2) = make_rag([31.5, 42.0, 20.0]);
+        phys.world.add_ragdoll(&fnv_phys::RagdollStart {
+            form_id: FormId::PLAYER_REF.0,
+            ragdoll: &rag2,
+            scale: 1.0,
+            nodes: &[node2],
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        });
+        let mut bike = DownedBike {
+            pos: Vec3::ZERO,
+            yaw: 0.0,
+            speed: 0.0,
+            slip: 0.0,
+            start_lean: 0.0,
+            target_lean: TIP_ANGLE,
+            tip_elapsed: TIP_TIME,
+            suspension: Suspension {
+                comp: SAG,
+                ..default()
+            },
+            spin: 0.0,
+            wheel_speed: 0.0,
+            wheels: [None, None],
+            steering: None,
+        };
+        let outcome = sweep_downed_tip(&mut phys, &mut bike, 0.0, TIP_TIME, None);
+        assert_eq!(outcome, TipOutcome::BlockedRagdoll);
+        assert!(bike.lean() < TIP_ANGLE, "bike tipped through ragdoll: {}", bike.lean());
     }
 }

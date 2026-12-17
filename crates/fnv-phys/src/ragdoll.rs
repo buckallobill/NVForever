@@ -27,7 +27,7 @@
 //! Poses in and out are those of the bodies' **bones** (nodes), game units.
 
 use crate::convert::{self, arr3, vec3, ConvertError};
-use crate::world::{body_state, BodyState, Owner, PhysWorld};
+use crate::world::{body_state, BodyState, Owner, PhysWorld, SweepHit};
 use crate::layers;
 use fnv_collide::ragdoll::{cross, dot, unit, JointKind, Ragdoll, RagdollJoint};
 use fnv_collide::Iso;
@@ -309,6 +309,88 @@ fn limit(j: &mut GenericJoint, axis: JointAxis, mask: JointAxesMask, lo: f32, hi
     } else {
         j.set_limits(axis, [lo, hi]);
     }
+}
+
+/// Exact signed surface gap in metres between two convex shapes at world poses
+/// `pos1`, `pos2` (negative = overlapping, positive = separation gap).
+fn signed_gap_m(
+    pos1: &Pose,
+    s1: &dyn rapier3d::parry::shape::Shape,
+    pos2: &Pose,
+    s2: &dyn rapier3d::parry::shape::Shape,
+) -> Option<f32> {
+    if let Ok(Some(ct)) = query::contact(pos1, s1, pos2, s2, 0.0) {
+        if ct.dist.is_finite() {
+            return Some(ct.dist);
+        }
+    }
+    query::distance(pos1, s1, pos2, s2)
+        .ok()
+        .map(|d| d.distance)
+        .filter(|d| d.is_finite())
+}
+
+/// Minimum distance `t >= 0` (metres) along unit `dir` to move `(pose_m, shape_m)`
+/// clear of `(pose_s, shape_s)` with at least `margin_m` surface clearance. Returns
+/// `0.0` when already separated by at least `margin_m`.
+fn exit_distance_along_dir_m(
+    pose_s: &Pose,
+    shape_s: &dyn rapier3d::parry::shape::Shape,
+    pose_m: &Pose,
+    shape_m: &dyn rapier3d::parry::shape::Shape,
+    dir: Vector,
+    margin_m: f32,
+) -> f32 {
+    let margin = margin_m.max(0.0);
+    let Some(gap) = signed_gap_m(pose_s, shape_s, pose_m, shape_m) else {
+        return 0.0;
+    };
+    if gap >= margin {
+        return 0.0;
+    }
+    let a_s = shape_s.compute_aabb(pose_s);
+    let a_m = shape_m.compute_aabb(pose_m);
+    let span = ((a_s.maxs - a_s.mins).length()
+        + (a_m.maxs - a_m.mins).length()
+        + (a_s.center() - a_m.center()).length()
+        + margin
+        + 1.0)
+        .max(2.0);
+    let far_pose = Pose::from_parts(pose_m.translation + dir * span, pose_m.rotation);
+    let vel = -dir * span;
+    let opts = query::ShapeCastOptions {
+        max_time_of_impact: 1.0,
+        target_distance: margin,
+        stop_at_penetration: true,
+        compute_impact_geometry_on_penetration: false,
+    };
+    let dispatcher = query::DefaultQueryDispatcher;
+    let rel_pose = pose_s.inv_mul(&far_pose);
+    let rel_vel = pose_s.rotation.inverse() * vel;
+    let mut dist = match query::QueryDispatcher::cast_shapes(
+        &dispatcher,
+        &rel_pose,
+        rel_vel,
+        shape_s,
+        shape_m,
+        opts,
+    ) {
+        Ok(Some(hit)) if hit.time_of_impact.is_finite() => {
+            ((1.0 - hit.time_of_impact.clamp(0.0, 1.0)) * span).max(0.0)
+        }
+        _ => (margin - gap).max(0.0),
+    };
+    for _ in 0..4 {
+        let candidate = Pose::from_parts(pose_m.translation + dir * dist, pose_m.rotation);
+        let Some(g) = signed_gap_m(pose_s, shape_s, &candidate, shape_m) else {
+            break;
+        };
+        if g >= margin - 1e-4 {
+            break;
+        }
+        dist += (margin - g).max(1e-3);
+    }
+    dist
 }
 
 /// A damping coefficient kept to `[0, 10]`; a non-finite one (a broken file) is 0.
@@ -1077,6 +1159,258 @@ impl PhysWorld {
         any
     }
 
+    /// World pose of collider `c`, computed from its parent rigid body so newly posed
+    /// bodies are seen immediately even before a broad-phase refresh.
+    fn collider_world_pose(&self, c: ColliderHandle) -> Option<Pose> {
+        let co = self.w.colliders.get(c)?;
+        if let (Some(parent), Some(rel)) = (co.parent(), co.position_wrt_parent()) {
+            if let Some(body) = self.w.bodies.get(parent) {
+                return Some(*body.position() * *rel);
+            }
+        }
+        Some(*co.position())
+    }
+
+    /// Minimum signed surface separation in metres between any collider of actor
+    /// `ragdoll_id`'s ragdoll and any collider of reference `ref_id` (negative =
+    /// overlapping). Returns `None` if either is absent or has no colliders.
+    pub fn ragdoll_ref_min_gap(&self, ragdoll_id: u32, ref_id: u32) -> Option<f32> {
+        let rag = self.ragdolls.get(&ragdoll_id)?;
+        let ref_bodies = self.refs.get(&ref_id)?;
+        let mut min_gap = f32::INFINITY;
+        for &rb in rag.bodies.iter().flatten() {
+            let Some(rbody) = self.w.bodies.get(rb) else { continue };
+            for &rc in rbody.colliders() {
+                let Some(rco) = self.w.colliders.get(rc) else { continue };
+                let Some(rpose) = self.collider_world_pose(rc) else { continue };
+                for &fb in ref_bodies {
+                    let Some(fbody) = self.w.bodies.get(fb) else { continue };
+                    for &fc in fbody.colliders() {
+                        let Some(fco) = self.w.colliders.get(fc) else { continue };
+                        let Some(fpose) = self.collider_world_pose(fc) else { continue };
+                        if let Some(gap) = signed_gap_m(&fpose, fco.shape(), &rpose, rco.shape()) {
+                            min_gap = min_gap.min(gap);
+                        }
+                    }
+                }
+            }
+        }
+        min_gap.is_finite().then_some(min_gap)
+    }
+
+    /// Push actor `ragdoll_id`'s ragdoll clear of reference `ref_id`'s collision shapes
+    /// along `dir` (game space; defaults to `+Z` if zero/non-finite) until every body has
+    /// at least `margin_m` metres of surface clearance. Shifts all bodies rigidly so
+    /// joints remain intact. Returns the game-space displacement applied, or `None` if
+    /// already clear or either entity is absent.
+    pub fn push_ragdoll_out_of_ref(
+        &mut self,
+        ragdoll_id: u32,
+        ref_id: u32,
+        dir: [f32; 3],
+        margin_m: f32,
+    ) -> Option<[f32; 3]> {
+        let unit_dir = vec3(dir).try_normalize().unwrap_or(Vector::Z);
+        let margin = if margin_m.is_finite() { margin_m.max(0.0) } else { 0.0 };
+        let total_shift_m = {
+            let rag = self.ragdolls.get(&ragdoll_id)?;
+            let ref_bodies = self.refs.get(&ref_id)?;
+            let mut total = 0.0_f32;
+            for _ in 0..8 {
+                let mut step = 0.0_f32;
+                for &rb in rag.bodies.iter().flatten() {
+                    let Some(rbody) = self.w.bodies.get(rb) else { continue };
+                    for &rc in rbody.colliders() {
+                        let Some(rco) = self.w.colliders.get(rc) else { continue };
+                        let Some(base_pose) = self.collider_world_pose(rc) else { continue };
+                        let rpose = Pose::from_parts(
+                            base_pose.translation + unit_dir * total,
+                            base_pose.rotation,
+                        );
+                        for &fb in ref_bodies {
+                            let Some(fbody) = self.w.bodies.get(fb) else { continue };
+                            for &fc in fbody.colliders() {
+                                let Some(fco) = self.w.colliders.get(fc) else { continue };
+                                let Some(fpose) = self.collider_world_pose(fc) else { continue };
+                                let need = exit_distance_along_dir_m(
+                                    &fpose,
+                                    fco.shape(),
+                                    &rpose,
+                                    rco.shape(),
+                                    unit_dir,
+                                    margin,
+                                );
+                                step = step.max(need);
+                            }
+                        }
+                    }
+                }
+                if step <= 1e-5 {
+                    break;
+                }
+                total += step;
+            }
+            total
+        };
+        if total_shift_m <= 0.0 {
+            return None;
+        }
+        let rag_bodies: Vec<RigidBodyHandle> = self
+            .ragdolls
+            .get(&ragdoll_id)?
+            .bodies
+            .iter()
+            .flatten()
+            .copied()
+            .collect();
+        let shift_m = unit_dir * total_shift_m;
+        for rb in rag_bodies {
+            let Some(body) = self.w.bodies.get_mut(rb) else { continue };
+            let mut p = *body.position();
+            p.translation += shift_m;
+            body.set_position(p, true);
+            for &c in body.colliders() {
+                if let Some(co) = self.w.colliders.get_mut(c) {
+                    if let Some(rel) = co.position_wrt_parent().copied() {
+                        co.set_position(p * rel);
+                    }
+                }
+            }
+            self.body_placed(rb);
+        }
+        Some(arr3(shift_m / self.k))
+    }
+
+    /// Sweep a compound of oriented boxes `(world_iso, half_extents)` (game units) along
+    /// `motion` (game units) against every actor ragdoll in the world. Allows motion away
+    /// from an initial contact; returns the earliest blocking `(actor_form_id, SweepHit)`.
+    pub fn sweep_boxes_against_ragdolls(
+        &self,
+        boxes: &[(Iso, [f32; 3])],
+        motion: [f32; 3],
+    ) -> Option<(u32, SweepHit)> {
+        if boxes.is_empty() || self.ragdolls.is_empty() {
+            return None;
+        }
+        let k = self.k;
+        let vel = vec3(motion) * k;
+        if !vel.is_finite() || vel.length_squared() <= 1e-12 {
+            return None;
+        }
+        let opts = query::ShapeCastOptions {
+            max_time_of_impact: 1.0,
+            target_distance: 0.0,
+            stop_at_penetration: false,
+            compute_impact_geometry_on_penetration: true,
+        };
+        let dispatcher = query::DefaultQueryDispatcher;
+        let mut best: Option<(u32, SweepHit)> = None;
+        for (iso, half) in boxes {
+            if !half.iter().all(|v| v.is_finite() && *v > 0.0) {
+                continue;
+            }
+            let Ok(bpose) = convert::pose(iso, k) else { continue };
+            let cuboid = SharedShape::cuboid(half[0] * k, half[1] * k, half[2] * k);
+            for (&actor_id, rag) in &self.ragdolls {
+                if rag.object {
+                    continue;
+                }
+                for &rb in rag.bodies.iter().flatten() {
+                    let Some(rbody) = self.w.bodies.get(rb) else { continue };
+                    for &rc in rbody.colliders() {
+                        let Some(rco) = self.w.colliders.get(rc) else { continue };
+                        let Some(rpose) = self.collider_world_pose(rc) else { continue };
+                        let Some(owner) = Owner::decode(rco.user_data) else { continue };
+                        let rel_pose = rpose.inv_mul(&bpose);
+                        let rel_vel = rpose.rotation.inverse() * vel;
+                        let Ok(Some(hit)) = query::QueryDispatcher::cast_shapes(
+                            &dispatcher,
+                            &rel_pose,
+                            rel_vel,
+                            rco.shape(),
+                            cuboid.as_ref(),
+                            opts,
+                        ) else {
+                            continue;
+                        };
+                        let hit = hit.transform1_by(rpose);
+                        if hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
+                            continue;
+                        }
+                        if best.is_none_or(|(_, b)| hit.time_of_impact < b.fraction) {
+                            best = Some((
+                                actor_id,
+                                SweepHit {
+                                    owner,
+                                    fraction: hit.time_of_impact,
+                                    point: arr3(hit.witness1 / k),
+                                    normal: arr3(hit.normal1),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Whether moving/rotating a compound of boxes from `before` to `after` (game units)
+    /// enters or penetrates deeper into any actor ragdoll collider. Returns the deepest
+    /// `(actor_form_id, normal_out_of_ragdoll, extra_depth_game_units)`.
+    pub fn boxes_deeper_into_ragdolls(
+        &self,
+        before: &[(Iso, [f32; 3])],
+        after: &[(Iso, [f32; 3])],
+    ) -> Option<(u32, [f32; 3], f32)> {
+        if before.len() != after.len() || before.is_empty() || self.ragdolls.is_empty() {
+            return None;
+        }
+        let k = self.k;
+        let mut worst: Option<(u32, [f32; 3], f32)> = None;
+        for ((b_iso, half), (a_iso, _)) in before.iter().zip(after) {
+            if !half.iter().all(|v| v.is_finite() && *v > 0.0) {
+                continue;
+            }
+            let (Ok(bpose), Ok(apose)) = (convert::pose(b_iso, k), convert::pose(a_iso, k)) else {
+                continue;
+            };
+            let cuboid = SharedShape::cuboid(half[0] * k, half[1] * k, half[2] * k);
+            for (&actor_id, rag) in &self.ragdolls {
+                if rag.object {
+                    continue;
+                }
+                for &rb in rag.bodies.iter().flatten() {
+                    let Some(rbody) = self.w.bodies.get(rb) else { continue };
+                    for &rc in rbody.colliders() {
+                        let Some(rco) = self.w.colliders.get(rc) else { continue };
+                        let Some(rpose) = self.collider_world_pose(rc) else { continue };
+                        let Some(ct_after) =
+                            query::contact(&rpose, rco.shape(), &apose, cuboid.as_ref(), 0.0)
+                                .ok()
+                                .flatten()
+                        else {
+                            continue;
+                        };
+                        let before_depth =
+                            query::contact(&rpose, rco.shape(), &bpose, cuboid.as_ref(), 0.0)
+                                .ok()
+                                .flatten()
+                                .map_or(0.0, |c| c.dist.min(0.0));
+                        let extra_m = before_depth - ct_after.dist;
+                        if extra_m > 1e-4 {
+                            let extra_u = extra_m / k;
+                            if worst.is_none_or(|(_, _, d)| extra_u > d) {
+                                worst = Some((actor_id, arr3(ct_after.normal1), extra_u));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        worst
+    }
+
     /// Slow every body of actor `form_id`'s ragdoll moving faster than `max` game units a
     /// second down to `max`, and its spin to `max_spin` radians a second. Returns how many
     /// bodies were slowed (0 without a ragdoll, or one held at rest).
@@ -1220,5 +1554,124 @@ mod query_refresh_lifecycle_tests {
         // Head is 35 units above pivot: +6 * 35 = +210 u/s forward.
         assert!((vh[0] - 2210.0).abs() < 0.5 && (vh[2] - 200.0).abs() < 0.1, "{vh:?}");
         assert!((wh.y - 6.0).abs() < 1e-4, "{wh:?}");
+    }
+
+    #[test]
+    fn ragdoll_capsule_inside_bike_box_separates_after_one_push_out() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        let mut world = PhysWorld::new(crate::PhysParams::default());
+        let bike_id = 0xFE7F_F000;
+        // Bike box: 2.3 x 0.8 x 1.1 m (top at z = 77.0 game units = 1.10 m).
+        assert!(world.add_kinematic_box(bike_id, [0.0, 0.0, 38.5], [80.5, 28.0, 38.5]));
+        // Vertical capsule: half-segment 7.0 u (0.10 m), radius 7.0 u (0.10 m) -> bottom is 14.0 u (0.20 m) below center.
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: layers::BIPED,
+                mass: 15.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Capsule { a: [0.0, 0.0, -7.0], b: [0.0, 0.0, 7.0], radius: 7.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        // Center at z = 84.0 u (1.20 m) puts capsule bottom at z = 70.0 u (1.00 m): 0.10 m inside the bike box.
+        let pelvis = Iso { translation: [0.0, 0.0, 84.0], rotation: Iso::IDENTITY.rotation };
+        let report = world.add_ragdoll(&RagdollStart {
+            form_id: 0x14,
+            ragdoll: &rag,
+            scale: 1.0,
+            nodes: &[pelvis],
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        });
+        assert_eq!(report.bodies, 1);
+        let gap_before = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap before");
+        assert!((gap_before + 0.1).abs() < 1e-3, "expected -0.1 m overlap, got {gap_before}");
+        // Single push-out along forward/up throw direction clears the overlap.
+        let shift = world
+            .push_ragdoll_out_of_ref(0x14, bike_id, [0.5, 0.0, 1.0], 0.02)
+            .expect("push-out displacement");
+        assert!(shift[0] > 0.0 && shift[2] > 0.0, "{shift:?}");
+        let gap_after = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap after");
+        assert!(gap_after >= 0.02 - 1e-3, "expected separated after one push-out, got {gap_after}");
+        // Clearing pass-through restores rider<->bike collision so the capsule rests on the box.
+        world.set_ref_passes_ragdoll(bike_id, 0x14);
+        assert_eq!(world.ref_passes_ragdoll(bike_id), Some(0x14));
+        assert!(world.clear_ref_passes_ragdoll(bike_id));
+        assert_eq!(world.ref_passes_ragdoll(bike_id), None);
+        for _ in 0..30 {
+            world.step();
+        }
+        let gap_settled = world.ragdoll_ref_min_gap(0x14, bike_id).expect("gap settled");
+        assert!(gap_settled >= -0.02, "capsule must rest on bike box, not pass through: {gap_settled}");
+    }
+
+    #[test]
+    fn box_sweep_and_tip_detect_ragdoll_bodies() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        let mut world = PhysWorld::new(crate::PhysParams::default());
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: layers::BIPED,
+                mass: 15.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 10.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        let node = Iso { translation: [120.0, 0.0, 20.0], rotation: Iso::IDENTITY.rotation };
+        world.add_ragdoll(&RagdollStart {
+            form_id: 0x14,
+            ragdoll: &rag,
+            scale: 1.0,
+            nodes: &[node],
+            velocity: [0.0; 3],
+            parts: &[],
+            asleep: false,
+        });
+        let bike_box = [(Iso { translation: [0.0, 0.0, 20.0], rotation: Iso::IDENTITY.rotation }, [50.0, 15.0, 20.0])];
+        // Motion toward the ragdoll (at x=120, r=10 -> front at x=110; box front at x=50 -> 60 u gap).
+        let (actor, hit) = world
+            .sweep_boxes_against_ragdolls(&bike_box, [100.0, 0.0, 0.0])
+            .expect("ragdoll hit");
+        assert_eq!(actor, 0x14);
+        assert!((hit.fraction - 0.6).abs() < 1e-2, "{hit:?}");
+        // Motion away from the ragdoll does not block.
+        assert!(world.sweep_boxes_against_ragdolls(&bike_box, [-100.0, 0.0, 0.0]).is_none());
+        // Entering the ragdoll is flagged by boxes_deeper_into_ragdolls.
+        let entered = [(Iso { translation: [70.0, 0.0, 20.0], rotation: Iso::IDENTITY.rotation }, [50.0, 15.0, 20.0])];
+        let (actor, _, extra) = world
+            .boxes_deeper_into_ragdolls(&bike_box, &entered)
+            .expect("overlap detected");
+        assert_eq!(actor, 0x14);
+        assert!((extra - 10.0).abs() < 0.2, "{extra}");
     }
 }
