@@ -926,6 +926,7 @@ pub fn read_controls(
         return;
     }
     if ride.as_deref().and_then(|r| r.pose()).is_some() {
+        control.weapon_out = false;
         control.drop_aim();
         control.trigger = false;
         control.reload = false;

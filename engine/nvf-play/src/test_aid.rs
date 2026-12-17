@@ -114,7 +114,8 @@
 //!   through Bevy's input state, so the game's bindings (`crate::bindings`) are what
 //!   read it: `ctrl` (left Ctrl), `shift`, `space`, `tab`, `esc`, `enter`, a letter or
 //!   digit (`e`, `2`), `f1`..`f12`, an arrow (`up`, `down`, `left`, `right`), `mouse-left` /
-//!   `mouse-right` / `mouse-middle`, or a notch of the wheel (`wheel-up`, `wheel-down`).
+//!   `lmb`, `mouse-right` / `rmb`, `mouse-middle` / `mmb`, or a notch of the wheel (`wheel-up`,
+//!   `wheel-down`).
 //!   `pad-X` (or another button named by `crate::pad::parse_pad`) presses a synthetic
 //!   controller's button through `pad::menu_keys`; automatic switching consumes its
 //!   first press when it changes Input Device [design, #2200; `pad::device`].
@@ -416,9 +417,9 @@ pub fn real_input(rest: &str) -> Result<(RealInput, f32), String> {
         "bracketright" => RealInput::Key(KeyCode::BracketRight),
         "wheel-up" => RealInput::Wheel(1.0),
         "wheel-down" => RealInput::Wheel(-1.0),
-        "mouse-left" => RealInput::Mouse(MouseButton::Left),
-        "mouse-right" => RealInput::Mouse(MouseButton::Right),
-        "mouse-middle" => RealInput::Mouse(MouseButton::Middle),
+        "mouse-left" | "lmb" => RealInput::Mouse(MouseButton::Left),
+        "mouse-right" | "rmb" => RealInput::Mouse(MouseButton::Right),
+        "mouse-middle" | "mmb" => RealInput::Mouse(MouseButton::Middle),
         l if l.starts_with("pad-") => match crate::pad::parse_pad(&l[4..]) {
             Some(crate::pad::PadInput::Button(b)) => RealInput::Pad(b),
             Some(crate::pad::PadInput::Stick(d)) => RealInput::Stick(d),
@@ -1459,6 +1460,9 @@ mod tests {
         assert_eq!(real_input("wheel-down"), Ok((RealInput::Wheel(-1.0), 0.0)));
         assert_eq!(real_input("wheel-up"), Ok((RealInput::Wheel(1.0), 0.0)));
         assert_eq!(real_input("e"), Ok((RealInput::Key(KeyCode::KeyE), 0.0)));
+        assert_eq!(real_input("lmb:0.5"), Ok((RealInput::Mouse(MouseButton::Left), 0.5)));
+        assert_eq!(real_input("rmb:0.3"), Ok((RealInput::Mouse(MouseButton::Right), 0.3)));
+        assert_eq!(real_input("mmb"), Ok((RealInput::Mouse(MouseButton::Middle), 0.0)));
         assert_eq!(real_input("pad-X:0.2"), Ok((RealInput::Pad(GamepadButton::West), 0.2)));
         assert_eq!(real_input("pad-A"), Ok((RealInput::Pad(GamepadButton::South), 0.0)));
         assert!(real_input("pad-unknown").is_err());

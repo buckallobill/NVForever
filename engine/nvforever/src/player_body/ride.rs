@@ -149,6 +149,10 @@ const PELVIS_PITCH_REST: f32 = 16.0;
 const PELVIS_PITCH_TUCK: f32 = 24.0;
 const TORSO_PITCH_REST: f32 = 22.5;
 const TORSO_PITCH_TUCK: f32 = 32.5;
+// [design] Rider weight shift bends torso forward/back up to 12 deg, with small extra tuck forward.
+const WEIGHT_SHIFT_TORSO_DEG: f32 = 12.0;
+const WEIGHT_SHIFT_PELVIS_DEG: f32 = 5.0;
+const WEIGHT_SHIFT_EXTRA_TUCK: f32 = 0.25;
 // Gentle thoracic curve across Spine -> Spine1 -> Spine2 so the back arcs naturally.
 const SPINE_CURVE: [f32; 3] = [-2.0, 0.5, 1.5];
 // Relaxed, slightly rounded shoulders (forward protraction and downward drop).
@@ -209,9 +213,11 @@ fn life(p: RidePose) -> Life {
     let stopped = p.left_ground.map_or(0.0, |(_, weight)| ease(weight));
     let scan = GLANCE * glance(t, 4.5, 79);
     let focus = SACCADE * glance(t, 3.0, 31);
+    let base_tuck = ease((speed - TUCK_START) / (1.0 - TUCK_START));
+    let extra_tuck = WEIGHT_SHIFT_EXTRA_TUCK * p.weight_shift.clamp(0.0, 1.0);
     Life {
         breath,
-        tuck: ease((speed - TUCK_START) / (1.0 - TUCK_START)),
+        tuck: (base_tuck + extra_tuck).clamp(0.0, 1.0),
         gaze: (focus + (scan - focus) * stopped).to_radians(),
         wind: WIND.to_radians() * speed * (0.6 * (phase * 11.0).sin() + 0.4 * (phase * 17.0).sin()),
         roll: WRIST_ROLL.to_radians() * p.throttle,
@@ -327,9 +333,15 @@ fn apply_posture(
     pose: RidePose,
     motion: Life,
 ) {
-    let pelvis_pitch =
-        (PELVIS_PITCH_REST + (PELVIS_PITCH_TUCK - PELVIS_PITCH_REST) * motion.tuck).to_radians();
-    let torso_deg = TORSO_PITCH_REST + (TORSO_PITCH_TUCK - TORSO_PITCH_REST) * motion.tuck;
+    let shift = pose.weight_shift.clamp(-1.0, 1.0);
+    let speed_tuck = ease((pose.speed_fraction - TUCK_START) / (1.0 - TUCK_START));
+    let pelvis_pitch = (PELVIS_PITCH_REST
+        + (PELVIS_PITCH_TUCK - PELVIS_PITCH_REST) * motion.tuck
+        + WEIGHT_SHIFT_PELVIS_DEG * shift)
+        .to_radians();
+    let torso_deg = TORSO_PITCH_REST
+        + (TORSO_PITCH_TUCK - TORSO_PITCH_REST) * speed_tuck
+        + WEIGHT_SHIFT_TORSO_DEG * shift;
     set_pitch(a, pelvis, bind_posture.pelvis, bike, pelvis_pitch);
 
     let mut spine_bones = [(0usize, Quat::IDENTITY); 3];
@@ -1910,4 +1922,72 @@ fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
         check.pelvis_up < 0.14,
         "expected pelvis to stay near seat instead of floating: {check:?}"
     );
+}
+
+#[test]
+fn weight_shift_bends_torso_forward_and_back_with_forward_tuck() {
+    let neutral = life(RidePose::default());
+    let forward = life(RidePose {
+        weight_shift: 1.0,
+        ..default()
+    });
+    let back = life(RidePose {
+        weight_shift: -1.0,
+        ..default()
+    });
+    assert!(forward.tuck > neutral.tuck, "forward shift adds extra tuck");
+    assert_eq!(back.tuck, neutral.tuck, "back shift adds no extra tuck");
+
+    let nodes: [(&str, Option<usize>, Vec3); 10] = [
+        ("Bip01", None, Vec3::ZERO),
+        ("Bip01 NonAccum", Some(0), Vec3::ZERO),
+        ("Bip01 Pelvis", Some(1), Vec3::new(0.0, 0.0, 70.0)),
+        ("Bip01 Spine", Some(1), Vec3::new(0.0, 0.0, 78.0)),
+        ("Bip01 Spine1", Some(3), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 Spine2", Some(4), Vec3::new(0.0, 0.0, 10.0)),
+        ("Bip01 L UpperArm", Some(5), Vec3::new(-12.0, 0.0, 6.0)),
+        ("Bip01 L Forearm", Some(6), Vec3::new(0.0, 0.0, -24.0)),
+        ("Bip01 L Hand", Some(7), Vec3::new(0.0, 0.0, -22.0)),
+        ("Bip01 R UpperArm", Some(5), Vec3::new(12.0, 0.0, 6.0)),
+    ];
+    let skel = Arc::new(PreparedSkeleton {
+        names: nodes.iter().map(|(n, _, _)| Some((*n).to_string())).collect(),
+        by_name: nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| ((*n).to_string(), i))
+            .collect(),
+        parents: nodes.iter().map(|(_, p, _)| *p).collect(),
+        locals: nodes
+            .iter()
+            .map(|(_, _, t)| Transform::from_translation(*t))
+            .collect(),
+        ..default()
+    });
+    let sample_spine1 = |weight_shift: f32| {
+        let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; nodes.len()], None);
+        let bind = BindPosture::capture(&a, 2);
+        let pose = RidePose {
+            weight_shift,
+            ..default()
+        };
+        apply_posture(
+            &mut a,
+            2,
+            [[6, 7, 8], [9, 7, 8]],
+            &bind,
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            Quat::IDENTITY,
+            1.0,
+            pose,
+            life(pose),
+        );
+        pitch_from_bind(&a, 4, Quat::IDENTITY, Quat::IDENTITY).to_degrees()
+    };
+    let mid = sample_spine1(0.0);
+    let fwd = sample_spine1(1.0);
+    let bwd = sample_spine1(-1.0);
+    assert!(((fwd - mid) - WEIGHT_SHIFT_TORSO_DEG).abs() < 0.2, "fwd={fwd} mid={mid}");
+    assert!(((mid - bwd) - WEIGHT_SHIFT_TORSO_DEG).abs() < 0.2, "bwd={bwd} mid={mid}");
 }
