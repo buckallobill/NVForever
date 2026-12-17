@@ -1333,7 +1333,7 @@ impl PhysWorld {
                         ) else {
                             continue;
                         };
-                        let hit = hit.transform1_by(rpose);
+                        let hit = hit.transform1_by(&rpose);
                         if hit.time_of_impact <= 1e-4 && hit.normal1.dot(vel) >= 0.0 {
                             continue;
                         }
