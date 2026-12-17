@@ -158,9 +158,9 @@ const CLAVICLE_DROP: f32 = 6.0;
 const NECK_SHARE: f32 = 0.55;
 // [design] Knees tucked near the tank at rest; inside knee opens during hang-off.
 const KNEE_OPENING: f32 = 5.0;
-const KNEE_HANG_OPENING: f32 = 14.0;
+const KNEE_HANG_OPENING: f32 = 4.0;
 // [design] Hang off through the spine, then cancel the full roll at the neck/head.
-const HANG_ROLL: f32 = 6.0;
+const HANG_ROLL: f32 = 1.5;
 const TURN_LOOK: f32 = 10.0;
 
 fn ease(x: f32) -> f32 {
@@ -762,7 +762,7 @@ pub(super) fn pose(
 // The rider marker is the seat surface. Distances are in game units.
 const PELVIS_HEIGHT: f32 = 0.12 * 70.0;
 const SEAT_HALF_WIDTH: f32 = 0.10 * 70.0;
-const MAX_SLIDE: f32 = 0.08 * 70.0;
+const MAX_SLIDE: f32 = 0.025 * 70.0;
 
 // [design] Skinned rider clearance margins against the real bike mesh (metres).
 const BUTTOCK_THICKNESS: f32 = 0.11;
@@ -1648,7 +1648,7 @@ fn pelvis_stays_on_seat_in_both_turns_and_upright() {
         clamp_seat(&mut root, hip, pose);
         let local = frame.inverse() * (root.transform_point(hip) - pose.rider) / 70.0;
         assert!(local.z >= 0.12 - 1e-6 && local.x.abs() <= 0.10);
-        assert!((local.x - hang_off * 0.08).abs() < 1e-6);
+        assert!((local.x - hang_off * 0.025).abs() < 1e-6);
 
         // Simulate a later layer moving the hip below and beyond the seat.
         root.translation += frame * Vec3::new(20.0 * hang_off, 0.0, -10.0);
