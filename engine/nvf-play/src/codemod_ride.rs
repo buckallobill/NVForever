@@ -1644,6 +1644,10 @@ fn sync_chassis(
 // Authored wheel centres are at loaded ride height, in game units (70/m).
 const TRAVEL: [f32; 2] = [8.4, 7.0];
 const SAG: [f32; 2] = [0.3 * TRAVEL[0], 0.3 * TRAVEL[1]];
+// [owner-feel] Damper gain c/sqrt(k): ~1.1 critical on two wheels, ~0.78 on one wheel.
+const SUSPENSION_DAMPING: f32 = 2.2;
+// [owner-feel] Smooth road grade while one wheel is airborne to damp terrain jitter.
+const GRADE_SMOOTH_TAU: f32 = 0.10;
 type Road = [Option<f32>; 2];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1803,7 +1807,15 @@ impl Suspension {
                 let grade = (f - r).atan2(span);
                 // A ledge is not a ramp. Keep the last supported grade across a gap.
                 if grade.abs() <= MAX_GRADE_ANGLE {
-                    self.grade = grade;
+                    let one_wheel = self.comp[0] == 0.0
+                        || self.comp[1] == 0.0
+                        || self.pitch_mode != PitchMode::Grounded;
+                    if one_wheel {
+                        let blend = 1.0 - (-dt / GRADE_SMOOTH_TAU).exp();
+                        self.grade += (grade - self.grade) * blend;
+                    } else {
+                        self.grade = grade;
+                    }
                 }
             }
         }
@@ -2058,13 +2070,21 @@ impl Suspension {
         }
         // Each spring supports half the total bike + rider mass statically (k/m = g/(2*sag)),
         // so lifting one wheel doubles the load and compresses the loaded wheel naturally.
+        // Damp road-relative velocity along the shock axis (comp_dot = -rel_vz / up) so `up`
+        // cancels on projection and steady slopes do not load the damper onto the bump stop.
+        let road_vz = if self.airborne() {
+            0.0
+        } else {
+            input.speed * self.grade.tan()
+        };
         for _ in 0..steps {
             let comp = self.compression(road, *z, up);
             let mut accel = -gravity;
+            let rel_vz = self.vz - road_vz;
             for i in 0..2 {
                 if comp[i] > 0.0 {
                     let k = gravity / SAG[i];
-                    let force = k * comp[i] - 0.8 * k.sqrt() * self.vz * up;
+                    let force = k * comp[i] - SUSPENSION_DAMPING * k.sqrt() * rel_vz / up;
                     accel += 0.5 * up * force.max(0.0);
                 }
             }
@@ -2072,7 +2092,7 @@ impl Suspension {
             *z += self.vz * h;
             if *z < floor {
                 *z = floor;
-                self.vz = self.vz.max(0.0);
+                self.vz = self.vz.max(road_vz);
             }
         }
         *z = z.max(min_z).max(floor);
@@ -6554,6 +6574,130 @@ mod tests {
                 assert_eq!(s.pitch_mode, PitchMode::Grounded, "{input:?}");
             }
         }
+    }
+
+    #[test]
+    fn held_wheelie_does_not_bounce_on_flat_or_undulating_road() {
+        let dt = 1.0 / 60.0;
+
+        // 1. 5 s held wheelie on flat ground: rear suspension must settle smoothly under
+        // single-wheel load instead of oscillating at ~2 Hz after lift-off.
+        let mut s = Suspension { wheelbase_m: 1.512, ..default() };
+        let mut z = 0.0;
+        let mut input = PitchInput {
+            speed: 200.0,
+            top_speed: MAX_SPEED,
+            weight_shift: -1.0,
+            gas: 1.0,
+            ..default()
+        };
+        let mut peak_comp = 0.0_f32;
+        let mut max_rebound_drop = 0.0_f32;
+        let mut max_upward_vz = 0.0_f32;
+        let mut rear_z_min = f32::INFINITY;
+        let mut rear_z_max = f32::NEG_INFINITY;
+        for tick in 0..300 {
+            ride_pitch_tick(&mut s, &mut z, &mut input);
+            peak_comp = peak_comp.max(s.comp[1]);
+            if peak_comp > 4.0 {
+                max_rebound_drop = max_rebound_drop.max(peak_comp - s.comp[1]);
+            }
+            if tick >= 12 {
+                max_upward_vz = max_upward_vz.max(s.vz);
+            }
+            if tick >= 30 {
+                assert!(s.is_wheelie() && s.comp[0] == 0.0 && s.comp[1] > SAG[1]);
+                let rear_z = z - s.half_wheelbase_u() * s.pitch.sin();
+                rear_z_min = rear_z_min.min(rear_z);
+                rear_z_max = rear_z_max.max(rear_z);
+            }
+        }
+        assert!(
+            max_rebound_drop < 0.25 && max_upward_vz < 1.0 && (rear_z_max - rear_z_min) < 0.35,
+            "flat wheelie bounced: rebound_drop={max_rebound_drop:.3} max_vz={max_upward_vz:.2} rear_z_pp={:.3}",
+            rear_z_max - rear_z_min,
+        );
+
+        // 2. 5 s held wheelie over gentle 2-unit (~3 cm) road ripples near the 2 Hz
+        // single-wheel natural frequency must not resonate into bump-stop slamming or hopping.
+        let mut s = Suspension { wheelbase_m: 1.512, ..default() };
+        let mut z = 0.0;
+        let mut speed = 600.0;
+        let mut x = 0.0_f32;
+        let mut min_comp = f32::INFINITY;
+        let mut max_comp = 0.0_f32;
+        let mut max_vz_abs = 0.0_f32;
+        for tick in 0..300 {
+            x += speed * dt;
+            let dx = s.half_wheelbase_u() * s.pitch.cos();
+            let road_h = |px: f32| 2.0 * (std::f32::consts::TAU * px / 300.0).sin();
+            let road = [Some(road_h(x + dx)), Some(road_h(x - dx))];
+            let out = s.step_with_pitch(
+                &mut z,
+                road,
+                PitchInput {
+                    speed,
+                    top_speed: MAX_SPEED,
+                    weight_shift: -1.0,
+                    gas: 1.0,
+                    ..default()
+                },
+                686.0,
+                dt,
+            );
+            assert_eq!(out.flip, None);
+            assert!(!out.landing_crash);
+            speed = next_speed(speed, 1.0, 0.0, false, MAX_SPEED, dt);
+            if tick >= 30 {
+                assert!(s.is_wheelie() && s.comp[0] == 0.0);
+                min_comp = min_comp.min(s.comp[1]);
+                max_comp = max_comp.max(s.comp[1]);
+                max_vz_abs = max_vz_abs.max(s.vz.abs());
+            }
+        }
+        assert!(
+            min_comp > 2.0 && max_comp < TRAVEL[1] - 0.3 && max_vz_abs < 22.0,
+            "rippled road wheelie resonated: comp=[{min_comp:.3}, {max_comp:.3}] max_vz={max_vz_abs:.2}",
+        );
+
+        // 3. Steady +10 deg uphill wheelie at top speed must not crush rear travel into the
+        // bump stop from damping world vz instead of road-relative velocity.
+        let mut s = Suspension { wheelbase_m: 1.512, ..default() };
+        let mut z = 0.0;
+        let mut speed = 600.0;
+        let mut x = 0.0_f32;
+        let slope = 10.0_f32.to_radians().tan();
+        let mut max_uphill_comp = 0.0_f32;
+        for tick in 0..240 {
+            x += speed * dt;
+            let dx = s.half_wheelbase_u() * s.pitch.cos();
+            let road_h = |px: f32| (px - 400.0).max(0.0) * slope;
+            let road = [Some(road_h(x + dx)), Some(road_h(x - dx))];
+            let out = s.step_with_pitch(
+                &mut z,
+                road,
+                PitchInput {
+                    speed,
+                    top_speed: MAX_SPEED,
+                    weight_shift: -1.0,
+                    gas: 1.0,
+                    ..default()
+                },
+                686.0,
+                dt,
+            );
+            assert_eq!(out.flip, None);
+            assert!(!out.landing_crash);
+            speed = next_speed(speed, 1.0, 0.0, false, MAX_SPEED, dt);
+            if tick >= 90 {
+                assert!(s.is_wheelie() && s.comp[0] == 0.0);
+                max_uphill_comp = max_uphill_comp.max(s.comp[1]);
+            }
+        }
+        assert!(
+            max_uphill_comp < 5.5,
+            "uphill wheelie crushed rear suspension: max_comp={max_uphill_comp:.3}",
+        );
     }
 
     #[test]
