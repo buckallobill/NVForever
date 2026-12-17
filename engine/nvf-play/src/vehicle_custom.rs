@@ -917,9 +917,8 @@ impl Plugin for VehicleCustomPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VehicleCustomState>().add_systems(
             Update,
-            sync_vehicle_custom_cmds
-                .after(crate::PlaySet::Scripts)
-                .before(crate::PlaySet::Input),
+            // Scripts already runs after Input, so this cannot also be before Input.
+            sync_vehicle_custom_cmds.after(crate::PlaySet::Scripts),
         );
     }
 }
