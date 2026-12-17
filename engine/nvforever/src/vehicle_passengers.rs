@@ -205,7 +205,7 @@ pub struct SeatCandidate {
     pub occupied: bool,
 }
 
-/// Choose the nearest free seat to `actor_pos`.
+/// Choose the nearest free seat to `actor_pos`, front row first.
 ///
 /// - When `allow_driver` is `false` (companions, or co-op guests on motorcycles), driver
 ///   seats (`SeatRole::Driver`) are skipped.
@@ -217,7 +217,7 @@ pub fn choose_nearest_free_seat(
     actor_pos: [f32; 3],
     allow_driver: bool,
 ) -> Option<usize> {
-    let mut best: Option<(usize, f32)> = None;
+    let mut best: Option<(usize, (bool, f32))> = None;
     for s in seats {
         if s.occupied {
             continue;
@@ -228,9 +228,12 @@ pub fn choose_nearest_free_seat(
         let dx = s.world_pos[0] - actor_pos[0];
         let dy = s.world_pos[1] - actor_pos[1];
         let dz = s.world_pos[2] - actor_pos[2];
+        // The front row (the first two authored seats: driver and front passenger) fills
+        // before any back seat; distance only chooses within a row.
         let d2 = dx * dx + dy * dy + dz * dz;
-        if best.is_none_or(|(_, best_d2)| d2 < best_d2) {
-            best = Some((s.index, d2));
+        let rank = (s.index >= 2, d2);
+        if best.is_none_or(|(_, best_rank)| rank < best_rank) {
+            best = Some((s.index, rank));
         }
     }
     best.map(|(idx, _)| idx)
@@ -2269,7 +2272,7 @@ mod tests {
     }
 
     #[test]
-    fn seat_choice_picks_nearest_free_passenger_for_companion_and_driver_if_empty_for_guest() {
+    fn seat_choice_fills_the_front_row_first_then_the_nearest_back_seat() {
         let seats = vec![
             SeatCandidate {
                 index: 0,
@@ -2297,10 +2300,11 @@ mod tests {
             },
         ];
 
-        // Companion standing near left-rear door skips empty driver seat (0) and takes rear-left (2).
+        // Companion standing near the left-rear door still takes the free front passenger seat (1):
+        // the front row fills first.
         assert_eq!(
             choose_nearest_free_seat(&seats, [-110.0, -40.0, 0.0], false),
-            Some(2)
+            Some(1)
         );
         // Companion standing near right-front door takes front-passenger (1).
         assert_eq!(
@@ -2313,11 +2317,19 @@ mod tests {
             Some(0)
         );
 
-        // Once driver seat (0) is occupied, co-op guest near driver door takes nearest free seat (2).
+        // Once the driver seat (0) is occupied, a co-op guest near the driver door takes the
+        // front passenger seat (1), not a back seat.
         let mut occupied_driver = seats.clone();
         occupied_driver[0].occupied = true;
         assert_eq!(
             choose_nearest_free_seat(&occupied_driver, [-110.0, 25.0, 0.0], true),
+            Some(1)
+        );
+        // With the front row full, the nearest back seat is taken.
+        let mut front_full = occupied_driver.clone();
+        front_full[1].occupied = true;
+        assert_eq!(
+            choose_nearest_free_seat(&front_full, [-110.0, -40.0, 0.0], true),
             Some(2)
         );
 

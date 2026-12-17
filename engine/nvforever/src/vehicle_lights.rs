@@ -244,6 +244,11 @@ const BRAKE_BRIGHTNESS: f32 = 1.15;
 const BRAKE_RANGE: f32 = 750.0;
 const REVERSE_BRIGHTNESS: f32 = 0.45;
 const REVERSE_RANGE: f32 = 520.0;
+// Rear lamps throw a wide cone backwards and a little down (a lamp lights what is behind it,
+// not the car's own body or the road beside it).
+const REAR_INNER_DEG: f32 = 40.0;
+const REAR_OUTER_DEG: f32 = 72.0;
+const REAR_PITCH_RAD: f32 = -18.0_f32.to_radians();
 
 // --- World-space offsets (metres * UNITS_PER_METRE) ---
 const CAR_HEAD_FWD_OFFSET: f32 = 0.16 * UNITS_PER_METRE;
@@ -559,17 +564,21 @@ fn headlight_spec(mode: HeadlightMode, is_bike: bool) -> Option<(LightSpec, f32)
 
 fn tail_spec(mask: u8) -> Option<LightSpec> {
     if mask & vehicle_light_mask::BRAKE != 0 {
-        Some(LightSpec::Point {
+        Some(LightSpec::Spot {
             colour: BRAKE_COLOUR,
             range: BRAKE_RANGE,
             brightness: BRAKE_BRIGHTNESS,
+            inner_deg: REAR_INNER_DEG,
+            outer_deg: REAR_OUTER_DEG,
             shadows: false,
         })
     } else if mask & vehicle_light_mask::TAIL != 0 {
-        Some(LightSpec::Point {
+        Some(LightSpec::Spot {
             colour: TAIL_COLOUR,
             range: TAIL_RANGE,
             brightness: TAIL_BRIGHTNESS,
+            inner_deg: REAR_INNER_DEG,
+            outer_deg: REAR_OUTER_DEG,
             shadows: false,
         })
     } else {
@@ -579,10 +588,12 @@ fn tail_spec(mask: u8) -> Option<LightSpec> {
 
 fn reverse_spec(mask: u8) -> Option<LightSpec> {
     if mask & vehicle_light_mask::REVERSE != 0 {
-        Some(LightSpec::Point {
+        Some(LightSpec::Spot {
             colour: REVERSE_COLOUR,
             range: REVERSE_RANGE,
             brightness: REVERSE_BRIGHTNESS,
+            inner_deg: REAR_INNER_DEG,
+            outer_deg: REAR_OUTER_DEG,
             shadows: false,
         })
     } else {
@@ -875,25 +886,28 @@ pub fn sync_vehicle_lights(
             }
         }
 
+        // Rear lamps aim backwards, pitched down.
+        let rear_dir = (-v.fwd * REAR_PITCH_RAD.cos() + v.up * REAR_PITCH_RAD.sin()).normalize_or(-v.fwd);
+        let rear_tf = |pos: Vec3| Transform::from_translation(pos).looking_to(rear_dir, v.up);
         if let Some(spec) = tail_spec(mask) {
             if v.is_bike {
                 let wheel_gt = v.bike_wheel_r.and_then(|e| queries.globals.get(e).ok());
                 let pos = bike_taillight_position(v.root_pos, v.root_rot, wheel_gt);
                 desired_lights.insert(
                     (v.vehicle_id, VehicleLightSlot::TailCenter),
-                    (Transform::from_translation(pos), spec),
+                    (rear_tf(pos), spec),
                 );
             } else {
                 if let Some(pos) = v.tail_l {
                     desired_lights.insert(
                         (v.vehicle_id, VehicleLightSlot::TailLeft),
-                        (Transform::from_translation(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
+                        (rear_tf(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
                     );
                 }
                 if let Some(pos) = v.tail_r {
                     desired_lights.insert(
                         (v.vehicle_id, VehicleLightSlot::TailRight),
-                        (Transform::from_translation(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
+                        (rear_tf(pos - v.fwd * CAR_TAIL_BACK_OFFSET), spec),
                     );
                 }
                 if v.tail_l.is_none() && v.tail_r.is_none() {
@@ -902,7 +916,7 @@ pub fn sync_vehicle_lights(
                         + v.up * (0.8 * UNITS_PER_METRE);
                     desired_lights.insert(
                         (v.vehicle_id, VehicleLightSlot::TailCenter),
-                        (Transform::from_translation(pos), spec),
+                        (rear_tf(pos), spec),
                     );
                 }
             }
@@ -926,7 +940,7 @@ pub fn sync_vehicle_lights(
             };
             desired_lights.insert(
                 (v.vehicle_id, VehicleLightSlot::Reverse),
-                (Transform::from_translation(rev_pos), spec),
+                (rear_tf(rev_pos), spec),
             );
         }
     }
@@ -1097,6 +1111,26 @@ mod tests {
         let m3 = st.update_local_vehicle(vid, true, true, false, false, 1);
         assert_eq!(m3, 0);
         assert_eq!(HeadlightMode::from_mask(m3), HeadlightMode::Off);
+    }
+
+    #[test]
+    fn rear_lamps_are_wide_spots_not_point_lights() {
+        for mask in [
+            vehicle_light_mask::TAIL,
+            vehicle_light_mask::BRAKE,
+            vehicle_light_mask::TAIL | vehicle_light_mask::BRAKE,
+        ] {
+            match tail_spec(mask) {
+                Some(LightSpec::Spot { inner_deg, outer_deg, .. }) => {
+                    assert!(outer_deg >= 60.0 && inner_deg < outer_deg);
+                }
+                other => panic!("tail/brake must be a spot light, got {other:?}"),
+            }
+        }
+        assert!(matches!(reverse_spec(vehicle_light_mask::REVERSE), Some(LightSpec::Spot { .. })));
+        assert!(tail_spec(0).is_none());
+        // Aimed backwards and down.
+        assert!(REAR_PITCH_RAD < 0.0);
     }
 
     #[test]
@@ -1297,8 +1331,8 @@ mod tests {
             .query_filtered::<&PointLight, With<VehicleLightEntity>>()
             .iter(app.world())
             .count();
-        assert_eq!(spots, 1, "bike spawns one front headlight SpotLight");
-        assert_eq!(points, 1, "bike spawns one rear tail/brake PointLight");
+        assert_eq!(spots, 2, "bike spawns a front headlight SpotLight and a rear tail/brake SpotLight");
+        assert_eq!(points, 0, "no vehicle lamp is a PointLight");
 
         let mats = app.world().resource::<Assets<StandardMaterial>>();
         assert!(mats.get(&head_mat).unwrap().emissive.red > 1.0);
