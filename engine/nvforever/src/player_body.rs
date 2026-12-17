@@ -6061,8 +6061,9 @@ fn drive_body(
     }
 
     let script_scale = sim.as_deref().and_then(|s| s.script_scale(FormId::PLAYER_REF.0)).unwrap_or(1.0).max(nvf_play::sim::MIN_DRAWN_SCALE);
-    // From outside in a co-op revive too, the view held in first person meanwhile
-    // (`PlayerKnockdown::camera_outside`): no first-person arms at the eye.
+    // From outside throughout a knockdown too (fall, lie and get-up, in solo and co-op),
+    // even while `ControlLocks::ALL` holds `control.pov` in first person
+    // (`PlayerKnockdown::camera_outside`): no first-person arms drawn over the rising body.
     let third_view = knock.third_person_view(&control);
     if ride.is_some() || (seat.seated && furniture.0.is_none()) {
         // Other vehicle seats have no pose. Ride rigs use world scale, including
@@ -7043,7 +7044,8 @@ fn drive_body(
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
     let seen = Seen { body: seen.body && !state.out_of_view && !own_hidden, ..seen };
-    show_rigs(body, &mut commands, &mut visibility, seen, (!third_view || s1st) && !scoped && !targeting, hidden);
+    let first_shown = show_first_person_rig(third_view, s1st, scoped, targeting, knock.hides_first_person());
+    show_rigs(body, &mut commands, &mut visibility, seen, first_shown, hidden);
 
     m.log_elapsed += dt;
     if m.log_elapsed >= 1.0 {
@@ -7079,6 +7081,19 @@ fn should_suppress_first_person(
     scope_overlay: Option<&crate::scope_view::ScopeCompositeTargets>,
 ) -> bool {
     scope.is_some_and(|s| s.on && !s.lens_3d) && !scope_overlay.is_some_and(|c| c.empty_model)
+}
+
+/// Whether the first-person arms/weapon rig is drawn this frame: only in first person
+/// (or with `Show1stPerson`), never through a 2D scope, in classic VATS targeting, or
+/// during a player knockdown (fall, lying and get-up).
+fn show_first_person_rig(
+    third_view: bool,
+    s1st: bool,
+    scoped: bool,
+    targeting: bool,
+    knockdown_hides_first: bool,
+) -> bool {
+    (!third_view || s1st) && !scoped && !targeting && !knockdown_hides_first
 }
 
 #[cfg(test)]
@@ -8134,6 +8149,20 @@ mod tests {
         }).unwrap();
         assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Hidden);
         assert!(!world.resource::<PlayerBody>().first_person_drawn());
+    }
+
+    #[test]
+    fn knockdown_hides_first_person_rig_until_back_up() {
+        // Standing in first person: first-person rig is drawn.
+        assert!(show_first_person_rig(false, false, false, false, false));
+        // Fall, lying and rising (get-up): hidden even if `pov` was forced to First
+        // (`third_view == false`) or `Show1stPerson` (`s1st == true`) is enabled.
+        assert!(!show_first_person_rig(true, false, false, false, true));
+        assert!(!show_first_person_rig(false, false, false, false, true));
+        assert!(!show_first_person_rig(true, true, false, false, true));
+        // Back up in first person: shown again; in third person: stays hidden.
+        assert!(show_first_person_rig(false, false, false, false, false));
+        assert!(!show_first_person_rig(true, false, false, false, false));
     }
 
     #[test]

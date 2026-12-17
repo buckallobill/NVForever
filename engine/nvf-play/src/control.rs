@@ -212,6 +212,12 @@ pub struct PlayerControl {
     /// A minigame's camera has the view (the slot machine's, nvforever `slots_view.rs`):
     /// counted as a third-person view, as [`Self::cinematic`] is.
     pub scene_cam: bool,
+    /// A player knockdown has the view (nvforever `player_knockdown.rs`, from the fall
+    /// through the get-up clip): counted as a third-person view even while
+    /// `ControlLocks::ALL` forces `pov` to `Pov::First`, so `place_camera` places the
+    /// third-person camera during get-up and `player_body.rs` keeps the first-person rig
+    /// hidden.
+    pub knockdown_cam: bool,
     /// A conversation's close-up from third person (`crate::dialogue_zoom`): how far the
     /// camera has travelled from its place behind the player to the first-person eye, 0 to 1.
     /// [`Self::pov`] stays the player's own.
@@ -248,6 +254,7 @@ impl Default for PlayerControl {
             portrait: None,
             cinematic: false,
             scene_cam: false,
+            knockdown_cam: false,
             talk_camera: 0.0,
             talk_orbit: false,
         }
@@ -286,7 +293,7 @@ impl PlayerControl {
     /// conversation's close-up has come so close that the body goes
     /// ([`TALK_CAMERA_CLOSE`]), or a camera that does (the creator's, a kill camera).
     pub fn third_person_view(&self) -> bool {
-        self.portrait.is_some() || self.cinematic || self.scene_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
+        self.portrait.is_some() || self.cinematic || self.scene_cam || self.knockdown_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
     }
 
     /// The heading the view looks along for a player facing `heading`: turned by the
@@ -2775,6 +2782,21 @@ mod tests {
         // Everything at once.
         let (mut i, mut c) = (i0, c0);
         assert_eq!(ControlLocks::ALL.apply(&mut i, &mut c), [true, false, true, true, false, false, true]);
+    }
+
+    #[test]
+    fn knockdown_cam_keeps_third_person_view_under_control_locks() {
+        let mut intent = MoveIntent::default();
+        let mut c = PlayerControl { pov: Pov::First, knockdown_cam: true, ..Default::default() };
+        // `ControlLocks::ALL` forces `pov` to `Pov::First` every frame while knocked down,
+        // yet `knockdown_cam` keeps `third_person_view()` true so `place_camera` and
+        // `player_body` stay in third person through the get-up clip.
+        ControlLocks::ALL.apply(&mut intent, &mut c);
+        assert_eq!(c.pov, Pov::First);
+        assert!(c.knockdown_cam);
+        assert!(c.third_person_view());
+        c.knockdown_cam = false;
+        assert!(!c.third_person_view());
     }
 
     fn locked_app(locks: ControlLocks) -> App {

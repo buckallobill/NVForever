@@ -379,6 +379,8 @@ pub struct RideCrash {
     pub chassis: Option<u32>,
     /// Unit forward/up direction (game space) for initial overlap push-out.
     pub push_dir: [f32; 3],
+    /// Unit horizontal throw direction (game XY) for the crash follow camera.
+    pub throw_dir: [f32; 2],
 }
 
 #[derive(Default)]
@@ -651,6 +653,174 @@ impl Chase {
         self.pull_in += (target - self.pull_in) * (1.0 - (-dt / tau).exp());
         self.pull_in = self.pull_in.clamp(len - clear, len - floor);
         at + dir * (len - self.pull_in)
+    }
+}
+
+// [design] Bike crash follow camera: tracks the ragdoll pelvis from behind and above
+// the throw direction at ~4.27 m (within 3.5-5 m; 70 game units/m), sphere-cast
+// against the world like `Chase::clip_camera` and eased smoothly.
+const CRASH_CAM_BACK: f32 = 4.0 * 70.0;
+const CRASH_CAM_UP: f32 = 1.5 * 70.0;
+const CRASH_CAM_PIVOT_UP: f32 = 18.0;
+const CRASH_CAM_RADIUS: f32 = 10.0;
+const CRASH_CAM_PULL_IN_TAU: f32 = 0.035;
+const CRASH_CAM_PULL_OUT_TAU: f32 = 0.25;
+const CRASH_CAM_POS_TAU: f32 = 0.14;
+const CRASH_CAM_ROT_TAU: f32 = 0.08;
+
+/// Bike-only third-person follow camera active while the crashed rider's ragdoll
+/// flies and slides (`nvforever` `player_knockdown::follow`).
+#[derive(Clone, Copy, Debug)]
+pub struct CrashCamera {
+    throw_dir: Vec2,
+    chassis: Option<u32>,
+    pull_in: f32,
+    last: Option<Transform>,
+}
+
+impl CrashCamera {
+    pub fn new(crash: &RideCrash) -> Self {
+        let throw_dir = Vec2::from_array(crash.throw_dir)
+            .try_normalize()
+            .unwrap_or(Vec2::X);
+        Self {
+            throw_dir,
+            chassis: crash.chassis,
+            pull_in: 0.0,
+            last: None,
+        }
+    }
+
+    fn filter(&self, phys: &PhysState) -> fnv_phys::Filter {
+        let mut filter = fnv_phys::Filter {
+            exclude_layers: fnv_phys::layers::object_ignores()
+                .union(fnv_phys::layers::actor_volumes()),
+            ..default()
+        };
+        filter.exclude.extend(self.chassis.map(fnv_phys::Key::Ref));
+        if let Some(c) = &phys.player {
+            filter.exclude.push(c.key());
+        }
+        filter
+    }
+
+    fn target_eye(&mut self, phys: &mut PhysState, pelvis: Vec3, dt: f32) -> (Vec3, Vec3) {
+        let filter = self.filter(phys);
+        let queries = phys.world.queries_no_hitvol();
+        // Lift the sweep origin slightly above the lying pelvis (clamped under low
+        // ceilings) so the probe sphere clears the ground the ragdoll rests on.
+        let lift = match queries.ray(
+            pelvis.to_array(),
+            [0.0, 0.0, 1.0],
+            CRASH_CAM_PIVOT_UP + CRASH_CAM_RADIUS,
+            &filter,
+        ) {
+            Some(hit) => (hit.distance - CRASH_CAM_RADIUS).clamp(0.0, CRASH_CAM_PIVOT_UP),
+            None => CRASH_CAM_PIVOT_UP,
+        };
+        let origin = pelvis + Vec3::Z * lift;
+        let arm = Vec3::new(
+            -self.throw_dir.x * CRASH_CAM_BACK,
+            -self.throw_dir.y * CRASH_CAM_BACK,
+            (CRASH_CAM_UP - lift).max(0.0),
+        );
+        let len = arm.length();
+        let dir = arm / len.max(1e-4);
+        let from = fnv_collide::Iso {
+            translation: origin.to_array(),
+            ..fnv_collide::Iso::IDENTITY
+        };
+        let clear = match queries.sweep(
+            &fnv_collide::Shape::Sphere {
+                radius: CRASH_CAM_RADIUS,
+            },
+            &from,
+            (dir * len).to_array(),
+            &filter,
+        ) {
+            Ok(Some(hit)) => (len * hit.fraction - 2.0).max(0.0),
+            Ok(None) | Err(_) => len,
+        };
+        let target_pull = if clear < len {
+            (len - clear + 6.0).min(len)
+        } else {
+            0.0
+        };
+        let dt = dt.max(0.0);
+        let tau = if target_pull > self.pull_in {
+            CRASH_CAM_PULL_IN_TAU
+        } else {
+            CRASH_CAM_PULL_OUT_TAU
+        };
+        self.pull_in += (target_pull - self.pull_in) * (1.0 - (-dt / tau).exp());
+        self.pull_in = self.pull_in.clamp(len - clear, len);
+        (origin, origin + dir * (len - self.pull_in))
+    }
+
+    /// Track `pelvis_game` (game space) with an eased, sphere-cast follow camera.
+    pub fn update(
+        &mut self,
+        phys: &mut PhysState,
+        pelvis_game: [f32; 3],
+        dt: f32,
+        t: &mut Transform,
+    ) {
+        let pelvis = Vec3::from_array(pelvis_game);
+        if !pelvis.is_finite() {
+            return;
+        }
+        let (origin, want_eye_game) = self.target_eye(phys, pelvis, dt);
+        let want_eye_bevy = space::to_bevy(want_eye_game.to_array());
+        let target_bevy = space::to_bevy(pelvis_game);
+        let dt = dt.max(0.0);
+        let pos_k = 1.0 - (-dt / CRASH_CAM_POS_TAU).exp();
+        let rot_k = 1.0 - (-dt / CRASH_CAM_ROT_TAU).exp();
+        let from = self.last.unwrap_or(*t);
+        let mut out_pos = from.translation.lerp(want_eye_bevy, pos_k);
+        // Keep the eased lens clear of any wall between the pelvis and the eased spot.
+        let out_game = Vec3::from_array(space::to_game(out_pos));
+        let ease_delta = out_game - origin;
+        let ease_len = ease_delta.length();
+        if ease_len > 1e-3 {
+            let filter = self.filter(phys);
+            let from_iso = fnv_collide::Iso {
+                translation: origin.to_array(),
+                ..fnv_collide::Iso::IDENTITY
+            };
+            if let Ok(Some(hit)) = phys.world.queries_no_hitvol().sweep(
+                &fnv_collide::Shape::Sphere {
+                    radius: CRASH_CAM_RADIUS,
+                },
+                &from_iso,
+                ease_delta.to_array(),
+                &filter,
+            ) {
+                let safe = (ease_len * hit.fraction - 2.0).max(0.0);
+                if safe < ease_len {
+                    out_pos =
+                        space::to_bevy((origin + ease_delta * (safe / ease_len)).to_array());
+                }
+            }
+        }
+        let want_rot = if (out_pos - target_bevy).length_squared() > 1e-4 {
+            let to = (target_bevy - out_pos).normalize();
+            let up = if to.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+            Transform::from_translation(out_pos)
+                .looking_at(target_bevy, up)
+                .rotation
+        } else {
+            from.rotation
+        };
+        let out_rot = from.rotation.slerp(want_rot, rot_k).normalize();
+        if out_pos.is_finite() && out_rot.is_finite() {
+            let out = Transform {
+                translation: out_pos,
+                rotation: out_rot,
+                scale: Vec3::ONE,
+            };
+            self.last = Some(out);
+            *t = out;
+        }
     }
 }
 
@@ -1914,6 +2084,12 @@ fn crash_mounted(
         .and_then(|s| s.rt.as_mut())
         .is_some_and(|rt| rt.game.knock_down(FormId::PLAYER_REF, None, throw));
     if knocked {
+        let throw_dir = kinematics
+            .throw_vel
+            .truncate()
+            .try_normalize()
+            .or_else(|| forward.truncate().try_normalize())
+            .unwrap_or(Vec2::X);
         ride.pending_crash = Some(RideCrash {
             pose: m.pose,
             root: m.root,
@@ -1921,6 +2097,7 @@ fn crash_mounted(
             angvel: kinematics.angvel.to_array(),
             chassis: chassis_id,
             push_dir: crash_push_dir(kinematics.throw_vel, forward).to_array(),
+            throw_dir: throw_dir.to_array(),
         });
         ride.crash_monitor = chassis_id.map(CrashMonitor::new);
     }
@@ -4208,6 +4385,7 @@ mod tests {
         assert_eq!(crash.chassis, Some(chassis_id));
         assert!(crash.push_dir[2] > 0.5);
         assert!(crash.angvel[1] > 0.0);
+        assert!(crash.throw_dir[0] > 0.99 && crash.throw_dir[1].abs() < 0.05);
         // Downed bike tips onto the leaned right side and fall-damage message was emitted.
         assert!(world.resource::<RideToggle>().downed[&root].target_lean < 0.0);
         let falls: Vec<Fell> = world
@@ -4235,6 +4413,72 @@ mod tests {
             .end_knockout(FormId::PLAYER_REF);
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
         assert!(!world.resource::<RideToggle>().downed.contains_key(&root));
+    }
+
+    #[test]
+    fn crash_camera_tracks_pelvis_from_behind_and_above_throw_within_range() {
+        let mut phys = PhysState::default();
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: None,
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        let mut cam = CrashCamera::new(&crash);
+        let pelvis = [100.0, 0.0, 20.0];
+        let mut view = Transform::from_translation(space::to_bevy([0.0, 0.0, 100.0]));
+        let start = view.translation;
+        // First step eases partway rather than snapping outright.
+        cam.update(&mut phys, pelvis, 0.016, &mut view);
+        let after_one = Vec3::from_array(space::to_game(view.translation));
+        assert!(view.translation.distance(start) > 1.0);
+        assert!(after_one.x > pelvis[0] - CRASH_CAM_BACK + 10.0);
+        // After ~1 s the camera settles behind (-X) and above (+Z) the pelvis at 3.5-5 m.
+        for _ in 0..80 {
+            cam.update(&mut phys, pelvis, 0.016, &mut view);
+        }
+        let settled = Vec3::from_array(space::to_game(view.translation));
+        let offset = settled - Vec3::from_array(pelvis);
+        let dist_m = offset.length() / 70.0;
+        assert!((3.5..=5.0).contains(&dist_m), "distance {dist_m:.2} m");
+        assert!(offset.x < -200.0 && offset.z > 80.0, "{offset:?}");
+        let to_pelvis = (space::to_bevy(pelvis) - view.translation).normalize();
+        assert!((view.rotation * Vec3::NEG_Z).dot(to_pelvis) > 0.999);
+    }
+
+    #[test]
+    fn crash_camera_sphere_casts_walls_and_ignores_downed_chassis() {
+        let mut phys = PhysState::default();
+        let chassis_id = RIDE_IDS.start;
+        // Downed bike chassis directly along the rear arm must not pull the camera in.
+        assert!(phys.world.add_kinematic_box(chassis_id, [-100.0, 0.0, 60.0], HALF));
+        let crash = RideCrash {
+            pose: RidePose::default(),
+            root: Entity::PLACEHOLDER,
+            pivot: [0.0; 3],
+            angvel: [0.0; 3],
+            chassis: Some(chassis_id),
+            push_dir: [1.0, 0.0, 0.0],
+            throw_dir: [1.0, 0.0],
+        };
+        let pelvis = [0.0, 0.0, 20.0];
+        let mut cam = CrashCamera::new(&crash);
+        let mut view = Transform::from_translation(space::to_bevy([-280.0, 0.0, 125.0]));
+        for _ in 0..40 {
+            cam.update(&mut phys, pelvis, 0.016, &mut view);
+        }
+        let clear = Vec3::from_array(space::to_game(view.translation));
+        assert!(clear.x < -270.0, "chassis ignored: {clear:?}");
+        // A world wall behind the throw direction pulls the sphere-cast camera in front of it.
+        assert!(phys.world.add_static_box(501, [-145.0, 0.0, 80.0], [5.0, 80.0, 100.0]));
+        for _ in 0..40 {
+            cam.update(&mut phys, pelvis, 0.016, &mut view);
+        }
+        let clipped = Vec3::from_array(space::to_game(view.translation));
+        assert!(clipped.x > -135.0 && clipped.x < -110.0, "pulled clear of wall: {clipped:?}");
     }
 
     #[test]
