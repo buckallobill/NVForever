@@ -5841,7 +5841,7 @@ fn aim_layers_settled(a: &Animator) -> bool {
     a.layers.iter().any(|l| aim(l.tag)) && a.layers.iter().filter(|l| aim(l.tag)).all(|l| !l.is_leaving() && l.ease >= 1.0)
 }
 
-mod ride;
+pub(crate) mod ride;
 
 /// The game clock, and the real one (the player's aim runs on it while VATS mode marks).
 type TimeAndReal<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>);
@@ -5862,11 +5862,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (ride_toggle, mut last_ride_log, ride_clips), (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>),
+        (Option<Res<nvf_play::codemod_ride::RideToggle>>, Local<Option<std::time::Instant>>, Query<&ride::BasePose>),
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
@@ -6068,10 +6068,12 @@ fn drive_body(
         let mut third = false;
         if let Some(p) = pose {
             let scale = body.scale * script_scale;
+            let clip = ride_toggle.as_deref().and_then(|r| r.mounted_root())
+                .and_then(|root| ride_clips.get(root).ok());
             if third_view {
-                third = ride::pose(&mut body.third, p, scale, &mut ctx, &mut transforms);
+                third = ride::pose(&mut body.third, p, clip, scale, &mut ctx, &mut transforms);
             } else if let Some(f) = body.first.as_mut() {
-                first = ride::pose(f, p, scale, &mut ctx, &mut transforms);
+                first = ride::pose(f, p, clip, scale, &mut ctx, &mut transforms);
                 for part in &mut f.weapon_parts {
                     if let Ok(mut v) = visibility.get_mut(part.entity) {
                         *v = Visibility::Hidden;

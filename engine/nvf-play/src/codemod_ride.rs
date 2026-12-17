@@ -388,6 +388,10 @@ impl RideToggle {
             m.suspension.pitch.to_degrees(), m.suspension.vz, m.suspension.comp[0], m.suspension.comp[1], m.suspension.airborne());
     }
 
+    pub fn mounted_root(&self) -> Option<Entity> {
+        self.mounted.as_ref().filter(|_| self.enabled).map(|m| m.root)
+    }
+
     pub fn pose(&self) -> Option<RidePose> {
         self.mounted
             .as_ref()
