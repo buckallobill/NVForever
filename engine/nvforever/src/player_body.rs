@@ -2644,6 +2644,7 @@ impl Plugin for PlayerBodyPlugin {
                     .after(sync_hidden_biped_slots)
                     .before(VisibilitySystems::VisibilityPropagate),
             )
+            .add_systems(PostUpdate, ride::lock_rendered_seat.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
@@ -5924,8 +5925,8 @@ fn drive_body(
         }
         if let Some(check) = check {
             info!(
-                "mod ride: body check pelvis_up={:.3} belly_gap={:.3} knee_gap_l={:.3} knee_gap_r={:.3}",
-                check.pelvis_up, check.belly_gap, check.knee_gap_l, check.knee_gap_r
+                "mod ride: body check pelvis_up={:.3} belly_gap={:.3} knee_gap_l={:.3} knee_gap_r={:.3} leg_penetration={:.3}",
+                check.pelvis_up, check.belly_gap, check.knee_gap_l, check.knee_gap_r, check.leg_penetration
             );
         }
     };

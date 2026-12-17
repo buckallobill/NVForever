@@ -1651,7 +1651,23 @@ impl Suspension {
                     }
                     PitchMode::Wheelie => {
                         let tw = wheelie_torque(self.pitch);
-                        let alpha = (tw / i_rear) - PITCH_DAMPING * self.pitch_rate;
+                        let mut alpha = (tw / i_rear) - PITCH_DAMPING * self.pitch_rate;
+                        // At the limiter the acceleration curve cuts almost all drive.
+                        // Carry an existing lift under hard gas without starting one
+                        // at cruise, suppressing a flip or fighting weight shift.
+                        let lift = self.rel_pitch();
+                        if v >= 0.75 * top
+                            && gas >= WHEELIE_HARD_THROTTLE
+                            && brake <= 0.05
+                            && input.weight_shift.abs() < 0.25
+                            && lift > PITCH_UP_THRESHOLD
+                            && lift < 32_f32.to_radians()
+                        {
+                            let target = gas * CONSOLE_WHEELIE_DEG.to_radians();
+                            let carry = 16.0 * (target - lift) - 8.0 * self.pitch_rate;
+                            // Limit overshoot as well as resisting nose-down torque.
+                            alpha = carry.clamp(-6.0, 4.0);
+                        }
                         self.pitch_rate += alpha * h;
                         self.pitch += self.pitch_rate * h;
                         if self.pitch <= self.grade {
@@ -2220,7 +2236,8 @@ fn vibration(seconds: f32, speed: f32) -> f32 {
     IDLE_ROLL * fade * (seconds * IDLE_HZ * std::f32::consts::TAU).sin()
 }
 
-fn bike_frame_from_rotation(rotation: Quat) -> Quat {
+/// Convert the rendered bike's Bevy rotation to game-space right, forward and up.
+pub fn bike_frame_from_rotation(rotation: Quat) -> Quat {
     Quat::from_mat3(&Mat3::from_cols(
         Vec3::from_array(space::to_game(rotation * Vec3::Z)),
         Vec3::from_array(space::to_game(rotation * Vec3::X)),
@@ -3751,7 +3768,10 @@ fn bike_command(
             let target = m.suspension.grade + CONSOLE_WHEELIE_DEG.to_radians();
             m.suspension.force_wheelie(&mut m.pos.z, target);
             m.pose.pitch = m.suspension.pitch;
-            m.stunt_log_timer = 1.0;
+            info!("mod ride: wheelie pitch={:.1} balance={:.1} (console)",
+                m.suspension.rel_pitch().to_degrees(),
+                m.suspension.wheelie_balance(m.controls.weight_shift).to_degrees());
+            m.stunt_log_timer = 0.0;
             let root = m.root;
             let pos = m.pos;
             let yaw = m.yaw;
@@ -5412,6 +5432,29 @@ mod tests {
         let outcome = sweep_downed_tip(&mut phys, &mut bike, 0.0, TIP_TIME, None);
         assert_eq!(outcome, TipOutcome::BlockedRagdoll);
         assert!(bike.lean() < TIP_ANGLE, "bike tipped through ragdoll: {}", bike.lean());
+    }
+
+    #[test]
+    fn held_launch_and_console_lift_survive_the_speed_limiter() {
+        for console in [false, true] {
+            let mut s = Suspension { wheelbase_m: 1.512, ..default() };
+            let mut z = 0.0;
+            let mut speed = if console { MAX_SPEED } else { 0.0 };
+            if console {
+                s.force_wheelie(&mut z, CONSOLE_WHEELIE_DEG.to_radians());
+            }
+            for tick in 0..192 {
+                let dt = 1.0 / 64.0;
+                let out = s.step_with_pitch(&mut z, [Some(0.0); 2], PitchInput {
+                    speed, gas: 1.0, top_speed: MAX_SPEED, ..default()
+                }, 686.0, dt);
+                assert_eq!(out.flip, None, "console={console} tick={tick}");
+                speed = next_speed(speed, 1.0, 0.0, false, MAX_SPEED, dt);
+                if tick >= 64 {
+                    assert!(s.rel_pitch().to_degrees() > 15.0 && s.comp[0] == 0.0);
+                }
+            }
+        }
     }
 
     #[test]

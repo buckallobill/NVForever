@@ -10,6 +10,65 @@ pub(super) struct BodyCheck {
     pub belly_gap: f32,
     pub knee_gap_l: f32,
     pub knee_gap_r: f32,
+    pub leg_penetration: f32,
+}
+
+// Check the actual entity chains after pose edits, before propagation.
+// Animator::model_space alone cannot see edits made to ECS bones or the bike.
+pub(super) fn lock_rendered_seat(
+    ride: Option<Res<nvf_play::codemod_ride::RideToggle>>,
+    body: Res<PlayerBody>,
+    bikes: Query<&nvf_play::codemod_ride::RideMesh>,
+    parents: Query<&ChildOf>,
+    mut transforms: Query<&mut Transform>,
+    mut last_check: Local<Option<std::time::Instant>>,
+) {
+    let Some(toggle) = ride.as_deref() else { return };
+    let (Some(pose), Some(bike), Some(body)) =
+        (toggle.pose(), toggle.mounted_root(), body.body.as_ref()) else { return };
+    let rig = &body.third;
+    if !rig.seen.is_some_and(|seen| seen.body) {
+        return;
+    }
+    let a = &rig.animator;
+    let (Some(root), Some(&hip), Ok(mesh), Ok(tf)) = (
+        rig.posed_root, a.skel.by_name.get("Bip01 Pelvis"), bikes.get(bike), transforms.get(bike),
+    ) else { return };
+    let relative = |mut node: Entity, parent: Entity| -> Option<Vec3> {
+        let mut p = Vec3::ZERO;
+        while node != parent {
+            p = transforms.get(node).ok()?.transform_point(p);
+            node = parents.get(node).ok()?.parent();
+        }
+        Some(p)
+    };
+    let (Some(marker), Some(pelvis)) = (relative(mesh.rider, bike), relative(a.nodes[hip], rig.root))
+        else { return };
+    // Preserve the solved lift/back clearance in mesh coordinates. The bike is
+    // in Bevy space, the rig under WorldRoot is in game coordinates.
+    let gap = pose.bike_frame.inverse() * (root.transform_point(point(a, hip)) - pose.rider);
+    let target = rendered_pelvis_target(tf, marker, gap);
+    if let Ok(mut actual) = transforms.get_mut(rig.root) {
+        let before = actual.transform_point(pelvis);
+        let error = target - before;
+        if last_check.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+            *last_check = Some(std::time::Instant::now());
+            let local = tf.rotation.inverse()
+                * (nvf_play::space::to_bevy(before.to_array()) - tf.translation) / 70.0;
+            info!(
+                "mod ride: entity pelvis_m={local:.3?} seat_correction_m={:.3} lean_deg={:.1}",
+                error.length() / 70.0, pose.lean.to_degrees()
+            );
+        }
+        if error.length_squared() > 0.01_f32.powi(2) {
+            actual.translation += error;
+        }
+    }
+}
+
+fn rendered_pelvis_target(tf: &Transform, marker: Vec3, gap: Vec3) -> Vec3 {
+    let seat = tf.transform_point(marker) + tf.rotation * Vec3::new(gap.y, gap.z, 0.0);
+    Vec3::from_array(nvf_play::space::to_game(seat))
 }
 
 // Owned by the mesh entity, so switching bikes or unloading the mod cannot
@@ -578,8 +637,6 @@ fn pose_third_body(
     let banked = pose.bike_frame;
     // The markers already roll about the tyre contact line.
     root.rotation = banked * bind.inverse();
-    root.translation = seat_target(pose) - root.rotation * (hip * scale);
-    let inverse = affine(*root).inverse();
     let bike = root.rotation.inverse() * banked;
     let bind_posture = BindPosture::capture(a, pelvis);
 
@@ -600,6 +657,9 @@ fn pose_third_body(
         pose,
         motion,
     );
+    // Anchor the animated pelvis after the clip has rotated its ancestors.
+    root.translation = seat_target(pose) - root.rotation * (point(a, pelvis) * scale);
+    let inverse = affine(*root).inverse();
     let pre_ik = a.locals.clone();
     let legs = [
         chain(a, ["Bip01 L Thigh", "Bip01 L Calf", "Bip01 L Foot"]),
@@ -773,8 +833,6 @@ pub(super) fn pose(
 
 // The rider marker is the seat surface. Distances are in game units.
 const PELVIS_HEIGHT: f32 = 0.12 * 70.0;
-const SEAT_HALF_WIDTH: f32 = 0.10 * 70.0;
-const MAX_SLIDE: f32 = 0.025 * 70.0;
 
 // [design] Skinned rider clearance margins against the real bike mesh (metres).
 const BUTTOCK_THICKNESS: f32 = 0.11;
@@ -785,13 +843,13 @@ const BACK_SHIFT_STEP: f32 = 0.02;
 const MAX_KNEE_OPENING_DEG: f32 = 88.0;
 
 fn seat_target(pose: RidePose) -> Vec3 {
-    pose.rider + pose.bike_frame * Vec3::new(MAX_SLIDE * pose.hang_off, 0.0, PELVIS_HEIGHT)
+    pose.rider + pose.bike_frame * Vec3::Z * PELVIS_HEIGHT
 }
 
 fn clamp_seat(root: &mut Transform, hip: Vec3, pose: RidePose) {
     let local = pose.bike_frame.inverse() * (root.transform_point(hip) - pose.rider);
     let correction = Vec3::new(
-        local.x.clamp(-SEAT_HALF_WIDTH, SEAT_HALF_WIDTH) - local.x,
+        -local.x,
         0.0,
         (PELVIS_HEIGHT - local.z).max(0.0),
     );
@@ -812,20 +870,13 @@ fn bike_m_delta_to_world(pose: RidePose, delta_m: Vec3) -> Vec3 {
 /// Signed vertical clearance (metres) of the lower spine + abdomen (`ABDOMEN_THICKNESS`
 /// in front of the lower spine) above the bike's top surface. Negative = inside the bike.
 fn measure_belly_gap(surface: &BikeSurface, spine_m: Vec3, belly_fwd: Vec2) -> Option<f32> {
-    let probes = [
-        (spine_m.x, spine_m.y),
-        (
-            spine_m.x + belly_fwd.x * (0.5 * ABDOMEN_THICKNESS),
-            spine_m.y + belly_fwd.y * (0.5 * ABDOMEN_THICKNESS),
-        ),
-        (
-            spine_m.x + belly_fwd.x * ABDOMEN_THICKNESS,
-            spine_m.y + belly_fwd.y * ABDOMEN_THICKNESS,
-        ),
-        (spine_m.x + ABDOMEN_THICKNESS, spine_m.y),
-    ];
     let mut min_gap: Option<f32> = None;
-    for (x, y) in probes {
+    // Cover the underside of the abdomen between the spine and its front edge.
+    for i in 0..=16 {
+        let d = ABDOMEN_THICKNESS * i as f32 / 16.0;
+        let x = spine_m.x + d;
+        let y = spine_m.y + belly_fwd.y.min(0.0) * (d / belly_fwd.x.max(0.1))
+            .min(ABDOMEN_THICKNESS) - 0.025;
         if let Some(h) = surface.top_y(x) {
             let gap = y - h;
             min_gap = Some(min_gap.map_or(gap, |cur| cur.min(gap)));
@@ -845,13 +896,6 @@ fn push_pelvis_and_spine(
     surface: &BikeSurface,
 ) -> bool {
     let before = root.translation;
-
-    // Keep lateral hang-off slide within seat width relative to the rider marker.
-    let rel = pose.bike_frame.inverse() * (root.transform_point(pelvis_rig) - pose.rider);
-    let lateral_fix = rel.x.clamp(-SEAT_HALF_WIDTH, SEAT_HALF_WIDTH) - rel.x;
-    if lateral_fix.abs() > 1e-6 {
-        root.translation += pose.bike_frame * Vec3::new(lateral_fix, 0.0, 0.0);
-    }
 
     let pelvis_m = world_to_bike_m(pose, root.transform_point(pelvis_rig));
     let spine_m = spine_rig.map(|(p, fwd)| (world_to_bike_m(pose, root.transform_point(p)), fwd));
@@ -913,16 +957,19 @@ fn leg_lateral_deficit(
     ankle_m: Vec3,
     side: f32,
 ) -> f32 {
-    let samples = [
-        hip_m.lerp(knee_m, 0.5),
-        knee_m,
-        knee_m.lerp(ankle_m, 0.5),
-    ];
+    // Sample both links at roughly 2 cm intervals. Taper the calf at
+    // the boot so the ball of the foot can still rest on the peg.
     let mut max_def = 0.0_f32;
-    for q in samples {
-        let hw = surface.half_width_at(q.x, q.y, LEG_CLEARANCE);
+    for i in 1..=40 {
+        let t = i as f32 / 20.0;
+        let q = if i <= 20 { hip_m.lerp(knee_m, t) } else { knee_m.lerp(ankle_m, t - 1.0) };
+        let radius = LEG_CLEARANCE * ((2.0 - t) * 3.0).clamp(0.6, 1.0);
+        let hw = surface.half_width_at(q.x, q.y, radius);
         if hw > 0.0 {
-            max_def = max_def.max(hw + LEG_CLEARANCE - side * q.z);
+            // A thigh crossing the seat edge has a round cross section.
+            let above = (q.y - surface.top_y(q.x).unwrap_or(q.y)).max(0.0);
+            let lateral = (radius * radius - above * above).max(0.0).sqrt();
+            max_def = max_def.max(hw + lateral - side * q.z);
         }
     }
     max_def
@@ -957,7 +1004,14 @@ fn measure_body_check(
         let hw = surface.half_width_at(knee_m.x, knee_m.y, LEG_CLEARANCE);
         side * knee_m.z - (hw + LEG_CLEARANCE)
     };
+    let leg_penetration = legs.into_iter().zip([-1.0, 1.0])
+        .filter_map(|(leg, side)| {
+            let [hip, knee, ankle] = leg?.map(|i| world_to_bike_m(pose, root.transform_point(point(a, i))));
+            Some(leg_lateral_deficit(surface, hip, knee, ankle, side))
+        })
+        .fold(0.0_f32, f32::max);
     BodyCheck {
+        leg_penetration,
         pelvis_up,
         belly_gap,
         knee_gap_l: knee_gap(legs[0], -1.0),
@@ -1003,52 +1057,43 @@ fn plant_foot_with_clearance(
     if let Some(surface) = surface {
         let [start, joint, tip] = leg.map(|i| point(a, i));
         let hip_m = world_to_bike_m(pose, root.transform_point(start));
-        let eval = |angle: f32, target: Vec3| -> (f32, f32) {
+        let eval = |angle: f32, target: Vec3| {
             let pole = knee_pole_dir(bike, side, angle);
-            let (k_rig, a_rig) = crate::codemod_anim_ik::solve_two_bone_ik(
-                start,
-                joint,
-                tip,
-                target,
-                Some(start + pole),
+            let (k, foot) = crate::codemod_anim_ik::solve_two_bone_ik(
+                start, joint, tip, target, Some(start + pole),
             );
-            let knee_m = world_to_bike_m(pose, root.transform_point(k_rig));
-            let ankle_m = world_to_bike_m(pose, root.transform_point(a_rig));
-            let leg_def = leg_lateral_deficit(surface, hip_m, knee_m, ankle_m, side);
-            let knee_hw = surface.half_width_at(knee_m.x, knee_m.y, LEG_CLEARANCE);
-            let knee_def = if knee_hw > 0.0 {
-                (knee_hw + LEG_CLEARANCE - side * knee_m.z).max(0.0)
-            } else {
-                0.0
-            };
-            (leg_def, knee_def)
+            let local = |p| world_to_bike_m(pose, root.transform_point(p));
+            leg_lateral_deficit(surface, hip_m, local(k), local(foot), side)
         };
-        let (base_def, _) = eval(base_opening, ankle_target);
-        if base_def > 1e-4 {
-            let max_opening = MAX_KNEE_OPENING_DEG.to_radians();
-            let (max_def, max_knee_def) = eval(max_opening, ankle_target);
-            if max_def <= 1e-4 {
-                // Bisect for the smallest outward opening that clears the bike body
-                // so the knees stay snug against the tank without passing into it.
-                let mut lo = base_opening;
-                let mut hi = max_opening;
-                for _ in 0..10 {
-                    let mid = 0.5 * (lo + hi);
-                    if eval(mid, ankle_target).0 <= 1e-4 {
-                        hi = mid;
-                    } else {
-                        lo = mid;
+        // Width can change non-monotonically as the knee sweeps across
+        // the tank. Prefer the peg, then try small outward boot offsets.
+        let peg_target = ankle_target;
+        let outward = bike * Vec3::X * (side * 70.0 / root.scale.x.max(1e-4));
+        let mut best = f32::INFINITY;
+        'search: for step in 0..=8 {
+            let target = peg_target + outward * (step as f32 * 0.01);
+            let mut lo = base_opening;
+            for i in 0..=12 {
+                let angle = base_opening
+                    + (MAX_KNEE_OPENING_DEG.to_radians() - base_opening) * i as f32 / 12.0;
+                let deficit = eval(angle, target);
+                if deficit < best {
+                    best = deficit;
+                    opening = angle;
+                    ankle_target = target;
+                }
+                if deficit <= 1e-4 {
+                    for _ in 0..6 {
+                        let mid = (lo + opening) * 0.5;
+                        if eval(mid, target) <= 1e-4 {
+                            opening = mid;
+                        } else {
+                            lo = mid;
+                        }
                     }
+                    break 'search;
                 }
-                opening = hi;
-            } else {
-                opening = max_opening;
-                // Fallback if the peg itself sits inside a wide hull: nudge the foot
-                // target laterally outward just enough for the knee to clear.
-                if max_knee_def > 1e-4 {
-                    let inv_scale = 1.0 / root.scale.x.max(1e-4);
-                    ankle_target += bike * Vec3::X * (side * max_knee_def * 70.0 * inv_scale);
-                }
+                lo = angle;
             }
         }
     }
@@ -1395,7 +1440,7 @@ fn feet_follow_exported_pegs_with_knees_forward() {
         let peg = Vec3::new(lateral - 0.005, 0.0725, -0.5423) * 70.0;
         let mut neutral_knee_x = 0.0;
         for hang_off in [0.0, -1.0, 1.0] {
-            let hip = Vec3::new(side * 7.0 + MAX_SLIDE * hang_off, 0.0, PELVIS_HEIGHT);
+            let hip = Vec3::new(side * 7.0, 0.0, PELVIS_HEIGHT);
             let skel = PreparedSkeleton {
                 names: ["root", "hip", "knee", "ankle", "toe"]
                     .iter()
@@ -1660,7 +1705,7 @@ fn pelvis_stays_on_seat_in_both_turns_and_upright() {
         clamp_seat(&mut root, hip, pose);
         let local = frame.inverse() * (root.transform_point(hip) - pose.rider) / 70.0;
         assert!(local.z >= 0.12 - 1e-6 && local.x.abs() <= 0.10);
-        assert!((local.x - hang_off * 0.025).abs() < 1e-6);
+        assert!(local.x.abs() < 1e-6);
 
         // Simulate a later layer moving the hip below and beyond the seat.
         root.translation += frame * Vec3::new(20.0 * hang_off, 0.0, -10.0);
@@ -1717,6 +1762,70 @@ fn rider_test_skeleton() -> Arc<PreparedSkeleton> {
             .collect(),
         ..default()
     })
+}
+
+#[test]
+fn leg_probes_catch_a_narrow_obstruction_between_midpoint_and_ankle() {
+    let surface = BikeSurface::from_mesh(
+        &Mesh::from(Cuboid::new(0.04, 0.10, 0.44)),
+        Affine3A::from_translation(Vec3::new(0.10, 0.40, 0.0)),
+    ).unwrap();
+    for side in [-1.0, 1.0] {
+        let hip = Vec3::new(0.0, 1.0, side * 0.10);
+        let knee = Vec3::new(0.40, 0.70, side * 0.24);
+        let ankle = Vec3::new(0.0, 0.30, side * 0.24);
+        assert!(leg_lateral_deficit(&surface, hip, knee, ankle, side) > 0.02);
+        let outside = Vec3::Z * (side * 0.10);
+        assert_eq!(leg_lateral_deficit(&surface, hip, knee + outside, ankle + outside, side), 0.0);
+    }
+}
+
+#[test]
+fn pelvis_in_mesh_coordinates_is_invariant_at_38_degrees() {
+    let skel = rider_test_skeleton();
+    let surface = BikeSurface::from_mesh(
+        &Mesh::from(Cuboid::new(1.8, 0.858, 0.28)),
+        Affine3A::from_translation(Vec3::Y * 0.429),
+    ).unwrap();
+    let marker = Vec3::new(-0.43, 0.858, 0.0);
+    let origin = Vec3::new(-73600.0, 8780.0, -3410.0);
+    let solve = |degrees: f32| {
+        let lean = degrees.to_radians();
+        let facing = Quat::from_rotation_z(0.38) * Quat::from_rotation_x(0.12);
+        let rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 + 0.38)
+            * Quat::from_rotation_z(0.12) * Quat::from_rotation_x(-lean);
+        let world = |p: Vec3| Vec3::from_array(nvf_play::space::to_game(p));
+        let at = |p: Vec3| world(origin + rotation * (p * 70.0));
+        let pose = RidePose {
+            bike_origin: world(origin),
+            rider: at(marker),
+            bike_frame: nvf_play::codemod_ride::bike_frame_from_rotation(rotation),
+            lean,
+            hang_off: -degrees / 38.0,
+            speed_fraction: 1.0,
+            pegs: [-0.23, 0.23].map(|z| Some(at(Vec3::new(-0.2, 0.35, z)))),
+            grips: [-0.225, 0.225].map(|z| Some(at(Vec3::new(0.36, 1.13, z)))),
+            ..default()
+        };
+        let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; 29], None);
+        let mut root = Transform::IDENTITY;
+        assert!(pose_third_body(&mut a, &mut root, pose, None, None, 1.0,
+            facing, life(pose), Some(&surface)).0);
+        // Undo the independently built glTF root, not RidePose's body-check frame.
+        let hip_world = root.transform_point(point(&a, 2));
+        let mesh = Transform { translation: origin, rotation, scale: Vec3::splat(70.0) };
+        let gap = pose.bike_frame.inverse() * (hip_world - pose.rider);
+        let target = rendered_pelvis_target(&mesh, marker, gap);
+        assert!(target.distance(hip_world) < 0.005 * 70.0);
+        let pelvis = nvf_play::space::to_bevy(hip_world.to_array());
+        rotation.inverse() * (pelvis - origin) / 70.0
+    };
+    let upright = solve(0.0);
+    assert!(upright.distance(marker + Vec3::Y * 0.12) < 0.005);
+    for bank in [-38.0, 38.0] {
+        let leaned = solve(bank);
+        assert!(leaned.distance(upright) < 0.005, "{bank}: {leaned:?} vs {upright:?}");
+    }
 }
 
 #[test]
