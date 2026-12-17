@@ -2,7 +2,7 @@
 //! pose. As with Phase 2D, the character controller follows a world-space hold,
 //! so neither the player nor the camera becomes a child of the mod's scene.
 
-use crate::activate::{pick, Target};
+use crate::activate::{outcome::Action, pick, Target, Targeted};
 use crate::bindings::{Control, ControlInput};
 use crate::codemod_p2b::{movement_axes, ControlConsumeState};
 use crate::codemod_p2d::{find_safe_dismount_spot, place_dismounted_player};
@@ -3361,7 +3361,7 @@ impl Bikes<'_, '_> {
         target: &Target,
         ride: &RideToggle,
         phys: &mut PhysState,
-    ) -> Option<Entity> {
+    ) -> Option<(Entity, f32)> {
         let (eye, dir) = Crosshair::ray(view.crosshair.as_ref(), player.eye(), player.look_dir());
         let mut filter = fnv_phys::Filter::default();
         filter.exclude_layers.insert(fnv_phys::layers::TRIGGER);
@@ -3398,7 +3398,7 @@ impl Bikes<'_, '_> {
                 ) {
                     if d < nearest {
                         nearest = d;
-                        chosen = Some(root);
+                        chosen = Some((root, d));
                     }
                 }
             }
@@ -3754,16 +3754,18 @@ fn activate(
     mut ride: ResMut<RideToggle>,
     bikes: Bikes,
     mut rider: Rider,
-    target: Res<Target>,
+    mut target: ResMut<Target>,
 ) -> bool {
-    if !input.just_pressed(Control::Activate) {
-        return false;
-    }
+    let pressed = input.just_pressed(Control::Activate);
     if ride.mounted.is_some() {
+        if !pressed {
+            return false;
+        }
         rider.dismount(&mut ride);
         return true;
     }
-    if rider.seat.hold.is_some()
+    if rider.vehicle_took_seat()
+        || rider.seat.hold.is_some()
         || rider.seat.on.is_some()
         || rider.seat.moved_away
         || rider.player_blocked()
@@ -3774,9 +3776,24 @@ fn activate(
     else {
         return false;
     };
-    let Some(root) = bikes.pick(player, &rider.view, &target, &ride, phys) else {
+    let Some((root, distance)) = bikes.pick(player, &rider.view, &target, &ride, phys) else {
         return false;
     };
+    if !pressed {
+        // find_target refreshes the native pick each frame before this system.
+        // A newly spawned mesh may not have a chassis until the first physics tick.
+        target.0 = Some(Targeted {
+            form_id: ride.chassis.get(&root).copied().unwrap_or_default(),
+            name: "Motorcycle".into(),
+            action: Action::Custom("Ride".into()),
+            distance,
+            source: pick::Source::Bounds,
+            crime: false,
+            empty: false,
+            through: None,
+        });
+        return false;
+    }
     mount(
         &mut ride,
         &bikes,
@@ -4129,8 +4146,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn owner_drive_activate_after_spawn() {
+    fn aimed_owner_bike() -> (App, Entity) {
         let (mut app, root) = owner_drive_scene();
         app.init_resource::<PlayerControl>()
             .init_resource::<Target>()
@@ -4160,6 +4176,39 @@ mod tests {
             InheritedVisibility::VISIBLE,
             Visibility::Inherited,
         ));
+        (app, root)
+    }
+
+    #[test]
+    fn parked_bike_pick_shows_bound_ride_prompt() {
+        let (mut app, root) = aimed_owner_bike();
+        app.update();
+        let w = app.world();
+        let hit = w.resource::<Target>().0.as_ref().unwrap();
+        assert_eq!(hit.form_id, w.resource::<RideToggle>().chassis[&root]);
+        assert!(hit.prompted());
+        let bindings = w.resource::<crate::bindings::Bindings>();
+        let sim = crate::sim::SimState::over_placed([]);
+        let prompt = crate::reticle::Prompt::bound(hit, &sim, Some(bindings));
+        assert_eq!(prompt.action, "Ride");
+        assert_eq!(prompt.name, "Motorcycle");
+        assert_eq!(prompt.key, bindings.prompt(Control::Activate));
+
+        // Stand in for find_target picking a nearer reference on the next frame.
+        let mut nearer = hit.clone();
+        nearer.form_id = 501;
+        nearer.distance = 1.0;
+        nearer.action = Action::Open;
+        nearer.name = "Door".into();
+        app.world_mut().resource_mut::<Target>().0 = Some(nearer.clone());
+        app.update();
+        assert_eq!(app.world().resource::<Target>().0.as_ref(), Some(&nearer));
+    }
+
+    #[test]
+    fn owner_drive_activate_after_spawn() {
+        let (mut app, root) = aimed_owner_bike();
+        let w = app.world_mut();
         assert!(w.resource_mut::<PhysState>().world.add_static_box(
             501,
             [0., -60., 40.],
