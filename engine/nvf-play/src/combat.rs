@@ -1140,6 +1140,21 @@ pub struct HitFeedback {
     /// Health the player lost to hits since the screen's blood last looked, each with
     /// the player's maximum (`crate::screen_splatter`'s hurt splats).
     pub player_hurt: Vec<(f32, f32)>,
+    /// Melee blows and blasts on the player that may throw them off the bike
+    /// (`crate::codemod_ride::knock_off`), at most `RIDE_KNOCKS_KEPT`.
+    pub ride_knocks: Vec<crate::codemod_ride::RideKnock>,
+}
+
+/// Queues `knock` for the ride, the oldest dropped past `RIDE_KNOCKS_KEPT`; only hits
+/// strong enough to throw a rider off are kept.
+fn queue_ride_knock(feedback: &mut HitFeedback, knock: crate::codemod_ride::RideKnock) {
+    if !knock.knocks_off() {
+        return;
+    }
+    if feedback.ride_knocks.len() >= crate::codemod_ride::RIDE_KNOCKS_KEPT {
+        feedback.ride_knocks.remove(0);
+    }
+    feedback.ride_knocks.push(knock);
 }
 
 /// A hit the player took, for the flinch rule (`damage::staggers`).
@@ -7714,6 +7729,18 @@ fn actor_attacks(
         }
         // A living actor struck (the player too) is pushed back by the knockback; not the
         // player in god mode (`tgm`), which captures and smoke tests keep in place.
+        // A strong blow, a power attack or a large creature's throws the player off the
+        // bike (`crate::codemod_ride`); one the guard stopped does not.
+        if b.target == FormId::PLAYER_REF && (!blocked || guard_broken) && r.as_ref().is_some_and(|r| !r.died && !r.knocked_out) {
+            // A power attack, as the guard reads it (`ActorStrike::anim`).
+            let power_attack = b.anim.is_some();
+            let large = b.creature_damage.is_some_and(|d| d >= crate::codemod_ride::KNOCK_LARGE_CREATURE_DAMAGE);
+            let force = d.dealt * if power_attack { POWER_PUSH } else { 1.0 };
+            queue_ride_knock(
+                &mut feedback,
+                crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Melee, dir: b.dir, force, heavy: power_attack || large, knockdown: false },
+            );
+        }
         if r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.knocked_out) {
             let agility = actor_av(script.as_deref_mut(), &mut sim, b.target, fnv_game::actor_values::AGILITY).unwrap_or(5.0);
             let force = damage::knockback_force(&c.rules, d.dealt, agility);
@@ -8696,6 +8723,14 @@ fn fly(
                 // No Knockdowns and for the player seated or talking.
                 let shove = [b.push[0] * BLAST_KNOCKDOWN_SPEED, b.push[1] * BLAST_KNOCKDOWN_SPEED, b.push[2].max(0.0) * BLAST_KNOCKDOWN_SPEED + BLAST_KNOCKDOWN_SPEED * fnv_game::unconscious::PUSH_LIFT];
                 let down = rolled && script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| rt.game.knock_down(target, info.attacker, shove));
+                // A blast that would lay the player down throws them off the bike
+                // (`crate::codemod_ride`; the rules refuse the knockdown while seated).
+                if target == FormId::PLAYER_REF && rolled && !r.died {
+                    queue_ride_knock(
+                        &mut feedback,
+                        crate::codemod_ride::RideKnock { kind: crate::codemod_ride::KnockKind::Explosion, dir: b.push, force: b.force, heavy: false, knockdown: true },
+                    );
+                }
                 if down {
                     stats.knockdowns += 1;
                     // Laid down, it does not also stagger from the limbs the blast crippled.

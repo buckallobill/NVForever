@@ -1115,7 +1115,7 @@ impl Plugin for CodemodRidePlugin {
                 FixedUpdate,
                 (
                     register_parked,
-                    (step_parked, step_downed, drive, sync_chassis)
+                    (step_parked, step_downed, knock_off.run_if(resource_exists::<PlayerControl>), drive, sync_chassis)
                         .chain()
                         .run_if(enabled),
                 )
@@ -2195,10 +2195,153 @@ fn equivalent_fall_height(speed: f32, gravity: f32) -> f32 {
     speed * speed / (2.0 * gravity)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CrashKind {
     Impact,
     Flip(FlipKind),
+    Knock(RideKnock),
+}
+
+/// What knocked the rider off: a melee blow or an explosion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KnockKind {
+    Melee,
+    Explosion,
+}
+
+impl KnockKind {
+    fn name(self) -> &'static str {
+        match self {
+            KnockKind::Melee => "melee",
+            KnockKind::Explosion => "explosion",
+        }
+    }
+}
+
+/// A hit on the player that may throw them off the bike (queued by `crate::combat` in
+/// `HitFeedback::ride_knocks`, read by [`knock_off`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RideKnock {
+    pub kind: KnockKind,
+    /// The way the hit pushes (game space): away from the attacker or the blast centre.
+    pub dir: [f32; 3],
+    /// Melee: the blow's damage (power attacks scaled up); explosion: the EXPL force.
+    pub force: f32,
+    /// Melee: a power attack or a blow from a large creature.
+    pub heavy: bool,
+    /// Explosion: the vanilla knockdown rule would lay the player down.
+    pub knockdown: bool,
+}
+
+// [design] A melee blow this strong throws the rider off; weaker ones (and every shot) do not.
+pub const KNOCK_MELEE_DAMAGE: f32 = 15.0;
+// [design] A creature blow at least this strong counts as a large creature's
+// (deathclaw, giant radscorpion...): no body size reaches the combat code.
+pub const KNOCK_LARGE_CREATURE_DAMAGE: f32 = 25.0;
+// [design] The rider's throw: horizontal and upward speed (u/s) from a base plus a share
+// of the force, capped. Explosions launch higher and further than blows.
+const KNOCK_MELEE_BASE: f32 = 260.0;
+const KNOCK_MELEE_PER_FORCE: f32 = 6.0;
+const KNOCK_MELEE_MAX: f32 = 700.0;
+const KNOCK_MELEE_UP: f32 = 140.0;
+const KNOCK_MELEE_UP_PER_FORCE: f32 = 1.5;
+const KNOCK_BLAST_BASE: f32 = 420.0;
+const KNOCK_BLAST_PER_FORCE: f32 = 1.0;
+const KNOCK_BLAST_MAX: f32 = 1400.0;
+const KNOCK_BLAST_UP: f32 = 380.0;
+const KNOCK_BLAST_UP_PER_FORCE: f32 = 0.8;
+const KNOCK_UP_MAX: f32 = 1000.0;
+// [design] Tumble away from the hit, rad/s; and the share of the rider's push the bike gets.
+const KNOCK_SPIN: f32 = 5.0;
+const KNOCK_BIKE_SHARE: f32 = 0.5;
+// [design] At most this many knocks wait for the ride (none read them with the mod off).
+pub const RIDE_KNOCKS_KEPT: usize = 4;
+
+impl RideKnock {
+    /// Whether this hit throws a mounted rider off.
+    pub fn knocks_off(&self) -> bool {
+        match self.kind {
+            KnockKind::Melee => melee_knocks_off(self.force, self.heavy),
+            KnockKind::Explosion => self.knockdown && self.force.is_finite(),
+        }
+    }
+
+    /// Unit horizontal push direction, if any.
+    fn push_dir(&self) -> Option<Vec3> {
+        Vec3::from_array(self.dir).with_z(0.0).try_normalize()
+    }
+}
+
+/// A melee blow throws the rider off when heavy (power attack, large creature) or strong.
+pub fn melee_knocks_off(damage: f32, heavy: bool) -> bool {
+    heavy || (damage.is_finite() && damage >= KNOCK_MELEE_DAMAGE)
+}
+
+/// The push (u/s) a knock gives the rider on top of the bike's own motion.
+fn knock_impulse(knock: &RideKnock, fallback: Vec3) -> Vec3 {
+    let dir = knock.push_dir().unwrap_or(fallback);
+    let force = if knock.force.is_finite() { knock.force.max(0.0) } else { 0.0 };
+    let (h, up) = match knock.kind {
+        KnockKind::Melee => (
+            (KNOCK_MELEE_BASE + KNOCK_MELEE_PER_FORCE * force).min(KNOCK_MELEE_MAX),
+            KNOCK_MELEE_UP + KNOCK_MELEE_UP_PER_FORCE * force,
+        ),
+        KnockKind::Explosion => (
+            (KNOCK_BLAST_BASE + KNOCK_BLAST_PER_FORCE * force).min(KNOCK_BLAST_MAX),
+            KNOCK_BLAST_UP + KNOCK_BLAST_UP_PER_FORCE * force,
+        ),
+    };
+    dir * h + Vec3::Z * up.min(KNOCK_UP_MAX)
+}
+
+fn knock_throw(
+    bike_pos: Vec3,
+    rider_pivot: Vec3,
+    bike_linvel: Vec3,
+    bike_angvel: Vec3,
+    forward: Vec3,
+    knock: &RideKnock,
+) -> CrashKinematics {
+    let fallback = forward.with_z(0.0).try_normalize().unwrap_or(Vec3::X);
+    let impulse = knock_impulse(knock, fallback);
+    let mut throw_vel = bike_linvel + bike_angvel.cross(rider_pivot - bike_pos) + impulse;
+    if throw_vel.length() > CRASH_MAX_SPEED {
+        throw_vel = throw_vel.clamp_length_max(CRASH_MAX_SPEED);
+    }
+    // Head goes over first, away from the hit (as `crash_throw`'s pitch about left-of-travel).
+    let away = impulse.with_z(0.0).try_normalize().unwrap_or(fallback);
+    let spin = Vec3::Z.cross(away) * KNOCK_SPIN;
+    CrashKinematics {
+        throw_vel,
+        angvel: bike_angvel + spin,
+        pivot: rider_pivot,
+    }
+}
+
+/// The downed bike's slide after a knock: its own ground velocity plus a share of the
+/// rider's push, as (speed, slip about `yaw`), and the side it tips to (+1 left).
+fn knock_bike_shove(yaw: f32, bike_linvel: Vec3, knock: &RideKnock) -> (f32, f32, f32) {
+    let forward = Quat::from_rotation_z(yaw) * Vec3::X;
+    let impulse = knock_impulse(knock, forward).with_z(0.0) * KNOCK_BIKE_SHARE;
+    let v = bike_linvel.with_z(0.0) + impulse;
+    let speed = v.length();
+    let slip = if speed > 1e-3 { wrap_angle(v.y.atan2(v.x) - yaw) } else { 0.0 };
+    let left = Vec3::Z.cross(forward);
+    let side = if impulse.dot(left) >= 0.0 { 1.0 } else { -1.0 };
+    (speed, slip, side)
+}
+
+/// The console's simulated hit: a melee blow from an attacker at `(dx, dy)` (game
+/// units from the rider), its damage `force`; or an explosion centred there with EXPL
+/// force `force`, which the console always lets past the vanilla knockdown roll.
+fn console_knock(blast: bool, dx: f32, dy: f32, force: f32) -> RideKnock {
+    RideKnock {
+        kind: if blast { KnockKind::Explosion } else { KnockKind::Melee },
+        dir: [-dx, -dy, 0.0],
+        force,
+        heavy: false,
+        knockdown: blast,
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3008,6 +3151,17 @@ fn crash_mounted(
             }
             flip_crash_throw(m.pos, m.pose.rider, pre_linvel, pre_angvel, forward, kind)
         }
+        CrashKind::Knock(knock) => {
+            let d = knock.push_dir().unwrap_or(forward);
+            info!(
+                "mod ride: knocked off by {} force={:.1} dir=[{:.2},{:.2}]",
+                knock.kind.name(),
+                knock.force,
+                d.x,
+                d.y
+            );
+            knock_throw(m.pos, m.pose.rider, pre_linvel, pre_angvel, forward, &knock)
+        }
     };
     info!(
         "mod ride: crash lost={lost:.1} throw=[{:.1},{:.1},{:.1}]",
@@ -3071,6 +3225,13 @@ fn crash_mounted(
         }
     }
     let start_lean = wrap_angle(start_lean);
+    let (speed, slip, target_lean) = match crash_kind {
+        CrashKind::Knock(knock) => {
+            let (speed, slip, side) = knock_bike_shove(m.yaw, pre_linvel, &knock);
+            (speed, slip, side * TIP_ANGLE)
+        }
+        _ => (m.speed, m.slip, tip_side(start_lean) * TIP_ANGLE),
+    };
     let steering = m.steering;
     let mut suspension = m.suspension;
     suspension.pitch = suspension.grade + wrap_angle(suspension.pitch - suspension.grade);
@@ -3082,10 +3243,10 @@ fn crash_mounted(
         DownedBike {
             pos: m.pos,
             yaw: m.yaw,
-            speed: m.speed,
-            slip: m.slip,
+            speed,
+            slip,
             start_lean,
-            target_lean: tip_side(start_lean) * TIP_ANGLE,
+            target_lean,
             tip_elapsed: 0.0,
             suspension,
             spin: m.wheel_spin[1],
@@ -3095,6 +3256,67 @@ fn crash_mounted(
         },
     );
     steering
+}
+
+/// Throws the mounted rider off by `knock` through the crash path; false when not
+/// mounted or the hit is too weak.
+fn knock_mounted(ride: &mut RideToggle, rider: &mut Rider, knock: RideKnock) -> bool {
+    if !knock.knocks_off() {
+        return false;
+    }
+    let Some(m) = ride.mounted.as_ref() else {
+        return false;
+    };
+    let pre_yaw = m.yaw;
+    let pre_speed = m.speed;
+    let pre_linvel =
+        bike_horizontal_velocity(m.yaw, m.slip, m.speed, m.flight_yaw) + Vec3::Z * m.suspension.vz;
+    let pre_angvel = bike_angular_velocity(m.yaw, m.yaw_rate, m.bank.velocity, m.pitch_rate);
+    let start_lean = m.pose.lean;
+    let lost = pre_linvel.length();
+    if let Some((node, rest)) = crash_mounted(
+        ride,
+        &mut rider.seat,
+        rider.player.as_deref_mut(),
+        rider.phys.as_deref_mut(),
+        rider.script.as_deref_mut(),
+        rider.fell.as_deref_mut(),
+        pre_yaw,
+        pre_speed,
+        pre_linvel,
+        pre_angvel,
+        start_lean,
+        lost,
+        CrashKind::Knock(knock),
+    ) {
+        rider.commands.queue(move |world: &mut World| {
+            if let Some(mut tf) = world.get_mut::<Transform>(node) {
+                tf.rotation = rest;
+            }
+        });
+    }
+    true
+}
+
+/// The hits combat queued for the ride: the first that throws a mounted rider off does.
+fn knock_off(
+    mut ride: ResMut<RideToggle>,
+    mut rider: Rider,
+    feedback: Option<ResMut<crate::combat::HitFeedback>>,
+) {
+    let Some(mut feedback) = feedback else { return };
+    if feedback.ride_knocks.is_empty() {
+        return;
+    }
+    let knocks = std::mem::take(&mut feedback.ride_knocks);
+    for knock in knocks {
+        if ride.mounted.is_none() {
+            break;
+        }
+        if knock_mounted(&mut ride, &mut rider, knock) {
+            break;
+        }
+    }
 }
 
 fn step_downed(
@@ -4454,6 +4676,27 @@ fn bike_command(
             }
             format!("bike: crashed at {lost:.1} u/s")
         }
+        [kind @ ("hit" | "blast"), dx, dy, force] => {
+            let usage = "bike hit|blast <dx> <dy> <force>";
+            let (Ok(dx), Ok(dy), Ok(force)) =
+                (dx.parse::<f32>(), dy.parse::<f32>(), force.parse::<f32>())
+            else {
+                return usage.into();
+            };
+            if !dx.is_finite() || !dy.is_finite() || !force.is_finite() || force < 0.0 {
+                return usage.into();
+            }
+            if ride.mounted.is_none() {
+                return "bike: not mounted".into();
+            }
+            let knock = console_knock(*kind == "blast", dx, dy, force);
+            if knock_mounted(&mut ride, &mut rider, knock) {
+                format!("bike: knocked off by {} force={force:.1}", knock.kind.name())
+            } else {
+                format!("bike: {} force={force:.1} too weak, still mounted", knock.kind.name())
+            }
+        }
+        [kind @ ("hit" | "blast"), ..] => format!("bike {kind} <dx> <dy> <force>"),
         ["speed"] => {
             let top = ride.speed_limit.unwrap_or(MAX_SPEED);
             let (low, high) = (TURN_LOW.to_degrees(), TURN_HIGH.to_degrees());
@@ -4494,7 +4737,7 @@ fn bike_command(
                 "bike: mounted={mounted} speed={speed:.1} u/s yaw={degrees:.1} deg collider={id}"
             )
         }
-        _ => "bike mount | dismount | wheelie | launch <speed> <up> | crash | speed [u/s] | cam <yaw_deg> [dist_m] | status (controls: Attack=gas, Block/Zoom=brake/reverse, A/D=steer, W/S=lean forward/back)".into(),
+        _ => "bike mount | dismount | wheelie | launch <speed> <up> | crash | hit <dx> <dy> <force> | blast <dx> <dy> <force> | speed [u/s] | cam <yaw_deg> [dist_m] | status (controls: Attack=gas, Block/Zoom=brake/reverse, A/D=steer, W/S=lean forward/back)".into(),
     }
 }
 
@@ -4507,6 +4750,100 @@ fn consume_activate(In(handled): In<bool>, mut consumed: ResMut<ControlConsumeSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn knock_vel(knock: &RideKnock) -> Vec3 {
+        // Bike at rest, facing +X; rider pivot above the bike.
+        knock_throw(Vec3::ZERO, Vec3::new(0.0, 0.0, 60.0), Vec3::ZERO, Vec3::ZERO, Vec3::X, knock)
+            .throw_vel
+    }
+
+    #[test]
+    fn knock_melee_from_left_throws_rider_right() {
+        // Facing +X, left is +Y: an attacker 80 u to the left.
+        let knock = console_knock(false, 0.0, 80.0, 30.0);
+        assert!(knock.knocks_off());
+        let v = knock_vel(&knock);
+        assert!(v.y < -200.0, "thrown right (-Y): {v:?}");
+        assert!(v.x.abs() < 1.0, "no fore/aft push: {v:?}");
+        assert!(v.z > 0.0);
+        // The bike slides right too and tips onto its right side.
+        let (speed, slip, side) = knock_bike_shove(0.0, Vec3::ZERO, &knock);
+        assert!(speed > 0.0);
+        assert!((slip + FRAC_PI_2).abs() < 1e-3, "slip {slip}");
+        assert_eq!(side, -1.0);
+    }
+
+    #[test]
+    fn knock_explosion_behind_launches_forward_and_up_more_than_melee() {
+        let blast = console_knock(true, -100.0, 0.0, 30.0);
+        let melee = console_knock(false, -100.0, 0.0, 30.0);
+        assert!(blast.knocks_off() && melee.knocks_off());
+        let (vb, vm) = (knock_vel(&blast), knock_vel(&melee));
+        assert!(vb.x > 0.0 && vm.x > 0.0, "forward: {vb:?} {vm:?}");
+        assert!(vb.x > vm.x, "further: {vb:?} vs {vm:?}");
+        assert!(vb.z > vm.z, "higher: {vb:?} vs {vm:?}");
+        assert!(vb.y.abs() < 1.0);
+    }
+
+    #[test]
+    fn knock_adds_bike_momentum() {
+        let knock = console_knock(false, 0.0, 80.0, 30.0);
+        let still = knock_vel(&knock);
+        let moving = knock_throw(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 60.0),
+            Vec3::new(600.0, 0.0, 0.0),
+            Vec3::ZERO,
+            Vec3::X,
+            &knock,
+        )
+        .throw_vel;
+        assert!((moving.x - still.x - 600.0).abs() < 1e-3);
+        assert!((moving.y - still.y).abs() < 1e-3);
+    }
+
+    #[test]
+    fn knock_weak_hit_keeps_rider_mounted() {
+        assert!(!console_knock(false, 0.0, 80.0, 8.0).knocks_off());
+        assert!(!melee_knocks_off(KNOCK_MELEE_DAMAGE - 0.1, false));
+        assert!(melee_knocks_off(KNOCK_MELEE_DAMAGE, false));
+        // A weak power attack or a large creature's blow still does.
+        assert!(melee_knocks_off(5.0, true));
+        // A blast the vanilla rule would not lay down does not.
+        let blast = RideKnock { knockdown: false, ..console_knock(true, -100.0, 0.0, 500.0) };
+        assert!(!blast.knocks_off());
+    }
+
+    #[test]
+    fn knock_queue_from_combat_crashes_the_mounted_rider() {
+        let (mut app, root) = aimed_owner_bike();
+        app.init_resource::<crate::combat::HitFeedback>();
+        assert_eq!(console_reply(app.world_mut(), "mount".into()), "bike: mounted");
+        assert_eq!(
+            console_reply(app.world_mut(), "hit 0 80 8".into()),
+            "bike: melee force=8.0 too weak, still mounted"
+        );
+        assert!(app.world().resource::<RideToggle>().mounted.is_some());
+        app.world_mut()
+            .resource_mut::<crate::combat::HitFeedback>()
+            .ride_knocks
+            .push(console_knock(false, 0.0, 80.0, 8.0));
+        let _ = app.world_mut().run_system_cached(knock_off);
+        assert!(app.world().resource::<RideToggle>().mounted.is_some(), "weak hit keeps the rider on");
+        // A strong blow from the bike's own left (this scene's bike does not face +X).
+        let yaw = app.world().resource::<RideToggle>().mounted.as_ref().unwrap().yaw;
+        let left = Quat::from_rotation_z(yaw) * Vec3::Y * 80.0;
+        app.world_mut()
+            .resource_mut::<crate::combat::HitFeedback>()
+            .ride_knocks
+            .push(console_knock(false, left.x, left.y, 40.0));
+        let _ = app.world_mut().run_system_cached(knock_off);
+        let ride = app.world().resource::<RideToggle>();
+        assert!(ride.mounted.is_none(), "strong hit knocks the rider off");
+        let downed = ride.downed.get(&root).expect("bike downed");
+        assert_eq!(downed.target_lean.signum(), -1.0, "tips away from the hit");
+        assert!(app.world().resource::<crate::combat::HitFeedback>().ride_knocks.is_empty());
+    }
 
     fn owner_drive_scene() -> (App, Entity) {
         let mut app = App::new();
