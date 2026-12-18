@@ -22,7 +22,11 @@ use std::f32::consts::FRAC_PI_2;
 
 // [design] Game units and seconds. Top speed about 10 m/s, with gentler steering at speed.
 const UNITS_PER_M: f32 = 70.0;
+/// Reference top speed the handling model was tuned and unit-tested at (10 m/s).
 const MAX_SPEED: f32 = 700.0;
+/// [owner-feel 12-17] Top speed in play: 10 m/s was too slow for real jumps. 28 m/s, ~100 km/h.
+/// `bike speed <u/s>` still overrides it.
+const DEFAULT_TOP_SPEED: f32 = 1960.0;
 const REVERSE_SPEED: f32 = 70.0;
 const REVERSE_ACCEL: f32 = 210.0;
 const REVERSE_HOLD_TIME: f32 = 0.6;
@@ -100,6 +104,13 @@ const AIR_LAND_MAX_PITCH: f32 = 25.0_f32.to_radians();
 const AIR_LAND_MAX_LEAN: f32 = 20.0_f32.to_radians();
 const AIR_LAND_MAX_YAW: f32 = 45.0_f32.to_radians();
 const AIR_LAND_YAW_MIN_SPEED: f32 = 100.0;
+/// Landings softer than this vertical speed (game units/s, ~5.7 m/s: a drop of about 1.5 m,
+/// a bump on rough road) are small hops: the rider absorbs them unless the bike lands far off.
+const SMALL_HOP_FALL_SPEED: f32 = 400.0;
+/// Small-hop tolerances: wider than a real jump's, so road bumps never throw the rider.
+const SMALL_HOP_MAX_PITCH: f32 = 55.0_f32.to_radians();
+/// A bike hopping a bump mid-corner is leaned for the corner (up to ~45 deg), so allow that.
+const SMALL_HOP_MAX_LEAN: f32 = 50.0_f32.to_radians();
 const AIR_POSE_TUCK: f32 = 0.45;
 const AIR_POSE_SHIFT_SCALE: f32 = 0.35;
 const CHASE_AIR_PITCH_MAX: f32 = 28.0_f32.to_radians();
@@ -1043,7 +1054,7 @@ impl RideToggle {
         });
         // Drive yaw is continuous. Only the chase angle trails turns.
         chase.yaw += (m.yaw - chase.yaw) * (1.0 - (-dt / CHASE_YAW_TAU).exp());
-        let speed = (m.speed.abs() / self.speed_limit.unwrap_or(MAX_SPEED)).min(1.0);
+        let speed = (m.speed.abs() / self.speed_limit.unwrap_or(DEFAULT_TOP_SPEED)).min(1.0);
         let (angle, distance) = match self.orbit {
             Some((offset, distance)) => (m.yaw + offset, distance),
             None => (chase.yaw, (4.0 + 0.8 * speed) * 70.0),
@@ -1529,6 +1540,24 @@ fn evaluate_air_landing(
         lean_err,
         yaw_err,
     }
+}
+
+/// Whether an air landing throws the rider. Real jumps need a clean landing; a small hop
+/// (soft vertical impact) only throws the rider if the bike lands far off its wheels.
+fn landing_throws_rider(landing: &AirLanding, fall_speed: f32) -> bool {
+    if fall_speed > CRASH_FALL_SPEED {
+        return true;
+    }
+    if landing.clean {
+        return false;
+    }
+    let small_hop = fall_speed < SMALL_HOP_FALL_SPEED;
+    let absorbed = small_hop
+        && landing.wheels_first
+        && landing.pitch_err <= SMALL_HOP_MAX_PITCH
+        && landing.lean_err <= SMALL_HOP_MAX_LEAN
+        && landing.yaw_err <= AIR_LAND_MAX_YAW;
+    !absorbed
 }
 
 // [design] Critically damped, 95% of a step in 0.25 seconds.
@@ -3611,7 +3640,7 @@ fn drive(
     mut fell: Option<ResMut<Messages<Fell>>>,
     mut vehicle_hits: Option<ResMut<crate::vehicle_hits::VehicleHitQueue>>,
 ) {
-    let base_top = ride.speed_limit.unwrap_or(MAX_SPEED);
+    let base_top = ride.speed_limit.unwrap_or(DEFAULT_TOP_SPEED);
     let (engine_stage, armor_tier) = ride
         .mounted
         .as_ref()
@@ -3896,12 +3925,13 @@ fn drive(
                     previous_speed,
                     road_normal,
                 );
-                air_landing_crash = !air_landing.clean || fall_speed > CRASH_FALL_SPEED;
+                air_landing_crash = landing_throws_rider(&air_landing, fall_speed);
                 let status = if air_landing_crash { "crash" } else { "clean" };
                 info!(
-                    "mod ride: landing {status} pitch_err={:.1} lean_err={:.1}",
+                    "mod ride: landing {status} pitch_err={:.1} lean_err={:.1} fall_speed={:.0}",
                     air_landing.pitch_err.to_degrees(),
                     air_landing.lean_err.to_degrees(),
+                    fall_speed,
                 );
                 if !air_landing_crash {
                     m.suspension.pitch = m.suspension.grade
@@ -4991,7 +5021,7 @@ fn bike_command(
         }
         [kind @ ("hit" | "blast"), ..] => format!("bike {kind} <dx> <dy> <force>"),
         ["speed"] => {
-            let top = ride.speed_limit.unwrap_or(MAX_SPEED);
+            let top = ride.speed_limit.unwrap_or(DEFAULT_TOP_SPEED);
             let (low, high) = (TURN_LOW.to_degrees(), TURN_HIGH.to_degrees());
             format!("bike: top {top} u/s, accel {ACCEL}, brake {BRAKE_DECEL} u/s², turn low/high {low:.0}/{high:.0} deg/s")
         }
@@ -5043,6 +5073,32 @@ fn consume_activate(In(handled): In<bool>, mut consumed: ResMut<ControlConsumeSt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn road_bumps_do_not_throw_the_rider_but_real_jumps_still_can() {
+        let land = |pitch_deg: f32, lean_deg: f32| AirLanding {
+            clean: pitch_deg <= 25.0 && lean_deg <= 20.0,
+            wheels_first: true,
+            pitch_err: pitch_deg.to_radians(),
+            lean_err: lean_deg.to_radians(),
+            yaw_err: 0.0,
+        };
+        // The owner's report: a small bump, 32.6 deg pitch, 11.2 deg lean, soft landing.
+        assert!(!landing_throws_rider(&land(32.6, 11.2), 120.0));
+        // Same angle after a real drop still crashes.
+        assert!(landing_throws_rider(&land(32.6, 11.2), 600.0));
+        // Bumps hit mid-corner while leaned (owner's 36.8 and 39.6 deg crashes) are absorbed.
+        assert!(!landing_throws_rider(&land(0.8, 36.8), 150.0));
+        assert!(!landing_throws_rider(&land(3.2, 39.6), 150.0));
+        // Coming down from a wheelie nose-high on a bump (owner's 50.2 deg) is absorbed.
+        assert!(!landing_throws_rider(&land(50.2, 15.1), 150.0));
+        // A small hop landed badly still crashes.
+        assert!(landing_throws_rider(&land(65.0, 10.0), 120.0));
+        assert!(landing_throws_rider(&land(5.0, 60.0), 120.0));
+        // Clean landings never crash unless the fall itself is too hard.
+        assert!(!landing_throws_rider(&land(10.0, 5.0), 800.0));
+        assert!(landing_throws_rider(&land(10.0, 5.0), 950.0));
+    }
 
     fn knock_vel(knock: &RideKnock) -> Vec3 {
         // Bike at rest, facing +X; rider pivot above the bike.
