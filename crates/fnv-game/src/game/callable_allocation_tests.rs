@@ -318,3 +318,20 @@ fn fixture() -> (fnv_sim::FormStore, fnv_sim::RefTable, GameData) {
     let data = GameData::build(&lo, &schema, table, &json, &refs);
     (forms, refs, data)
 }
+
+/// A code mod's `camera.set_pov` goes through `script.call`: ToggleFirstPerson files the same
+/// view request the NVSE function does, and a bad argument is an error that files nothing.
+#[test]
+fn code_mod_view_calls_file_the_scripted_view_request() {
+    use fnv_script::vm::XVal;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let ctx = crate::functions::Ctx { unit: "t".into(), opcode: 0, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    assert_eq!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Num(0.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_request, Some(false));
+    assert_eq!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Num(1.0)]), Some(Ok(XVal::Num(0.0))));
+    assert_eq!(g.gaps.view_request, Some(true));
+    g.gaps.view_request = None;
+    assert!(matches!(g.invoke_gameplay_extender("ToggleFirstPerson", &ctx, &[XVal::Str("first".into())]), Some(Err(_))));
+    assert_eq!(g.gaps.view_request, None, "a bad argument changes nothing");
+}

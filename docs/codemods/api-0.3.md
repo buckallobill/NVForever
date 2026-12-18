@@ -231,6 +231,14 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   left-stick movement directly, so seated vehicle and override-camera mods
   continue receiving player movement input even while on-foot `MoveIntent` is
   zeroed [design, #6715].
+- **Player view switch (`camera.set_pov` / `camera.get_pov`, Luau 0.3 and 0.3.1):**
+  `camera.set_pov("first")` or `camera.set_pov("third")` asks the engine to switch the
+  player's view at its next frame, the same request `ToggleFirstPerson` files; any other
+  string raises a Luau error. It returns `true` when the request was filed and `false`
+  when the host refused it (no game attached, or `script.functions` / `game.write` not
+  granted), never an error. `camera.get_pov()` returns `"first"` or `"third"` (as the engine last
+  showed it: a request filed this frame reads back from the next), or `nil` when unavailable. A mod that goes third
+  person on mount reads `get_pov()` first and restores it on dismount.
 
 ## Clean-room & packaging rules
 
