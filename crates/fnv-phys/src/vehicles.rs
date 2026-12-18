@@ -458,10 +458,15 @@ impl PhysWorld {
         let ix = (m / 12.0) * ((2.0 * hy).powi(2) + (2.0 * hz).powi(2)) * 1.15;
         let iy = (m / 12.0) * ((2.0 * hx).powi(2) + (2.0 * hz).powi(2)) * 1.15;
         let iz = (m / 12.0) * ((2.0 * hx).powi(2) + (2.0 * hy).powi(2)) * 1.15;
+        // [owner-feel 12-17] Ground-origin models (tyre bottom at local z = 0) carry their mass
+        // lower than the spec's centre height, so cars do not tip over at speed. Only the mass
+        // moves: the collision box below still sits from the spec's height.
+        let ground_origin = spec.wheels.iter().any(|w| w.mount[2] > 0.0);
+        let com_z_share = if ground_origin { COM_HEIGHT_SHARE } else { 1.0 };
         let com = Vector::new(
             spec.com_offset[0] * k,
             spec.com_offset[1] * k,
-            spec.com_offset[2] * k,
+            spec.com_offset[2] * k * com_z_share,
         );
         let mass_props = MassProperties::new(com, m, Vector::new(ix.max(1.0), iy.max(1.0), iz.max(1.0)));
 
@@ -2153,6 +2158,9 @@ impl PhysWorld {
     }
 }
 
+
+/// Share of a ground-origin model's spec centre height its mass is placed at.
+const COM_HEIGHT_SHARE: f32 = 0.6;
 
 /// Extra gravity (times g) on a wheeled vehicle with no wheel on the ground.
 const AIR_EXTRA_GRAVITY: f32 = 0.7;
