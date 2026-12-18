@@ -503,10 +503,15 @@ impl PhysWorld {
         } else {
             0.0
         };
-        let collider = ColliderBuilder::cuboid(hx, hy, hz)
+        // [owner-feel 12-18] Rounded edges and a slick shell: a body that meets the ground
+        // where a slope flattens, or scrapes a rock, slides over it and keeps its momentum
+        // instead of catching a sharp box edge and stopping dead ("less full stops in
+        // general and more real momentum and inertia"). The outer size stays the spec's.
+        let edge = CHASSIS_EDGE_RADIUS_M.min(hx.min(hy).min(hz) * 0.5);
+        let collider = ColliderBuilder::round_cuboid(hx - edge, hy - edge, hz - edge, edge)
             .translation(Vector::new(0.0, 0.0, collider_z_m))
             .density(0.0)
-            .friction(0.35)
+            .friction(CHASSIS_FRICTION)
             .restitution(0.05)
             .collision_groups(groups)
             .solver_groups(groups)
@@ -2160,6 +2165,10 @@ impl PhysWorld {
 
 
 /// Share of a ground-origin model's spec centre height its mass is placed at.
+/// Radius of the chassis collider's rounded edges (metres).
+const CHASSIS_EDGE_RADIUS_M: f32 = 0.18;
+/// Friction of the chassis shell against the world: low, so scraping slows, never stops.
+const CHASSIS_FRICTION: f32 = 0.12;
 const COM_HEIGHT_SHARE: f32 = 0.6;
 
 /// Extra gravity (times g) on a wheeled vehicle with no wheel on the ground.
@@ -3052,6 +3061,130 @@ mod tests {
         let siny_cosp = 2.0 * (q[3] * q[2] + q[0] * q[1]);
         let cosy_cosp = 1.0 - 2.0 * (q[1] * q[1] + q[2] * q[2]);
         siny_cosp.atan2(cosy_cosp)
+    }
+
+    /// A ramp rising `deg` degrees toward +Y, its top face starting at ground level at `y0`.
+    fn add_ramp(w: &mut PhysWorld, form_id: u32, y0: f32, deg: f32) {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let (hy, hz) = (600.0, 20.0);
+        let ramp = static_box([400.0, hy, hz], layers::GROUND);
+        w.add_ref(
+            &RefPose {
+                form_id,
+                position: [0.0, y0 + hy * cs + hz * sn, hy * sn - hz * cs],
+                rotation: [1.0, 0.0, 0.0, 0.0, cs, -sn, 0.0, sn, cs],
+                scale: 1.0,
+            },
+            &[ramp],
+        );
+        w.update_queries();
+    }
+
+    /// Cruises the Highwayman into a 14 degree slope with no throttle; returns the speed
+    /// (km/h) going in, the lowest speed while climbing, and the highest z reached.
+    fn coast_into_slope() -> (f32, f32, f32) {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 61;
+        w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+        for _ in 0..90 {
+            w.step();
+        }
+        w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+        for _ in 0..150 {
+            w.step();
+        }
+        let start = w.vehicle_state(vid).expect("cruise");
+        add_ramp(&mut w, 900, start.pos[1] + 600.0, 14.0);
+        w.set_vehicle_controls(vid, VehicleControls::default());
+        let (mut entry, mut low, mut top) = (0.0_f32, f32::MAX, f32::MIN);
+        for i in 0..120 {
+            w.step();
+            let st = w.vehicle_state(vid).expect("climb");
+            if i == 0 {
+                entry = st.speed_kmh;
+            }
+            if st.pos[1] > start.pos[1] + 600.0 {
+                low = low.min(st.speed_kmh);
+            }
+            top = top.max(st.pos[2]);
+        }
+        (entry, low, top)
+    }
+
+    /// Drives the Highwayman off a plateau down a `deg` degree ramp onto flat ground, then
+    /// coasts; returns the fastest horizontal speed (km/h) on the way down and the lowest in the
+    /// second after reaching the bottom, where the nose meets the flat.
+    fn drive_down_into_flat(deg: f32) -> (f32, f32) {
+        let mut w = flat_ground_world();
+        let y0 = 0.0;
+        let len = 1200.0;
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let (top_y, top_z) = (y0 + len * cs, len * sn);
+        add_ramp(&mut w, 901, y0, deg);
+        let plateau = static_box([400.0, 1500.0, top_z * 0.5], layers::GROUND);
+        w.add_ref(
+            &RefPose {
+                form_id: 902,
+                position: [0.0, top_y + 1500.0, top_z * 0.5],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+            &[plateau],
+        );
+        w.update_queries();
+        let vid = VEHICLE_PHYS_ID_BASE + 62;
+        let mut spec = highwayman_spec([0.0, top_y + 2600.0, top_z + 8.0]);
+        spec.rotation = [0.0, 0.0, 1.0, 0.0]; // facing -Y, toward the ramp
+        w.add_vehicle(vid, spec).expect("spawn highwayman");
+        for _ in 0..90 {
+            w.step();
+        }
+        w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() });
+        let (mut at_top, mut low, mut bottom_steps, mut peak) = (None, f32::MAX, 0, 0.0_f32);
+        for _ in 0..600 {
+            w.step();
+            let st = w.vehicle_state(vid).expect("drive");
+            if at_top.is_none() && st.pos[1] < top_y {
+                at_top = Some(st.speed_kmh);
+                w.set_vehicle_controls(vid, VehicleControls::default());
+            }
+            // Horizontal speed: the vertical part of the run down has to go when the car
+            // levels out, in any car; what the flat must not take is the forward speed.
+            let flat_kmh = st.linear_vel[0].hypot(st.linear_vel[1]) / 70.0 * 3.6;
+            if at_top.is_some() && st.pos[1] >= y0 + 150.0 {
+                peak = peak.max(flat_kmh);
+            }
+            if st.pos[1] < y0 + 150.0 {
+                low = low.min(flat_kmh);
+                bottom_steps += 1;
+                if bottom_steps >= 60 {
+                    break;
+                }
+            }
+        }
+        at_top.expect("reached the ramp");
+        (peak, low)
+    }
+
+    #[test]
+    fn car_running_down_a_slope_onto_flat_keeps_its_momentum() {
+        for deg in [10.0, 18.0] {
+            let (top, low) = drive_down_into_flat(deg);
+            eprintln!("down {deg} deg: peak {top:.1} km/h, lowest after the bottom {low:.1} km/h");
+            assert!(low < f32::MAX, "never reached the bottom ({deg} deg)");
+            // The second after the bottom includes ordinary coasting (engine braking, rolling,
+            // drag: about 7% on the gentle slope); meeting the flat may add a little, never a stop.
+            assert!(low > top * 0.8, "the flat stopped the car ({deg} deg): {top:.1} -> {low:.1} km/h");
+        }
+    }
+
+    #[test]
+    fn car_nose_meeting_a_slope_climbs_instead_of_stopping_dead() {
+        let (entry, low, top) = coast_into_slope();
+        eprintln!("slope: entry {entry:.1} km/h, lowest on slope {low:.1} km/h, top z {top:.1}");
+        assert!(top > 60.0, "the car must climb the ramp (top z {top:.1})");
+        // Coasting up 14 degrees costs speed to gravity and drag over the 2 s, never a stop.
+        assert!(low > entry * 0.45, "slope stopped the car: {entry:.1} -> {low:.1} km/h");
     }
 
     #[test]
