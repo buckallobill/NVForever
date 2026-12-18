@@ -373,7 +373,7 @@ pub fn stand_player(phys: &mut PhysState, player: &mut crate::player::Player, xy
 pub fn kind_of(sim: &crate::sim::SimState, r: u32) -> Option<Kind> {
     let base = sim.base_of(r)?;
     let is = |edid: &str| sim.world.forms.by_edid(edid) == Some(base);
-    if is(crate::minigames::DARTS_BOARD) {
+    if crate::minigames::is_board(sim, r) {
         Some(Kind::Darts)
     } else if crate::pool::is_table(sim, r) {
         Some(Kind::Pool)

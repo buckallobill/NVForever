@@ -161,7 +161,7 @@ off under the [Developer Certificate of Origin](https://developercertificate.org
 
 ## Mods we reimplement, with permission
 
-NVForever plays three minigames from other authors' mods, all by
+These three mods inspired NVForever minigames. All are by
 [Luke2172](https://www.nexusmods.com/newvegas/users/523258) ([Ko-fi](https://ko-fi.com/luke2172)):
 
 | Mod | Version | Nexus Mods page |
@@ -174,10 +174,15 @@ NVForever plays three minigames from other authors' mods, all by
 (read 2026-11-24). Luke2172 also wrote to the contributor on 2026-11-24: "Please use my
 resources however you want just give credit as appropriate."
 
+**Darts.** NVForever's own game is inspired by Luke2172's Dart Boards Of The Mojave.
+Our first-party code mod supplies the boards and placements. The dart and audio
+come from the player's base game. No Nexus install is required for darts.
+Existing boards from Luke2172's plugin remain playable.
+
 **How.** Our code for each game is a clean-room reimplementation written from the mod's
 public files (its scripts, menus, plugin and meshes), described first in plain language in
 `docs/spec-notes/pool.md`, `darts.md` and `fillet.md`. No script text is copied, and no file
-of the mods is shipped: the player installs the mods from Nexus Mods, and the game plays
+of the mods is shipped: where needed, the player installs the other mods from Nexus Mods, and the game plays
 with their records, models and sounds. The credit is in those notes.
 
 ## Licence

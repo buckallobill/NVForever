@@ -263,6 +263,8 @@ jobs:
           cp "engine/target/release/nvf-viewer${{ matrix.exe }}" "dist/$name/"
           cp -r schemas "dist/$name/schemas"
           cp -r lang "dist/$name/lang"
+          mkdir -p "dist/$name/codemods"
+          cp -r codemods/nvforever-minigames "dist/$name/codemods/"
           cp README.md LICENSE LEGAL.md tools/release/README-release.md "dist/$name/"
           # The notices of every third-party package the programs are built from (engine job).
           cp engine/target/release/THIRD-PARTY-LICENSES.txt "dist/$name/"

@@ -1,0 +1,11 @@
+id = "nvforever-minigames"
+name = "NVForever Minigames"
+version = "0.1.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+license = "GPL-3.0-or-later"
+authors = ["NVForever"]
+description = "Dartboards in Mojave bars and mess halls."
+permissions = ["game.read", "content.define"]
+function-prefix = "NvfGames_"

@@ -230,7 +230,9 @@ impl Prompt {
         // An Activation Prompt (XATO) of the reference, else of its activator base, in
         // place of the action word; not over a lock or an inaccessible door
         // (docs/spec-notes/cells-refs.md §3) [hypothesis: which states it replaces].
-        if !matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player) {
+        let fixed = matches!(t.action, Action::Locked { .. } | Action::UsePassword | Action::Unlock | Action::Name | Action::Hostile | Action::Inaccessible | Action::Revive { .. } | Action::Player)
+            || (matches!(t.action, Action::Custom(_)) && crate::minigames::is_board(sim, t.form_id));
+        if !fixed {
             if let Some(p) = activation_prompt(sim, t.form_id) {
                 action = p;
             }

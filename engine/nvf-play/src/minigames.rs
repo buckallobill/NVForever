@@ -1,10 +1,9 @@
-//! Darts and five finger fillet, the two Nexus minigames ("Darts Minigame", "Five Finger
-//! Fillet"), played natively: their scripts need a script extender this engine
-//! does not run, so activating one of their boards or knives opens NVForever's own game
-//! with the mods' own records, sounds and placements. The rules are `fnv_game::darts` and
+//! NVForever darts, inspired by Luke2172's Dart Boards Of The Mojave, and Five Finger
+//! Fillet. The first-party package supplies boards. Legacy boards also work. Five Finger
+//! Fillet uses its mod's own records, sounds and placements. The rules are `fnv_game::darts` and
 //! `fnv_game::fillet` (docs/spec-notes/darts.md, fillet.md).
 //!
-//! - **Opening.** E on a reference whose base is the darts mod's board activator
+//! - **Opening.** E on a reference whose base is a first-party or legacy board activator
 //!   (`zzDartsPracticeBoard`) or the fillet mod's knife (`zzKnifeGame`), by Editor ID, so
 //!   wherever the plugins sit in the load order. It is a `PlayState::Menu` like the casino
 //!   tables (in co-op the world goes on, `crate::coop_tables`).
@@ -22,7 +21,7 @@
 //!   docs/spec-notes/darts.md §10]: the camera stands fixed, facing the board
 //!   ([`darts_camera`]): at the player's eyes on their own turn, behind the line in third
 //!   person otherwise; the aim is where the view's ray through the
-//!   cursor meets the board's face ([`BoardFrame`]); the darts are the mod's models, flying
+//!   cursor meets the board's face ([`BoardFrame`]); the darts use the Dart Gun projectile, flying
 //!   from the hand and stuck in the board (nvforever `darts_world.rs`). Only the scores,
 //!   the timing bar and the crosshair are drawn over the view.
 //! - **Darts in co-op.** At a board another player near is at, the menu offers their
@@ -44,9 +43,8 @@
 //!   other by themselves. `fnv_game::fillet::race` ranks the two ends; the winner takes
 //!   both bets, a draw gives each its own back. Leaving the race forfeits it.
 //!
-//! The mods' sounds are played from their files: `hand.wav` as a darts turn starts,
-//! `impact0..5.wav` as a dart lands (never the same twice running), `stab.wav` for a clean
-//! stab.
+//! Darts uses the game's cloth movement and wood impacts. Five Finger Fillet uses
+//! the mod's `stab.wav` for a clean stab.
 
 use fnv_util::words::{tr, tr_str, trf};
 use crate::darts_foes::{self, DartsOpponent};
@@ -67,6 +65,23 @@ use nvf_assets::GameData;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 
+pub const PACKAGE: &str = "nvforever-minigames";
+pub const BOARD_KEY: &str = "dartboard";
+
+/// One board per vanilla interior. Fold the cell into a separate dynamic window
+/// below guest allocation and the FF7F_Axxx contest props. A collision fails
+/// closed at World::place_as, never falling back to a peer-local number.
+pub fn board_ref(cell: FormId) -> FormId {
+    FormId(0xFF7D_0000 | ((cell.0 ^ (cell.0 >> 16)) & 0xFFFF))
+}
+
+pub fn is_board(sim: &SimState, r: u32) -> bool {
+    sim.base_of(r).is_some_and(|base| {
+        Some(base) == sim.forms.by_edid(DARTS_BOARD)
+            || Some(base) == sim.forms.content_form(PACKAGE, BOARD_KEY)
+    })
+}
+
 pub const DARTS_BOARD: &str = "zzDartsPracticeBoard";
 pub const FILLET_KNIFE: &str = "zzKnifeGame";
 pub const CAPS: FormId = FormId(0xF);
@@ -81,7 +96,7 @@ const ROUND_PAUSE: f32 = 1.5;
 /// Whether `r` is a darts board, a fillet knife or a pool table a co-op match is played at.
 pub fn claims(sim: &SimState, r: u32) -> bool {
     let base = sim.base_of(r);
-    base.is_some() && (base == sim.world.forms.by_edid(DARTS_BOARD) || base == sim.world.forms.by_edid(FILLET_KNIFE)) || crate::pool::is_table(sim, r)
+    is_board(sim, r) || (base.is_some() && base == sim.world.forms.by_edid(FILLET_KNIFE)) || crate::pool::is_table(sim, r)
 }
 
 /// The board's own frame [observed: docs/spec-notes/darts.md §10]: local +x the
@@ -281,7 +296,8 @@ pub struct Darts {
     pub arrived: bool,
     /// Players near the board, this one counted (the Challenge page greys the modes).
     pub at_hand: usize,
-    last_impact: u32,
+    impacts: Vec<String>,
+    last_impact: Option<usize>,
     rng: ChaCha8Rng,
 }
 
@@ -447,12 +463,42 @@ impl Plugin for MinigamesPlugin {
             .init_resource::<FilletStage>()
             .init_resource::<DartsOpponent>()
             .add_message::<PlayFile>()
+            .add_systems(Update, check_placement)
             .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), draw, play_files).chain().in_set(PlaySet::Ui))
             .add_systems(Update, (darts_stand, darts_opponent_walk, darts_pointer).after(PlaySet::Ui))
             .add_systems(PostUpdate, darts_camera.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(OnExit(PlayState::Menu), close);
     }
+}
+
+/// Only the current interior has collision. Check once per visit after streaming.
+fn check_placement(
+    sim: Res<SimState>,
+    phys: Option<ResMut<crate::phys::PhysState>>,
+    mut checked: Local<Option<(FormId, [f32; 3], f32)>>,
+) {
+    let Some(mut phys) = phys else { return };
+    let crate::phys::cells::PhysCell::Interior(cell) = phys.cell_at([0.0; 3]) else {
+        *checked = None;
+        return;
+    };
+    let id = board_ref(FormId(cell));
+    let Some(r) = sim.world.peek(id).filter(|r| r.cell == Some(FormId(cell)) && r.enabled() && !r.deleted()) else {
+        *checked = None;
+        return;
+    };
+    let key = (id, r.pos, r.rot[2]);
+    if *checked == Some(key) || !phys.ready_at(r.pos) || !is_board(&sim, id.0) {
+        return;
+    }
+    let frame = BoardFrame::of(r.pos, r.rot, r.scale);
+    let face = frame.to_world([0.0, FACE_Y, 0.0]);
+    let (s, c) = frame.theta.sin_cos();
+    let wall = phys.ray(face, [s, c, 0.0], 3.0, crate::table_spots::filter()).is_some();
+    let clear = phys.ray(face, [-s, -c, 0.0], 120.0, crate::table_spots::filter()).is_none();
+    info!("darts placement: cell={cell:#010X} pos={:?} yaw={} deg wall_within_3={wall} clear_120={clear}", r.pos, frame.theta.to_degrees());
+    *checked = Some(key);
 }
 
 pub(crate) fn seed(r: u32, now: f32) -> u64 {
@@ -478,6 +524,7 @@ pub(crate) fn give_caps(rt: &mut crate::script::Runtime, sim: &mut SimState, n: 
 /// E on a board or a knife of the mods opens its game.
 #[allow(clippy::too_many_arguments)]
 fn open(
+    data: Option<Res<GameData>>,
     mut activated: MessageReader<crate::world_sounds::Activated>,
     sim: Res<SimState>,
     state: Res<State<PlayState>>,
@@ -487,23 +534,21 @@ fn open(
     tables: Option<Res<Tables>>,
     extra: Option<Res<crate::extra_games::ExtraGames>>,
     time: AidTime,
-    mut bases: Local<Option<(Option<FormId>, Option<FormId>)>>,
 ) {
-    // Co-op matches only: in a session with the host's Extra Co-op Games on. Single player
-    // and a session without them leave the boards and knives to their mods.
-    if !crate::coop_tables::native_on(tables.as_deref(), extra.as_deref()) {
-        return;
-    }
-    let (board, knife) = *bases.get_or_insert_with(|| (sim.world.forms.by_edid(DARTS_BOARD), sim.world.forms.by_edid(FILLET_KNIFE)));
+    let native = crate::coop_tables::native_on(tables.as_deref(), extra.as_deref());
+    let darts_on = crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref());
+    let knife = native.then(|| sim.forms.by_edid(FILLET_KNIFE)).flatten();
     let now = time.elapsed_secs();
     for a in activated.read() {
         let base = sim.base_of(a.reference);
-        if base.is_none() || (base != board && base != knife) || *state.get() != PlayState::Playing || dscreen.0.is_some() || fscreen.0.is_some() {
+        let board = darts_on && is_board(&sim, a.reference);
+        let fillet = knife.is_some() && base == knife;
+        if !(board || fillet) || *state.get() != PlayState::Playing || dscreen.0.is_some() || fscreen.0.is_some() {
             continue;
         }
         let tables = tables.as_deref().filter(|t| t.on);
         let rng = ChaCha8Rng::seed_from_u64(seed(a.reference, now));
-        if base == board {
+        if board {
             let special = script.as_mut().and_then(|s| s.rt.as_mut()).map_or((5, 5), |rt| darts::player_special(&mut rt.game));
             let joined = tables.and_then(|t| t.near_at_all(a.reference, game::DARTS).find_map(|(p, b)| DartsView::decode(b).filter(|v| v.owner == p && Some(p) != t.me).map(|_| p)));
             info!("darts: open at 0x{:08X} (Perception {}, Agility {}){}", a.reference, special.0, special.1, joined.map(|p| format!(", {}'s board", tables.map(|t| t.name(p)).unwrap_or_default())).unwrap_or_default());
@@ -561,7 +606,12 @@ fn open(
                 lobby: None,
                 arrived: false,
                 at_hand: 1,
-                last_impact: 9,
+                impacts: data.as_deref().map_or_else(Vec::new, |data| {
+                    let paths = data.vfs.paths(|p| p.starts_with(IMPACT) && p.ends_with(".wav"));
+                    info!("darts: wood impacts {paths:?}");
+                    paths
+                }),
+                last_impact: None,
                 rng,
             });
         } else {
@@ -1044,7 +1094,8 @@ pub type ViewQueries<'w, 's> = (Query<'w, 's, &'static Window, With<PrimaryWindo
 /// the board's face in about a second and a half [design].
 const PAD_AIM_SPEED: f32 = darts::AIM_LIMIT * 1.3;
 
-const HAND: &str = "sound\\fx\\minigames\\darts\\hand.wav";
+const HAND: &str = r"sound\fx\phy\human\cloth_l\phy_clothmovement_l_";
+const IMPACT: &str = r"sound\fx\fx\bullet\impact\newood\fx_bullet_impact_wood_";
 
 /// Test aid `NVF_PLAY_TEST_DARTS_AIM=x,z`: the aim is held at (x, z) on the board's face
 /// (board units, the bull at 0,0) instead of following the mouse, and every throw is let
@@ -2022,14 +2073,18 @@ fn close(mut d: ResMut<DartsScreen>, mut f: ResMut<FilletScreen>, mut script: Op
     }
 }
 
-/// A dart going into the board: one of the six impact sounds, never the same twice running.
+/// Pick among the mounted wood impacts without an immediate repeat.
 fn impact(d: &mut Darts, files: &mut MessageWriter<PlayFile>) {
-    let mut pick = d.rng.next_u32() % 6;
-    if pick == d.last_impact {
-        pick = (pick + 1) % 6;
+    let count = d.impacts.len();
+    if count == 0 {
+        return;
     }
-    d.last_impact = pick;
-    files.write(PlayFile(format!("sound\\fx\\minigames\\darts\\impact{pick}.wav")));
+    let mut pick = d.rng.next_u32() as usize % count;
+    if Some(pick) == d.last_impact {
+        pick = (pick + 1) % count;
+    }
+    d.last_impact = Some(pick);
+    files.write(PlayFile(d.impacts[pick].clone()));
 }
 
 /// A race's winnings for this racer: the pot (every racer's bet) to the best
@@ -2143,9 +2198,29 @@ pub fn fillet_view(f: &Fillet) -> Option<FilletView> {
     })
 }
 
-fn play_files(mut files: MessageReader<PlayFile>, data: Option<Res<GameData>>, mut assets: ResMut<Assets<PcmSound>>, mut commands: Commands) {
+fn play_files(
+    mut files: MessageReader<PlayFile>,
+    data: Option<Res<GameData>>,
+    mut assets: ResMut<Assets<PcmSound>>,
+    mut commands: Commands,
+    mut cloth: Local<Option<Vec<String>>>,
+    mut next: Local<usize>,
+) {
     for PlayFile(path) in files.read() {
-        let Some(bytes) = data.as_deref().and_then(|d| d.read(path)) else {
+        let Some(data) = data.as_deref() else { continue };
+        let path = if path == HAND {
+            let paths = cloth.get_or_insert_with(|| {
+                let paths = data.vfs.paths(|p| p.starts_with(HAND) && p.ends_with(".wav"));
+                info!("darts: cloth movement {paths:?}");
+                paths
+            });
+            let Some(sound) = paths.get(*next) else { continue };
+            *next = (*next + 1) % paths.len();
+            sound
+        } else {
+            path
+        };
+        let Some(bytes) = data.read(path) else {
             warn_once!("minigames: {path} not found");
             continue;
         };
@@ -2561,6 +2636,49 @@ fn draw_race(p: &mut ChildSpawnerCommands, d: &Duel, g: &fillet::Game, now: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_with_different_allocators_share_the_board_and_table_view() {
+        fn peer(base: FormId, next: u32, room: FormId) -> (SimState, FormId) {
+            let mut sim = SimState::over_placed([]);
+            sim.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+                id: base, sig: *b"ACTI", edid: Some(BOARD_KEY.into()), name: Some("Dartboard".into()),
+                script: None, prompt: None, voice_filter: false, data: fnv_sim::forms::BaseData::Activator,
+            });
+            sim.world.number_created_from(next);
+            let id = sim.world.place_as(board_ref(room), base, Some(room), [0.0; 3], [0.0; 3]).unwrap();
+            sim.forms.bind_content("another-mod", BOARD_KEY, base);
+            assert!(!is_board(&sim, id.0));
+            sim.forms.bind_content(PACKAGE, BOARD_KEY, base);
+            assert!(claims(&sim, id.0));
+            (sim, id)
+        }
+        let room = FormId(0x000D_7845);
+        let (_, host) = peer(FormId(0xFE7F_8001), 0xFF00_0100, room);
+        let (guest_sim, guest) = peer(FormId(0xFE7F_8020), 0xFF80_0000, room);
+        assert_eq!(host, guest);
+        assert_ne!(host, board_ref(FormId(room.0 + 1)));
+        let mut tables = Tables::default();
+        tables.near.push(1);
+        tables.seen.insert(1, (host.0, game::DARTS, vec![42], 0.0));
+        assert_eq!(tables.near_at_all(guest.0, game::DARTS).count(), 1);
+        guest_sim.forms.remove_runtime_base(guest_sim.base_of(guest.0).unwrap());
+        assert!(!is_board(&guest_sim, guest.0));
+    }
+
+    #[test]
+    fn darts_solo_and_host_switch() {
+        use crate::coop_tables::darts_on;
+        let mut tables = Tables::default();
+        assert!(darts_on(None, None));
+        assert!(darts_on(Some(&tables), None));
+        tables.on = true;
+        let mut extra = crate::extra_games::ExtraGames::default();
+        extra.set_host(Some(false));
+        assert!(!darts_on(Some(&tables), Some(&extra)));
+        extra.set_host(Some(true));
+        assert!(darts_on(Some(&tables), Some(&extra)));
+    }
 
     #[test]
     fn staked_players_matches_pay_the_pot_and_share_a_leavers_stake() {

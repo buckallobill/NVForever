@@ -148,6 +148,10 @@ impl Panel {
                     .packages()
                     .find(|(name, _)| *name == id)
                     .map_or_else(String::new, |(_, package)| codemods::permissions(package));
+                if launch.bundled(&id) {
+                    queue_enable(commands, id, Some(permissions));
+                    return;
+                }
                 self.modal = Some(Modal::Permission {
                     id,
                     permissions,

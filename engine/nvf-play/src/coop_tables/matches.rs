@@ -121,9 +121,14 @@ pub fn view_reads(g: u8, blob: &[u8]) -> bool {
 }
 
 /// Whether the native co-op matches run: in a session, with the host's Extra Co-op Games
-/// on. Outside one every table plays as the mods play it, unchanged.
+/// on. Solo games such as darts have their own additional entry condition.
 pub fn native_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
     tables.is_some_and(|t| t.on) && crate::extra_games::enabled(extra)
+}
+
+/// Darts also runs outside a session. In co-op the host still decides.
+pub fn darts_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
+    !Tables::in_session(tables) || native_on(tables, extra)
 }
 
 /// The table open now, if any (game and table).

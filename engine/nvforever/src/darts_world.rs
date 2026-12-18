@@ -1,8 +1,5 @@
-//! The darts of a darts game in the world (nvf-play `minigames.rs`): the mod's
-//! `PracticeDart.nif` held in the hand before the throw, flying to where it lands, and
-//! stuck in the cabinet's board until the turn is over [observed: docs/spec-notes/darts.md
-//! §10, the mod's darts placed square to the board on its face; design: the hand, the
-//! pull-back while the throw is held and the arc].
+//! NVForever darts uses the vanilla Dart Gun projectile in the hand, in flight
+//! and stuck in the board. Luke2172's Dart Boards Of The Mojave inspired play.
 //!
 //! - **The stage** [design]: first person at the line on
 //!   the player's own turn (`nvf_play::minigames::OWN_EYE`); otherwise the camera stands
@@ -35,7 +32,9 @@ use nvf_play::minigames::{first_person, BoardFrame, DartsScreen, Page, FACE_Y, O
 use nvf_play::sim::SimState;
 use std::sync::Arc;
 
-const DART: &str = "meshes\\minigames\\darts\\practicedart.nif";
+const DART: &str = r"meshes\projectiles\dartprojectile.nif";
+/// Normalize to a hand-sized dart so the arm's pinch stays on the barrel.
+pub(crate) const DART_LENGTH: f32 = 9.3;
 /// Where the thrower at the line holds the dart, board units in the board's frame: right
 /// of and in front of the body at `minigames::UP`, a little under the bull [design].
 pub const HAND: [f32; 3] = [-6.0, -60.0, -4.0];
@@ -61,6 +60,7 @@ struct DartHolder;
 struct DartModels {
     model: Option<Arc<PreparedModel>>,
     tried: bool,
+    alignment: Mat4,
     holders: Vec<Entity>,
     shown_most: usize,
 }
@@ -207,6 +207,42 @@ fn way(o: &nvf_play::darts_foes::Opponent, nav: Option<&crate::nav::NavState>, w
     }
 }
 
+/// NIF bounds include the root. Find the longest axis and compare the widths
+/// of its end caps: the flights are wider than the point. Log the signed NIF
+/// axis found for this installation. Holder-local +Y always points into the board.
+fn align_dart(pm: &PreparedModel, meshes: &Assets<Mesh>) -> Mat4 {
+    let root = Mat4::from(pm.root);
+    let Some((lo, hi)) = pm.bounds else { return root };
+    let span = hi - lo;
+    let length = span.max_element();
+    if !length.is_finite() || length <= 0.001 {
+        return root;
+    }
+    let axis = if length == span.y { Vec3::Y } else if length == span.x { Vec3::X } else { Vec3::Z };
+    let center = (hi + lo) * 0.5;
+    let mut widths = [0.0_f32; 2];
+    for shape in &pm.shapes {
+        let Some(mesh) = meshes.get(&shape.mesh) else { continue };
+        let Some(bevy::mesh::VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { continue };
+        let transform = pm.root * shape.transform;
+        for &point in points {
+            let p = transform.transform_point3(Vec3::from(point)) - center;
+            let along = p.dot(axis);
+            if along.abs() >= 0.3 * length {
+                let width = &mut widths[usize::from(along > 0.0)];
+                *width = width.max((p - axis * along).length_squared());
+            }
+        }
+    }
+    let forward = if widths[1] > widths[0] { -axis } else { axis };
+    let tip = center + forward * (length * 0.5);
+    info!("darts world: NIF tip axis {forward:?}, tip {tip:?}, length {length}");
+    Mat4::from_scale(Vec3::splat(DART_LENGTH / length))
+        * Mat4::from_quat(Quat::from_rotation_arc(forward, Vec3::Y))
+        * Mat4::from_translation(-tip)
+        * root
+}
+
 /// A dart square to the board at a local point, pointing along `dir` (local).
 fn dart_at(f: &BoardFrame, at: [f32; 3], dir: Vec3) -> Transform {
     let w = f.to_world(at);
@@ -323,6 +359,9 @@ fn place(
     if !st.tried {
         st.tried = true;
         st.model = models.model(DART);
+        if let Some(pm) = st.model.clone() {
+            st.alignment = align_dart(&pm, &models.meshes);
+        }
         match &st.model {
             Some(pm) => info!("darts world: {DART}: {} shapes, bounds {:?}", pm.shapes.len(), pm.bounds),
             None => warn!("darts world: {DART} not found; the darts are not drawn"),
@@ -333,7 +372,7 @@ fn place(
         let t = want[st.holders.len()];
         let h = commands.spawn((DartHolder, t, Visibility::Inherited, ChildOf(root))).id();
         for s in &pm.shapes {
-            let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(s.transform)), Visibility::Inherited, NotShadowCaster)).id();
+            let e = commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), Transform::from_matrix(st.alignment * Mat4::from(s.transform)), Visibility::Inherited, NotShadowCaster)).id();
             commands.entity(h).add_child(e);
         }
         st.holders.push(h);
