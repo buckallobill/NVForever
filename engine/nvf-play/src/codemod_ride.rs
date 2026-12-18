@@ -178,6 +178,9 @@ pub struct RideMesh {
     pub peg_r: Option<Entity>,
     pub wheel_f: Option<Entity>,
     pub wheel_r: Option<Entity>,
+    /// The name the prompt shows ("Motorcycle" when the glTF names none): from a node
+    /// named `display_name:<text>`, so each bike model names itself.
+    pub display_name: Option<String>,
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -1788,12 +1791,15 @@ fn step_parked(
     mut ride: ResMut<RideToggle>,
     mut roots: Query<(&mut Transform, &Visibility), With<RideMesh>>,
     phys: Option<ResMut<PhysState>>,
+    vehicles: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
 ) {
     let Some(mut phys) = phys else { return };
+    let cars = vehicles.map(|b| b.vehicles_snapshot()).unwrap_or_default();
+    let mut folded: Vec<(Entity, Vec3, f32, Vec3)> = Vec::new();
     let RideToggle {
         parked, chassis, ..
     } = &mut *ride;
-    for (&root, suspension) in parked {
+    for (&root, suspension) in parked.iter_mut() {
         let Ok((mut tf, vis)) = roots.get_mut(root) else {
             continue;
         };
@@ -1824,7 +1830,40 @@ fn step_parked(
             phys.world.params.gravity,
             time.delta_secs(),
         );
-        tf.rotation = bike_rotation(yaw, suspension.pitch, 0.0);
+        let step = STAND_LEAN_RATE * time.delta_secs();
+        suspension.stand_lean += (STAND_LEAN - suspension.stand_lean).clamp(-step, step);
+        tf.rotation = bike_rotation(yaw, suspension.pitch, suspension.stand_lean);
+        let middle = pos + Vec3::Z * 30.0;
+        if let Some(car) = cars.iter().find(|c| {
+            let vel = Vec3::from_array(c.linear_vel);
+            stand_folds(vel)
+                && crate::vehicle_prompt::chassis_distance(c, middle)
+                    < STAND_HIT_REACH + vel.length() * STAND_HIT_LOOKAHEAD_S
+        }) {
+            folded.push((root, pos, yaw, Vec3::from_array(car.linear_vel)));
+        }
+    }
+    for (root, pos, yaw, vel) in folded {
+        let Some(suspension) = ride.parked.remove(&root) else { continue };
+        let (speed, slip, side) = stand_fold_shove(yaw, vel);
+        info!("mod ride: parked bike knocked over by a vehicle at {:.0} u/s", vel.length());
+        ride.downed.insert(
+            root,
+            DownedBike {
+                pos,
+                yaw,
+                speed,
+                slip,
+                start_lean: suspension.stand_lean,
+                target_lean: side * TIP_ANGLE,
+                tip_elapsed: 0.0,
+                suspension,
+                spin: 0.0,
+                wheel_speed: 0.0,
+                wheels: [None; 2],
+                steering: None,
+            },
+        );
     }
 }
 
@@ -1945,6 +1984,8 @@ struct Suspension {
     comp: [f32; 2],
     pitch_mode: PitchMode,
     peak_rel_pitch: f32,
+    /// Parked only: the lean the side stand has eased the bike to (radians).
+    stand_lean: f32,
 }
 
 impl Default for Suspension {
@@ -1958,6 +1999,7 @@ impl Default for Suspension {
             comp: [0.0; 2],
             pitch_mode: PitchMode::Grounded,
             peak_rel_pitch: 0.0,
+            stand_lean: 0.0,
         }
     }
 }
@@ -2423,6 +2465,40 @@ const CRASH_SCALE_SPAN: f32 = 450.0;
 const CRASH_MAX_SPEED: f32 = 2000.0;
 const TIP_TIME: f32 = 0.4;
 const TIP_ANGLE: f32 = 78_f32.to_radians();
+// [design] A parked bike rests on its side stand, leaning this far to the left (owner
+// 12-17: "bikes should have bike stands when not on them").
+const STAND_LEAN: f32 = -9_f32.to_radians();
+// [design] The stand swings down and the bike settles onto it in about a third of a second.
+const STAND_LEAN_RATE: f32 = 9_f32.to_radians() / 0.35;
+// [design] A vehicle hitting a parked bike faster than this folds the stand and the bike
+// goes over (owner: "they can fold in if the bike is hit hard enough"); slower nudges
+// leave it standing. 3 m/s.
+const STAND_FOLD_SPEED: f32 = 3.0 * UNITS_PER_M;
+// [design] How close (game units) a vehicle's chassis box must come to the bike's
+// middle to count as hitting it.
+const STAND_HIT_REACH: f32 = 40.0;
+// [design] The reach grows by this much of the vehicle's travel, so the fold is seen
+// before the bike's collision box stops the vehicle dead.
+const STAND_HIT_LOOKAHEAD_S: f32 = 0.12;
+// [design] Share of the vehicle's velocity the bike takes as it goes over.
+const STAND_SHOVE_SHARE: f32 = 0.6;
+
+/// The slide speed, slip and tip side of a parked bike knocked over by a vehicle moving
+/// at `vehicle_vel` (game space), as [`knock_bike_shove`] does for a blow.
+fn stand_fold_shove(yaw: f32, vehicle_vel: Vec3) -> (f32, f32, f32) {
+    let forward = Quat::from_rotation_z(yaw) * Vec3::X;
+    let v = vehicle_vel.with_z(0.0) * STAND_SHOVE_SHARE;
+    let speed = v.length();
+    let slip = if speed > 1e-3 { wrap_angle(v.y.atan2(v.x) - yaw) } else { 0.0 };
+    let left = Vec3::Z.cross(forward);
+    let side = if v.dot(left) >= 0.0 { 1.0 } else { -1.0 };
+    (speed, slip, side)
+}
+
+/// Whether a vehicle at `vehicle_vel` touching the bike folds its stand.
+fn stand_folds(vehicle_vel: Vec3) -> bool {
+    vehicle_vel.with_z(0.0).length() > STAND_FOLD_SPEED
+}
 const SLIDE_DECEL: f32 = 600.0;
 const WHEEL_SPIN_DECEL: f32 = 450.0;
 const DOWNED_RAGDOLL_PUSH_CAP: f32 = 250.0;
@@ -4827,7 +4903,12 @@ fn activate(
         };
         target.0 = Some(Targeted {
             form_id: ride.chassis.get(&root).copied().unwrap_or_default(),
-            name: "Motorcycle".into(),
+            name: bikes
+                .roots
+                .get(root)
+                .ok()
+                .and_then(|(_, m, _, _)| m.display_name.clone())
+                .unwrap_or_else(|| "Motorcycle".into()),
             action: Action::Custom(action_label.into()),
             distance,
             source: pick::Source::Bounds,
@@ -5220,6 +5301,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn side_stand_holds_slow_nudges_and_folds_on_real_hits() {
+        assert!(!stand_folds(Vec3::new(150.0, 0.0, 0.0)));
+        assert!(!stand_folds(Vec3::new(0.0, 0.0, -900.0)), "falling straight down is no hit");
+        assert!(stand_folds(Vec3::new(0.0, 400.0, 0.0)));
+        // A car coming from the bike's left (+Y when the bike faces +X) shoves it right.
+        let (speed, slip, side) = stand_fold_shove(0.0, Vec3::new(0.0, -500.0, 0.0));
+        assert!((speed - 300.0).abs() < 1e-3);
+        assert!((slip + std::f32::consts::FRAC_PI_2).abs() < 1e-4);
+        assert_eq!(side, -1.0);
+        assert!(STAND_LEAN.abs() < 10_f32.to_radians() && STAND_LEAN.abs() > 7_f32.to_radians());
+    }
+
+    #[test]
     fn road_bumps_do_not_throw_the_rider_but_real_jumps_still_can() {
         let land = |pitch_deg: f32, lean_deg: f32| AirLanding {
             clean: pitch_deg.to_radians() <= AIR_LAND_MAX_PITCH
@@ -5376,6 +5470,7 @@ mod tests {
             peg_r: None,
             wheel_f: None,
             wheel_r: None,
+            display_name: None,
         });
         (app, root)
     }
@@ -6413,6 +6508,7 @@ mod tests {
                 peg_r: None,
                 wheel_f: None,
                 wheel_r: None,
+                display_name: None,
             });
             root
         };
@@ -6501,6 +6597,7 @@ mod tests {
             peg_r: None,
             wheel_f: None,
             wheel_r: None,
+            display_name: None,
         });
         world.spawn((
             ChildOf(root),
@@ -6749,6 +6846,7 @@ mod tests {
             peg_r: None,
             wheel_f: None,
             wheel_r: None,
+            display_name: None,
         });
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
         let seat_feet = world.resource::<Player>().feet;
@@ -6960,6 +7058,7 @@ mod tests {
             peg_r: None,
             wheel_f: None,
             wheel_r: None,
+            display_name: None,
         });
 
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
@@ -7833,6 +7932,7 @@ mod tests {
                 peg_r: None,
                 wheel_f: Some(wheel_f),
                 wheel_r: Some(wheel_r),
+                display_name: None,
             });
             root
         };
@@ -8136,6 +8236,7 @@ mod tests {
             peg_r: None,
             wheel_f: None,
             wheel_r: None,
+            display_name: None,
         });
         assert_eq!(console_reply(&mut world, "mount".into()), "bike: mounted");
         let reply = console_reply(&mut world, "wheelie".into());
@@ -8209,6 +8310,7 @@ mod tests {
             peg_r: None,
             wheel_f: None,
             wheel_r: None,
+            display_name: None,
         });
         assert_eq!(console_reply(w, "mount".into()), "bike: mounted");
         w.flush();

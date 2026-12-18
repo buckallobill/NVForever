@@ -72,6 +72,12 @@ pub struct VehicleSeatSnapshot {
     pub linear_vel: [f32; 3],
     pub speed_kmh: f32,
     pub seats: Vec<SeatSnapshot>,
+    /// The name the mod gave the vehicle (`define-vehicle`'s `name`).
+    pub name: String,
+    /// Chassis half extents, vehicle-local game units (`+Y` forward).
+    pub half_extents: [f32; 3],
+    /// Whether the vehicle has a trunk to open.
+    pub has_trunk: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -611,6 +617,9 @@ impl Phase2dBridge {
                 rot: v.last_state.rot,
                 linear_vel: v.last_state.linear_vel,
                 speed_kmh: v.last_state.speed_kmh,
+                name: v.spec.name.clone(),
+                half_extents: v.spec.half_extents,
+                has_trunk: v.spec.trunk_capacity.is_some(),
                 seats: v
                     .spec
                     .seats
