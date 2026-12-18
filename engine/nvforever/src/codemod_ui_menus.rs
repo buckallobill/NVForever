@@ -622,8 +622,10 @@ fn spawn_preview_stage(
     let key_light = commands
         .spawn((
             DirectionalLight {
-                illuminance: 18_000.0,
-                color: Color::srgb(1.0, 0.96, 0.90),
+                // Neutral studio key: the preview must show the vehicle's own colours
+                // (the paint menu previews paint on it), not a tinted grade.
+                illuminance: 9_000.0,
+                color: Color::srgb(1.0, 0.97, 0.93),
                 shadow_maps_enabled: false,
                 ..default()
             },
@@ -635,9 +637,9 @@ fn spawn_preview_stage(
     let fill_light = commands
         .spawn((
             PointLight {
-                intensity: 160_000.0,
+                intensity: 45_000.0,
                 range: 30.0,
-                color: Color::srgb(0.45, 0.85, 1.0),
+                color: Color::srgb(0.92, 0.95, 1.0),
                 shadow_maps_enabled: false,
                 ..default()
             },
@@ -648,9 +650,9 @@ fn spawn_preview_stage(
     let rim_light = commands
         .spawn((
             PointLight {
-                intensity: 120_000.0,
+                intensity: 30_000.0,
                 range: 30.0,
-                color: Color::srgb(1.0, 0.72, 0.30),
+                color: Color::srgb(1.0, 0.96, 0.90),
                 shadow_maps_enabled: false,
                 ..default()
             },
