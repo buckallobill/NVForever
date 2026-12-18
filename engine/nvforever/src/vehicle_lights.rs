@@ -22,10 +22,7 @@ use crate::flashlight::{
     vehicle_point_light, vehicle_spot_light, BRIGHTNESS, COLOUR_RGB, RANGE, UNITS_PER_METRE,
 };
 
-/// Asset path attached to a spawned `RideMesh` root (e.g. `assets/meshes/moto.glb`)
-/// so vehicle lights can derive a stable label and co-op `vehicle_id`.
-#[derive(Component, Clone, Debug)]
-pub struct VehicleAssetName(pub String);
+pub use nvf_play::codemod_ride::VehicleAssetName;
 
 /// Identifies which light slot on a vehicle an entity represents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1290,6 +1287,7 @@ mod tests {
                     peg_r: None,
                     wheel_f: None,
                     wheel_r: Some(wheel_r),
+                    display_name: None,
                 },
                 VehicleAssetName("assets/meshes/moto.glb".into()),
             ))

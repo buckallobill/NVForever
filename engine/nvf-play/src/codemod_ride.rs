@@ -166,6 +166,10 @@ pub fn pillion_world_pos_bevy(
     rider_world_bevy + root_tf.rotation * offset_local
 }
 
+/// Mod-relative GLB path shared by ride telemetry, lights and co-op.
+#[derive(Component, Clone, Debug)]
+pub struct VehicleAssetName(pub String);
+
 /// Attached only to mesh-instance roots whose glTF declared a rider marker.
 #[derive(Component)]
 pub struct RideMesh {
@@ -1306,6 +1310,7 @@ pub struct CodemodRidePlugin;
 impl Plugin for CodemodRidePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RideToggle>()
+            .add_systems(PostUpdate, sync_ride_state)
             .add_systems(
                 FixedUpdate,
                 (
@@ -1338,6 +1343,25 @@ impl Plugin for CodemodRidePlugin {
                     .run_if(in_state(PlayState::Playing)),
             );
     }
+}
+
+// Publish even when riding is disabled so dismounts clear the previous frame.
+fn sync_ride_state(
+    ride: Res<RideToggle>,
+    assets: Query<&VehicleAssetName>,
+    bridge: Option<Res<crate::codemod_p2d::Phase2dBridge>>,
+) {
+    let Some(bridge) = bridge else { return };
+    let snapshot = ride.mounted.as_ref().filter(|_| ride.enabled).map(|bike| {
+        fnv_codemod::phase2d::RideStateSnapshot {
+            speed_kmh: bike.speed.abs() / UNITS_PER_M * 3.6,
+            throttle: bike.controls.gas.clamp(0.0, 1.0),
+            brake: bike.controls.brake.clamp(0.0, 1.0),
+            airborne: bike.suspension.airborne(),
+            asset: assets.get(bike.root).map(|a| a.0.clone()).unwrap_or_default(),
+        }
+    });
+    bridge.set_ride_state(snapshot);
 }
 
 fn read_controls(input: ControlInput, mut ride: ResMut<RideToggle>, mut seat: ResMut<PlayerSeat>) {
@@ -5406,6 +5430,35 @@ mod tests {
         // A blast the vanilla rule would not lay down does not.
         let blast = RideKnock { knockdown: false, ..console_knock(true, -100.0, 0.0, 500.0) };
         assert!(!blast.knocks_off());
+    }
+
+    #[test]
+    fn local_ride_snapshot_tracks_mount_and_dismount() {
+        use crate::codemod_p2d::Phase2dBridge;
+        use fnv_codemod::phase2d::Phase2dHost;
+
+        let (mut app, root) = aimed_owner_bike();
+        let bridge = Phase2dBridge::new();
+        let world = app.world_mut();
+        world.insert_resource(bridge.clone());
+        let asset = "assets/meshes/piper.glb";
+        world.entity_mut(root).insert(VehicleAssetName(asset.into()));
+        assert_eq!(console_reply(world, "mount".into()), "bike: mounted");
+        {
+            let mut ride = world.resource_mut::<RideToggle>();
+            let bike = ride.mounted.as_mut().unwrap();
+            bike.speed = 10.0 * UNITS_PER_M;
+            bike.controls.gas = 0.75;
+            bike.controls.brake = 0.25;
+        }
+        world.run_system_cached(sync_ride_state).unwrap();
+        let state = bridge.get_ride_state().unwrap();
+        assert_eq!(state.speed_kmh, 36.0);
+        assert_eq!(state.asset, asset);
+        assert_eq!((state.throttle, state.brake), (0.75, 0.25));
+        assert_eq!(console_reply(world, "dismount".into()), "bike: dismounted");
+        world.run_system_cached(sync_ride_state).unwrap();
+        assert!(bridge.get_ride_state().is_none());
     }
 
     #[test]

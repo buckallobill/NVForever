@@ -269,7 +269,21 @@ pub enum Phase2dAction {
     Scope(ScopeEvent),
 }
 
+/// Present only while the local player is riding a mod bike.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RideStateSnapshot {
+    pub speed_kmh: f32,
+    pub throttle: f32,
+    pub brake: f32,
+    pub airborne: bool,
+    pub asset: String,
+}
+
 pub trait Phase2dHost: Send + Sync {
+    fn get_ride_state(&self) -> Option<RideStateSnapshot> {
+        None
+    }
+
     fn apply_actions(&self, actions: &[Phase2dAction]);
 
     fn get_vehicle_state(

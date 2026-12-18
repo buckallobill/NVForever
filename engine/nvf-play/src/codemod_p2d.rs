@@ -154,6 +154,7 @@ struct PendingDismount {
 
 #[derive(Default)]
 struct Phase2dState {
+    ride: Option<fnv_codemod::phase2d::RideStateSnapshot>,
     defs: BTreeMap<(String, String), VehicleSpec>,
     vehicles: BTreeMap<HandleToken, LiveVehicle>,
     joints: BTreeMap<HandleToken, LiveVehicleJoint>,
@@ -552,6 +553,10 @@ pub struct Phase2dBridge {
 }
 
 impl Phase2dBridge {
+    pub(crate) fn set_ride_state(&self, ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
+        self.lock().ride = ride;
+    }
+
     #[cfg(test)]
     pub(crate) fn test_trunk_id(&self, token: HandleToken) -> Option<u32> {
         self.lock().vehicles.get(&token).and_then(|v| v.trunk_id)
@@ -1115,6 +1120,10 @@ impl Phase2dBridge {
 }
 
 impl Phase2dHost for Phase2dBridge {
+    fn get_ride_state(&self) -> Option<fnv_codemod::phase2d::RideStateSnapshot> {
+        self.lock().ride.clone()
+    }
+
     fn apply_actions(&self, actions: &[Phase2dAction]) {
         let mut st = self.lock();
         for action in actions {

@@ -3309,6 +3309,23 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "get_ride_state",
+        lua.create_function(|lua, ()| match vehicles::get_ride_state() {
+            Ok(Some(ride)) => {
+                let out = lua.create_table()?;
+                out.set("mounted", true)?;
+                out.set("speed_kmh", ride.speed_kmh)?;
+                out.set("throttle", ride.throttle)?;
+                out.set("brake", ride.brake)?;
+                out.set("airborne", ride.airborne)?;
+                out.set("asset", ride.asset)?;
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    lib.set(
         "get_vehicle_state",
         lua.create_function(|lua, hval: Value| {
             let h = handle(&hval)?;

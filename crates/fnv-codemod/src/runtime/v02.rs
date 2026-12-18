@@ -4455,6 +4455,19 @@ impl vehicles::Host for Data {
         Ok(())
     }
 
+    fn get_ride_state(&mut self) -> Result<Option<vehicles::RideState>, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        Ok(self.scope.state().phase2d().and_then(|host| host.get_ride_state()).map(|ride| {
+            vehicles::RideState {
+                speed_kmh: ride.speed_kmh,
+                throttle: ride.throttle,
+                brake: ride.brake,
+                airborne: ride.airborne,
+                asset: ride.asset,
+            }
+        }))
+    }
+
     fn get_vehicle_state(
         &mut self,
         handle: modifier_types::OwnedHandle,

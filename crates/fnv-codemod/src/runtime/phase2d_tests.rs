@@ -18,6 +18,7 @@ const ID: &str = "p2d-parity";
 
 #[derive(Default)]
 struct RecordingPhase2dHost {
+    mounted: bool,
     actions: Mutex<Vec<Phase2dAction>>,
 }
 
@@ -36,6 +37,16 @@ impl Phase2dHost for RecordingPhase2dHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .extend(actions.iter().cloned());
+    }
+
+    fn get_ride_state(&self) -> Option<crate::phase2d::RideStateSnapshot> {
+        self.mounted.then(|| crate::phase2d::RideStateSnapshot {
+            speed_kmh: 36.0,
+            throttle: 0.75,
+            brake: 0.25,
+            airborne: false,
+            asset: "assets/meshes/piper.glb".into(),
+        })
     }
 
     fn get_vehicle_state(
@@ -161,7 +172,10 @@ fn run_guest(guest: Guest) -> Vec<String> {
     let pkg = p2d_package(dir.path(), ID, guest, r#""vehicles.control", "events""#);
     let world = WorldFixture::new();
     let mut h = host();
-    let rec = Arc::new(RecordingPhase2dHost::default());
+    let rec = Arc::new(RecordingPhase2dHost {
+        mounted: true,
+        ..Default::default()
+    });
     h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
     let mut game = world.game();
     h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
@@ -398,6 +412,8 @@ fn phase2d_teardown_calls_succeed_during_on_shutdown() {
 local vh2 = nil
 local jh = nil
 function on_init()
+  local ride, err = vehicles.get_ride_state()
+  assert(ride == nil and err == nil)
   vehicles.define_vehicle({
     vehicle_key = "shutdown-buggy",
     name = "Shutdown Buggy",

@@ -1206,6 +1206,15 @@ interface vehicles {
     mount-actor: func(handle: owned-handle, seat-index: u32, actor: ref-id) -> result<_, error>;
     dismount-actor: func(handle: owned-handle, actor: ref-id) -> result<_, error>;
     open-vehicle-trunk: func(handle: owned-handle) -> result<_, error>;
+    /// Local mod bike only. Absent when dismounted.
+    record ride-state {
+        speed-kmh: f32,
+        throttle: f32,
+        brake: f32,
+        airborne: bool,
+        asset: string,
+    }
+    get-ride-state: func() -> result<option<ride-state>, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;
     ai-drive-to: func(handle: owned-handle, spec: ai-drive-spec) -> result<_, error>;
     clear-ai-drive: func(handle: owned-handle) -> result<_, error>;
