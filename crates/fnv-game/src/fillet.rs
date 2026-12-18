@@ -1,7 +1,6 @@
-//! Five Finger Fillet at the knife tables of the "Five Finger Fillet" mod
-//! (docs/spec-notes/fillet.md), played natively: the mod's knives, table chalk, poses and
-//! sound are its own files, its scripts are not run. The rules were read from the mod's
-//! scripts and are written here in NVForever's words.
+//! Native Five Finger Fillet rules, inspired by Luke2172's game
+//! (docs/spec-notes/fillet.md). Solo and co-op share these rules.
+//! The first-party package places the knives. No Nexus install is needed.
 //!
 //! - **Three rounds** of 12, 18 and 24 clean stabs; three mistakes in the whole game lose
 //!   it [observed: Start, Tick].

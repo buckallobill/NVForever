@@ -371,13 +371,11 @@ pub fn stand_player(phys: &mut PhysState, player: &mut crate::player::Player, xy
 /// The kind of a reference by its base's Editor ID, for the boards and tables the minigame
 /// plugins use.
 pub fn kind_of(sim: &crate::sim::SimState, r: u32) -> Option<Kind> {
-    let base = sim.base_of(r)?;
-    let is = |edid: &str| sim.world.forms.by_edid(edid) == Some(base);
     if crate::minigames::is_board(sim, r) {
         Some(Kind::Darts)
     } else if crate::pool::is_table(sim, r) {
         Some(Kind::Pool)
-    } else if is(crate::minigames::FILLET_KNIFE) {
+    } else if crate::minigames::is_knife(sim, r) {
         Some(Kind::Fillet)
     } else {
         None

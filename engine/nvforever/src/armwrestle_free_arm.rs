@@ -116,7 +116,7 @@ pub(crate) fn brace(root: Entity, rig: &ActorRig, top: Vec3, toward: Vec3, w: f3
     let palm_mid = Vec3::new(top.x, fnv_game::armwrestle_table::TABLE_TOP_Z + PALM_DEPTH, top.z) - toward * BACK + left * OUT;
     // The elbow out to the left and a little back and down, as a braced arm bends.
     let pole = left - toward * 0.4 - Vec3::Y * 0.3;
-    let r = lay_hand(root, rig, &LEFT, palm_mid, along_w, pole, |_| w, parents, transforms, globals)?;
+    let r = lay_hand(root, rig, &LEFT, HandPose::Rest, palm_mid, along_w, pole, |_| w, parents, transforms, globals)?;
     // Now and then: how near the wrist comes to its spot (an arm too short leaves the hand
     // over the table).
     if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(240) {
@@ -137,7 +137,29 @@ struct Laid {
     span: (f32, f32),
 }
 
-/// Lays the hand of arm `names` flat, palm down, its palm's middle at `palm_mid` (Bevy) and
+enum HandPose {
+    Rest,
+    Spread,
+    Grip(Vec3),
+}
+
+/// Reuse the measured palm frame and two-bone reach for both fillet hands.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fillet_hands(
+    root: Entity, rig: &ActorRig, palm: Vec3, grip: Vec3, forward: Vec3,
+    parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, globals: &Query<&GlobalTransform>,
+) -> Option<(Entity, GlobalTransform)> {
+    let left = Vec3::Y.cross(forward);
+    lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * PALM_DEPTH, forward,
+        left - forward, |_| 1.0, parents, transforms, globals).ok()?;
+    // Palm faces inward. Curl around a vertical handle two units inside it.
+    lay_hand(root, rig, &RIGHT, HandPose::Grip(left), grip - left * 2.0, forward,
+        -left - forward, |_| 1.0, parents, transforms, globals).ok()?;
+    let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
+    Some((hand, world_of(hand, root, parents, transforms, globals)?))
+}
+
+/// Lays the hand of arm `names` with its palm's middle at `palm_mid` (Bevy) and
 /// its fingers along `along_w` (level), the elbow bent towards `pole`; by the weight
 /// `w(reach)` gives for how far the arm reaches past the wrist's spot (the arm's length
 /// less the shoulder's distance to it; below zero it cannot).
@@ -146,6 +168,7 @@ fn lay_hand(
     root: Entity,
     rig: &ActorRig,
     names: &ArmNames,
+    pose: HandPose,
     palm_mid: Vec3,
     along_w: Vec3,
     pole: Vec3,
@@ -223,7 +246,7 @@ fn lay_hand(
     // The hand flat, palm down, fingers along `along_w`.
     if let Some((a, p, _, thumb_side)) = frame {
         let t = p.cross(a).normalize();
-        let palm_w = Vec3::NEG_Y;
+        let palm_w = if let HandPose::Grip(normal) = pose { normal } else { Vec3::NEG_Y };
         let thumb_w = palm_w.cross(along_w).normalize();
         let world = Mat3::from_cols(along_w, thumb_w, palm_w) * Mat3::from_cols(a, t, p).transpose();
         let fore_w = rp * u2 * f2;
@@ -235,13 +258,18 @@ fn lay_hand(
         // and the thumb out to its own side: turning about along x palm bends towards the
         // palm.
         let bend = a.cross(p).normalize();
-        for f in names.fingers {
+        for (index, f) in names.fingers.iter().enumerate() {
             let bones = f.map(node);
             let Some(first) = bones[0] else { continue };
             let Ok(l0) = transforms.get(first).copied() else { continue };
             let spread = l0.rotation * Vec3::X;
-            let straight = (spread - p * spread.dot(p)).normalize_or(a);
-            let dirs = REST_CURL.iter().scan(0.0, |sum, c| {
+            let straight = match pose {
+                HandPose::Spread => (a + thumb_side * (1.5 - index as f32) * 0.32).normalize(),
+                HandPose::Grip(_) => a,
+                HandPose::Rest => (spread - p * spread.dot(p)).normalize_or(a),
+            };
+            let curl = if matches!(pose, HandPose::Grip(_)) { [0.85, 1.15, 0.8] } else { REST_CURL };
+            let dirs = curl.iter().scan(0.0, |sum, c| {
                 *sum += c;
                 Some(Quat::from_axis_angle(bend, *sum) * straight)
             });
@@ -397,7 +425,7 @@ pub fn rest(
                 let f = ((r + REST_SLACK) / REST_FADE).clamp(0.0, 1.0);
                 w * f * f * (3.0 - 2.0 * f)
             };
-            match lay_hand(root, &rig, names, palm_mid, along_w, pole, by_reach, &parents, &mut transforms, &globals) {
+            match lay_hand(root, &rig, names, HandPose::Rest, palm_mid, along_w, pole, by_reach, &parents, &mut transforms, &globals) {
                 Ok(r) => {
                     if REST_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(120) {
                         info!("arm wrestle rest: seat {k} {} {phase:?} weight {:.2} span {:.1} of {:.1}, wrist off {:.1}", names.hand, r.w, r.span.0, r.span.1, r.reached.distance(r.wrist));

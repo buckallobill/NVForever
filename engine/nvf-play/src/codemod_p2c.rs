@@ -1745,12 +1745,19 @@ pub(crate) fn sync_phase2c_world(
             for (ref_id, spec) in spawns {
                 let cell = spec.cell.map(FormId).or(player_cell);
                 let base = FormId(spec.base);
-                let board = cell.filter(|_| {
-                    rt.game.world.forms.content_form(crate::minigames::PACKAGE, crate::minigames::BOARD_KEY) == Some(base)
+                let placement = cell.and_then(|room| {
+                    use crate::minigames::{board_ref, knife_ref, BOARD_KEY, KNIFE_KEY, PACKAGE};
+                    let matches = |key| rt.game.world.forms.content_form(PACKAGE, key) == Some(base);
+                    if matches(BOARD_KEY) {
+                        Some(("darts", room, board_ref(room)))
+                    } else if matches(KNIFE_KEY) {
+                        Some(("fillet", room, knife_ref(room)))
+                    } else {
+                        None
+                    }
                 });
-                let created = if let Some(room) = board {
-                    let id = crate::minigames::board_ref(room);
-                    info!("darts placement: cell={room:?} ref={id:?} pos={:?} yaw={} deg (rays pending cell load)", spec.position, spec.rotation[2].to_degrees());
+                let created = if let Some((game, room, id)) = placement {
+                    info!("{game} placement: cell={room:?} ref={id:?} pos={:?} yaw={} deg (rays pending cell load)", spec.position, spec.rotation[2].to_degrees());
                     // Developer refresh retires and redefines the same board.
                     // Only reuse a retired transient slot of this base and cell.
                     let world = &mut rt.game.world;
@@ -1804,8 +1811,8 @@ pub(crate) fn sync_phase2c_world(
                     }
                 } else {
                     let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    if board.is_some() {
-                        warn!("darts placement failed for {cell:?}: {created:?}");
+                    if let Some((game, _, _)) = placement {
+                        warn!("{game} placement failed for {cell:?}: {created:?}");
                     }
                     st.retire_spawned_ref(ref_id);
                 }

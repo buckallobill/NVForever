@@ -1,11 +1,11 @@
 //! NVForever darts, inspired by Luke2172's Dart Boards Of The Mojave, and Five Finger
-//! Fillet. The first-party package supplies boards. Legacy boards also work. Five Finger
-//! Fillet uses its mod's own records, sounds and placements. The rules are `fnv_game::darts` and
+//! Fillet, inspired by his game of the same name. The first-party package supplies
+//! boards and knife placements. Both also accept legacy activators. Rules live in `fnv_game::darts` and
 //! `fnv_game::fillet` (docs/spec-notes/darts.md, fillet.md).
 //!
 //! - **Opening.** E on a reference whose base is a first-party or legacy board activator
-//!   (`zzDartsPracticeBoard`) or the fillet mod's knife (`zzKnifeGame`), by Editor ID, so
-//!   wherever the plugins sit in the load order. It is a `PlayState::Menu` like the casino
+//!   (`zzDartsPracticeBoard`) or a package knife or legacy `zzKnifeGame`, independent of
+//!   plugin load order. It is a `PlayState::Menu` like the casino
 //!   tables (in co-op the world goes on, `crate::coop_tables`).
 //! - **Keys** [design]. Every key below is the default of a control of
 //!   the Controls tab's Minigames and Minigame Stakes rows (`crate::bindings::MODE_CONTROLS`):
@@ -44,7 +44,7 @@
 //!   both bets, a draw gives each its own back. Leaving the race forfeits it.
 //!
 //! Darts uses the game's cloth movement and wood impacts. Five Finger Fillet uses
-//! the mod's `stab.wav` for a clean stab.
+//! a different vanilla knife impact on each clean stab.
 
 use fnv_util::words::{tr, tr_str, trf};
 use crate::darts_foes::{self, DartsOpponent};
@@ -66,6 +66,7 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 
 pub const PACKAGE: &str = "nvforever-minigames";
+pub const KNIFE_KEY: &str = "fillet_knife";
 pub const BOARD_KEY: &str = "dartboard";
 
 /// One board per vanilla interior. Fold the cell into a separate dynamic window
@@ -73,6 +74,18 @@ pub const BOARD_KEY: &str = "dartboard";
 /// closed at World::place_as, never falling back to a peer-local number.
 pub fn board_ref(cell: FormId) -> FormId {
     FormId(0xFF7D_0000 | ((cell.0 ^ (cell.0 >> 16)) & 0xFFFF))
+}
+
+/// Same peer-stable cell fold as darts, in a disjoint reference window.
+pub fn knife_ref(cell: FormId) -> FormId {
+    FormId(board_ref(cell).0 ^ 0x0001_0000)
+}
+
+pub fn is_knife(sim: &SimState, r: u32) -> bool {
+    sim.base_of(r).is_some_and(|base| {
+        Some(base) == sim.forms.by_edid(FILLET_KNIFE)
+            || Some(base) == sim.forms.content_form(PACKAGE, KNIFE_KEY)
+    })
 }
 
 pub fn is_board(sim: &SimState, r: u32) -> bool {
@@ -95,8 +108,7 @@ const ROUND_PAUSE: f32 = 1.5;
 
 /// Whether `r` is a darts board, a fillet knife or a pool table a co-op match is played at.
 pub fn claims(sim: &SimState, r: u32) -> bool {
-    let base = sim.base_of(r);
-    is_board(sim, r) || (base.is_some() && base == sim.world.forms.by_edid(FILLET_KNIFE)) || crate::pool::is_table(sim, r)
+    is_board(sim, r) || is_knife(sim, r) || crate::pool::is_table(sim, r)
 }
 
 /// The board's own frame [observed: docs/spec-notes/darts.md §10]: local +x the
@@ -398,7 +410,7 @@ pub struct Fillet {
     pub leave: bool,
     pub settled: bool,
     /// The pose the player's hand plays now, and a count that changes with each new one
-    /// (nvforever `fillet_stage.rs` plays the mod's clips for it).
+    /// (nvforever `fillet_stage.rs` poses the arms at contact).
     pub pose: (u32, FPose),
     /// A stab under way: the keys pressed, and when it reaches the table and counts
     /// (fillet.md §4).
@@ -415,8 +427,7 @@ pub struct Fillet {
     rng: ChaCha8Rng,
 }
 
-/// The fillet table's hand poses, as the mod's clips name them (docs/spec-notes/fillet.md
-/// §8): the stab or the miss at a gap (1..5), and the win.
+/// The fillet table's hand poses, with gaps numbered 1..5.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FPose {
     Ready,
@@ -433,7 +444,7 @@ pub struct FilletStage {
     pub on: bool,
     pub prompts: [Option<(f32, f32)>; 5],
     /// A 3D stage is there to take the table (set while it runs), and the knife whose
-    /// clips it could not load: the screen then never draws its flat hand for the frame
+    /// assets it could not load: the screen then never draws its flat hand for the frame
     /// or two before the stage is on.
     pub present: bool,
     pub flat_at: Option<u32>,
@@ -464,12 +475,38 @@ impl Plugin for MinigamesPlugin {
             .init_resource::<FilletStage>()
             .init_resource::<DartsOpponent>()
             .add_message::<PlayFile>()
-            .add_systems(Update, check_placement)
+            .add_systems(Update, (check_placement, check_knife))
             .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), draw, play_files).chain().in_set(PlaySet::Ui))
             .add_systems(Update, (darts_stand, darts_opponent_walk, darts_pointer).after(PlaySet::Ui))
             .add_systems(PostUpdate, darts_camera.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(OnExit(PlayState::Menu), close);
+    }
+}
+
+/// Ignore the blade itself when finding the surface beneath its grip.
+pub fn knife_top(phys: &mut crate::phys::PhysState, id: u32, pos: [f32; 3]) -> Option<f32> {
+    let mut filter = crate::table_spots::filter();
+    filter.exclude.push(fnv_phys::Key::Ref(id));
+    phys.ray(pos, [0.0, 0.0, -1.0], 30.0, filter).map(|hit| hit.point[2])
+}
+
+fn check_knife(sim: Res<SimState>, phys: Option<ResMut<crate::phys::PhysState>>, mut checked: Local<Option<(FormId, [f32; 3])>>) {
+    let Some(mut phys) = phys else { return };
+    let crate::phys::cells::PhysCell::Interior(cell) = phys.cell_at([0.0; 3]) else {
+        *checked = None;
+        return;
+    };
+    let id = knife_ref(FormId(cell));
+    let Some(r) = sim.world.peek(id).filter(|r| r.cell == Some(FormId(cell)) && r.enabled() && !r.deleted()) else {
+        *checked = None;
+        return;
+    };
+    let key = (id, r.pos);
+    if *checked != Some(key) && phys.ready_at(r.pos) && is_knife(&sim, id.0) {
+        let top = knife_top(&mut phys, id.0, r.pos);
+        info!("fillet placement: cell={cell:#010X} pos={:?} table_top_within_30={top:?}", r.pos);
+        *checked = Some(key);
     }
 }
 
@@ -523,7 +560,7 @@ pub(crate) fn give_caps(rt: &mut crate::script::Runtime, sim: &mut SimState, n: 
     });
 }
 
-/// E on a board or a knife of the mods opens its game.
+/// E on a board or a knife opens its game.
 #[allow(clippy::too_many_arguments)]
 fn open(
     data: Option<Res<GameData>>,
@@ -537,14 +574,11 @@ fn open(
     extra: Option<Res<crate::extra_games::ExtraGames>>,
     time: AidTime,
 ) {
-    let native = crate::coop_tables::native_on(tables.as_deref(), extra.as_deref());
     let darts_on = crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref());
-    let knife = native.then(|| sim.forms.by_edid(FILLET_KNIFE)).flatten();
     let now = time.elapsed_secs();
     for a in activated.read() {
-        let base = sim.base_of(a.reference);
         let board = darts_on && is_board(&sim, a.reference);
-        let fillet = knife.is_some() && base == knife;
+        let fillet = darts_on && is_knife(&sim, a.reference);
         if !(board || fillet) || *state.get() != PlayState::Playing || dscreen.0.is_some() || fscreen.0.is_some() {
             continue;
         }
@@ -1666,6 +1700,11 @@ const RACE_KEYS: [(crate::bindings::Control, Key); 4] = [
     (crate::bindings::Control::RaceRight, Key::D),
 ];
 
+fn knife_sound(last: u32, entropy: u64) -> u32 {
+    let draw = ChaCha8Rng::seed_from_u64(entropy).next_u32();
+    if last == 0 { 1 + draw % 4 } else { 1 + (last + draw % 3) % 4 }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fillet_keys(
     keys: crate::bindings::ModeInput,
@@ -1675,6 +1714,7 @@ fn fillet_keys(
     time: AidTime,
     mut files: MessageWriter<PlayFile>,
     mut tables: Option<ResMut<Tables>>,
+    mut last_sound: Local<u32>,
 ) {
     let Some(f) = screen.0.as_mut() else { return };
     let now = time.elapsed_secs();
@@ -1784,7 +1824,9 @@ fn fillet_keys(
             if let Some((down, _)) = f.pending.take_if(|p| now >= p.1) {
                 match g.press(&down, &mut f.rng) {
                     Some(Strike::Hit) => {
-                        files.write(PlayFile("sound\\fx\\minigames\\fff\\stab.wav".into()));
+                        // Keep cosmetic draws outside the seeded race prompt stream.
+                        *last_sound = knife_sound(*last_sound, seed(f.knife, now));
+                        files.write(PlayFile(format!(r"sound\fx\fx\melee\knife\other\fx_melee_knife_other_{:02}.wav", *last_sound)));
                         f.hit_until = now + fillet::HIT_SECONDS;
                     }
                     Some(Strike::Miss) => {
@@ -2478,9 +2520,9 @@ fn draw_bar_and_chalk(p: &mut ChildSpawnerCommands, d: &Darts, now: f32, name: &
     }
 }
 
-/// The five gaps' places (the table chalk's prompt nodes, x right, y away; table units)
-/// [observed: TableChalk.nif LFFPrompt1..5].
-const GAP_AT: [(f32, f32); 5] = [(-8.773, 4.081), (-6.462, 8.034), (-3.565, 9.525), (-0.223, 9.366), (3.858, 4.769)];
+/// [design] A 16-unit fan about the row centre. The middle fingers extend
+/// two units farther than the little finger and thumb. X right, Y away.
+pub const GAP_AT: [(f32, f32); 5] = [(-8.0, -1.5), (-4.0, 0.5), (0.0, 2.0), (4.0, 1.0), (8.0, -2.0)];
 
 fn draw_fillet(p: &mut ChildSpawnerCommands, f: &Fillet, stage: &FilletStage, now: f32, name: &dyn Fn(u8) -> String, coop: bool, faces: &crate::casino_hud::CasinoFaces) {
     use crate::bindings::{hint, Control};
@@ -2548,7 +2590,7 @@ fn draw_fillet(p: &mut ChildSpawnerCommands, f: &Fillet, stage: &FilletStage, no
             p.spawn(Node { position_type: PositionType::Absolute, left: Val::Percent(52.0), top: Val::Percent(62.0), width: Val::Px(0.0), height: Val::Px(0.0), ..default() }).with_children(|b| {
                 // The hand: a palm and the fingers between the gaps.
                 let skin = if flash { Color::srgb(0.75, 0.15, 0.1) } else { Color::srgb(0.78, 0.6, 0.48) };
-                let palm = (-2.6, -0.5);
+                let palm = (0.0, -7.0);
                 // Four fingers between the gaps, the thumb past the last one: each a row
                 // of discs from the palm out past its gaps.
                 let thumb = (GAP_AT[4].0 + 2.2, GAP_AT[4].1 - 2.6);
@@ -2677,6 +2719,35 @@ mod tests {
         app.insert_resource(State::new(PlayState::Menu)).insert_resource(Tables::default());
         app.update();
         assert!(app.world().resource::<DartsScreen>().0.is_some());
+    }
+
+    #[test]
+    fn knife_impacts_never_repeat() {
+        for last in 0..=4 {
+            for entropy in 0..64 {
+                let sound = knife_sound(last, entropy);
+                assert!((1..=4).contains(&sound) && sound != last);
+            }
+        }
+    }
+
+    #[test]
+    fn package_knife_is_distinct_from_the_board_in_the_same_room() {
+        let mut sim = SimState::over_placed([]);
+        let room = FormId(0x0010_6185);
+        let base = FormId(0xFE7F_8002);
+        let id = knife_ref(room);
+        assert_ne!(id, board_ref(room));
+        sim.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+            id: base, sig: *b"ACTI", edid: Some(KNIFE_KEY.into()), name: None,
+            script: None, prompt: None, voice_filter: false, data: fnv_sim::forms::BaseData::Activator,
+        });
+        sim.world.place_as(id, base, Some(room), [0.0; 3], [0.0; 3]).unwrap();
+        sim.forms.bind_content("another-mod", KNIFE_KEY, base);
+        assert!(!is_knife(&sim, id.0));
+        sim.forms.bind_content(PACKAGE, KNIFE_KEY, base);
+        assert!(claims(&sim, id.0) && is_knife(&sim, id.0) && !is_board(&sim, id.0));
+        assert!(matches!(crate::table_spots::kind_of(&sim, id.0), Some(crate::table_spots::Kind::Fillet)));
     }
 
     #[test]

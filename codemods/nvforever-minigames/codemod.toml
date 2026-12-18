@@ -6,6 +6,6 @@ runtime = "luau"
 scripts = ["main.luau"]
 license = "GPL-3.0-or-later"
 authors = ["NVForever"]
-description = "Dartboards in Mojave bars and mess halls."
+description = "Dartboards and Five Finger Fillet knives in Mojave bars and mess halls."
 permissions = ["game.read", "content.define"]
 function-prefix = "NvfGames_"
