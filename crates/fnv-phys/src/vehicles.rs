@@ -1255,22 +1255,7 @@ impl PhysWorld {
                     let mount_m = pos_m + rot * Vector::new(w.mount[0] * k, w.mount[1] * k, w.mount[2] * k);
                     let origin_u = [mount_m.x / k, mount_m.y / k, mount_m.z / k];
                     let dir = [-up_w.x, -up_w.y, -up_w.z];
-                    // One centre ray misses a curb just ahead of or behind the contact point,
-                    // so the tyre sinks into it. Probe the front and back of the tyre too and
-                    // keep whichever the round wheel would touch first (see `wheel_probe_hit`).
-                    let fwd_w = rot * Vector::new(0.0, 1.0, 0.0);
-                    let mut best = q.ray(origin_u, dir, w.travel + w.radius, &filter);
-                    for &share in &WHEEL_PROBE_SHARES {
-                        let dx = share * w.radius;
-                        let o = [
-                            origin_u[0] + fwd_w.x * dx,
-                            origin_u[1] + fwd_w.y * dx,
-                            origin_u[2] + fwd_w.z * dx,
-                        ];
-                        let side = q.ray(o, dir, w.travel + w.radius, &filter);
-                        best = wheel_probe_hit(best, side, w.radius, dx);
-                    }
-                    wheel_hits.push(best);
+                    wheel_hits.push(q.ray(origin_u, dir, w.travel + w.radius, &filter));
                 }
                 let center_u = [pos_m.x / k, pos_m.y / k, pos_m.z / k];
                 chassis_altitude = q
@@ -2169,57 +2154,13 @@ impl PhysWorld {
 }
 
 
-/// Offsets (share of the wheel radius, along the chassis forward axis) of the extra
-/// front/back ground probes each wheel casts besides its centre ray.
 /// Extra gravity (times g) on a wheeled vehicle with no wheel on the ground.
 const AIR_EXTRA_GRAVITY: f32 = 0.7;
-
-const WHEEL_PROBE_SHARES: [f32; 4] = [-0.75, -0.4, 0.4, 0.75];
-
-/// Pick the ground hit the round tyre meets first. A probe `dx` ahead of the wheel centre
-/// touches the tyre's rim `r - sqrt(r^2 - dx^2)` higher than the bottom point, so its hit
-/// counts as that much closer when compared with (and turned into) a centre-ray distance.
-fn wheel_probe_hit(
-    best: Option<crate::world::RayHit>,
-    side: Option<crate::world::RayHit>,
-    radius: f32,
-    dx: f32,
-) -> Option<crate::world::RayHit> {
-    let Some(mut side) = side else { return best };
-    let lift = radius - (radius * radius - dx * dx).max(0.0).sqrt();
-    side.distance = (side.distance + lift).max(0.0);
-    match best {
-        Some(b) if b.distance <= side.distance => Some(b),
-        _ => Some(side),
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_curb_ahead_of_the_wheel_lifts_it_like_a_round_tyre() {
-        let hit = |d: f32| crate::world::RayHit {
-            owner: crate::world::Owner::Terrain { x: 0, y: 0 },
-            distance: d,
-            point: [0.0; 3],
-            normal: [0.0, 0.0, 1.0],
-            material: None,
-            shell: 0.0,
-        };
-        let r = 20.0;
-        // Flat road under the centre at 30; curb 15 ahead (0.75 r) is 10 units higher.
-        let lift = r - (r * r - 15.0f32 * 15.0).sqrt(); // ~6.77
-        let got = wheel_probe_hit(Some(hit(30.0)), Some(hit(20.0)), r, 15.0).unwrap();
-        assert!((got.distance - (20.0 + lift)).abs() < 1e-3, "curb wins: {}", got.distance);
-        // A small step (3 units) at the same offset doesn't beat the centre ray.
-        let got = wheel_probe_hit(Some(hit(30.0)), Some(hit(27.0)), r, 15.0).unwrap();
-        assert_eq!(got.distance, 30.0);
-        // Centre ray in a hole: the rim resting on the edge is used.
-        let got = wheel_probe_hit(None, Some(hit(25.0)), r, 15.0).unwrap();
-        assert!((got.distance - (25.0 + lift)).abs() < 1e-3);
-    }
     use crate::primitive::{primitive_object, BoundsMeaning, Primitive, PrimitiveKind};
     use crate::world::{PhysParams, RefPose};
 
