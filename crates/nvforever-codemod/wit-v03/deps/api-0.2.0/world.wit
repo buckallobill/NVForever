@@ -1215,6 +1215,14 @@ interface vehicles {
         asset: string,
     }
     get-ride-state: func() -> result<option<ride-state>, error>;
+    /// Body damage the vehicle carries until repaired. `severity` is 0 (factory) to 1 (wrecked).
+    record vehicle-damage {
+        dents: u32,
+        severity: f32,
+    }
+    get-vehicle-damage: func(handle: owned-handle) -> result<vehicle-damage, error>;
+    /// Mechanic repair: clears every dent and restores the factory body.
+    repair-vehicle: func(handle: owned-handle) -> result<_, error>;
     get-vehicle-state: func(handle: owned-handle) -> result<vehicle-state, error>;
     ai-drive-to: func(handle: owned-handle, spec: ai-drive-spec) -> result<_, error>;
     clear-ai-drive: func(handle: owned-handle) -> result<_, error>;

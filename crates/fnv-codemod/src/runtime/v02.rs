@@ -4468,6 +4468,34 @@ impl vehicles::Host for Data {
         }))
     }
 
+    fn get_vehicle_damage(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<vehicles::VehicleDamage, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        let damage = match self.scope.state().phase2d() {
+            Some(host) => host.get_vehicle_damage(&owner, token).map_err(p2b_host_err)?,
+            None => crate::phase2d::VehicleDamageSummary::default(),
+        };
+        Ok(vehicles::VehicleDamage {
+            dents: damage.dents,
+            severity: damage.severity,
+        })
+    }
+
+    fn repair_vehicle(&mut self, handle: modifier_types::OwnedHandle) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::RepairVehicle { token },
+        );
+        Ok(())
+    }
+
     fn get_vehicle_state(
         &mut self,
         handle: modifier_types::OwnedHandle,

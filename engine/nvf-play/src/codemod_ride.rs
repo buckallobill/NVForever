@@ -1823,6 +1823,8 @@ fn step_parked(
     let Some(mut phys) = phys else { return };
     let cars = vehicles.map(|b| b.vehicles_snapshot()).unwrap_or_default();
     let mut folded: Vec<(Entity, Vec3, f32, Vec3)> = Vec::new();
+    // Parked bikes the ground no longer holds up: (root, pos, yaw, tip side).
+    let mut fallen: Vec<(Entity, Vec3, f32, f32)> = Vec::new();
     let RideToggle {
         parked, chassis, ..
     } = &mut *ride;
@@ -1836,13 +1838,14 @@ fn step_parked(
         let forward = tf.rotation * Vec3::X;
         let yaw = (-forward.z).atan2(forward.x);
         let pos = Vec3::from_array(space::to_game(tf.translation));
-        let road = probe_axles(
+        let bike = chassis.get(&root).copied();
+        let (road, normal) = probe_axles_with_normal(
             &mut phys,
             pos,
             yaw,
             suspension.pitch,
             suspension.half_wheelbase_u(),
-            chassis.get(&root).copied(),
+            bike,
             4096.0,
         );
         // The mesh can arrive before collision streams in. Don't fall through an unloaded cell.
@@ -1860,6 +1863,23 @@ fn step_parked(
         let step = STAND_LEAN_RATE * time.delta_secs();
         suspension.stand_lean += (STAND_LEAN - suspension.stand_lean).clamp(-step, step);
         tf.rotation = bike_rotation(yaw, suspension.pitch, suspension.stand_lean);
+        // Standing on the ground: over an edge, or on a slope too steep for the stand, the
+        // bike falls over instead of hanging there.
+        if !suspension.airborne() {
+            let at = pos.with_z(tf.translation.y);
+            let half_wb_u = suspension.half_wheelbase_u();
+            let ground = probe_ground(&mut phys, at, bike, 4096.0);
+            let overhang = overhang_side(road, ground, at.z, suspension.pitch, half_wb_u);
+            if overhang != 0.0 {
+                fallen.push((root, at, yaw, tip_side(suspension.stand_lean)));
+                continue;
+            }
+            if !stand_holds(normal) {
+                let side = fall_side(yaw, normal, tip_side(suspension.stand_lean));
+                fallen.push((root, at, yaw, side));
+                continue;
+            }
+        }
         let middle = pos + Vec3::Z * 30.0;
         if let Some(car) = cars.iter().find(|c| {
             let vel = Vec3::from_array(c.linear_vel);
@@ -1881,6 +1901,27 @@ fn step_parked(
                 yaw,
                 speed,
                 slip,
+                start_lean: suspension.stand_lean,
+                target_lean: side * TIP_ANGLE,
+                tip_elapsed: 0.0,
+                suspension,
+                spin: 0.0,
+                wheel_speed: 0.0,
+                wheels: [None; 2],
+                steering: None,
+            },
+        );
+    }
+    for (root, pos, yaw, side) in fallen {
+        let Some(suspension) = ride.parked.remove(&root) else { continue };
+        info!("mod ride: parked bike fell over (edge or steep ground)");
+        ride.downed.insert(
+            root,
+            DownedBike {
+                pos,
+                yaw,
+                speed: 0.0,
+                slip: 0.0,
                 start_lean: suspension.stand_lean,
                 target_lean: side * TIP_ANGLE,
                 tip_elapsed: 0.0,
@@ -2900,6 +2941,23 @@ impl DownedBike {
         self.lean()
     }
 
+    /// Adds `dv` (game space, horizontal part only) to the slide, kept as speed and slip.
+    fn push_ground(&mut self, dv: Vec3) {
+        let v = bike_horizontal_velocity(self.yaw, self.slip, self.speed, None) + dv.with_z(0.0);
+        self.speed = v.length();
+        self.slip = if self.speed > 1e-3 { wrap_angle(v.y.atan2(v.x) - self.yaw) } else { 0.0 };
+    }
+
+    /// Pivots the bike off an edge its `side` end (+1 front) hangs over: that end dips and
+    /// the bike slides toward it.
+    fn tip_off_edge(&mut self, side: f32, gravity: f32, dt: f32) {
+        let forward = Quat::from_rotation_z(self.yaw) * Vec3::X;
+        self.push_ground(forward * side * OVERHANG_SLIDE_G * gravity.max(0.0) * dt);
+        let s = &mut self.suspension;
+        let grade = s.grade - side * OVERHANG_TIP_RATE * dt;
+        s.grade = grade.clamp(-OVERHANG_TIP_MAX, OVERHANG_TIP_MAX);
+    }
+
     fn settled(&self) -> bool {
         self.tip_elapsed >= TIP_TIME
             && self.speed == 0.0
@@ -3091,6 +3149,20 @@ fn axle_road_with_normal(
     half_wb_u: f32,
     bike: Option<u32>,
 ) -> (Road, Vec3) {
+    probe_axles_with_normal(phys, pos, yaw, pitch, half_wb_u, bike, 140.0)
+}
+
+/// The axle roads (as [`probe_axles`]) and the mean ground normal under them (`Z` when
+/// neither hit has one facing up).
+fn probe_axles_with_normal(
+    phys: &mut PhysState,
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+    half_wb_u: f32,
+    bike: Option<u32>,
+    depth: f32,
+) -> (Road, Vec3) {
     let filter = road_filter(phys, bike);
     let queries = phys.world.queries_no_hitvol();
     let ground = |at: Vec3| {
@@ -3098,7 +3170,7 @@ fn axle_road_with_normal(
             queries.ray(
                 (at + Vec3::Z * above).to_array(),
                 Vec3::NEG_Z.to_array(),
-                above + 140.0,
+                above + depth,
                 &filter,
             )
         };
@@ -3151,6 +3223,92 @@ fn probe_axles(
     };
     let axle = Quat::from_rotation_z(yaw) * Vec3::X * half_wb_u * pitch.cos();
     [ground(pos + axle), ground(pos - axle)]
+}
+
+/// The ground height under `at` (game units), probed as [`probe_axles`] probes an axle.
+fn probe_ground(phys: &mut PhysState, at: Vec3, bike: Option<u32>, depth: f32) -> Option<f32> {
+    let filter = road_filter(phys, bike);
+    let queries = phys.world.queries_no_hitvol();
+    let down = |above: f32| {
+        queries.ray(
+            (at + Vec3::Z * above).to_array(),
+            Vec3::NEG_Z.to_array(),
+            above + depth,
+            &filter,
+        )
+    };
+    down(60.0)
+        .or_else(|| down(140.0).filter(|h| matches!(h.owner, fnv_phys::Owner::Terrain { .. })))
+        .map(|h| h.point[2])
+        .filter(|z| z.is_finite())
+}
+
+// [design 12-18] Ground this far below an axle, or below the bike's middle, no longer holds
+// a riderless bike up there: the one step a wheel can drop without leaving the road.
+const OVERHANG_DROP: f32 = STEP_HEIGHT;
+// [design 12-18] A riderless bike whose mass hangs past an edge pivots off it (owner: a
+// bike hung off a rock face "like a kite"): the hanging end dips at this rate (rad/s), at
+// most this far, and the bike slides off toward that end at this share of gravity, since
+// friction does not hold a body tipping over an edge.
+const OVERHANG_TIP_RATE: f32 = 90_f32.to_radians();
+const OVERHANG_TIP_MAX: f32 = 60_f32.to_radians();
+const OVERHANG_SLIDE_G: f32 = 0.5;
+// [design 12-18] A bike lying on ground steeper than this slides down it, as by Coulomb
+// friction with mu = tan(35 deg) ~ 0.7 (metal and plastic on dirt and rock); on gentler
+// ground it lies where it stops.
+const DOWNED_SLIDE_SLOPE: f32 = 35_f32.to_radians();
+// [design 12-18] A bike on its side stand stays up on ground up to this steep; steeper, it
+// falls over and lies (or slides) as a knocked-over bike does.
+const STAND_MAX_SLOPE: f32 = 30_f32.to_radians();
+
+/// Which end of a riderless bike tips over an edge: `1.0` the front, `-1.0` the rear, `0.0`
+/// neither. It tips when its middle (where its mass is) has no ground under it and only one
+/// axle does: the edge then lies between that axle and the middle.
+fn overhang_side(road: Road, middle: Option<f32>, z: f32, pitch: f32, half_wb_u: f32) -> f32 {
+    let held = |ground: Option<f32>, at: f32| ground.is_some_and(|h| at - h <= OVERHANG_DROP);
+    if held(middle, z) {
+        return 0.0;
+    }
+    let rise = half_wb_u * pitch.sin();
+    match (held(road[0], z + rise), held(road[1], z - rise)) {
+        (true, false) => -1.0,
+        (false, true) => 1.0,
+        _ => 0.0,
+    }
+}
+
+/// Horizontal downhill acceleration (u/s²) of a bike lying on ground with `normal`: gravity
+/// along the slope less friction, zero on ground no steeper than [`DOWNED_SLIDE_SLOPE`].
+fn slope_slide_accel(normal: Vec3, gravity: f32) -> Vec3 {
+    let Some(n) = normal.try_normalize() else {
+        return Vec3::ZERO;
+    };
+    if n.z <= 0.0 {
+        return Vec3::ZERO;
+    }
+    let slope = n.z.min(1.0).acos();
+    if slope <= DOWNED_SLIDE_SLOPE {
+        return Vec3::ZERO;
+    }
+    let along = gravity.max(0.0) * (slope.sin() - DOWNED_SLIDE_SLOPE.tan() * slope.cos());
+    n.with_z(0.0).normalize_or_zero() * along * slope.cos()
+}
+
+/// Whether the side stand holds a parked bike up on ground with `normal`.
+fn stand_holds(normal: Vec3) -> bool {
+    normal.try_normalize().is_none_or(|n| n.z >= STAND_MAX_SLOPE.cos())
+}
+
+/// The side (+1 left) a bike at `yaw` falls toward when pushed along `toward`; `fallback`
+/// when the push has no sideways part.
+fn fall_side(yaw: f32, toward: Vec3, fallback: f32) -> f32 {
+    let left = Vec3::Z.cross(Quat::from_rotation_z(yaw) * Vec3::X);
+    let d = toward.with_z(0.0).dot(left);
+    if d.abs() < 1e-4 {
+        fallback
+    } else {
+        d.signum()
+    }
 }
 
 fn passable(
@@ -3814,16 +3972,41 @@ fn step_downed(
         };
         let prev_tip_elapsed = bike.tip_elapsed;
         let prev_lean = bike.lean();
+        let coast_speed = bike.speed;
         let _ = bike.step_tip_and_spin(dt);
         let next_tip_elapsed = bike.tip_elapsed;
         let chassis_id = chassis.get(&root_entity).copied();
         let mut tip_outcome = TipOutcome::Clear;
+        // Still tipping off an edge or sliding down a slope: not at rest yet.
+        let mut unstable = false;
         if let Some(p) = phys.as_deref_mut() {
             let start = bike.pos;
             let old_yaw = bike.yaw;
             let pitch = bike.suspension.pitch;
             let half_wb_u = bike.suspension.half_wheelbase_u();
-            let initial = axle_road(p, start, old_yaw, pitch, half_wb_u, chassis_id);
+            let gravity = p.world.params.gravity;
+            let (initial, normal) =
+                axle_road_with_normal(p, start, old_yaw, pitch, half_wb_u, chassis_id);
+            // Ground friction slows only a bike lying on ground it can rest on: in the air it
+            // keeps its momentum, over an edge it pivots off, on a steep slope it slides.
+            let grounded = !bike.suspension.airborne();
+            let overhang = if grounded {
+                let middle = probe_ground(p, start, chassis_id, 140.0);
+                overhang_side(initial, middle, start.z, pitch, half_wb_u)
+            } else {
+                0.0
+            };
+            let downhill = if grounded { slope_slide_accel(normal, gravity) } else { Vec3::ZERO };
+            unstable = overhang != 0.0 || downhill != Vec3::ZERO;
+            if !grounded || unstable {
+                bike.speed = coast_speed;
+            }
+            if overhang != 0.0 {
+                bike.tip_off_edge(overhang, gravity, dt);
+            }
+            if downhill != Vec3::ZERO {
+                bike.push_ground(downhill * dt);
+            }
             if bike.speed != 0.0 {
                 constrain_downed_slide(
                     p,
@@ -3875,11 +4058,12 @@ fn step_downed(
                 tf.translation = wheel.1.translation;
             }
         }
-        if bike.settled()
-            || (tip_outcome == TipOutcome::BlockedWall
-                && bike.speed == 0.0
-                && bike.wheel_speed == 0.0
-                && !bike.suspension.airborne())
+        if !unstable
+            && (bike.settled()
+                || (tip_outcome == TipOutcome::BlockedWall
+                    && bike.speed == 0.0
+                    && bike.wheel_speed == 0.0
+                    && !bike.suspension.airborne()))
         {
             done.push(root_entity);
         }
@@ -7292,6 +7476,232 @@ mod tests {
         let outcome = sweep_downed_tip(&mut phys, &mut bike, 0.0, TIP_TIME, None);
         assert_eq!(outcome, TipOutcome::BlockedRagdoll);
         assert!(bike.lean() < TIP_ANGLE, "bike tipped through ragdoll: {}", bike.lean());
+    }
+
+    #[test]
+    fn riderless_bike_tips_only_with_its_middle_past_an_edge() {
+        let half = AXLE_OFFSET;
+        let flat = [Some(0.0); 2];
+        // On the ground, or bridging a gap on both axles: stays.
+        assert_eq!(overhang_side(flat, Some(0.0), 0.0, 0.0, half), 0.0);
+        assert_eq!(overhang_side(flat, None, 0.0, 0.0, half), 0.0);
+        // Middle over the edge, only one axle held: tips toward the hanging end.
+        assert_eq!(overhang_side([None, Some(0.0)], None, 0.0, 0.0, half), 1.0);
+        assert_eq!(overhang_side([Some(0.0), None], None, 0.0, 0.0, half), -1.0);
+        // Ground far below counts as none.
+        assert_eq!(overhang_side([Some(-200.0), Some(0.0)], Some(-200.0), 0.0, 0.0, half), 1.0);
+        // Middle still over the rock: the bike rests on it.
+        assert_eq!(overhang_side([None, Some(0.0)], Some(0.0), 0.0, 0.0, half), 0.0);
+        // Fully airborne: falls, does not tip.
+        assert_eq!(overhang_side([None; 2], None, 0.0, 0.0, half), 0.0);
+    }
+
+    #[test]
+    fn steep_ground_slides_a_downed_bike_and_tips_a_parked_one() {
+        let g = 686.0;
+        let ground = |deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            Vec3::new(-s, 0.0, c) // rising toward +X: downhill is -X
+        };
+        assert_eq!(slope_slide_accel(Vec3::Z, g), Vec3::ZERO);
+        assert_eq!(slope_slide_accel(ground(30.0), g), Vec3::ZERO);
+        let steep = slope_slide_accel(ground(50.0), g);
+        assert!(steep.x < -50.0 && steep.y.abs() < 1e-3 && steep.z == 0.0, "{steep:?}");
+        assert!(slope_slide_accel(ground(60.0), g).x < steep.x, "steeper slides faster");
+        assert!(stand_holds(Vec3::Z) && stand_holds(ground(25.0)));
+        assert!(!stand_holds(ground(35.0)));
+        // Falls toward the downhill side: a slope falling to the bike's left (+Y at yaw 0).
+        assert_eq!(fall_side(0.0, Vec3::new(0.0, 0.5, 0.8), -1.0), 1.0);
+        assert_eq!(fall_side(0.0, Vec3::new(0.0, -0.5, 0.8), 1.0), -1.0);
+        assert_eq!(fall_side(0.0, ground(40.0), -1.0), -1.0, "straight downhill: fallback");
+    }
+
+    /// A ride world without the plugin: physics with `boxes` (form id, centre, half extents)
+    /// and a bike root at game `pos`, yaw 0. Step it with [`tick_riderless`].
+    fn bare_bike_world(boxes: &[(u32, [f32; 3], [f32; 3])], pos: Vec3) -> (World, Entity) {
+        let mut world = World::new();
+        world.init_resource::<RideToggle>();
+        world.init_resource::<Time<Fixed>>();
+        world.init_resource::<PhysState>();
+        for &(id, center, half) in boxes {
+            assert!(world.resource_mut::<PhysState>().world.add_static_box(id, center, half));
+        }
+        let root = world
+            .spawn((
+                Transform::from_translation(space::to_bevy(pos.to_array())),
+                Visibility::Inherited,
+            ))
+            .id();
+        let rider = world.spawn((Transform::default(), ChildOf(root))).id();
+        world.entity_mut(root).insert(RideMesh {
+            rider,
+            seat_rear: None,
+            steer: None,
+            grip_l: None,
+            grip_r: None,
+            peg_l: None,
+            peg_r: None,
+            wheel_f: None,
+            wheel_r: None,
+            display_name: None,
+            stand: None,
+        });
+        (world, root)
+    }
+
+    fn tick_riderless(world: &mut World) {
+        world
+            .resource_mut::<Time<Fixed>>()
+            .advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+        world.run_system_cached(step_parked).unwrap();
+        world.run_system_cached(step_downed).unwrap();
+    }
+
+    fn bike_game_pos(world: &World, root: Entity) -> Vec3 {
+        Vec3::from_array(space::to_game(world.get::<Transform>(root).unwrap().translation))
+    }
+
+    /// Floor at z = 0 and a 200-unit shelf over x < 0, its edge at x = 0.
+    const LEDGE_BOXES: [(u32, [f32; 3], [f32; 3]); 2] = [
+        (900, [0.0, 0.0, -5.0], [2000.0, 2000.0, 5.0]),
+        (901, [-300.0, 0.0, 100.0], [300.0, 300.0, 100.0]),
+    ];
+
+    /// Steps until the bike is neither parked nor downed (at rest) or `ticks` run out;
+    /// returns the highest z seen.
+    fn run_until_rest(world: &mut World, root: Entity, ticks: usize) -> f32 {
+        let mut top = f32::MIN;
+        for _ in 0..ticks {
+            tick_riderless(world);
+            top = top.max(bike_game_pos(world, root).z);
+            let ride = world.resource::<RideToggle>();
+            if !ride.downed.contains_key(&root) && !ride.parked.contains_key(&root) {
+                break;
+            }
+        }
+        top
+    }
+
+    #[test]
+    fn downed_bike_slid_off_a_ledge_falls_and_rests_on_the_ground_below() {
+        // It stops with its middle past the edge and only the rear axle on the shelf: before
+        // the fix it settled there, hanging level off the shelf (owner's "kite").
+        let start = Vec3::new(-60.0, 0.0, 200.0);
+        let (mut world, root) = bare_bike_world(&LEDGE_BOXES, start);
+        world.resource_mut::<RideToggle>().downed.insert(
+            root,
+            DownedBike {
+                pos: start,
+                yaw: 0.0,
+                speed: 300.0,
+                slip: 0.0,
+                start_lean: TIP_ANGLE,
+                target_lean: TIP_ANGLE,
+                tip_elapsed: TIP_TIME,
+                suspension: Suspension {
+                    comp: SAG,
+                    ..default()
+                },
+                spin: 0.0,
+                wheel_speed: 0.0,
+                wheels: [None, None],
+                steering: None,
+            },
+        );
+        let top = run_until_rest(&mut world, root, 300);
+        let end = bike_game_pos(&world, root);
+        assert!(
+            !world.resource::<RideToggle>().downed.contains_key(&root),
+            "the bike must come to rest within 5 s: at {end:?}"
+        );
+        assert!(top <= start.z + 5.0, "the bike must never rise off the shelf: top z {top:.1}");
+        assert!(end.z.abs() < 20.0, "rests on the floor, not off the shelf's edge: {end:?}");
+        assert!(end.x > 0.0, "went over the edge side: {end:?}");
+    }
+
+    #[test]
+    fn parked_bike_hanging_over_a_ledge_falls_over_and_lands_below() {
+        // Rear axle on the shelf, middle and front over the drop.
+        let start = Vec3::new(30.0, 0.0, 200.0);
+        let (mut world, root) = bare_bike_world(&LEDGE_BOXES, start);
+        world.resource_mut::<RideToggle>().parked.insert(root, Suspension::default());
+        let top = run_until_rest(&mut world, root, 360);
+        let end = bike_game_pos(&world, root);
+        let ride = world.resource::<RideToggle>();
+        assert!(!ride.parked.contains_key(&root), "the stand cannot hold it over the edge");
+        assert!(!ride.downed.contains_key(&root), "came to rest within 6 s: at {end:?}");
+        assert!(top <= start.z + 5.0, "never rises: top z {top:.1}");
+        assert!(end.z.abs() < 20.0, "lies on the floor below: {end:?}");
+    }
+
+    #[test]
+    fn parked_bike_stands_on_a_gentle_slope_and_falls_and_slides_down_a_steep_one() {
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+        for (deg, falls) in [(15.0_f32, false), (40.0, true)] {
+            let (mut world, root) = bare_bike_world(&LEDGE_BOXES[..1], Vec3::ZERO);
+            // A ramp rising toward +X from the floor at x = -500.
+            let (sn, cs) = deg.to_radians().sin_cos();
+            let (x0, hx, hz) = (-500.0, 700.0, 20.0);
+            let ramp = CollisionObject {
+                node: None,
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Static,
+                layer: fnv_phys::layers::STATIC,
+                mass: 10.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: Shape::Box {
+                    half_extents: [hx, 300.0, hz],
+                }
+                .into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            };
+            let report = world.resource_mut::<PhysState>().world.add_ref(
+                &fnv_phys::RefPose {
+                    form_id: 902,
+                    position: [x0 + hx * cs + hz * sn, 0.0, hx * sn - hz * cs],
+                    rotation: [cs, 0.0, -sn, 0.0, 1.0, 0.0, sn, 0.0, cs],
+                    scale: 1.0,
+                },
+                &[ramp],
+            );
+            assert_eq!(report.colliders, 1);
+            // Parked along the slope, wheels just above it.
+            let start = Vec3::new(0.0, 0.0, -x0 * sn / cs + 2.0);
+            let pitch = deg.to_radians();
+            *world.get_mut::<Transform>(root).unwrap() =
+                Transform::from_translation(space::to_bevy(start.to_array()))
+                    .with_rotation(bike_rotation(0.0, pitch, 0.0));
+            world.resource_mut::<RideToggle>().parked.insert(
+                root,
+                Suspension {
+                    pitch,
+                    grade: pitch,
+                    ..default()
+                },
+            );
+            let mut top = f32::MIN;
+            for _ in 0..360 {
+                tick_riderless(&mut world);
+                top = top.max(bike_game_pos(&world, root).z);
+            }
+            let end = bike_game_pos(&world, root);
+            let ride = world.resource::<RideToggle>();
+            assert!(top <= start.z + 5.0, "{deg} deg: never rises, top z {top:.1}");
+            if falls {
+                assert!(!ride.parked.contains_key(&root), "{deg} deg: the stand cannot hold it");
+                assert!(end.x < -150.0 && end.z < start.z - 120.0, "{deg} deg: slid down: {end:?}");
+            } else {
+                assert!(ride.parked.contains_key(&root), "{deg} deg: stays on its stand");
+                assert!((end.x - start.x).abs() < 1.0, "{deg} deg: does not creep: {end:?}");
+                let ground = (end.x - x0) * sn / cs;
+                assert!((end.z - ground).abs() < 10.0, "{deg} deg: on the slope: {end:?}");
+            }
+        }
     }
 
     #[test]

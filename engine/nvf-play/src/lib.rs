@@ -52,6 +52,7 @@ pub mod codemod_p2d;
 pub mod codemod_ride;
 pub mod vehicle_hits;
 pub mod vehicle_custom;
+pub mod vehicle_damage;
 pub mod vehicle_prompt;
 pub mod codemod_p3a;
 pub mod codemod_p3_1_assets;

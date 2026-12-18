@@ -240,6 +240,10 @@ pub enum Phase2dCommand {
     OpenVehicleTrunk {
         token: HandleToken,
     },
+    /// Mechanic repair: clear every dent and restore the factory body.
+    RepairVehicle {
+        token: HandleToken,
+    },
     AiDriveTo {
         token: HandleToken,
         spec: AiDriveSpec,
@@ -279,7 +283,23 @@ pub struct RideStateSnapshot {
     pub asset: String,
 }
 
+/// Body damage a vehicle carries until repaired.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleDamageSummary {
+    pub dents: u32,
+    /// 0 (factory) ..= 1 (wrecked).
+    pub severity: f32,
+}
+
 pub trait Phase2dHost: Send + Sync {
+    fn get_vehicle_damage(
+        &self,
+        _owner: &OwnerScope,
+        _token: HandleToken,
+    ) -> Result<VehicleDamageSummary, String> {
+        Ok(VehicleDamageSummary::default())
+    }
+
     fn get_ride_state(&self) -> Option<RideStateSnapshot> {
         None
     }

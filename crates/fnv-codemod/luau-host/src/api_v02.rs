@@ -3309,6 +3309,16 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "repair_vehicle",
+        lua.create_function(|lua, hval: Value| {
+            let h = handle(&hval)?;
+            match vehicles::repair_vehicle(h) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
         "get_ride_state",
         lua.create_function(|lua, ()| match vehicles::get_ride_state() {
             Ok(Some(ride)) => {
@@ -3351,6 +3361,15 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                         wt.set(idx + 1, row)?;
                     }
                     out.set("wheels", wt)?;
+                    // Dents until a mechanic repairs them; zero when the host can't say.
+                    let damage = vehicles::get_vehicle_damage(h).unwrap_or(vehicles::VehicleDamage {
+                        dents: 0,
+                        severity: 0.0,
+                    });
+                    let dt = lua.create_table()?;
+                    dt.set("dents", damage.dents)?;
+                    dt.set("severity", damage.severity)?;
+                    out.set("damage", dt)?;
                     Ok(MultiValue::from_iter([Value::Table(out)]))
                 }
                 Err(e) => multi_err(lua, e),

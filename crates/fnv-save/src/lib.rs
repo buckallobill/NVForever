@@ -889,6 +889,15 @@ where
     de_bounded_vec(d, MAX_CODEMOD_TRUNK_ITEMS, "trunk_items")
 }
 
+pub const MAX_CODEMOD_VEHICLE_DENTS: usize = 24;
+
+fn de_vehicle_dents<'de, D>(d: D) -> Result<Vec<SavedVehicleDent>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_bounded_vec(d, MAX_CODEMOD_VEHICLE_DENTS, "dents")
+}
+
 fn de_trunk_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     let v = u32::deserialize(d)?;
     if v == 0 || v > i32::MAX as u32 {
@@ -969,6 +978,18 @@ pub struct SavedCodemodVehicle {
     pub paint_material: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paint_dir: Option<String>,
+    /// Body dents kept until a mechanic repairs them (vehicle-local game units).
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "de_vehicle_dents")]
+    pub dents: Vec<SavedVehicleDent>,
+}
+
+/// One body dent: centre and outward surface normal in vehicle-local game units.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedVehicleDent {
+    pub pos: [f32; 3],
+    pub normal: [f32; 3],
+    pub radius: f32,
+    pub depth: f32,
 }
 
 /// Versioned `codemod_vehicles_v1` section in `.nvfsave` for Phase 2D vehicle
@@ -2423,6 +2444,12 @@ mod tests {
                 paint_stage: 0,
                 paint_material: None,
                 paint_dir: None,
+                dents: vec![SavedVehicleDent {
+                    pos: [80.0, 10.0, 20.0],
+                    normal: [1.0, 0.0, 0.0],
+                    radius: 30.0,
+                    depth: 3.5,
+                }],
             }],
         };
         let mut valid_codemods = BTreeMap::new();
@@ -2577,7 +2604,12 @@ mod tests {
         let (loaded_ext, ext_warnings) = capture_optional_section_warnings(|| {
             serde_json::from_slice::<SaveBody<serde_json::Value>>(ext_raw.as_bytes()).unwrap()
         });
-        assert_eq!(loaded_ext.codemod_vehicles_v1, Some(valid_cv.clone()));
+        // The raw extension JSON carries no dents (an older save's shape).
+        let mut undented_cv = valid_cv.clone();
+        for v in &mut undented_cv.vehicles {
+            v.dents.clear();
+        }
+        assert_eq!(loaded_ext.codemod_vehicles_v1, Some(undented_cv));
         assert!(ext_warnings.is_empty(), "{ext_warnings:?}");
 
         // 5. Existing mandatory/base corruption remains an error.

@@ -183,6 +183,9 @@ pub struct VehicleImpact {
     pub vehicle_id: u32,
     pub hit_ref: Option<u32>,
     pub impulse: f32,
+    /// Sum of the contact impulses (N·s) over every point of this contact pair in the
+    /// step (`impulse` is the largest single point). Damage uses this one.
+    pub total_impulse: f32,
     pub point: [f32; 3],
     pub normal: [f32; 3],
 }
@@ -1055,6 +1058,15 @@ impl PhysWorld {
         let k = self.k;
         let gravity_mps2 = self.params.gravity * k;
         let vehicle_ids: Vec<u32> = self.vehicles.keys().copied().collect();
+        // Vehicles on the end of a hitch or winch roll free behind whatever tows them.
+        let towed: BTreeSet<u32> = self
+            .vehicle_joints
+            .values()
+            .filter_map(|j| match &j.spec.target {
+                VehicleJointTarget::Vehicle(b) => Some(*b),
+                VehicleJointTarget::WorldRef(_) => None,
+            })
+            .collect();
 
         for vid in vehicle_ids {
             let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
@@ -1339,6 +1351,21 @@ impl PhysWorld {
                 (5900.0 * std::f32::consts::TAU / 60.0) / (omega_top * GEAR_RATIOS[4])
             };
             let is_wheeled = matches!(drive_kind, DriveKind::Wheeled) && !wheels.is_empty();
+            // An empty car nobody drives stands on its parking brake (all wheels, through
+            // the service brake path and its friction caps): it holds on a hill and comes to
+            // rest after a shove, while a hit faster than the hold speed rolls and slides it.
+            // Only with every wheel down: a car hanging off a ledge on two wheels tips over
+            // the edge instead of being braked in place.
+            let park_hold = is_wheeled
+                && grounded_count == wheels.len()
+                && parking_brake_holds(
+                    occupants.is_empty(),
+                    ai_drive.is_some(),
+                    towed.contains(&vid),
+                    &controls,
+                    speed_abs,
+                );
+            let service_brake = if park_hold { 1.0 } else { controls.brake };
             if is_wheeled {
                 shift_timer = (shift_timer - dt).max(0.0);
                 if controls.throttle < -0.05 && fwd_speed_mps < 1.2 {
@@ -1527,7 +1554,7 @@ impl PhysWorld {
                                 ((drive_force.abs() - max_long_f) / max_long_f).clamp(0.0, 1.0);
                         }
                         f_long += drive_force;
-                    } else if w.driven && is_wheeled && controls.brake < 0.05 && v_long.abs() > 0.3 {
+                    } else if w.driven && is_wheeled && service_brake < 0.05 && v_long.abs() > 0.3 {
                         // Off-throttle engine braking proportional to gear ratio and RPM.
                         let eng_brake_mag = (0.045 * tuning.engine_force / (driven_count.max(1) as f32))
                             * (gear_ratio / 2.2)
@@ -1536,7 +1563,7 @@ impl PhysWorld {
                         f_long -= v_long.signum() * eng_brake_mag;
                     }
 
-                    if controls.brake > 1e-3 {
+                    if service_brake > 1e-3 {
                         // Front-biased braking (62/38) pairs with forward weight transfer.
                         let bias = if is_wheeled && steerable_count > 0 && steerable_count < wheels.len() {
                             if w.steerable { 1.24 } else { 0.76 }
@@ -1544,8 +1571,15 @@ impl PhysWorld {
                             1.0
                         };
                         let brake_cap =
-                            (tuning.brake_force / (wheels.len().max(1) as f32)) * bias * controls.brake;
-                        let stop_f = (-v_long * mass / denom).clamp(-brake_cap, brake_cap);
+                            (tuning.brake_force / (wheels.len().max(1) as f32)) * bias * service_brake;
+                        // The parking brake also holds against the slope's pull along the
+                        // wheel, so a parked car does not creep downhill a step at a time.
+                        let hold_f = if park_hold {
+                            gravity_mps2 * wheel_fwd.z * mass / (grounded_count.max(1) as f32)
+                        } else {
+                            0.0
+                        };
+                        let stop_f = (-v_long * mass / denom + hold_f).clamp(-brake_cap, brake_cap);
                         f_long += stop_f;
                     } else if is_wheeled {
                         // Physical tire rolling resistance (`C_rr ≈ 0.015`).
@@ -2034,6 +2068,7 @@ impl PhysWorld {
                     _ => None,
                 };
                 let mut best_imp = 0.0f32;
+                let mut total_imp = 0.0f32;
                 let mut best_point = [0.0f32; 3];
                 let mut best_normal = [0.0f32, 0.0, 1.0];
                 for manifold in pair.manifolds() {
@@ -2044,6 +2079,7 @@ impl PhysWorld {
                     };
                     for pt in &manifold.points {
                         let imp = pt.data.impulse.abs();
+                        total_imp += imp;
                         if imp > best_imp {
                             best_imp = imp;
                             let world_p = if pair.collider1 == v.collider {
@@ -2063,6 +2099,7 @@ impl PhysWorld {
                         vehicle_id: vid,
                         hit_ref,
                         impulse: best_imp,
+                        total_impulse: total_imp,
                         point: best_point,
                         normal: best_normal,
                     });
@@ -2142,6 +2179,7 @@ impl PhysWorld {
                                 vehicle_id: vid,
                                 hit_ref: Some(aid),
                                 impulse: est_imp,
+                                total_impulse: est_imp,
                                 point,
                                 normal,
                             });
@@ -2173,6 +2211,28 @@ const COM_HEIGHT_SHARE: f32 = 0.6;
 
 /// Extra gravity (times g) on a wheeled vehicle with no wheel on the ground.
 const AIR_EXTRA_GRAVITY: f32 = 0.7;
+
+/// [design 12-18] Below this speed (m/s, ~9 km/h) an empty, undriven car's parking brake
+/// catches it: a parked car holds on a hill instead of rolling away, and a car shoved by a
+/// hit rolls and slides at full momentum until it slows to a jog, then stops.
+const PARK_HOLD_SPEED_MPS: f32 = 2.5;
+
+/// Whether an empty car's parking brake holds it this step: nobody aboard, no autopilot,
+/// not towed, no throttle, and slower than [`PARK_HOLD_SPEED_MPS`].
+fn parking_brake_holds(
+    empty: bool,
+    ai_driven: bool,
+    towed: bool,
+    controls: &VehicleControls,
+    speed_mps: f32,
+) -> bool {
+    empty
+        && !ai_driven
+        && !towed
+        && controls.throttle.abs() <= 1e-3
+        && speed_mps.is_finite()
+        && speed_mps < PARK_HOLD_SPEED_MPS
+}
 
 #[cfg(test)]
 mod tests {
@@ -3434,5 +3494,113 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].actor_id, npc);
         assert!(hits[0].t > 0.0 && hits[0].t < 1.0);
+    }
+
+    /// Speed (m/s) from telemetry's game units a second.
+    fn speed_mps(st: &VehicleTelemetry) -> f32 {
+        let [x, y, z] = st.linear_vel;
+        (x * x + y * y + z * z).sqrt() / 70.0
+    }
+
+    #[test]
+    fn empty_car_over_a_ledge_drops_to_the_floor_and_comes_to_rest() {
+        // A 200-unit (2.9 m) shelf ending at y = -60; the car's rear wheels stand on it and
+        // its centre of mass hangs past the edge.
+        let mut w = flat_ground_world();
+        let shelf = static_box([400.0, 400.0, 100.0], layers::STATIC);
+        w.add_ref(
+            &RefPose {
+                form_id: 904,
+                position: [0.0, -460.0, 100.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+            &[shelf],
+        );
+        w.update_queries();
+        let vid = VEHICLE_PHYS_ID_BASE + 63;
+        let start_z = 208.0;
+        w.add_vehicle(vid, highwayman_spec([0.0, 0.0, start_z])).expect("spawn highwayman");
+        let mut top = f32::MIN;
+        let mut last = Vec::new();
+        for i in 0..900 {
+            w.step();
+            let st = w.vehicle_state(vid).expect("car");
+            top = top.max(st.pos[2]);
+            if i >= 840 {
+                last.push((st.pos, speed_mps(&st)));
+            }
+        }
+        let end = w.vehicle_state(vid).expect("car");
+        eprintln!("ledge: top z {top:.1}, end {:?}, speed {:.3} m/s", end.pos, speed_mps(&end));
+        assert!(top <= start_z + 10.0, "the car must never rise off the shelf (top z {top:.1})");
+        assert!(end.pos[2] < 100.0, "the car must fall to the floor: z {:.1}", end.pos[2]);
+        assert!(end.pos[1] > -60.0, "the car must fall off the edge side, not climb the shelf");
+        // At rest over the last second: no creep, no hovering.
+        let (first, _) = last[0];
+        for (pos, v) in &last {
+            assert!(*v < 0.2, "the car must come to rest on the floor: {v:.3} m/s");
+            let d = [pos[0] - first[0], pos[1] - first[1], pos[2] - first[2]];
+            let drift = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            assert!(drift < 6.0, "the resting car must not creep: {drift:.1} units");
+        }
+    }
+
+    #[test]
+    fn empty_car_parked_on_a_hill_holds_on_its_parking_brake() {
+        let mut w = flat_ground_world();
+        let deg: f32 = 12.0;
+        add_ramp(&mut w, 905, -600.0, deg);
+        let vid = VEHICLE_PHYS_ID_BASE + 64;
+        let ground_z = 600.0 * deg.to_radians().tan();
+        let mut spec = highwayman_spec([0.0, 0.0, ground_z + 10.0]);
+        let half = (deg * 0.5).to_radians();
+        spec.rotation = [half.sin(), 0.0, 0.0, half.cos()]; // nose up the slope
+        w.add_vehicle(vid, spec).expect("spawn highwayman");
+        for _ in 0..90 {
+            w.step();
+        }
+        let settled = w.vehicle_state(vid).expect("car");
+        for _ in 0..300 {
+            w.step();
+        }
+        let end = w.vehicle_state(vid).expect("car");
+        let rolled = end.pos[1] - settled.pos[1];
+        eprintln!("hill: rolled {rolled:.1} units, end speed {:.3} m/s", speed_mps(&end));
+        assert!(rolled.abs() < 15.0, "an empty car must hold on a {deg} deg hill: rolled {rolled:.1}");
+        assert!(speed_mps(&end) < 0.2, "the parked car must be at rest");
+    }
+
+    #[test]
+    fn empty_car_shoved_by_a_hard_hit_slides_then_settles() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 65;
+        w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+        for _ in 0..90 {
+            w.step();
+        }
+        let before = w.vehicle_state(vid).expect("car");
+        assert!(w.apply_vehicle_hit_response(vid, [0.0, 5.0, 0.0], [0.0; 3]));
+        for _ in 0..600 {
+            w.step();
+        }
+        let end = w.vehicle_state(vid).expect("car");
+        let moved = end.pos[1] - before.pos[1];
+        eprintln!("shove: moved {moved:.1} units, end speed {:.3} m/s", speed_mps(&end));
+        assert!(moved > 150.0, "a hard hit must push the parked car: moved {moved:.1} units");
+        assert!(speed_mps(&end) < 0.1, "the shoved car must settle: {:.3} m/s", speed_mps(&end));
+    }
+
+    #[test]
+    fn parking_brake_holds_only_an_empty_slow_undriven_car() {
+        let idle = VehicleControls::default();
+        let gas = VehicleControls { throttle: 0.5, ..Default::default() };
+        assert!(parking_brake_holds(true, false, false, &idle, 0.2));
+        assert!(!parking_brake_holds(false, false, false, &idle, 0.2), "someone aboard drives it");
+        assert!(!parking_brake_holds(true, true, false, &idle, 0.2), "autopilot drives");
+        assert!(!parking_brake_holds(true, false, true, &idle, 0.2), "towed cars roll free");
+        assert!(!parking_brake_holds(true, false, false, &gas, 0.2), "scripted throttle drives");
+        assert!(!parking_brake_holds(true, false, false, &idle, 3.0), "a hit car rolls on");
+        assert!(!parking_brake_holds(true, false, false, &idle, f32::NAN));
     }
 }

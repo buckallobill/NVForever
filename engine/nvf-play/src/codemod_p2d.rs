@@ -22,7 +22,8 @@ use fnv_phys::{
     VehicleSpawnSpec, VehicleTuning as PhysVehicleTuning, WheelSpec as PhysWheelSpec,
     VEHICLE_PHYS_ID_BASE,
 };
-use fnv_save::{CodemodVehiclesSection, SavedCodemodVehicle, SavedVehicleTrunkItem};
+use crate::vehicle_damage::{Dent, VehicleDamage};
+use fnv_save::{CodemodVehiclesSection, SavedCodemodVehicle, SavedVehicleDent, SavedVehicleTrunkItem};
 use fnv_sim::forms::{BaseData, BaseForm};
 use fnv_sim::FormId;
 use std::collections::BTreeMap;
@@ -133,6 +134,8 @@ struct LiveVehicle {
     bobble_asset: Option<String>,
     bobble_marker: Option<String>,
     paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
+    /// Dents from hard impacts, kept until a mechanic repairs them (host-authoritative).
+    damage: VehicleDamage,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +265,35 @@ impl Phase2dState {
         }
     }
 
+    /// Dent `token`'s body from one physics impact (world point and outward normal, total
+    /// impulse in N·s). `body_pose` is the physics body pose the contact was taken in (the
+    /// drawn pose lags up to a step behind); `None` uses the last drawn pose. Guests never
+    /// dent locally: the host's dents are synced to them.
+    fn record_impact_dent(
+        &mut self,
+        token: HandleToken,
+        total_impulse: f32,
+        point: [f32; 3],
+        normal: [f32; 3],
+        body_pose: Option<([f32; 3], [f32; 4])>,
+    ) -> bool {
+        if self.coop_guest_mode {
+            return false;
+        }
+        let Some(v) = self.vehicles.get_mut(&token) else {
+            return false;
+        };
+        let mass = v.spec.mass
+            * crate::vehicle_custom::armor_tier_stats(v.armor_tier).mass_mult;
+        let (pos, rot) = body_pose.unwrap_or((v.last_state.pos, v.last_state.rot));
+        let Some(dent) =
+            crate::vehicle_damage::dent_from_impact(total_impulse, mass, point, normal, pos, rot)
+        else {
+            return false;
+        };
+        v.damage.add_dent(dent)
+    }
+
     fn apply_command(&mut self, owner: OwnerScope, cmd: Phase2dCommand) {
         match cmd {
             Phase2dCommand::DefineVehicle { spec } => {
@@ -298,6 +330,7 @@ impl Phase2dState {
                 let mut restored_storage = 0u8;
                 let mut restored_bobble = false;
                 let mut restored_paint = None;
+                let mut restored_damage = VehicleDamage::default();
                 if let Some(idx) = self
                     .saved_vehicles
                     .iter()
@@ -323,6 +356,7 @@ impl Phase2dState {
                         .storage_tier
                         .min(crate::vehicle_custom::STORAGE_TIER_MAX);
                     restored_bobble = saved.bobblehead;
+                    restored_damage = damage_from_saved(&saved.dents);
                     if let Some(rgb) = saved.paint_rgb {
                         if (crate::vehicle_custom::PAINT_STAGE_MIN
                             ..=crate::vehicle_custom::PAINT_STAGE_MAX)
@@ -380,6 +414,7 @@ impl Phase2dState {
                         bobble_asset: restored_bobble.then(|| "assets/meshes/bobble_ranger.glb".to_owned()),
                         bobble_marker: restored_bobble.then(|| "dash_bobble".to_owned()),
                         paint: restored_paint,
+                        damage: restored_damage,
                     },
                 );
             }
@@ -470,6 +505,16 @@ impl Phase2dState {
                     self.pending_trunk_open.push((owner, token));
                 }
             }
+            Phase2dCommand::RepairVehicle { token } => {
+                // Host-authoritative: a guest's repair waits for the host's dents to sync.
+                // TODO(coop dents): forward a guest repair to the host.
+                if self.coop_guest_mode {
+                    return;
+                }
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.damage.clear();
+                }
+            }
             Phase2dCommand::AiDriveTo { token, spec } => {
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
                     v.ai_drive = Some(spec);
@@ -553,6 +598,33 @@ pub struct Phase2dBridge {
 }
 
 impl Phase2dBridge {
+    /// Every live vehicle's dents, for the renderer (and the host's co-op sync).
+    pub fn vehicle_damage_snapshot(&self) -> Vec<(HandleToken, VehicleDamage)> {
+        self.lock()
+            .vehicles
+            .values()
+            .map(|v| (v.token, v.damage.clone()))
+            .collect()
+    }
+
+    /// Guest side: replace `token`'s dents with the host's.
+    // TODO(coop dents): call from the co-op receive path once dents ride the wire
+    // (next to `VehiclePaintSync` in `nvf_coop::net::PlayerState`, keyed by the same
+    // `vehicle_id` as paint; host side reads `vehicle_damage_snapshot`).
+    pub fn set_vehicle_dents_from_host(&self, token: HandleToken, dents: &[Dent]) {
+        let mut st = self.lock();
+        if let Some(v) = st.vehicles.get_mut(&token) {
+            let next = VehicleDamage::from_dents(dents.iter().copied());
+            if next.dents != v.damage.dents {
+                let revision = v.damage.revision.wrapping_add(1);
+                v.damage = VehicleDamage {
+                    dents: next.dents,
+                    revision,
+                };
+            }
+        }
+    }
+
     pub(crate) fn set_ride_state(&self, ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
         self.lock().ride = ride;
     }
@@ -1065,6 +1137,7 @@ impl Phase2dBridge {
                 paint_stage: v.paint.as_ref().map_or(0, |p| p.stage),
                 paint_material: v.paint.as_ref().map(|p| p.material.clone()),
                 paint_dir: v.paint.as_ref().map(|p| p.dir.clone()),
+                dents: saved_dents(&v.damage),
             });
         }
         // Preserve inert tombstones for uninstalled mods within remaining budget.
@@ -1150,6 +1223,23 @@ impl Phase2dHost for Phase2dBridge {
         Ok(v.last_state.clone())
     }
 
+    fn get_vehicle_damage(
+        &self,
+        owner: &OwnerScope,
+        token: HandleToken,
+    ) -> Result<fnv_codemod::phase2d::VehicleDamageSummary, String> {
+        let st = self.lock();
+        let v = st
+            .vehicles
+            .get(&token)
+            .filter(|v| &v.owner == owner)
+            .ok_or_else(|| format!("vehicle handle {} not found", token.get()))?;
+        Ok(fnv_codemod::phase2d::VehicleDamageSummary {
+            dents: v.damage.dents.len() as u32,
+            severity: v.damage.severity(),
+        })
+    }
+
     fn validate_mount(
         &self,
         owner: &OwnerScope,
@@ -1205,6 +1295,29 @@ impl Phase2dHost for Phase2dBridge {
     }
 }
 
+
+fn saved_dents(damage: &VehicleDamage) -> Vec<SavedVehicleDent> {
+    damage
+        .dents
+        .iter()
+        .take(fnv_save::MAX_CODEMOD_VEHICLE_DENTS)
+        .map(|d| SavedVehicleDent {
+            pos: d.local_pos,
+            normal: d.normal_local,
+            radius: d.radius,
+            depth: d.depth,
+        })
+        .collect()
+}
+
+fn damage_from_saved(dents: &[SavedVehicleDent]) -> VehicleDamage {
+    VehicleDamage::from_dents(dents.iter().map(|d| Dent {
+        local_pos: d.pos,
+        normal_local: d.normal,
+        radius: d.radius,
+        depth: d.depth,
+    }))
+}
 
 fn is_valid_saved_vehicle_pose(pos: [f32; 3], rot: [f32; 4]) -> bool {
     let rot_len_sq =
@@ -1799,6 +1912,7 @@ pub(crate) fn post_physics_vehicles(
                         continue;
                     }
                 }
+                let body_pose = phys.world.vehicle_state(v.phys_id).map(|t| (t.pos, t.rot));
                 impacts_to_dispatch.push(EventV02::VehicleImpact {
                     owner_mod_id: Some(v.owner.mod_id.to_string()),
                     handle_token: tok.get(),
@@ -1807,6 +1921,7 @@ pub(crate) fn post_physics_vehicles(
                     point: imp.point,
                     normal: imp.normal,
                 });
+                st.record_impact_dent(tok, imp.total_impulse, imp.point, imp.normal, body_pose);
             }
 
             // 2b. Drain AI arrival events from PhysWorld -> EventV02::VehicleAiArrived.
@@ -2147,7 +2262,7 @@ mod tests {
                 rot: [0.0, 0.0, 0.0, 1.0], trunk_items: vec![SavedVehicleTrunkItem { item: 0x1234, count: 9 }],
                 owner_kind: None, owner_id: None, engine_stage: 0, bobblehead: false,
                 armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
-                paint_material: None, paint_dir: None,
+                paint_material: None, paint_dir: None, dents: Vec::new(),
             }],
         }));
         world.resource_scope(|world, mut sim: Mut<crate::sim::SimState>| {
@@ -2198,7 +2313,7 @@ mod tests {
                 trunk_items: vec![SavedVehicleTrunkItem { item: item_id.0, count: 7 }],
                 owner_kind: None, owner_id: None, engine_stage: 0, bobblehead: false,
                 armor_tier: 0, storage_tier: 0, paint_rgb: None, paint_stage: 0,
-                paint_material: None, paint_dir: None,
+                paint_material: None, paint_dir: None, dents: Vec::new(),
             }],
         }));
         for (scope, tok) in [(own.clone(), token), (other.clone(), other_token)] {
@@ -2354,6 +2469,7 @@ mod tests {
                 paint_stage: 0,
                 paint_material: None,
                 paint_dir: None,
+                dents: Vec::new(),
             }],
         }));
         bridge.apply_actions(&[
@@ -2447,6 +2563,7 @@ mod tests {
                 paint_stage: 0,
                 paint_material: None,
                 paint_dir: None,
+                dents: Vec::new(),
             });
         }
         bridge.restore_from_save(Some(CodemodVehiclesSection {
@@ -2742,5 +2859,143 @@ mod tests {
         let rt = parsed.codemod_vehicles_v1.expect("valid vehicle preserved");
         assert_eq!(rt.vehicles.len(), 1);
         assert_eq!(rt.vehicles[0].vehicle_key, "good");
+    }
+
+    fn spawn_dent_test_vehicle(bridge: &Phase2dBridge, own: &OwnerScope) -> HandleToken {
+        let token = HandleToken::new(1).unwrap();
+        bridge.apply_actions(&[
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::DefineVehicle { spec: sample_spec(false) },
+            },
+            Phase2dAction::Command {
+                owner: own.clone(),
+                command: Phase2dCommand::SpawnVehicle {
+                    token,
+                    vehicle_key: "buggy".into(),
+                    pos: [100.0, 200.0, 50.0],
+                    rot: [0.0, 0.0, 0.0, 1.0],
+                },
+            },
+        ]);
+        token
+    }
+
+    #[test]
+    fn hard_impact_dents_soft_bump_does_not_and_guests_never_dent() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("dent-mod");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        let mass = 900.0;
+        let nose = [100.0, 284.0, 50.0];
+        let out = [0.0, 1.0, 0.0];
+        // 5 km/h bump: nothing.
+        assert!(!bridge.lock().record_impact_dent(token, mass * 5.0 / 3.6, nose, out, None));
+        // 25 km/h wall hit: one dent at the nose, stored vehicle-local.
+        assert!(bridge.lock().record_impact_dent(token, mass * 25.0 / 3.6, nose, out, None));
+        let dmg = bridge.vehicle_damage_snapshot()[0].1.clone();
+        assert_eq!(dmg.dents.len(), 1);
+        assert!((dmg.dents[0].local_pos[1] - 84.0).abs() < 1e-3);
+        let summary = bridge.get_vehicle_damage(&own, token).unwrap();
+        assert_eq!(summary.dents, 1);
+        assert!(summary.severity > 0.0);
+        // Another owner can't read it.
+        assert!(bridge.get_vehicle_damage(&owner("other-mod"), token).is_err());
+        // A co-op guest never makes its own dents.
+        bridge.lock().coop_guest_mode = true;
+        assert!(!bridge.lock().record_impact_dent(token, mass * 40.0 / 3.6, [100.0, 116.0, 50.0], [0.0, -1.0, 0.0], None));
+        assert_eq!(bridge.vehicle_damage_snapshot()[0].1.dents.len(), 1);
+    }
+
+    #[test]
+    fn repair_vehicle_clears_dents_for_the_owner_only() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("dent-mod");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        assert!(bridge.lock().record_impact_dent(token, 900.0 * 30.0 / 3.6, [100.0, 284.0, 50.0], [0.0, 1.0, 0.0], None));
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: owner("other-mod"),
+            command: Phase2dCommand::RepairVehicle { token },
+        }]);
+        assert_eq!(bridge.vehicle_damage_snapshot()[0].1.dents.len(), 1);
+        let rev = bridge.vehicle_damage_snapshot()[0].1.revision;
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::RepairVehicle { token },
+        }]);
+        let dmg = bridge.vehicle_damage_snapshot()[0].1.clone();
+        assert!(dmg.dents.is_empty());
+        assert_ne!(dmg.revision, rev, "renderer must see the repair");
+        assert_eq!(bridge.get_vehicle_damage(&own, token).unwrap().dents, 0);
+    }
+
+    #[test]
+    fn dents_round_trip_through_the_save_and_old_saves_load_clean() {
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        let bridge = Phase2dBridge::new();
+        let own = owner("dent-mod");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        assert!(bridge.lock().record_impact_dent(token, 900.0 * 30.0 / 3.6, [100.0, 284.0, 50.0], [0.0, 1.0, 0.0], None));
+        assert!(bridge.lock().record_impact_dent(token, 900.0 * 20.0 / 3.6, [142.0, 200.0, 50.0], [1.0, 0.0, 0.0], None));
+        let before = bridge.vehicle_damage_snapshot()[0].1.dents.clone();
+        assert_eq!(before.len(), 2);
+
+        let section = bridge.build_save_section(&sim).expect("save section");
+        assert_eq!(section.vehicles[0].dents.len(), 2);
+        let mut body = fnv_save::SaveBody::new((), fnv_save::EngineSnapshot::default());
+        body.codemod_vehicles_v1 = Some(section);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let parsed: fnv_save::SaveBody<()> = serde_json::from_slice(&bytes).unwrap();
+
+        bridge.restore_from_save(parsed.codemod_vehicles_v1);
+        spawn_dent_test_vehicle(&bridge, &own);
+        let after = bridge.vehicle_damage_snapshot()[0].1.clone();
+        assert_eq!(after.dents, before);
+        assert_ne!(after.revision, 0, "restored dents must reach the renderer");
+
+        // An old save written before dents existed has no `dents` key.
+        let old = serde_json::json!({
+            "version": 1,
+            "vehicles": [{
+                "mod_id": "dent-mod",
+                "vehicle_key": "buggy",
+                "pos": [1.0, 2.0, 3.0],
+                "rot": [0.0, 0.0, 0.0, 1.0]
+            }]
+        });
+        let old: CodemodVehiclesSection = serde_json::from_value(old).expect("old save loads");
+        assert!(old.vehicles[0].dents.is_empty());
+        bridge.restore_from_save(Some(old));
+        spawn_dent_test_vehicle(&bridge, &own);
+        let clean = bridge.vehicle_damage_snapshot()[0].1.clone();
+        assert!(clean.dents.is_empty());
+        assert_eq!(clean.revision, 0);
+        // An undented vehicle writes no `dents` key at all.
+        let section = bridge.build_save_section(&sim).unwrap();
+        let doc = serde_json::to_value(&section).unwrap();
+        assert!(doc["vehicles"][0].get("dents").is_none());
+    }
+
+    #[test]
+    fn guest_takes_the_hosts_dents() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("dent-mod");
+        let token = spawn_dent_test_vehicle(&bridge, &own);
+        bridge.lock().coop_guest_mode = true;
+        let host_dent = Dent {
+            local_pos: [0.0, 84.0, 0.0],
+            normal_local: [0.0, 1.0, 0.0],
+            radius: 30.0,
+            depth: 3.0,
+        };
+        bridge.set_vehicle_dents_from_host(token, &[host_dent]);
+        let dmg = bridge.vehicle_damage_snapshot()[0].1.clone();
+        assert_eq!(dmg.dents, vec![host_dent]);
+        let rev = dmg.revision;
+        bridge.set_vehicle_dents_from_host(token, &[host_dent]);
+        assert_eq!(bridge.vehicle_damage_snapshot()[0].1.revision, rev, "no rebuild for the same dents");
+        bridge.set_vehicle_dents_from_host(token, &[]);
+        assert!(bridge.vehicle_damage_snapshot()[0].1.dents.is_empty());
     }
 }

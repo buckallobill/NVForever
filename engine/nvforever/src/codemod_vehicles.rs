@@ -108,6 +108,7 @@ pub(crate) struct RenderedVehicleRef<'a> {
     pub root: Entity,
     pub parts: &'a BTreeMap<String, (Entity, Transform)>,
     pub model_rot: Quat,
+    pub model_scale: f32,
 }
 
 impl CodemodVehiclesRenderState {
@@ -117,6 +118,7 @@ impl CodemodVehiclesRenderState {
             root: rv.root,
             parts: &rv.parts,
             model_rot: rv.model_rot,
+            model_scale: rv.model_scale,
         })
     }
 

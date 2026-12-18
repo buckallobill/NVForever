@@ -49,6 +49,17 @@ impl Phase2dHost for RecordingPhase2dHost {
         })
     }
 
+    fn get_vehicle_damage(
+        &self,
+        _owner: &OwnerScope,
+        _token: HandleToken,
+    ) -> Result<crate::phase2d::VehicleDamageSummary, String> {
+        Ok(crate::phase2d::VehicleDamageSummary {
+            dents: 3,
+            severity: 0.25,
+        })
+    }
+
     fn get_vehicle_state(
         &self,
         _owner: &OwnerScope,
@@ -140,6 +151,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                     format!("dismount:{actor}")
                 }
                 Phase2dCommand::OpenVehicleTrunk { .. } => "trunk".to_owned(),
+                Phase2dCommand::RepairVehicle { .. } => "repair".to_owned(),
                 Phase2dCommand::AiDriveTo { spec, .. } => {
                     format!(
                         "ai-drive:{}:{:.0}:{}:{:.0}",
@@ -561,4 +573,57 @@ function-prefix = "P2d1_"
         cmds.iter().any(|c| c == "attach-joint:Winch:120:0:64"),
         "expected omitted winch_speed to default to 64 for luau, got {cmds:?}"
     );
+}
+
+#[test]
+fn phase2d_repair_vehicle_and_damage_reach_luau() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = r#"function on_init()
+  vehicles.define_vehicle({
+    vehicle_key = "dented",
+    name = "Dented",
+    asset = "assets/buggy.glb",
+    drive_kind = "wheeled",
+    mass = 900.0,
+    half_extents = { x = 42.0, y = 84.0, z = 14.0 },
+    wheels = {},
+    seats = {
+      { role = "driver", local_pos = { x = 0.0, y = 0.0, z = 10.0 }, exit_offset = { x = -80.0, y = 0.0, z = 20.0 } }
+    }
+  })
+  local vh = assert(vehicles.spawn_vehicle("dented", { x = 0.0, y = 200.0, z = 40.0 }, { x = 0.0, y = 0.0, z = 0.0, w = 1.0 }))
+  local st = assert(vehicles.get_vehicle_state(vh))
+  assert(st.damage.dents == 3, "dents")
+  assert(math.abs(st.damage.severity - 0.25) < 1e-6, "severity")
+  assert(vehicles.repair_vehicle(vh))
+end
+"#;
+    fs::write(dir.path().join("main.luau"), src).unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "p2d-repair"
+name = "Phase 2D Repair"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "repair-vehicle and get-vehicle-damage reach Luau"
+permissions = ["vehicles.control"]
+function-prefix = "P2dRp_"
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .expect("load repair fixture");
+    let _ = h.unload_in_game("p2d-repair", &mut game);
+    let trace = normalize_commands(&rec.snapshot());
+    assert!(trace.iter().any(|e| e == "repair"), "expected repair, got {trace:?}");
 }

@@ -690,8 +690,9 @@ declare vehicles: {
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
+    repair_vehicle: (handle: OwnedHandle) -> (boolean?, HostError?),
     get_ride_state: () -> ({ mounted: boolean, speed_kmh: number, throttle: number, brake: number, airborne: boolean, asset: string }?, HostError?),
-    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
+    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } }, damage: { dents: number, severity: number } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
         max_speed: number?,
@@ -1164,6 +1165,12 @@ type UiWidgetSpec = {
     cols: number?,
     rows: number?,
     slots: { UiGridSlot }?,
+    -- preview-3d: the .glb path may end in a framing query, all keys optional:
+    -- "assets/x.glb?focus_node=trunk&focus_offset=0,0.7,0&distance=2.6&fov_deg=40"
+    -- "assets/x.glb?first_person=1&eye_node=seat_driver&eye_offset=0,0.65,0&focus_node=dash_bobble"
+    -- focus_node/eye_node name glTF nodes; offsets are model-local metres; distance is metres.
+    -- A focus_node swaps the turntable for a gentle +/-20 degree sway (auto_spin 0 holds still);
+    -- first_person has no turntable. Unknown nodes fall back to the whole model.
     asset_path: string?,
     width_px: number?,
     height_px: number?,
