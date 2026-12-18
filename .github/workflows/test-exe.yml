@@ -1,0 +1,75 @@
+# Test exe builder for the buckallobill fork only (never upstream).
+# Builds nvforever.exe for one commit with the release-quick profile, as the desktop
+# exe lane does, and uploads it with its sha256 and schemas/ as a 1-day artifact.
+# Dispatched by C:\NVForever\morning-report\exe-lane\qgh.sh.
+name: test-exe
+run-name: test-exe ${{ inputs.name }} ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit SHA (or branch) to build
+        required: true
+        type: string
+      name:
+        description: Lane job name (artifact and run label)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-exe-${{ inputs.name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: 1.100.1
+      # One cache per workspace; every dispatch runs on main, so they all share it.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: engine -> target
+          shared-key: test-exe-engine
+          cache-on-failure: true
+      - name: Build nvforever (release-quick)
+        working-directory: engine
+        shell: bash
+        env:
+          NVF_BUILD_ORIGIN: ${{ github.repository }}
+        run: |
+          t0=$(date +%s)
+          cargo build --profile release-quick --locked -p nvforever
+          echo "BUILD_SECONDS=$(( $(date +%s) - t0 ))" >> "$GITHUB_ENV"
+      - name: Stage exe, sha256, schemas
+        shell: bash
+        run: |
+          mkdir -p out
+          cp engine/target/release-quick/nvforever.exe out/
+          cp -r schemas out/schemas
+          git rev-parse HEAD > out/BUILD-COMMIT.txt
+          h=$(sha256sum out/nvforever.exe | cut -d' ' -f1)
+          echo "$h  nvforever.exe" > out/nvforever.exe.sha256
+          printf 'name %s\ncommit %s\nbuilt %s in %ss (GitHub Actions %s, run %s)\nsha256 %s\n' \
+            "${{ inputs.name }}" "$(git rev-parse HEAD)" "$(date -u '+%F %H:%M')Z" "$BUILD_SECONDS" \
+            "${{ runner.os }}" "${{ github.run_id }}" "$h" > out/RESULT.txt
+          cat out/RESULT.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: exe-${{ inputs.name }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 1
