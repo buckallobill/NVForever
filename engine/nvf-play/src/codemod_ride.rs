@@ -92,6 +92,11 @@ const FLIP_ENDO_SPIN: f32 = 4.0;
 const AIR_PITCH_ACCEL: f32 = 12.0;
 const AIR_MAX_PITCH_RATE: f32 = 360.0_f32.to_radians();
 const AIR_PITCH_DAMPING: f32 = 0.6;
+/// [owner-feel 12-17] Arcade forgiveness: with the lean stick released the flip stops quickly
+/// instead of carrying its momentum into a crash (damping 1/s).
+const AIR_PITCH_RELEASE_DAMPING: f32 = 5.0;
+/// Lean stick below this counts as released for `AIR_PITCH_RELEASE_DAMPING`.
+const AIR_PITCH_RELEASE_DEADZONE: f32 = 0.15;
 const AIR_GYRO_GAS_ACCEL: f32 = 2.2;
 const AIR_GYRO_BRAKE_ACCEL: f32 = 2.6;
 const AIR_YAW_ACCEL: f32 = 5.0;
@@ -113,8 +118,9 @@ const SHORT_HOP_ROLL_DAMPING: f32 = 6.0;
 /// follows it instead of hopping off every terrain facet edge going downhill.
 const SNAP_MAX_DV: f32 = 120.0;
 const SNAP_MAX_GAP: f32 = 12.0;
-const AIR_LAND_MAX_PITCH: f32 = 25.0_f32.to_radians();
-const AIR_LAND_MAX_LEAN: f32 = 20.0_f32.to_radians();
+// [owner-feel 12-17] Was 25/20 deg: "it is a game, there should be a bit of forgiveness".
+const AIR_LAND_MAX_PITCH: f32 = 40.0_f32.to_radians();
+const AIR_LAND_MAX_LEAN: f32 = 30.0_f32.to_radians();
 const AIR_LAND_MAX_YAW: f32 = 45.0_f32.to_radians();
 const AIR_LAND_YAW_MIN_SPEED: f32 = 100.0;
 /// Landings softer than this vertical speed (game units/s, ~5.7 m/s: a drop of about 1.5 m,
@@ -1595,6 +1601,9 @@ fn evaluate_air_landing(
 /// Whether an air landing throws the rider. Real jumps need a clean landing; a small hop
 /// (soft vertical impact) only throws the rider if the bike lands far off its wheels.
 fn landing_throws_rider(landing: &AirLanding, fall_speed: f32) -> bool {
+    if landing.clean {
+        return fall_speed > CLEAN_LAND_MAX_FALL;
+    }
     if fall_speed > CRASH_FALL_SPEED {
         return true;
     }
@@ -2145,9 +2154,13 @@ impl Suspension {
             let pitch_accel = -shift * AIR_PITCH_ACCEL
                 + gas * AIR_GYRO_GAS_ACCEL
                 - brake * AIR_GYRO_BRAKE_ACCEL;
+            let damping = if shift.abs() < AIR_PITCH_RELEASE_DEADZONE {
+                AIR_PITCH_RELEASE_DAMPING
+            } else {
+                AIR_PITCH_DAMPING
+            };
             for _ in 0..steps {
-                self.pitch_rate =
-                    (self.pitch_rate + pitch_accel * h) * (-AIR_PITCH_DAMPING * h).exp();
+                self.pitch_rate = (self.pitch_rate + pitch_accel * h) * (-damping * h).exp();
                 self.pitch_rate = self
                     .pitch_rate
                     .clamp(-AIR_MAX_PITCH_RATE, AIR_MAX_PITCH_RATE);
@@ -2391,14 +2404,20 @@ const RESTITUTION: f32 = 0.15;
 const SLIDE_RETENTION: f32 = 0.96;
 
 // [design] Crash thresholds and throw dynamics, in game units (70/m), radians and seconds.
-const CRASH_IMPACT_SPEED: f32 = 450.0;
+// [owner-feel 12-17] Was 450 (~6.4 m/s): slow knocks keep the rider on, fast hits still throw.
+const CRASH_IMPACT_SPEED: f32 = 700.0;
 const CRASH_FALL_SPEED: f32 = 900.0;
-const CRASH_PITCH_UP_MIN: f32 = 150.0;
-const CRASH_PITCH_UP_MAX: f32 = 250.0;
-const CRASH_PITCH_SPIN_MIN: f32 = 3.5;
-const CRASH_PITCH_SPIN_MAX: f32 = 8.0;
+/// [owner-feel 12-17] A landing on both wheels at the right angle survives a much harder
+/// fall than a sloppy one: the owner's clip threw him at 1089 u/s from a dead-level landing
+/// (pitch 0.3 deg). 1800 u/s is ~26 m/s, a big cliff.
+const CLEAN_LAND_MAX_FALL: f32 = 1800.0;
+// [owner-feel 12-17] Softer throw (was 150-250 up, 3.5-8 spin, 3000 cap): "less ragdoll force".
+const CRASH_PITCH_UP_MIN: f32 = 80.0;
+const CRASH_PITCH_UP_MAX: f32 = 150.0;
+const CRASH_PITCH_SPIN_MIN: f32 = 2.0;
+const CRASH_PITCH_SPIN_MAX: f32 = 4.5;
 const CRASH_SCALE_SPAN: f32 = 450.0;
-const CRASH_MAX_SPEED: f32 = 3000.0;
+const CRASH_MAX_SPEED: f32 = 2000.0;
 const TIP_TIME: f32 = 0.4;
 const TIP_ANGLE: f32 = 78_f32.to_radians();
 const SLIDE_DECEL: f32 = 600.0;
@@ -4071,7 +4090,9 @@ fn drive(
                     pitch_outcome.landing_signed_rate,
                 );
             } else {
-                crash_lost = crash_trigger(impact_normal_loss, fall_speed);
+                // Air landings were already judged by `landing_throws_rider` above.
+                let fall = if landed_from_air { 0.0 } else { fall_speed };
+                crash_lost = crash_trigger(impact_normal_loss, fall);
             }
         } else {
             m.pos = start;
@@ -5160,7 +5181,8 @@ mod tests {
     #[test]
     fn road_bumps_do_not_throw_the_rider_but_real_jumps_still_can() {
         let land = |pitch_deg: f32, lean_deg: f32| AirLanding {
-            clean: pitch_deg <= 25.0 && lean_deg <= 20.0,
+            clean: pitch_deg.to_radians() <= AIR_LAND_MAX_PITCH
+                && lean_deg.to_radians() <= AIR_LAND_MAX_LEAN,
             wheels_first: true,
             pitch_err: pitch_deg.to_radians(),
             lean_err: lean_deg.to_radians(),
@@ -5168,8 +5190,10 @@ mod tests {
         };
         // The owner's report: a small bump, 32.6 deg pitch, 11.2 deg lean, soft landing.
         assert!(!landing_throws_rider(&land(32.6, 11.2), 120.0));
-        // Same angle after a real drop still crashes.
-        assert!(landing_throws_rider(&land(32.6, 11.2), 600.0));
+        // Since 12-17 the same angle is inside the wider landing window, even after a real drop.
+        assert!(!landing_throws_rider(&land(32.6, 11.2), 600.0));
+        // Past the window after a real drop still crashes.
+        assert!(landing_throws_rider(&land(45.0, 11.2), 600.0));
         // Bumps hit mid-corner while leaned (owner's 36.8 and 39.6 deg crashes) are absorbed.
         assert!(!landing_throws_rider(&land(0.8, 36.8), 150.0));
         assert!(!landing_throws_rider(&land(3.2, 39.6), 150.0));
@@ -5178,9 +5202,12 @@ mod tests {
         // A small hop landed badly still crashes.
         assert!(landing_throws_rider(&land(65.0, 10.0), 120.0));
         assert!(landing_throws_rider(&land(5.0, 60.0), 120.0));
-        // Clean landings never crash unless the fall itself is too hard.
+        // Clean landings forgive a hard fall (owner's 12-17 clip: level landing at 1089 u/s).
         assert!(!landing_throws_rider(&land(10.0, 5.0), 800.0));
-        assert!(landing_throws_rider(&land(10.0, 5.0), 950.0));
+        assert!(!landing_throws_rider(&land(0.3, 6.1), 1089.0));
+        assert!(landing_throws_rider(&land(10.0, 5.0), 1900.0));
+        // A sloppy landing from the same height still throws.
+        assert!(landing_throws_rider(&land(45.0, 5.0), 1089.0));
     }
 
     fn knock_vel(knock: &RideKnock) -> Vec3 {
@@ -5666,7 +5693,7 @@ mod tests {
         let v = s.vz;
         s.step(&mut z, [None; 2], 0.0, 686.7, dt);
         assert!(s.airborne());
-        assert!((s.vz - v + 686.7 * dt).abs() < 0.001);
+        assert!((s.vz - v + 686.7 * AIR_GRAVITY_SCALE * dt).abs() < 0.001);
         let mut landed = false;
         for frame in 0..240 {
             let before = z;
@@ -6522,18 +6549,18 @@ mod tests {
     #[test]
     fn crash_triggers_only_above_normal_loss_or_fall_speed_thresholds() {
         assert_eq!(normal_loss(Vec3::new(450.0, 0.0, 0.0), [-1.0, 0.0, 0.0]), 450.0);
-        assert_eq!(crash_trigger(449.9, 0.0), None);
-        assert_eq!(crash_trigger(450.0, 0.0), Some(450.0));
-        // 30 deg glance at 700 u/s loses 350 u/s along normal: keeps bounce.
+        assert_eq!(crash_trigger(699.9, 0.0), None);
+        assert_eq!(crash_trigger(700.0, 0.0), Some(700.0));
+        // 30 deg glance at 1100 u/s loses 550 u/s along normal: keeps bounce.
         let glance_30 = normal_loss(
-            Vec3::new(700.0 * 30f32.to_radians().cos(), 700.0 * 30f32.to_radians().sin(), 0.0),
+            Vec3::new(1100.0 * 30f32.to_radians().cos(), 1100.0 * 30f32.to_radians().sin(), 0.0),
             [0.0, -1.0, 0.0],
         );
-        assert!((glance_30 - 350.0).abs() < 0.1);
+        assert!((glance_30 - 550.0).abs() < 0.1);
         assert_eq!(crash_trigger(glance_30, 0.0), None);
-        // 45 deg hit at 700 u/s loses ~495 u/s along normal: crashes.
+        // 45 deg hit at 1100 u/s loses ~778 u/s along normal: crashes.
         let hit_45 = normal_loss(
-            Vec3::new(700.0 * 45f32.to_radians().cos(), 700.0 * 45f32.to_radians().sin(), 0.0),
+            Vec3::new(1100.0 * 45f32.to_radians().cos(), 1100.0 * 45f32.to_radians().sin(), 0.0),
             [0.0, -1.0, 0.0],
         );
         assert!(hit_45 > CRASH_IMPACT_SPEED);
@@ -6561,17 +6588,17 @@ mod tests {
         // Head above pelvis pitches forward over the bars; feet below pelvis trail behind.
         let head_delta = straight.angvel.cross(Vec3::Z * 35.0);
         let feet_delta = straight.angvel.cross(Vec3::Z * -25.0);
-        assert!(head_delta.x > 100.0 && feet_delta.x < -50.0);
-        // No speed clamp under 3000 u/s.
+        assert!(head_delta.x > 50.0 && feet_delta.x < -30.0);
+        // No speed clamp under CRASH_MAX_SPEED (2000 u/s since 12-17).
         let fast = crash_throw(
             bike_pos,
             pivot,
-            Vec3::new(2000.0, 0.0, 0.0),
+            Vec3::new(1800.0, 0.0, 0.0),
             Vec3::ZERO,
             Vec3::X,
-            2000.0,
+            1800.0,
         );
-        assert!((fast.throw_vel.x - 2000.0).abs() < 1e-3);
+        assert!((fast.throw_vel.x - 1800.0).abs() < 1e-3);
         assert!((fast.throw_vel.z - CRASH_PITCH_UP_MAX).abs() < 1e-3);
         // Bike lean and turn angular velocity carry into bone velocity: v_bike + w_bike x r.
         let bike_w = bike_angular_velocity(0.0, 0.8, 1.5, 0.0);
@@ -8155,7 +8182,7 @@ mod tests {
     fn air_s_held_rotates_nose_up_through_360_and_stays_mounted() {
         let (mut app, _) = air_test_scene();
         let w = app.world_mut();
-        let reply = console_reply(w, "launch 200 650".into());
+        let reply = console_reply(w, "launch 200 1100".into());
         assert!(reply.contains("launched"), "{reply}");
         w.flush();
 
@@ -8200,7 +8227,7 @@ mod tests {
         // Holding W in air rotates nose-down through -360 deg and stays mounted.
         let (mut app_w, _) = air_test_scene();
         let ww = app_w.world_mut();
-        console_reply(ww, "launch 200 650".into());
+        console_reply(ww, "launch 200 1100".into());
         ww.flush();
         let hold_w = RideControls {
             weight_shift: 1.0,
@@ -8312,11 +8339,11 @@ mod tests {
         let inverted_roll = evaluate_air_landing(0.0, 0.0, std::f32::consts::PI, Some(0.0), 0.0, Vec3::Z);
         assert!(!inverted_roll.clean && !inverted_roll.wheels_first);
 
-        // Exceeding 25 deg pitch, 20 deg lean, or landing broadside at speed crashes.
-        let steep_pitch = evaluate_air_landing(0.0, 30.0_f32.to_radians(), 0.0, Some(0.0), 200.0, Vec3::Z);
+        // Exceeding 40 deg pitch, 30 deg lean, or landing broadside at speed crashes.
+        let steep_pitch = evaluate_air_landing(0.0, 45.0_f32.to_radians(), 0.0, Some(0.0), 200.0, Vec3::Z);
         assert!(!steep_pitch.clean);
 
-        let steep_lean = evaluate_air_landing(0.0, 0.0, 24.0_f32.to_radians(), Some(0.0), 200.0, Vec3::Z);
+        let steep_lean = evaluate_air_landing(0.0, 0.0, 34.0_f32.to_radians(), Some(0.0), 200.0, Vec3::Z);
         assert!(!steep_lean.clean);
 
         let sideways = evaluate_air_landing(FRAC_PI_2, 0.0, 0.0, Some(0.0), 250.0, Vec3::Z);
@@ -8386,8 +8413,8 @@ mod tests {
             );
         }
         assert!(
-            s_gas.pitch_rate > 0.5 * rate_before_coast && s_gas.pitch_rate < rate_before_coast,
-            "angular momentum should carry with light damping: before={rate_before_coast} after={}",
+            s_gas.pitch_rate > 0.2 * rate_before_coast && s_gas.pitch_rate < rate_before_coast,
+            "with the stick released the spin carries briefly, then bleeds off: before={rate_before_coast} after={}",
             s_gas.pitch_rate
         );
 
