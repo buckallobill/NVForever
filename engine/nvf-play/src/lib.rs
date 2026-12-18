@@ -90,6 +90,7 @@ pub mod darts_foes;
 pub mod match_lobby;
 pub mod minigames;
 pub mod pool;
+mod pool_sounds;
 pub mod stake;
 pub mod table_spots;
 pub mod coop_talk;

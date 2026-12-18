@@ -137,10 +137,19 @@ impl HudMessage {
 /// no quest is blocked; cells-refs.md §2]. A primitive is never offered (level-design.md
 /// §4.1). Placed leveled items and explosives with no weapon to give are not offered.
 pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> Option<(String, Action)> {
+    describe_with_pool(sim, index, form_id, true)
+}
+
+fn describe_with_pool(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32, pool_on: bool) -> Option<(String, Action)> {
     if !sim.present(form_id) {
         return None;
     }
     let id = FormId(form_id);
+    // [observed] STAT records have editor IDs but no activation base in FormStore.
+    if pool_on && crate::pool::is_table(sim, form_id) && sim.refs.get(id).is_none_or(|p| p.primitive.is_none()) {
+        let name = sim.forms.get(sim.base_of(form_id)?).and_then(|b| b.name.clone()).filter(|s| !s.is_empty());
+        return Some((name.unwrap_or_else(|| fnv_util::words::tr("Pool Table").to_string()), Action::Activate));
+    }
     let base = sim.world.activation_base(sim.base_of(form_id)?)?;
     let name = sim.name(base.id)?.to_string();
     let state = sim.world.peek(id);
@@ -320,17 +329,20 @@ pub(crate) fn find_target(
     parts: Option<Res<crate::hitvol::ActorParts>>,
     combat: Option<Res<crate::combat::Combat>>,
     place: PickPlace,
-    (mut p2b_hooks, p2c, p3b, location): (
+    (mut p2b_hooks, p2c, p3b, location, tables, extra): (
         Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>,
         Option<Res<crate::codemod_p2c::Phase2cBridge>>,
         Option<Res<crate::codemod_p3b::Phase3bBridge>>,
         Option<Res<crate::Location>>,
+        Option<Res<crate::coop_tables::Tables>>,
+        Option<Res<crate::extra_games::ExtraGames>>,
     ),
 ) {
     let Some(player) = player else { return };
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
+        pool_on: crate::coop_tables::native_pool_on(tables.as_deref(), extra.as_deref()),
         visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
     let (mut new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
@@ -452,6 +464,7 @@ pub(crate) fn find_target(
 }
 
 struct TargetPicker<'a,'w,'s>{
+    pool_on: bool,
     phys:Option<&'a mut PhysState>,sim:&'a mut SimState,play:&'a PlayWorld,
     visuals:&'a crate::PickVisuals<'w,'s>,script:Option<&'a mut crate::script::ScriptState>,
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
@@ -566,7 +579,7 @@ impl TargetPicker<'_,'_,'_>{
         // Use the event's collision reference, even when the prompt picker below
         // promotes a different reference. Avoid formatting on steady frames.
         let preview = now.filter(|_| now != rt.game.senses.crosshair_ref).and_then(|id| {
-            let (mut name, action) = describe(sim, play.index, id.0)?;
+            let (mut name, action) = describe_with_pool(sim, play.index, id.0, self.pool_on)?;
             if matches!(action, Action::Talk) {
                 if let Some(shown) = sim.ref_shown_name(Some(&rt.game), id.0) {
                     name = shown.to_string();
@@ -660,7 +673,7 @@ impl TargetPicker<'_,'_,'_>{
                     return None;
                 }
                 let pile = rt.as_deref().is_some_and(|rt| rt.game.ash_pile_source(FormId(id)).is_some());
-                describe(sim, play.index, id).map(|(n, a)| match a {
+                describe_with_pool(sim, play.index, id, self.pool_on).map(|(n, a)| match a {
                     // An ash or goo pile is searched as the body was (ash-piles.md §3).
                     Action::Activate if pile => (n, Action::Search),
                     Action::Activate if rt.as_deref().is_some_and(|rt| rt.game.drink_water(FormId(id)).is_some()) => {
@@ -1170,7 +1183,7 @@ pub(crate) fn activate(
         .filter(|_|!input.just_pressed(crate::bindings::Control::Activate));
     let again = script.as_mut().and_then(|s| s.rt.as_mut()).and_then(|rt| rt.activate_again.take()).map(|f| (f.0, "the perks' choice list chose its default action"));
     let queued = next.and_then(|mut n| n.0.take()).map(|id| (id, "its lock was just opened")).or(again).and_then(|(id, why)| {
-        let (name, action) = describe(&sim, play.index, id)?;
+        let (name, action) = describe_with_pool(&sim, play.index, id, crate::coop_tables::native_pool_on(match_tables.as_deref(), match_extra.as_deref()))?;
         info!("activate 0x{id:08X} {name}: {why}");
         Some(Targeted { form_id: id, name, action, distance: 0.0, source: Source::Bounds, crime: false, empty: false, through: None })
     });
@@ -1451,12 +1464,14 @@ pub(crate) fn activate(
         info!("activate 0x{:08X} {}: nothing to do (an inaccessible door)", t.form_id, t.name);
         return;
     }
-    // A darts board, a Five Finger Fillet knife or a pool table in a co-op session with the
-    // extra games on: the co-op match opens on the activation (`crate::minigames`,
-    // `crate::pool`), the mod's own script is left alone. Single player never gets here.
-    if crate::coop_tables::native_on(match_tables.as_deref(), match_extra.as_deref()) && crate::minigames::claims(&sim, t.form_id) {
+    // [design] Native pool also opens in solo play. Other matches require co-op.
+    let tables = match_tables.as_deref();
+    let extra = match_extra.as_deref();
+    if (crate::coop_tables::native_on(tables, extra) && crate::minigames::claims(&sim, t.form_id))
+        || (crate::coop_tables::native_pool_on(tables, extra) && crate::pool::is_table(&sim, t.form_id))
+    {
         sounds.write(crate::world_sounds::Activated { reference: t.form_id });
-        info!("activate 0x{:08X} {}: a co-op match table, played natively", t.form_id, t.name);
+        info!("activate 0x{:08X} {}: a native game table", t.form_id, t.name);
         return;
     }
     // A drinking contest's bottle: the contest's stake page (`crate::drink_world`), never taken

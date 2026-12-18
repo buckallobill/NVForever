@@ -1,8 +1,6 @@
-//! The balls and the cue of a pool game in the world (nvf-play `pool.rs`): the
-//! mod's `Ball00..15.nif` on the cloth where the game has them, turned as they roll, and
-//! `PracticeCue.nif` behind the white while someone aims [observed:
-//! docs/spec-notes/pool.md §7: the sim-to-table mapping, the balls' height, the cue's tip
-//! 18 + 42 power behind the white].
+//! [design] NVForever pool, inspired by Luke2172's Pool Tables Of The Mojave.
+//! Generated balls roll on the cloth and the base game's pool cue follows the aim.
+//! [observed: docs/spec-notes/pool.md §7] The tip trails the white by 18 + 42 power.
 //!
 //! - **The stage**: the camera looks down on the table (nvf-play `pool_camera`); the
 //!   player is put in third person with the weapon away meanwhile, so no first-person
@@ -12,13 +10,8 @@
 //!   within 125 by 72 table units of its middle, 18 to 100 above it]; NVForever puts them
 //!   out of sight while the table is played and shows them again after [design: nothing
 //!   is moved for good].
-//! - **The solids' texture** ([`inset_uvs`]): the balls share the base game's 256 by 256
-//!   sheet `textures\clutter\billiards\poolballsandtriangle.dds`, where each solid's
-//!   colour cell lies against the stripes' white band and a one-texel grey line between
-//!   cells [observed: the texture]. Sampled with its smaller mips, the white and grey bleed
-//!   into the solid as a thin light band round its middle (playtest).
-//!   The solids' UVs (balls 1 to 8) are drawn in towards their cell's middle by
-//!   [`UV_INSET`] texels, so they never sample outside the cell [design].
+//! - **The balls** share a UV sphere. Each skin uses cream from the game's billiards
+//!   sheet, tinted for solids and stripes, with two Monofonto number discs [design].
 //! - **Watchers**: a co-op player near a table another player plays sees its balls too, as
 //!   replayed from each shot's strike (`nvf_play::pool::PoolWatch`).
 //! - **The lamp** ([`table_light`]): a soft warm downlight over the cloth while a table is
@@ -31,7 +24,7 @@ use fnv_game::pool;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::control::{PlayerControl, Pov};
 use nvf_play::pool::{PoolScreen, PoolWatch, TableFrame};
-use std::collections::HashMap;
+mod balls;
 use std::sync::Arc;
 
 /// The cue's tip height, table units [observed: Cue3D.txt].
@@ -42,40 +35,54 @@ const CUE_LIFT: f32 = 9.0;
 /// Model 16 is the cue.
 const CUE: usize = 16;
 
-/// How far the solids' UVs are drawn in from the edge of their part of the sheet, in
-/// texels of its 256 [design: past the one-texel border and the bilinear and mip reach of
-/// the first mips].
-const UV_INSET: f32 = 3.0 / 256.0;
-
-/// The UVs pulled in towards the middle of their own box by `inset` on each side (the
-/// box no smaller than a quarter of its size).
-pub fn inset_uvs(uv: &mut [[f32; 2]], inset: f32) {
-    if uv.is_empty() {
-        return;
-    }
-    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-    for p in uv.iter() {
-        for k in 0..2 {
-            lo[k] = lo[k].min(p[k]);
-            hi[k] = hi[k].max(p[k]);
-        }
-    }
-    for k in 0..2 {
-        let size = hi[k] - lo[k];
-        if size <= 0.0 {
+/// [design] The longest bounds axis separates the ends. Compare their transverse
+/// spans to find the tapered end, then align the line through the two centres
+/// with -X. Using both centres also handles a slightly tilted shaft.
+fn cue_alignment((lo, hi): (Vec3, Vec3), points: impl Iterator<Item = Vec3>) -> Option<Mat4> {
+    let extent = hi - lo;
+    let axis = if extent.x >= extent.y && extent.x >= extent.z { 0 } else if extent.y >= extent.z { 1 } else { 2 };
+    let depth = extent[axis] * 0.06;
+    let mut ends = [(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); 2];
+    for p in points {
+        let end = if p[axis] <= lo[axis] + depth {
+            0
+        } else if p[axis] >= hi[axis] - depth {
+            1
+        } else {
             continue;
-        }
-        let d = inset.min(size * 0.375);
-        let scale = (size - 2.0 * d) / size;
-        let mid = (lo[k] + hi[k]) / 2.0;
-        for p in uv.iter_mut() {
-            p[k] = mid + (p[k] - mid) * scale;
-        }
+        };
+        let (min, max) = &mut ends[end];
+        *min = (*min).min(p);
+        *max = (*max).max(p);
     }
+    let mut centres = [Vec3::ZERO; 2];
+    let mut widths = [0.0; 2];
+    for (i, (min, max)) in ends.into_iter().enumerate() {
+        if !min.is_finite() || !max.is_finite() {
+            return None;
+        }
+        centres[i] = (min + max) * 0.5;
+        centres[i][axis] = if i == 0 { lo[axis] } else { hi[axis] };
+        let mut span = max - min;
+        span[axis] = 0.0;
+        widths[i] = span.length_squared();
+    }
+    let i = usize::from(widths[1] < widths[0]);
+    let tip = centres[i];
+    let shaft = (centres[1 - i] - tip).try_normalize()?;
+    Some(Mat4::from_quat(Quat::from_rotation_arc(shaft, Vec3::NEG_X)) * Mat4::from_translation(-tip))
 }
 
-fn model_path(i: usize) -> String {
-    if i == CUE { "meshes\\minigames\\pool\\practicecue.nif".into() } else { format!("meshes\\minigames\\pool\\ball{i:02}.nif") }
+fn prepare_cue(models: &mut ModelCtx) -> Option<(Arc<PreparedModel>, Mat4)> {
+    let model = models.model_with_cpu(r"meshes\weapons\2handmelee\poolcue.nif")?;
+    // PreparedModel bounds include the root as well as each shape's transform.
+    let points = model.shapes.iter().filter_map(|s| {
+        let bevy::mesh::VertexAttributeValues::Float32x3(vertices) = s.cpu.as_ref()?.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
+        let transform = model.root * s.transform;
+        Some(vertices.iter().map(move |v| transform.transform_point3(Vec3::from_array(*v))))
+    }).flatten();
+    let align = cue_alignment(model.bounds?, points)? * Mat4::from(model.root);
+    Some((model, align))
 }
 
 #[derive(Component)]
@@ -83,10 +90,9 @@ struct PoolHolder;
 
 #[derive(Resource, Default)]
 struct PoolModels {
-    models: Vec<Option<Arc<PreparedModel>>>,
-    /// The solids' meshes with their UVs drawn in ([`inset_uvs`]), by the model's mesh.
-    inset: HashMap<AssetId<Mesh>, Handle<Mesh>>,
-    tried: bool,
+    sphere: Handle<Mesh>,
+    skins: Vec<Handle<StandardMaterial>>,
+    cue: Option<(Arc<PreparedModel>, Mat4)>,
     /// Each model's holders, one per table it is drawn on.
     holders: Vec<Vec<Entity>>,
 }
@@ -102,10 +108,21 @@ impl Plugin for PoolWorldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PoolModels>()
             .init_resource::<Stage>()
+            .add_systems(Startup, prepare)
             .add_systems(Update, stage.before(nvf_play::player::BodySet).before(crate::idles::drive))
             .add_systems(PostUpdate, place.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(Update, (clear_cloth, table_light));
     }
+}
+
+fn prepare(mut st: ResMut<PoolModels>, mut models: ModelCtx, mut materials: ResMut<Assets<StandardMaterial>>) {
+    st.sphere = models.meshes.add(balls::sphere());
+    st.skins = balls::materials(&models.data, &mut models.images, &mut materials);
+    st.cue = prepare_cue(&mut models);
+    if st.cue.is_none() {
+        warn!("pool: could not load or align the pool cue");
+    }
+    st.holders = vec![Vec::new(); CUE + 1];
 }
 
 /// Third person with the weapon away while a pool table is open.
@@ -287,7 +304,6 @@ fn clear_cloth(screen: Res<PoolScreen>, watch: Res<PoolWatch>, sim: Option<Res<n
 fn place(
     mut commands: Commands,
     mut st: ResMut<PoolModels>,
-    mut models: ModelCtx,
     screen: Res<PoolScreen>,
     watch: Res<PoolWatch>,
     root: Query<Entity, With<WorldRoot>>,
@@ -339,41 +355,22 @@ fn place(
     if want.is_empty() && !shown {
         return;
     }
-    if !st.tried {
-        st.tried = true;
-        st.models = (0..=CUE).map(|i| models.model(&model_path(i))).collect();
-        let found = st.models.iter().filter(|m| m.is_some()).count();
-        if found == CUE + 1 {
-            info!("pool world: the 16 balls and the cue loaded");
-        } else {
-            warn!("pool world: {found} of the 17 models found; the missing ones are not drawn");
-        }
-        st.holders = vec![Vec::new(); CUE + 1];
-    }
     let Ok(root) = root.single() else { return };
     let mut used = [0usize; CUE + 1];
     for (m, t) in &want {
-        let Some(pm) = st.models[*m].clone() else { continue };
         let k = used[*m];
         used[*m] += 1;
         if k == st.holders[*m].len() {
             let h = commands.spawn((PoolHolder, *t, Visibility::Inherited, ChildOf(root))).id();
-            for s in &pm.shapes {
-                let mut mesh = s.mesh.clone();
-                if (1..=8).contains(m) {
-                    if let Some(fixed) = st.inset.get(&mesh.id()) {
-                        mesh = fixed.clone();
-                    } else if let Some(mut copy) = models.meshes.get(&mesh).cloned() {
-                        if let Some(bevy::mesh::VertexAttributeValues::Float32x2(uv)) = copy.attribute_mut(Mesh::ATTRIBUTE_UV_0) {
-                            inset_uvs(uv, UV_INSET);
-                        }
-                        let fixed = models.meshes.add(copy);
-                        st.inset.insert(mesh.id(), fixed.clone());
-                        mesh = fixed;
+            if *m == CUE {
+                if let Some((pm, align)) = &st.cue {
+                    for s in &pm.shapes {
+                        let local = Transform::from_matrix(*align * Mat4::from(s.transform));
+                        commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(s.material.clone()), local, ChildOf(h)));
                     }
                 }
-                let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(s.transform)), Visibility::Inherited)).id();
-                commands.entity(h).add_child(e);
+            } else {
+                commands.entity(h).insert((Mesh3d(st.sphere.clone()), MeshMaterial3d(st.skins[*m].clone())));
             }
             st.holders[*m].push(h);
             continue;
@@ -397,13 +394,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_solids_uvs_keep_inside_their_cell() {
-        // A cell from (0, 0.555) to (0.333, 1.0) of the sheet.
-        let mut uv = vec![[0.0, 0.555], [0.333, 1.0], [0.1665, 0.7775]];
-        inset_uvs(&mut uv, UV_INSET);
-        assert!((uv[0][0] - UV_INSET).abs() < 1e-5 && (uv[0][1] - (0.555 + UV_INSET)).abs() < 1e-5);
-        assert!((uv[1][0] - (0.333 - UV_INSET)).abs() < 1e-5 && (uv[1][1] - (1.0 - UV_INSET)).abs() < 1e-5);
-        assert!((uv[2][0] - 0.1665).abs() < 1e-5, "the middle stays");
+    fn narrow_end_becomes_the_origin_and_shaft_runs_back() {
+        for sign in [-1.0, 1.0] {
+            let tip = Vec3::new(2.0, 50.0 * sign, 7.0);
+            let butt = Vec3::new(2.0, -50.0 * sign, 7.0);
+            let vertices = [tip - Vec3::X, tip + Vec3::X, butt - 2.0 * Vec3::X, butt + 2.0 * Vec3::X];
+            let bounds = (Vec3::new(0.0, -50.0, 7.0), Vec3::new(4.0, 50.0, 7.0));
+            let m = cue_alignment(bounds, vertices.into_iter()).unwrap();
+            assert!(m.transform_point3(tip).length() < 0.001);
+            assert!(m.transform_point3(butt).distance(-100.0 * Vec3::X) < 0.001);
+        }
     }
 
     #[test]

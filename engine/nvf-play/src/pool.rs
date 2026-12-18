@@ -1,16 +1,6 @@
-//! Pool, the Nexus mod "Pool Minigame" (100097), played natively: its scripts
-//! need a script extender this engine does not run, so activating one of its tables opens
-//! NVForever's own game with the mod's records, models and sounds. The rules, the physics
-//! and the opponent are `fnv_game::pool` (docs/spec-notes/pool.md).
-//!
-//! - **Opening.** E on a reference whose base is one of the mod's two table activators
-//!   (`zzLPPlayableNew`, `zzLPPlayableRuined`), by Editor ID, wherever the plugin sits in
-//!   the load order. It is a `PlayState::Menu` like the other minigames. With the mod
-//!   loaded, a reference of the base game's own pool tables (the statics `PoolTable01`,
-//!   `PoolTableRuin01`, the same meshes as the mod's two activators) plays as the mod's
-//!   matching table ([`stand_in`]): the mod converts only its 23 tables, so another mod's
-//!   room (The Black Chip's) kept a dead table [observed: buckallobill, in game; design: "this
-//!   should be a playable table"].
+//! NVForever's pool game, inspired by Luke2172's Pool Tables Of The Mojave.
+//! Rules, physics and opponent live in `fnv_game::pool` (docs/spec-notes/pool.md).
+//! [design] Level vanilla tables open directly. Installed mod activators work too.
 //! - **The menu.** 1 Challenge the opponent (the bet page: Q/E 50..500, Space start; the
 //!   stake is taken at once, a win pays twice it, leaving a match loses it), 2 Practice,
 //!   Tab leave [observed: pool.md §2].
@@ -19,21 +9,21 @@
 //!   the line from it to the cursor. Hold the left button to charge, let go to shoot. With
 //!   the white in hand it follows the cursor (on the break along the head string); click
 //!   to put it down. Practice: R racks again, Space takes the white in hand.
-//! - **The balls** are the mod's models (nvforever `pool_world.rs`), and the cue behind
-//!   the white while aiming.
+//! - **The balls** are generated in `pool_world.rs`, with the vanilla weapon as the cue.
 //! - **Co-op.** A table shows the others its game ([`PoolView`]): the balls at rest, the
 //!   shot under way (its strike and how long ago), whose turn, the groups, the aim. The
 //!   others replay a shot from its strike with the same fixed-step physics
 //!   ([`PoolWatch`]), so the balls roll the same on every screen without being sent each
 //!   frame. Another player near who opens the same table can ask for a game (Space): they
-//!   play the second side instead of the opponent (no stake), sending their shots
+//!   agree on a stake and play the second side, sending their shots
 //!   ([`PoolAction`]).
 //!
 //! The words on the screen are NVForever's own (the mod's are not transcribed).
 
 use fnv_util::words::{tr, tr_str, trf};
 use crate::coop_tables::{game, Tables, R, W};
-use crate::minigames::{caps, give_caps, seed, PlayFile};
+use crate::minigames::{caps, give_caps, seed};
+use crate::pool_sounds::{Effect, Hit};
 use crate::pause::AidTime;
 use crate::script::ScriptState;
 use crate::sim::SimState;
@@ -46,31 +36,30 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
 use std::collections::HashMap;
 
-pub const TABLE_NEW: &str = "zzLPPlayableNew";
-pub const TABLE_RUINED: &str = "zzLPPlayableRuined";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableKind {
+    New,
+    Ruined,
+}
 
-/// The base game's pool table statics and the mod's activator each stands in for, by
-/// model: `PoolTable01` (`Clutter\Billiards\pooltable.NIF`) as
-/// `zzLPPlayableNew`, `PoolTableRuin01` (`pooltableruin.NIF`) as
-/// `zzLPPlayableRuined` [observed: fnvtool esm inventory and decode of FalloutNV.esm;
-/// pool.md §1 for the activators' models]. The statics are found by their editor ids in the
-/// load order, never by a FormID.
-const STAND_INS: [(&str, &str); 2] = [("PoolTable01", TABLE_NEW), ("PoolTableRuin01", TABLE_RUINED)];
-
-/// The most a stand-in table may lean, radians (about 2 degrees): a table knocked over in
-/// a ruined vault is not a game [design].
+/// [design] Reject overturned statics, allowing about two degrees of lean.
 const LEVEL: f32 = 0.035;
 
-/// The mod's table activator a base-game pool table `r` plays as, when the mod is loaded
-/// and the table stands level.
-pub fn stand_in(sim: &SimState, r: u32) -> Option<FormId> {
+pub fn table_kind(sim: &SimState, r: u32) -> Option<TableKind> {
     let base = sim.base_of(r)?;
-    let (_, edid) = STAND_INS.iter().find(|(own, _)| sim.world.forms.by_edid(own) == Some(base))?;
-    let rot = sim.world.peek(FormId(r)).map(|x| x.rot).or_else(|| sim.refs.get(FormId(r)).map(|x| x.rot))?;
-    if !level(rot) {
-        return None;
+    for (stat, activator, kind) in [
+        ("PoolTable01", "zzLPPlayableNew", TableKind::New),
+        ("PoolTableRuin01", "zzLPPlayableRuined", TableKind::Ruined),
+    ] {
+        if sim.world.forms.by_edid(activator) == Some(base) {
+            return Some(kind);
+        }
+        if sim.world.forms.by_edid(stat) == Some(base) {
+            let rot = sim.world.peek(FormId(r)).map(|x| x.rot).or_else(|| sim.refs.get(FormId(r)).map(|x| x.rot))?;
+            return level(rot).then_some(kind);
+        }
     }
-    sim.world.forms.by_edid(edid)
+    None
 }
 
 /// Whether a reference's rotation (x, y, z radians) leaves it level.
@@ -82,13 +71,9 @@ fn level(rot: [f32; 3]) -> bool {
     tilt(rot[0]) <= LEVEL && tilt(rot[1]) <= LEVEL
 }
 
-/// Whether `r` is a playable pool table: one of the mod's, or a base-game one standing in
-/// for it ([`stand_in`]).
 pub fn is_table(sim: &SimState, r: u32) -> bool {
-    let base = sim.base_of(r);
-    base.is_some() && (base == sim.world.forms.by_edid(TABLE_NEW) || base == sim.world.forms.by_edid(TABLE_RUINED) || stand_in(sim, r).is_some())
+    table_kind(sim, r).is_some()
 }
-const SOUNDS: &str = "sound\\fx\\minigames\\pool\\";
 /// Seconds without the table's owner before a joined player gives up [design].
 const OWNER_GONE: f32 = 4.0;
 /// Seconds between a joined player's aims sent to the table's owner [design].
@@ -427,6 +412,8 @@ impl Plugin for PoolPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PoolScreen>()
             .init_resource::<PoolWatch>()
+            .add_message::<Effect>()
+            .add_systems(PostUpdate, crate::pool_sounds::play)
             .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Ui))
             .add_systems(Update, (watch, (keys, step).chain().run_if(in_state(PlayState::Menu)), draw).chain().in_set(PlaySet::Ui))
             .add_systems(Update, pool_stand.after(PlaySet::Ui))
@@ -435,7 +422,7 @@ impl Plugin for PoolPlugin {
     }
 }
 
-/// E on one of the mod's tables opens its game.
+/// Open a playable table in solo play or a host-enabled session.
 #[allow(clippy::too_many_arguments)]
 fn open(
     mut activated: MessageReader<crate::world_sounds::Activated>,
@@ -449,7 +436,7 @@ fn open(
     time: AidTime,
 ) {
     let now = time.elapsed_secs();
-    let native = crate::coop_tables::native_on(tables.as_deref(), extra.as_deref());
+    let native = crate::coop_tables::native_pool_on(tables.as_deref(), extra.as_deref());
     for a in activated.read() {
         if !native || !is_table(&sim, a.reference) || *state.get() != PlayState::Playing || screen.0.is_some() || others.0 .0.is_some() || others.1 .0.is_some() {
             continue;
@@ -515,7 +502,7 @@ fn open(
 }
 
 /// A players' game against `others` (the players by seat after this one), by its rules.
-fn start_players(p: &mut Pool, others: &[u8], rules: pool::Mode, files: &mut MessageWriter<PlayFile>) {
+fn start_players(p: &mut Pool, others: &[u8], rules: pool::Mode, files: &mut MessageWriter<Effect>) {
     let Some(first) = others.first().copied() else { return };
     p.stake = 0;
     p.gather = None;
@@ -532,7 +519,7 @@ fn start_players(p: &mut Pool, others: &[u8], rules: pool::Mode, files: &mut Mes
 }
 
 /// The stake agreed: the players' game starts by its rules.
-fn begin_players(p: &mut Pool, files: &mut MessageWriter<PlayFile>) {
+fn begin_players(p: &mut Pool, files: &mut MessageWriter<Effect>) {
     let players = p.players.clone();
     let rules = p.stake_rules;
     let Some(first) = players.get(1).copied() else { return };
@@ -671,7 +658,7 @@ fn guest_stake(p: &mut Pool, b: &crate::coop_tables::StakeView, owner: u8, me: u
     }
 }
 
-fn start_game(p: &mut Pool, foe: Foe, files: &mut MessageWriter<PlayFile>) {
+fn start_game(p: &mut Pool, foe: Foe, files: &mut MessageWriter<Effect>) {
     p.foe = foe;
     p.multi = None;
     p.players.clear();
@@ -687,7 +674,7 @@ fn start_game(p: &mut Pool, foe: Foe, files: &mut MessageWriter<PlayFile>) {
     p.remote_place = None;
     p.settled = p.stake == 0;
     p.status = if foe == Foe::Practice { String::new() } else { notice(&p.game, 0, 0) };
-    files.write(PlayFile(format!("{SOUNDS}rack.wav")));
+    files.write(Effect(Hit::Rack, p.table_ref.wrapping_add(p.now.to_bits()) % 3, p.frame));
 }
 
 /// Test aid `NVF_PLAY_TEST_POOL_CURSOR=<seconds>:<x>:<y>[,...]`: from each time on, the
@@ -729,7 +716,7 @@ fn on_screen(p: [f32; 2], frame: TableFrame, (cam, gt): (&Camera, &GlobalTransfo
 }
 
 /// The white struck: the layout kept for the rules and the watchers.
-fn strike(p: &mut Pool, dir: [f32; 2], speed: f32, now: f32, files: &mut MessageWriter<PlayFile>) {
+fn strike(p: &mut Pool, dir: [f32; 2], speed: f32, now: f32, files: &mut MessageWriter<Effect>) {
     let mstart = p.multi.as_ref().map(|m| m.start(&p.table));
     let start = mstart.map_or_else(|| p.game.start(&p.table), |m| m.shot);
     p.shot = Some(Shot { rest: p.table.clone(), start, mstart, dir, speed, since: now });
@@ -741,7 +728,7 @@ fn strike(p: &mut Pool, dir: [f32; 2], speed: f32, now: f32, files: &mut Message
     p.ai = None;
     p.remote_aim = None;
     p.remote_place = None;
-    files.write(PlayFile(format!("{SOUNDS}shot{}.wav", p.rng.next_u32() % 3)));
+    files.write(Effect(Hit::Shot, p.rng.next_u32() % 3, p.frame));
     info!("pool: shot {} by side {} at {:.0} (way {:.2}, {:.2})", p.seq, if p.practice() { 0 } else { p.turn() }, speed, dir[0], dir[1]);
 }
 
@@ -767,7 +754,7 @@ fn keys(
     mut sim: ResMut<SimState>,
     mut tables: Option<ResMut<Tables>>,
     time: AidTime,
-    mut files: MessageWriter<PlayFile>,
+    mut files: MessageWriter<Effect>,
     mut pad_at: Local<Option<Vec2>>,
 ) {
     use crate::bindings::Control;
@@ -982,10 +969,10 @@ fn keys(
 
 /// A sound for a frame of the physics (one collision or cushion every 0.11 s, a pot every
 /// 0.16 s, the six-way ones never the same twice running) [observed: Audio.txt].
-fn sounds(s: pool::Sounds, now: f32, at: &mut (f32, f32, u32, u32), rng: &mut ChaCha8Rng, files: &mut MessageWriter<PlayFile>) {
+fn sounds(frame: Option<TableFrame>, s: pool::Sounds, now: f32, at: &mut (f32, f32, u32, u32), rng: &mut ChaCha8Rng, files: &mut MessageWriter<Effect>) {
     if s.pocket && now - at.1 >= 0.16 {
         at.1 = now;
-        files.write(PlayFile(format!("{SOUNDS}pocket{}.wav", rng.next_u32() % 3)));
+        files.write(Effect(Hit::Pocket, rng.next_u32() % 3, frame));
     }
     if (s.impact > 0 || s.cushion) && now - at.0 >= 0.11 {
         at.0 = now;
@@ -997,12 +984,12 @@ fn sounds(s: pool::Sounds, now: f32, at: &mut (f32, f32, u32, u32), rng: &mut Ch
             *last = n;
             n
         };
-        let name = match s.impact {
-            2 => format!("hard{}", six(&mut at.3, rng)),
-            1 => format!("soft{}", six(&mut at.2, rng)),
-            _ => format!("cushion{}", rng.next_u32() % 3),
+        let (hit, variant) = match s.impact {
+            2 => (Hit::Hard, six(&mut at.3, rng)),
+            1 => (Hit::Soft, six(&mut at.2, rng)),
+            _ => (Hit::Cushion, rng.next_u32() % 3),
         };
-        files.write(PlayFile(format!("{SOUNDS}{name}.wav")));
+        files.write(Effect(hit, variant, frame));
     }
 }
 
@@ -1015,7 +1002,7 @@ fn step(
     mut sim: ResMut<SimState>,
     mut tables: Option<ResMut<Tables>>,
     time: AidTime,
-    mut files: MessageWriter<PlayFile>,
+    mut files: MessageWriter<Effect>,
     mut next: ResMut<NextState<PlayState>>,
     mut waiting: ResMut<crate::match_lobby::WaitingScreen>,
 ) {
@@ -1042,7 +1029,7 @@ fn step(
         }
     }
     // Players near; "Waiting for all players..." while a game gathers here.
-    if let Some(t) = tables.as_deref() {
+    if let Some(t) = tables.as_deref().filter(|t| t.on) {
         p.at_hand = 1 + t.near.iter().filter(|x| t.at_table(**x).is_none_or(|g| g == game::POOL)).count();
         let name = |x: u8| t.name(x);
         let want = match (p.page, p.gather.as_ref(), p.lobby.as_ref()) {
@@ -1086,7 +1073,7 @@ fn step(
         }
         return;
     }
-    if let Some(t) = tables.as_deref_mut() {
+    if let Some(t) = tables.as_deref_mut().filter(|t| t.on) {
         for (from, table, blob) in t.take_actions(game::POOL) {
             let Some(a) = PoolAction::decode(&blob).filter(|_| table == p.table_ref) else { continue };
             let at_seat = p.seat_of(from).filter(|_| p.page == Page::Play && matches!(p.foe, Foe::Player(_)));
@@ -1208,7 +1195,7 @@ fn step(
     if p.shot.is_some() {
         let s = p.table.run(dt, &mut p.accum, &mut p.log);
         let mut at = (p.sound_at, p.pocket_at, p.last_soft, p.last_hard);
-        sounds(s, now, &mut at, &mut p.rng, &mut files);
+        sounds(p.frame, s, now, &mut at, &mut p.rng, &mut files);
         (p.sound_at, p.pocket_at, p.last_soft, p.last_hard) = at;
         if !p.table.moving() {
             let shot = p.shot.take().expect("a shot");
@@ -1333,7 +1320,7 @@ fn multi_notice(m: &MultiGame, mine: usize, shooter: usize, who: &dyn Fn(usize) 
 
 /// A joined player's game: the owner's, as their view and its replay have it.
 #[allow(clippy::too_many_arguments)]
-fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Tables>, now: f32, files: &mut MessageWriter<PlayFile>, mut rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
+fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Tables>, now: f32, files: &mut MessageWriter<Effect>, mut rt: Option<&mut crate::script::Runtime>, sim: &mut SimState) {
     let me = tables.as_deref().and_then(|t| t.me);
     // The owner said it left this table: its game is over, whatever it opens next.
     let said_left = tables.as_deref().is_some_and(|t| crate::coop_tables::owner_left(t, owner, p.table_ref));
@@ -1422,7 +1409,7 @@ fn follow(p: &mut Pool, owner: u8, watch: &PoolWatch, mut tables: Option<&mut Ta
     if in_it && p.page != Page::Play {
         p.page = Page::Play;
         p.status.clear();
-        files.write(PlayFile(format!("{SOUNDS}rack.wav")));
+        files.write(Effect(Hit::Rack, p.table_ref.wrapping_add(p.now.to_bits()) % 3, p.frame));
     } else if !in_it && p.page == Page::Play {
         p.page = Page::Main;
         p.status = tr("The game is over.").into();
@@ -1818,7 +1805,7 @@ pub struct PoolWatch(pub HashMap<u8, Replay>);
 /// Each near player's pool table: a new shot replayed from its strike (caught up to its
 /// age), the balls rolled on, the layout taken from the view once at rest.
 #[allow(clippy::too_many_arguments)]
-fn watch(mut w: ResMut<PoolWatch>, tables: Option<Res<Tables>>, screen: Res<PoolScreen>, sim: Res<SimState>, time: Res<Time>, mut files: MessageWriter<PlayFile>, mut sound: Local<(f32, f32, u32, u32)>, mut rng: Local<Option<ChaCha8Rng>>) {
+fn watch(mut w: ResMut<PoolWatch>, tables: Option<Res<Tables>>, screen: Res<PoolScreen>, sim: Res<SimState>, time: Res<Time>, mut files: MessageWriter<Effect>, mut sound: Local<(f32, f32, u32, u32)>, mut rng: Local<Option<ChaCha8Rng>>) {
     let Some(t) = tables.as_deref().filter(|t| t.on) else {
         w.0.clear();
         return;
@@ -1878,7 +1865,7 @@ fn watch(mut w: ResMut<PoolWatch>, tables: Option<Res<Tables>>, screen: Res<Pool
             let s = r.table.run(dt, &mut r.accum, &mut r.log);
             if Some(p) == joined {
                 let rng = rng.get_or_insert_with(|| ChaCha8Rng::seed_from_u64(7));
-                sounds(s, time.elapsed_secs(), &mut sound, rng, &mut files);
+                sounds(r.frame, s, time.elapsed_secs(), &mut sound, rng, &mut files);
             }
         }
         r.view = v;
@@ -2145,7 +2132,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_stand_in_table_must_stand_level() {
+    fn a_vanilla_table_must_stand_level() {
         assert!(level([0.0, 0.0, 4.71]));
         assert!(level([0.02, -0.02, 1.57]), "a little off level still plays");
         assert!(level([std::f32::consts::TAU - 0.01, 0.0, 0.0]), "a full turn less a little is level");
@@ -2154,8 +2141,7 @@ mod tests {
     }
 
     #[test]
-    fn a_stand_in_needs_the_mod() {
-        // No mod (no base forms at all): a base-game table placed level is not a game.
+    fn vanilla_and_optional_activator_tables() {
         let placed = fnv_sim::refs::PlacedRef { base: FormId(0x0000_1234), ..crate::sim::placed_ref(0x0011_7867) };
         let with = |names: &[(&str, u32)]| {
             let mut refs = fnv_sim::RefTable::default();
@@ -2168,12 +2154,19 @@ mod tests {
             let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(refs));
             SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) }
         };
-        // The base game's static is named in the load order, the mod's activator is not.
-        let sim = with(&[("PoolTable01", 0x1234)]);
-        assert_eq!(stand_in(&sim, 0x0011_7867), None);
-        assert!(!is_table(&sim, 0x0011_7867));
-        let sim = with(&[("PoolTable01", 0x1234), (TABLE_NEW, 0x0100_0001)]);
-        assert_eq!(stand_in(&sim, 0x0011_7867), Some(FormId(0x0100_0001)), "with the mod, the level static stands in");
+        for (name, kind) in [
+            ("PoolTable01", TableKind::New), ("PoolTableRuin01", TableKind::Ruined),
+            ("zzLPPlayableNew", TableKind::New), ("zzLPPlayableRuined", TableKind::Ruined),
+        ] {
+            let sim = with(&[(name, 0x1234)]);
+            assert_eq!(table_kind(&sim, placed.id.0), Some(kind));
+            assert!(crate::minigames::claims(&sim, placed.id.0));
+            assert_eq!(crate::table_spots::kind_of(&sim, placed.id.0), Some(crate::table_spots::Kind::Pool));
+            let (label, action) = crate::activate::describe(&sim, &fnv_world::WorldIndex::default(), placed.id.0).unwrap();
+            assert_eq!(label, tr("Pool Table"));
+            assert_eq!(action, crate::activate::outcome::Action::Activate);
+        }
+        assert!(!is_table(&with(&[]), placed.id.0));
     }
 
     #[test]

@@ -159,10 +159,10 @@ follows these rules and that you have the right to submit it, and each commit is
 off under the [Developer Certificate of Origin](https://developercertificate.org/)
 ([CONTRIBUTING.md](CONTRIBUTING.md#licence)).
 
-## Mods we reimplement, with permission
+## Minigames inspired by or reimplemented from mods
 
-NVForever plays three minigames from other authors' mods, all by
-[Luke2172](https://www.nexusmods.com/newvegas/users/523258) ([Ko-fi](https://ko-fi.com/luke2172)):
+These three mods are by [Luke2172](https://www.nexusmods.com/newvegas/users/523258)
+([Ko-fi](https://ko-fi.com/luke2172)).
 
 | Mod | Version | Nexus Mods page |
 |---|---|---|
@@ -174,11 +174,15 @@ NVForever plays three minigames from other authors' mods, all by
 (read 2026-11-24). Luke2172 also wrote to the contributor on 2026-11-24: "Please use my
 resources however you want just give credit as appropriate."
 
-**How.** Our code for each game is a clean-room reimplementation written from the mod's
-public files (its scripts, menus, plugin and meshes), described first in plain language in
-`docs/spec-notes/pool.md`, `darts.md` and `fillet.md`. No script text is copied, and no file
-of the mods is shipped: the player installs the mods from Nexus Mods, and the game plays
-with their records, models and sounds. The credit is in those notes.
+**Pool.** NVForever's own game is inspired by *Pool Tables Of The Mojave*. It plays on
+level base-game tables without the mod. NVForever generates the balls and sounds and
+uses the player's game data for the billiards texture, number glyphs and cue. The mod's
+table activators are also supported.
+
+**Darts and Five Finger Fillet.** Players install the respective mods from Nexus Mods
+for their records, models and sounds. NVForever reimplements the games from clean-room
+notes. No mod files or script text are shipped. See `docs/spec-notes/pool.md`,
+`darts.md` and `fillet.md`.
 
 ## Licence
 

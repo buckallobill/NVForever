@@ -1,12 +1,18 @@
-# Pool Tables Of The Mojave (Nexus 100097, version 4): rules extraction
+# NVForever pool and Pool Tables Of The Mojave (Nexus 100097, version 4)
 
 **Credit.** *Pool Tables Of The Mojave* by [Luke2172](https://www.nexusmods.com/newvegas/users/523258)
 ([Ko-fi](https://ko-fi.com/luke2172)), version 4, Nexus Mods
 <https://www.nexusmods.com/newvegas/mods/100097>. Permission: "Everything in this mod is
 free to use" [documented: the mod's Nexus description, read 2026-11-24], and Luke2172's
 own words to the contributor on 2026-11-24: "Please use my resources however you want
-just give credit as appropriate." NVForever's game is a clean-room reimplementation from
-the mod's public files; no script text is copied (LEGAL.md).
+just give credit as appropriate."
+
+[design] NVForever's own pool game is inspired by Luke2172's *Pool Tables Of The Mojave*.
+No mod is required. Level `PoolTable01` and `PoolTableRuin01` references play directly,
+as do the optional activators below. Solo play is always available. In co-op the host's
+Extra Co-op Games setting applies. Balls use the game's billiards texture and font, the
+cue is the vanilla weapon, and sounds are synthesized. The following observations
+describe the source of inspiration (see LEGAL.md).
 
 Clean-room notes. Plain-language paraphrase of the mod's scripts, ESP and meshes (the mod's
 archive, version 4); no script text copied. Script files are under `NVSE\user_defined_functions\Minigames\Pool\` and are

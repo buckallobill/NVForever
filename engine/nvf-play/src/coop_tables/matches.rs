@@ -1,6 +1,6 @@
 //! The wire and the view layer of the co-op matches (darts, pool, Five Finger Fillet)
-//! [design]. Every game here is NVForever's own addition, so its tables, prompts and
-//! messages exist only while the host's "Extra Co-op Games" row is on
+//! [design]. In a session, native matches and their messages are available only
+//! while the host's "Extra Co-op Games" row is on
 //! (`crate::extra_games`), and a host refuses a guest's message for them otherwise
 //! (nvforever `coop/matches.rs`).
 //!
@@ -121,9 +121,30 @@ pub fn view_reads(g: u8, blob: &[u8]) -> bool {
 }
 
 /// Whether the native co-op matches run: in a session, with the host's Extra Co-op Games
-/// on. Outside one every table plays as the mods play it, unchanged.
+/// on. Pool also runs outside a session.
 pub fn native_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
     tables.is_some_and(|t| t.on) && crate::extra_games::enabled(extra)
+}
+
+/// [design] Solo pool needs no plugin. In a session the host decides.
+pub fn native_pool_on(tables: Option<&Tables>, extra: Option<&crate::extra_games::ExtraGames>) -> bool {
+    tables.is_none_or(|t| !t.on) || native_on(tables, extra)
+}
+
+#[test]
+fn solo_pool_and_host_choice() {
+    let mut t = Tables::default();
+    let mut extra = crate::extra_games::ExtraGames::default();
+    assert!(native_pool_on(None, None));
+    assert!(native_pool_on(Some(&t), Some(&extra)));
+    t.on = true;
+    assert!(!native_pool_on(Some(&t), Some(&extra)));
+    extra.set_own(true);
+    assert!(native_pool_on(Some(&t), Some(&extra)));
+    extra.set_host(Some(false));
+    assert!(!native_pool_on(Some(&t), Some(&extra)));
+    extra.set_host(Some(true));
+    assert!(native_pool_on(Some(&t), Some(&extra)));
 }
 
 /// The table open now, if any (game and table).
@@ -722,7 +743,7 @@ pub(crate) fn publish(
         at = Some((game::FILLET, f.knife));
         out = crate::minigames::fillet_view(f).map(|v| (f.knife, game::FILLET, v.encode()));
     }
-    if let Some(p) = pool.as_deref().and_then(|p| p.0.as_ref()) {
+    if let Some(p) = pool.as_deref().and_then(|p| p.0.as_ref()).filter(|_| tables.on) {
         at = Some((game::POOL, p.table_ref));
         out = crate::pool::pool_view(p, me, now).map(|v| (p.table_ref, game::POOL, v.encode()));
         if p.joined.is_some() {
