@@ -69,14 +69,16 @@ const STOPPIE_HARD_BRAKE: f32 = 0.75;
 const FRONT_BRAKE_SHARE: f32 = 1.0;
 // [owner-feel] Was 8 deg past the weight-shifted balance. Now measured from the neutral
 // balance (~47 deg), leaving a 20 deg window to recover with W or the brake.
-const FLIP_MARGIN: f32 = 20.0_f32.to_radians();
+// [owner-feel 12-17] Was 20 deg: wheelies/stoppies looped out too easily.
+const FLIP_MARGIN: f32 = 28.0_f32.to_radians();
 const PITCH_UP_THRESHOLD: f32 = 3.0_f32.to_radians();
 const PITCH_DAMPING: f32 = 0.8;
 const WHEELIE_STEER_SCALE: f32 = 0.4;
 const WHEELIE_LEAN_LIMIT: f32 = 15.0_f32.to_radians();
 const AIRBORNE_WHEEL_SPIN_DECEL: f32 = 60.0;
 const LAND_SOFT_PITCH_RATE: f32 = 3.0;
-const LAND_CRASH_PITCH_RATE: f32 = 7.0;
+// [owner-feel 12-17] Was 7 rad/s: front-end slams on bumps threw the rider too often.
+const LAND_CRASH_PITCH_RATE: f32 = 11.0;
 const LAND_CRASH_LEAN: f32 = 20.0_f32.to_radians();
 // [owner-feel] Was 0.30: keep the chase camera close to level in wheelies/stoppies.
 const CHASE_PITCH_SHARE: f32 = 0.10;
@@ -127,9 +129,10 @@ const AIR_LAND_YAW_MIN_SPEED: f32 = 100.0;
 /// a bump on rough road) are small hops: the rider absorbs them unless the bike lands far off.
 const SMALL_HOP_FALL_SPEED: f32 = 400.0;
 /// Small-hop tolerances: wider than a real jump's, so road bumps never throw the rider.
-const SMALL_HOP_MAX_PITCH: f32 = 55.0_f32.to_radians();
+const SMALL_HOP_MAX_PITCH: f32 = 65.0_f32.to_radians();
 /// A bike hopping a bump mid-corner is leaned for the corner (up to ~45 deg), so allow that.
-const SMALL_HOP_MAX_LEAN: f32 = 50.0_f32.to_radians();
+// [owner-feel 12-17] Was 50: a 50.7 deg lean over a bump threw the owner mid-corner.
+const SMALL_HOP_MAX_LEAN: f32 = 60.0_f32.to_radians();
 const AIR_POSE_TUCK: f32 = 0.45;
 const AIR_POSE_SHIFT_SCALE: f32 = 0.35;
 const CHASE_AIR_PITCH_MAX: f32 = 28.0_f32.to_radians();
@@ -2427,6 +2430,14 @@ const DOWNED_RAGDOLL_PUSH_MIN_SPEED: f32 = 30.0;
 const DOWNED_TIP_STEP_DEG: f32 = 2.0;
 
 fn normal_loss(velocity: Vec3, normal: [f32; 3]) -> f32 {
+    // [owner-feel 12-17] Sloped faces (rocks, banks) deflect the bike more than a wall
+    // stops it: scale the loss down by how far the face tilts up (owner's 74 deg rock face
+    // at 1021 u/s threw him).
+    let slope = (1.0 - normal[2].clamp(0.0, 1.0)).powi(2);
+    slope * normal_loss_flat(velocity, normal)
+}
+
+fn normal_loss_flat(velocity: Vec3, normal: [f32; 3]) -> f32 {
     let n = Vec3::from_array(normal)
         .with_z(0.0)
         .try_normalize()
@@ -4101,6 +4112,10 @@ fn drive(
                     m.suspension.pitch_rate,
                 );
             } else if pitch_outcome.landing_crash {
+                info!(
+                    "mod ride: crash cause=pitch-slam rate={:.1}",
+                    pitch_outcome.landing_rate
+                );
                 crash_kind = CrashKind::Impact;
                 let land_v = pitch_outcome.landing_rate * half_wb_u;
                 crash_lost = Some(land_v.max(pre_linvel.length()).max(CRASH_IMPACT_SPEED));
@@ -4114,6 +4129,11 @@ fn drive(
                 // Air landings were already judged by `landing_throws_rider` above.
                 let fall = if landed_from_air { 0.0 } else { fall_speed };
                 crash_lost = crash_trigger(impact_normal_loss, fall);
+                if crash_lost.is_some() {
+                    info!(
+                        "mod ride: crash cause=impact normal_loss={impact_normal_loss:.0} fall={fall:.0}"
+                    );
+                }
             }
         } else {
             m.pos = start;
