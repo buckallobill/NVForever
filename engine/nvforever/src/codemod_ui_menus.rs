@@ -322,6 +322,61 @@ impl CodemodUiMenusState {
         None
     }
 
+    /// The visible `preview-3d` widget whose framing names a live vehicle (`vehicle=`), topmost
+    /// visible panel first: the game camera frames that vehicle instead of a separate model
+    /// (`crate::codemod_ui_live_camera`).
+    pub fn live_vehicle_preview(&self) -> Option<LiveVehiclePreview> {
+        for ((owner, token), panel) in self.panels.iter().rev() {
+            if !panel.visible {
+                continue;
+            }
+            for (wid, w) in &panel.widgets {
+                if !panel.is_widget_visible_in_tab(w) {
+                    continue;
+                }
+                let UiWidgetKind::Preview3d(p) = &w.kind else { continue };
+                let Some(framing) = live_vehicle_framing(&p.asset_path) else { continue };
+                let screen_x_ndc = match PanelLayoutKind::from_spec(&panel.spec) {
+                    // The split work page draws the menu on the left 45 %; the vehicle sits in
+                    // the middle of the free right side (`rebuild_split_work_ui`).
+                    PanelLayoutKind::SplitWork => {
+                        live_preview_screen_x_ndc(panel.spec.x, panel.spec.w, 0.45)
+                    }
+                    _ => 0.0,
+                };
+                return Some(LiveVehiclePreview {
+                    key: format!(
+                        "{}:{}:{}:{}:{:.3}:{:.3}:{:.3}",
+                        owner.mod_id, token, wid, p.asset_path, p.yaw_deg, p.pitch_deg, p.zoom
+                    ),
+                    framing,
+                    yaw_deg: p.yaw_deg,
+                    pitch_deg: p.pitch_deg,
+                    zoom: p.zoom,
+                    auto_spin_deg_per_sec: p.auto_spin_deg_per_sec,
+                    screen_x_ndc,
+                });
+            }
+        }
+        None
+    }
+
+    /// Handle token of the live vehicle a visible `preview-3d` widget frames (`vehicle=`), so
+    /// `vehicle_paint` can show the widget's preview paint on that vehicle itself.
+    pub fn preview_live_vehicle(&self, panel_key: &str, widget_id: &str) -> Option<u64> {
+        self.panels.values().find_map(|panel| {
+            if !panel.visible || panel.spec.panel_key != panel_key {
+                return None;
+            }
+            let w = panel.widgets.get(widget_id)?;
+            if !panel.is_widget_visible_in_tab(w) {
+                return None;
+            }
+            let UiWidgetKind::Preview3d(p) = &w.kind else { return None };
+            live_vehicle_framing(&p.asset_path)?.vehicle
+        })
+    }
+
     fn alloc_preview_slot(&mut self) -> Option<usize> {
         for (i, used) in self.used_preview_slots.iter_mut().enumerate() {
             if !*used {
@@ -355,6 +410,40 @@ impl CodemodUiMenusState {
                 .find(|(_, p)| p.visible)
                 .map(|(k, _)| k.clone())
         })
+    }
+}
+
+/// A visible `preview-3d` widget that frames a live vehicle with the game camera.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveVehiclePreview {
+    /// Identity of the shot (widget, framing, angles): a change starts a new eased move.
+    pub key: String,
+    pub framing: PreviewFraming,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub zoom: f32,
+    pub auto_spin_deg_per_sec: f32,
+    /// Horizontal screen position (NDC, -1 left .. 1 right) the subject is framed at.
+    pub screen_x_ndc: f32,
+}
+
+/// Framing of a `preview-3d` asset path when it names a live vehicle (`vehicle=`), else `None`.
+pub fn live_vehicle_framing(asset_path: &str) -> Option<PreviewFraming> {
+    split_preview_asset_path(asset_path)
+        .ok()
+        .map(|(_, f)| f)
+        .filter(|f| f.vehicle.is_some())
+}
+
+/// NDC x of the middle of the part of a panel right of its menu column (`menu_frac` of its
+/// width), clamped so the subject never leaves the screen.
+pub fn live_preview_screen_x_ndc(panel_x: f32, panel_w: f32, menu_frac: f32) -> f32 {
+    let mid = panel_x + panel_w * (menu_frac + (1.0 - menu_frac) * 0.5);
+    let ndc = mid * 2.0 - 1.0;
+    if ndc.is_finite() {
+        ndc.clamp(-0.6, 0.6)
+    } else {
+        0.0
     }
 }
 
@@ -2690,8 +2779,14 @@ fn apply_phase3f_ops_system(
                 let wid = widget.widget_id.clone();
 
                 // Remove old preview if widget kind changed or asset path changed.
+                // A preview naming a live vehicle (`vehicle=`) draws no separate model: the game
+                // camera frames the real vehicle (`crate::codemod_ui_live_camera`), so any old
+                // stage for this widget goes and none is spawned.
+                let live_vehicle = new_preview_spec
+                    .as_ref()
+                    .is_some_and(|p| live_vehicle_framing(&p.asset_path).is_some());
                 let needs_new_preview = if let Some(panel) = state.panels.get_mut(&key) {
-                    if let Some(ref pspec) = new_preview_spec {
+                    if let Some(pspec) = new_preview_spec.as_ref().filter(|_| !live_vehicle) {
                         match panel.previews.get_mut(&wid) {
                             Some(existing)
                                 if existing.asset_path
@@ -4622,5 +4717,87 @@ mod tests {
         assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::SplitWork);
         spec.title = "layout:unknown".into();
         assert_eq!(PanelLayoutKind::from_spec(&spec), PanelLayoutKind::Standard);
+    }
+
+    fn preview_widget(id: &str, path: &str, parent_tab: Option<u32>) -> UiWidgetSpec {
+        UiWidgetSpec {
+            widget_id: id.into(),
+            kind: UiWidgetKind::Preview3d(UiPreview3dSpec {
+                asset_path: path.into(),
+                width_px: 512,
+                height_px: 512,
+                yaw_deg: 55.0,
+                pitch_deg: 14.0,
+                zoom: 0.92,
+                auto_spin_deg_per_sec: 18.0,
+                bg_color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 },
+            }),
+            parent_tab,
+            order: 10,
+            grid_span: 1,
+        }
+    }
+
+    #[test]
+    fn live_vehicle_preview_found_only_when_visible_and_named() {
+        let mut state = CodemodUiMenusState::default();
+        let own = owner("moto-test");
+        let tok = HandleToken::new(3).unwrap();
+        let mut spec = sample_panel_spec(true);
+        spec.panel_key = "moto_mech_work".into();
+        spec.title = "layout:split_work|Work".into();
+        spec.x = 0.0;
+        spec.w = 1.0;
+        let mut panel = LivePanel::new(spec);
+        panel.widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?focus_node=trunk&vehicle=12", None),
+        );
+        state.panels.insert((own.clone(), tok), panel);
+
+        let live = state.live_vehicle_preview().expect("live preview");
+        assert_eq!(live.framing.vehicle, Some(12));
+        assert_eq!(live.framing.focus_node.as_deref(), Some("trunk"));
+        assert_eq!((live.yaw_deg, live.pitch_deg, live.auto_spin_deg_per_sec), (55.0, 14.0, 18.0));
+        // Right of the 45 % menu column: middle at 72.5 % of the screen.
+        assert!((live.screen_x_ndc - 0.45).abs() < 1e-5);
+        assert_eq!(state.preview_live_vehicle("moto_mech_work", "work_preview"), Some(12));
+        assert_eq!(state.preview_live_vehicle("other", "work_preview"), None);
+
+        // A different shot has a different key (starts a new eased move).
+        let key = live.key.clone();
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?vehicle=12", None),
+        );
+        let whole = state.live_vehicle_preview().unwrap();
+        assert_ne!(whole.key, key);
+        assert!(whole.framing.focus_node.is_none());
+
+        // Hidden tab or hidden panel: no live shot (the camera eases back).
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?vehicle=12", Some(2)),
+        );
+        assert!(state.live_vehicle_preview().is_none());
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().widgets.insert(
+            "work_preview".into(),
+            preview_widget("work_preview", "assets/meshes/truck.glb?vehicle=12", None),
+        );
+        state.panels.get_mut(&(own.clone(), tok)).unwrap().visible = false;
+        assert!(state.live_vehicle_preview().is_none());
+        assert_eq!(state.preview_live_vehicle("moto_mech_work", "work_preview"), None);
+
+        // Without `vehicle=` the old boxed preview path applies.
+        assert!(live_vehicle_framing("assets/meshes/truck.glb?focus_node=trunk").is_none());
+        assert!(live_vehicle_framing("assets/meshes/truck.glb").is_none());
+    }
+
+    #[test]
+    fn live_preview_screen_x_is_clamped_and_centred_for_full_panels() {
+        assert!((live_preview_screen_x_ndc(0.0, 1.0, 0.0) - 0.0).abs() < 1e-6);
+        assert!((live_preview_screen_x_ndc(0.0, 1.0, 0.45) - 0.45).abs() < 1e-6);
+        assert_eq!(live_preview_screen_x_ndc(0.5, 1.0, 0.9), 0.6);
+        assert_eq!(live_preview_screen_x_ndc(f32::NAN, 1.0, 0.45), 0.0);
     }
 }

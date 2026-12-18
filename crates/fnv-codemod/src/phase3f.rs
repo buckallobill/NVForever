@@ -177,6 +177,11 @@ pub struct PreviewFraming {
     pub eye_node: Option<String>,
     /// Model-local metres added to the eye point.
     pub eye_offset: [f32; 3],
+    /// Engine handle token of a live vehicle the framing applies to (`vehicle=<token>`, the
+    /// number `mod_scope.token(handle)` returns for a Phase 2D vehicle or a mesh-instance
+    /// bike). When set the engine draws no separate model: the player's game camera moves to
+    /// frame that live vehicle, showing its real paint, dents and parts.
+    pub vehicle: Option<u64>,
 }
 
 impl PreviewFraming {
@@ -258,6 +263,14 @@ pub fn split_preview_asset_path(raw: &str) -> Result<(&str, PreviewFraming), Str
                     return Err("preview-3d fov_deg must be finite in 10..=120".into());
                 }
                 f.fov_deg = Some(d);
+            }
+            "vehicle" => {
+                let tok: u64 = value
+                    .parse()
+                    .ok()
+                    .filter(|t| *t != 0 && value.bytes().all(|b| b.is_ascii_digit()))
+                    .ok_or_else(|| "preview-3d vehicle must be a non-zero handle token".to_owned())?;
+                f.vehicle = Some(tok);
             }
             "first_person" => {
                 f.first_person = match value {
@@ -841,6 +854,31 @@ mod preview_framing_tests {
         assert!(f.first_person);
         assert_eq!(f.eye_node.as_deref(), Some("seat_driver"));
         assert_eq!(f.eye_offset, [0.0, 0.65, 0.0]);
+    }
+
+    #[test]
+    fn vehicle_handle_parses_alongside_framing() {
+        let (p, f) = split_preview_asset_path(
+            "assets/meshes/truck.glb?focus_node=trunk&distance=2.6&vehicle=42",
+        )
+        .unwrap();
+        assert_eq!(p, "assets/meshes/truck.glb");
+        assert_eq!(f.vehicle, Some(42));
+        assert_eq!(f.focus_node.as_deref(), Some("trunk"));
+        assert!(!f.is_default());
+        let (_, only) = split_preview_asset_path("assets/meshes/moto.glb?vehicle=7").unwrap();
+        assert_eq!(only.vehicle, Some(7));
+        assert!(only.focus_node.is_none() && !only.first_person);
+        for bad in [
+            "assets/a.glb?vehicle=0",
+            "assets/a.glb?vehicle=-3",
+            "assets/a.glb?vehicle=1.5",
+            "assets/a.glb?vehicle=+4",
+            "assets/a.glb?vehicle=abc",
+            "assets/a.glb?vehicle=",
+        ] {
+            assert!(split_preview_asset_path(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

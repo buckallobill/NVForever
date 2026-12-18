@@ -532,6 +532,20 @@ pub fn sync_vehicle_paint(
     let is_guest = state.coop_connected && !state.coop_is_host;
     let mut host_next: BTreeMap<u32, VehiclePaintSync> = BTreeMap::new();
     let mut label_counts: BTreeMap<String, usize> = BTreeMap::new();
+    // A visible `preview-3d` that frames a live vehicle with the game camera (`vehicle=`)
+    // shows its preview paint on that vehicle itself (only drawn, never synced or saved).
+    let live_preview_paint: BTreeMap<u64, VehiclePaintSpec> =
+        match (inputs.custom.as_deref(), inputs.ui_menus.as_deref()) {
+            (Some(custom), Some(ui_menus)) => custom
+                .preview_paints()
+                .iter()
+                .filter_map(|((panel_key, widget_id), paint)| {
+                    let token = ui_menus.preview_live_vehicle(panel_key, widget_id)?;
+                    Some((token, paint.clone()?))
+                })
+                .collect(),
+            _ => BTreeMap::new(),
+        };
 
     // 1. Phase 2D vehicles (sorted identically to `vehicle_lights` for matching `vehicle_id`).
     if let (Some(bridge2d), Some(vehicles2d)) =
@@ -583,10 +597,11 @@ pub fn sync_vehicle_paint(
                 }
             }
 
+            let shown = live_preview_paint.get(&item.token.get()).cloned().or(desired);
             apply_paint_to_hierarchy(
                 rv.root,
                 &item.mod_id,
-                desired.as_ref(),
+                shown.as_ref(),
                 &mut state,
                 bridge2a,
                 &limits,
@@ -670,10 +685,13 @@ pub fn sync_vehicle_paint(
             }
         }
 
+        let shown = handle_tok
+            .and_then(|t| live_preview_paint.get(&t.0).cloned())
+            .or(desired);
         apply_paint_to_hierarchy(
             root,
             mod_id,
-            desired.as_ref(),
+            shown.as_ref(),
             &mut state,
             bridge2a,
             &limits,
