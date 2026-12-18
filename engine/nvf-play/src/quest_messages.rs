@@ -466,7 +466,7 @@ fn draw(
     mut texts: Query<(&mut TextColor, &Part)>,
     mut fills: Query<(&mut BackgroundColor, &Fill)>,
     mut kit: Local<crate::interface::Kept<Kit>>,
-    (state, script, driven, kill_cam, vats, real, tweaks, pipboy, terminal, mut rebuild): (
+    (state, script, driven, kill_cam, vats, real, tweaks, pipboy, terminal, phase3f, mut rebuild): (
         Option<Res<State<crate::PlayState>>>,
         Option<Res<crate::script::ScriptState>>,
         Option<Res<crate::player::ViewDriven>>,
@@ -476,6 +476,7 @@ fn draw(
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::pipboy::PipBoy>>,
         Option<Res<crate::terminal::TerminalScreen>>,
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         crate::interface::HudRebuild,
     ),
     mut sound_forms: Local<HashMap<&'static str, Option<FormId>>>,
@@ -509,7 +510,9 @@ fn draw(
         panel.view.is_some(),
         current_state,
         driven.is_some_and(|d| d.0),
-        kill_cam.is_some_and(|k| k.active()) || vats.is_some_and(|v| v.playing_back()),
+        kill_cam.is_some_and(|k| k.active())
+            || vats.is_some_and(|v| v.playing_back())
+            || crate::codemod_p3f::Phase3fBridge::modal_hides_hud(phase3f.as_deref()),
         over,
     );
     for (_, mut v, mut z) in &mut roots {

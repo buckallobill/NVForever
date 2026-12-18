@@ -97,6 +97,12 @@ impl Phase3fBridge {
         self.modal_open.load(Ordering::Relaxed)
     }
 
+    /// Whether a visible modal code-mod panel holds the HUD hidden, as a vanilla menu does
+    /// (`crate::hud` and the corner/quest message lines read this; `None` = no code-mod UI).
+    pub fn modal_hides_hud(bridge: Option<&Phase3fBridge>) -> bool {
+        bridge.is_some_and(Phase3fBridge::has_modal_open)
+    }
+
     /// Synchronized by `CodemodUiMenusPlugin` whenever modal panel visibility changes.
     pub fn set_modal_open(&self, open: bool) {
         self.modal_open.store(open, Ordering::Relaxed);
@@ -261,5 +267,24 @@ impl Phase3fHost for Phase3fBridge {
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         std::mem::take(&mut self.lock().finished_handles)
+    }
+}
+
+#[cfg(test)]
+mod modal_hud_tests {
+    use super::*;
+
+    #[test]
+    fn modal_panel_hides_hud_until_it_closes() {
+        // No code-mod UI at all: HUD untouched.
+        assert!(!Phase3fBridge::modal_hides_hud(None));
+        let bridge = Phase3fBridge::new();
+        assert!(!Phase3fBridge::modal_hides_hud(Some(&bridge)));
+        // A visible modal panel hides the HUD (the bridge flag is what `ui-menus` syncs).
+        bridge.set_modal_open(true);
+        assert!(Phase3fBridge::modal_hides_hud(Some(&bridge)));
+        // Closing / hiding / destroying the panel restores it.
+        bridge.set_modal_open(false);
+        assert!(!Phase3fBridge::modal_hides_hud(Some(&bridge)));
     }
 }

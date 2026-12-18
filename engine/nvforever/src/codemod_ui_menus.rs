@@ -25,8 +25,8 @@ use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::{Rgba, TextAlign};
 use fnv_codemod::phase3a::EventV03;
 use fnv_codemod::phase3f::{
-    UiGridSlot, UiLayoutMode, UiMenuEvent, UiMenuEventKind, UiPanelSpec, UiPreview3dSpec,
-    UiWidgetKind, UiWidgetSpec, UiWidgetValue, MAX_GLOBAL_PREVIEW_3D,
+    split_preview_asset_path, PreviewFraming, UiGridSlot, UiLayoutMode, UiMenuEvent, UiMenuEventKind,
+    UiPanelSpec, UiPreview3dSpec, UiWidgetKind, UiWidgetSpec, UiWidgetValue, MAX_GLOBAL_PREVIEW_3D,
 };
 use nvf_play::codemod_p2a::{fnv_codemod, Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use nvf_play::codemod_p3f::{Phase3fBridge, Phase3fEngineOp};
@@ -120,11 +120,23 @@ struct LivePreview3d {
     model_root: Entity,
     light_entities: Vec<Entity>,
     image: Handle<Image>,
+    /// Real glTF path (framing query stripped); the stage is reused while this is unchanged.
     asset_path: String,
     yaw_deg: f32,
     pitch_deg: f32,
     zoom: f32,
     auto_spin_deg_per_sec: f32,
+    framing: PreviewFraming,
+    /// Named glTF node world positions in model space (pre-normalization).
+    node_positions: BTreeMap<String, Vec3>,
+    /// Bounds centre and uniform scale applied to the model root (see `compute_preview_normalization`).
+    norm_center: Vec3,
+    norm_scale: f32,
+    /// Resolved framing points in stage space (None when absent or node missing).
+    focus_stage: Option<Vec3>,
+    eye_stage: Option<Vec3>,
+    /// Gentle yaw sway phase used for focused (non-first-person) previews.
+    sway_phase: f32,
 }
 
 struct LivePanel {
@@ -385,6 +397,118 @@ pub fn preview_camera_transform(stage_origin: Vec3, yaw_deg: f32, pitch_deg: f32
     Transform::from_translation(stage_origin + offset).looking_at(stage_origin, Vec3::Y)
 }
 
+/// Half-amplitude of the gentle yaw sway used instead of a full turntable on focused previews.
+pub const PREVIEW_FOCUS_SWAY_DEG: f32 = 20.0;
+
+/// Collect the model-space world position of every named node in a parsed glTF asset
+/// (first node of a given name wins).
+pub fn collect_gltf_node_positions(asset: &crate::codemod_gltf::ParsedGltfAsset) -> BTreeMap<String, Vec3> {
+    fn visit(node: &crate::codemod_gltf::ParsedGltfNode, parent: Mat4, out: &mut BTreeMap<String, Vec3>) {
+        let mat = parent * node.transform.to_matrix();
+        if let Some(name) = &node.name {
+            out.entry(name.clone()).or_insert_with(|| mat.transform_point3(Vec3::ZERO));
+        }
+        for child in &node.children {
+            visit(child, mat, out);
+        }
+    }
+    let mut out = BTreeMap::new();
+    for root in &asset.roots {
+        visit(root, Mat4::IDENTITY, &mut out);
+    }
+    out
+}
+
+/// Map a model-space point onto the preview stage (model root = `stage_origin - center * scale`, uniform `scale`).
+pub fn preview_model_to_stage(stage_origin: Vec3, center: Vec3, scale: f32, p: Vec3) -> Vec3 {
+    stage_origin + (p - center) * scale
+}
+
+/// Resolve `focus_node`/`eye_node` (+ offsets) of a framing into stage-space points.
+/// A missing node yields `None` for that point (caller falls back to the bounds centre).
+pub fn resolve_preview_framing(
+    framing: &PreviewFraming,
+    nodes: &BTreeMap<String, Vec3>,
+    stage_origin: Vec3,
+    center: Vec3,
+    scale: f32,
+) -> (Option<Vec3>, Option<Vec3>) {
+    let focus = framing.focus_node.as_ref().and_then(|n| nodes.get(n)).map(|p| {
+        preview_model_to_stage(stage_origin, center, scale, *p + Vec3::from_array(framing.focus_offset))
+    });
+    let eye = if framing.first_person {
+        framing.eye_node.as_ref().and_then(|n| nodes.get(n)).map(|p| {
+            preview_model_to_stage(stage_origin, center, scale, *p + Vec3::from_array(framing.eye_offset))
+        })
+    } else {
+        None
+    };
+    (focus, eye)
+}
+
+/// Camera for a framed preview. With no focus point, no first-person eye and no explicit
+/// distance this is bit-for-bit `preview_camera_transform`.
+///
+/// * First person (`eye_stage` set): camera sits at the eye looking at `focus_stage`
+///   (or the stage origin when there is no focus); no turntable.
+/// * Focused/close-up: orbit `focus_stage` (or the stage origin when only `distance` is set) at
+///   `framing.distance * scale` normalized units, else the zoom-derived distance.
+#[allow(clippy::too_many_arguments)]
+pub fn preview_camera_transform_framed(
+    stage_origin: Vec3,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+    framing: &PreviewFraming,
+    focus_stage: Option<Vec3>,
+    eye_stage: Option<Vec3>,
+    scale: f32,
+) -> Transform {
+    if let Some(eye) = eye_stage {
+        let target = focus_stage.unwrap_or(stage_origin);
+        if (target - eye).length_squared() < 1e-8 {
+            // Degenerate: eye on the target; look down the model's -Z.
+            return Transform::from_translation(eye).looking_to(Vec3::NEG_Z, Vec3::Y);
+        }
+        return Transform::from_translation(eye).looking_at(target, Vec3::Y);
+    }
+    if focus_stage.is_none() && framing.distance.is_none() {
+        return preview_camera_transform(stage_origin, yaw_deg, pitch_deg, zoom);
+    }
+    let center = focus_stage.unwrap_or(stage_origin);
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.clamp(-85.0, 85.0).to_radians();
+    let dist = match framing.distance {
+        Some(d) => (d * scale).max(0.02),
+        None => (2.6 / zoom.clamp(0.2, 10.0)).max(0.3),
+    };
+    let offset = Vec3::new(
+        dist * pitch.cos() * yaw.sin(),
+        dist * pitch.sin(),
+        dist * pitch.cos() * yaw.cos(),
+    );
+    Transform::from_translation(center + offset).looking_at(center, Vec3::Y)
+}
+
+/// Yaw used each frame: first person is fixed, focused previews sway gently when auto-spin is
+/// enabled, everything else is the plain turntable yaw.
+pub fn preview_effective_yaw(base_yaw: f32, framing: &PreviewFraming, auto_spin: f32, sway_phase: f32) -> f32 {
+    if framing.first_person {
+        base_yaw
+    } else if framing.focus_node.is_some() && auto_spin.abs() > 1e-4 {
+        base_yaw + PREVIEW_FOCUS_SWAY_DEG * sway_phase.sin()
+    } else {
+        base_yaw
+    }
+}
+
+/// Field of view (radians) and near plane for a preview camera.
+pub fn preview_projection_params(framing: &PreviewFraming) -> (f32, f32) {
+    let fov = framing.fov_deg.unwrap_or(38.0).to_radians();
+    let near = if framing.first_person { 0.02 } else { 0.05 };
+    (fov, near)
+}
+
 /// Compute world-space AABB `(min, max)` of a parsed glTF asset across all its nodes/primitives.
 pub fn compute_gltf_bounds(asset: &crate::codemod_gltf::ParsedGltfAsset) -> (Vec3, Vec3) {
     let mut min = Vec3::splat(f32::INFINITY);
@@ -488,13 +612,29 @@ fn spawn_preview_stage(
     let layer = RenderLayers::layer(PREVIEW_3D_LAYERS[slot]);
     let stage_origin = Vec3::new(0.0, 0.0, -50_000.0 - (slot as f32) * 500.0);
     let image = create_preview_image(images, spec.width_px, spec.height_px, spec.bg_color.a < 0.05);
+    let (base_path, framing) = match split_preview_asset_path(&spec.asset_path) {
+        Ok((p, f)) => (p.to_owned(), f),
+        Err(err) => {
+            warn!("ui-menus[{mod_id}]: preview-3d framing ignored: {err}");
+            (
+                spec.asset_path.split('?').next().unwrap_or_default().to_owned(),
+                PreviewFraming::default(),
+            )
+        }
+    };
+    let mut node_positions = BTreeMap::new();
+    let mut norm_center = Vec3::ZERO;
+    let mut norm_scale = 1.0_f32;
 
     // Load & normalize `.glb`/`.gltf` model onto the isolated preview layer.
     let model_root = if let Some(p2a) = p2a {
-        match crate::codemod_gltf::load_mod_gltf(limits, p2a, mod_id, &spec.asset_path, None) {
+        match crate::codemod_gltf::load_mod_gltf(limits, p2a, mod_id, &base_path, None) {
             Ok(asset) => {
                 let (min, max) = compute_gltf_bounds(&asset);
                 let (center, scale) = compute_preview_normalization(min, max);
+                node_positions = collect_gltf_node_positions(&asset);
+                norm_center = center;
+                norm_scale = scale;
                 let root_tf = Transform::from_translation(stage_origin - center * scale)
                     .with_scale(Vec3::splat(scale));
                 let uploaded: BTreeMap<crate::codemod_gltf_pbr::ImageRoleKey, Handle<Image>> = asset
@@ -592,7 +732,7 @@ fn spawn_preview_stage(
                 root
             }
             Err(err) => {
-                warn!("ui-menus[{mod_id}]: failed to load preview-3d {:?}: {err}", spec.asset_path);
+                warn!("ui-menus[{mod_id}]: failed to load preview-3d {:?}: {err}", base_path);
                 let fallback_mesh = meshes.add(Cuboid::new(1.0, 1.0, 1.0));
                 let fallback_mat = materials.add(StandardMaterial {
                     base_color: Color::srgb(0.9, 0.55, 0.15),
@@ -662,7 +802,19 @@ fn spawn_preview_stage(
         .id();
 
     let aspect = spec.width_px as f32 / spec.height_px.max(1) as f32;
-    let cam_tf = preview_camera_transform(stage_origin, spec.yaw_deg, spec.pitch_deg, spec.zoom);
+    let (focus_stage, eye_stage) =
+        resolve_preview_framing(&framing, &node_positions, stage_origin, norm_center, norm_scale);
+    let cam_tf = preview_camera_transform_framed(
+        stage_origin,
+        spec.yaw_deg,
+        spec.pitch_deg,
+        spec.zoom,
+        &framing,
+        focus_stage,
+        eye_stage,
+        norm_scale,
+    );
+    let (cam_fov, cam_near) = preview_projection_params(&framing);
     let camera_entity = commands
         .spawn((
             Name::new(format!("CodemodUiPreviewCam {mod_id}:{widget_id}")),
@@ -678,8 +830,8 @@ fn spawn_preview_stage(
             Tonemapping::ReinhardLuminance,
             Msaa::Off,
             Projection::Perspective(PerspectiveProjection {
-                fov: 38_f32.to_radians(),
-                near: 0.05,
+                fov: cam_fov,
+                near: cam_near,
                 far: 100.0,
                 aspect_ratio: aspect,
                 ..default()
@@ -696,11 +848,18 @@ fn spawn_preview_stage(
         model_root,
         light_entities: vec![key_light, fill_light, rim_light],
         image,
-        asset_path: spec.asset_path.clone(),
+        asset_path: base_path,
         yaw_deg: spec.yaw_deg,
         pitch_deg: spec.pitch_deg,
         zoom: spec.zoom,
         auto_spin_deg_per_sec: spec.auto_spin_deg_per_sec,
+        framing,
+        node_positions,
+        norm_center,
+        norm_scale,
+        focus_stage,
+        eye_stage,
+        sway_phase: 0.0,
     })
 }
 
@@ -2534,11 +2693,29 @@ fn apply_phase3f_ops_system(
                 let needs_new_preview = if let Some(panel) = state.panels.get_mut(&key) {
                     if let Some(ref pspec) = new_preview_spec {
                         match panel.previews.get_mut(&wid) {
-                            Some(existing) if existing.asset_path == pspec.asset_path => {
+                            Some(existing)
+                                if existing.asset_path
+                                    == pspec.asset_path.split('?').next().unwrap_or_default() =>
+                            {
                                 existing.yaw_deg = pspec.yaw_deg;
                                 existing.pitch_deg = pspec.pitch_deg;
                                 existing.zoom = pspec.zoom;
                                 existing.auto_spin_deg_per_sec = pspec.auto_spin_deg_per_sec;
+                                let framing = split_preview_asset_path(&pspec.asset_path)
+                                    .map(|(_, f)| f)
+                                    .unwrap_or_default();
+                                if framing != existing.framing {
+                                    let (focus, eye) = resolve_preview_framing(
+                                        &framing,
+                                        &existing.node_positions,
+                                        existing.stage_origin,
+                                        existing.norm_center,
+                                        existing.norm_scale,
+                                    );
+                                    existing.framing = framing;
+                                    existing.focus_stage = focus;
+                                    existing.eye_stage = eye;
+                                }
                                 false
                             }
                             Some(_) => {
@@ -3766,6 +3943,7 @@ fn tick_preview_3d_system(
     mut state: ResMut<CodemodUiMenusState>,
     mut transforms: Query<&mut Transform>,
     mut cameras: Query<&mut Camera>,
+    mut projections: Query<&mut Projection>,
 ) {
     let dt = time.delta_secs().min(0.1);
     for panel in state.panels.values_mut() {
@@ -3783,16 +3961,40 @@ fn tick_preview_3d_system(
             if !widget_visible {
                 continue;
             }
+            let framed = preview.framing.first_person || preview.framing.focus_node.is_some();
             if preview.auto_spin_deg_per_sec.abs() > 1e-4 {
-                preview.yaw_deg = (preview.yaw_deg + preview.auto_spin_deg_per_sec * dt) % 360.0;
+                if !framed {
+                    preview.yaw_deg = (preview.yaw_deg + preview.auto_spin_deg_per_sec * dt) % 360.0;
+                } else if !preview.framing.first_person {
+                    preview.sway_phase = (preview.sway_phase + 0.8 * dt) % std::f32::consts::TAU;
+                }
             }
+            let yaw = preview_effective_yaw(
+                preview.yaw_deg,
+                &preview.framing,
+                preview.auto_spin_deg_per_sec,
+                preview.sway_phase,
+            );
             if let Ok(mut tf) = transforms.get_mut(preview.camera_entity) {
-                *tf = preview_camera_transform(
+                *tf = preview_camera_transform_framed(
                     preview.stage_origin,
-                    preview.yaw_deg,
+                    yaw,
                     preview.pitch_deg,
                     preview.zoom,
+                    &preview.framing,
+                    preview.focus_stage,
+                    preview.eye_stage,
+                    preview.norm_scale,
                 );
+            }
+            let (fov, near) = preview_projection_params(&preview.framing);
+            if let Ok(mut proj) = projections.get_mut(preview.camera_entity) {
+                if let Projection::Perspective(p) = &mut *proj {
+                    if (p.fov - fov).abs() > 1e-6 || (p.near - near).abs() > 1e-6 {
+                        p.fov = fov;
+                        p.near = near;
+                    }
+                }
             }
         }
     }
@@ -3882,6 +4084,101 @@ mod tests {
         assert_eq!(snap_slider_value(0.0, 100.0, 5.0, 150.0), 100.0);
         assert_eq!(snap_slider_value(10.0, 50.0, 0.0, -5.0), 10.0);
         assert_eq!(snap_slider_value(10.0, 50.0, 1.0, f32::NAN), 10.0);
+    }
+
+    fn framing_nodes() -> BTreeMap<String, Vec3> {
+        let mut m = BTreeMap::new();
+        m.insert("trunk".to_owned(), Vec3::new(0.0, 0.5, 2.0));
+        m.insert("seat_driver".to_owned(), Vec3::new(0.4, 0.3, 0.2));
+        m.insert("dash_bobble".to_owned(), Vec3::new(0.4, 0.8, -0.5));
+        m
+    }
+
+    #[test]
+    fn framing_absent_is_old_transform() {
+        let origin = Vec3::new(0.0, 0.0, -50_000.0);
+        let f = PreviewFraming::default();
+        let old = preview_camera_transform(origin, 35.0, 15.0, 1.2);
+        let new = preview_camera_transform_framed(origin, 35.0, 15.0, 1.2, &f, None, None, 0.4);
+        assert_eq!(old, new);
+        assert_eq!(preview_effective_yaw(35.0, &f, 18.0, 1.0), 35.0);
+        let (fov, near) = preview_projection_params(&f);
+        assert_eq!(fov, 38_f32.to_radians());
+        assert_eq!(near, 0.05);
+    }
+
+    #[test]
+    fn framing_focus_node_orbits_node_at_distance() {
+        let origin = Vec3::new(0.0, 0.0, -50_000.0);
+        let center = Vec3::new(0.0, 0.4, 0.5);
+        let scale = 0.5;
+        let f = PreviewFraming {
+            focus_node: Some("trunk".into()),
+            focus_offset: [0.0, 0.1, 0.0],
+            distance: Some(2.0),
+            ..Default::default()
+        };
+        let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, center, scale);
+        assert!(eye.is_none());
+        let focus = focus.expect("trunk resolved");
+        let expect = origin + (Vec3::new(0.0, 0.6, 2.0) - center) * scale;
+        assert!((focus - expect).length() < 1e-5);
+        let tf = preview_camera_transform_framed(origin, 180.0, 0.0, 1.0, &f, Some(focus), None, scale);
+        // Orbits the focus (not the bounds centre) at distance * scale, behind (yaw 180 => -Z side).
+        assert!(((tf.translation - focus).length() - 1.0).abs() < 1e-4);
+        assert!(tf.translation.z < focus.z);
+        let fwd = tf.forward().as_vec3();
+        assert!((fwd - (focus - tf.translation).normalize()).length() < 1e-4);
+    }
+
+    #[test]
+    fn framing_missing_node_falls_back_to_whole_model() {
+        let origin = Vec3::ZERO;
+        let f = PreviewFraming { focus_node: Some("nope".into()), ..Default::default() };
+        let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, Vec3::ZERO, 1.0);
+        assert!(focus.is_none() && eye.is_none());
+        let old = preview_camera_transform(origin, 10.0, 5.0, 1.0);
+        assert_eq!(preview_camera_transform_framed(origin, 10.0, 5.0, 1.0, &f, focus, eye, 1.0), old);
+    }
+
+    #[test]
+    fn framing_first_person_sits_at_eye_looking_at_focus() {
+        let origin = Vec3::new(0.0, 0.0, -50_000.0);
+        let center = Vec3::new(0.0, 0.5, 0.0);
+        let scale = 0.4;
+        let f = PreviewFraming {
+            focus_node: Some("dash_bobble".into()),
+            first_person: true,
+            eye_node: Some("seat_driver".into()),
+            eye_offset: [0.0, 0.65, 0.0],
+            ..Default::default()
+        };
+        let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, center, scale);
+        let (focus, eye) = (focus.unwrap(), eye.unwrap());
+        let expect_eye = origin + (Vec3::new(0.4, 0.95, 0.2) - center) * scale;
+        assert!((eye - expect_eye).length() < 1e-5);
+        let tf = preview_camera_transform_framed(origin, 77.0, 30.0, 3.0, &f, Some(focus), Some(eye), scale);
+        assert_eq!(tf.translation, eye);
+        let fwd = tf.forward().as_vec3();
+        assert!((fwd - (focus - eye).normalize()).length() < 1e-4);
+        // No turntable in first person, near plane sits inside the cab.
+        assert_eq!(preview_effective_yaw(77.0, &f, 18.0, 1.3), 77.0);
+        assert_eq!(preview_projection_params(&f).1, 0.02);
+    }
+
+    #[test]
+    fn framing_focus_sways_instead_of_spinning() {
+        let f = PreviewFraming { focus_node: Some("trunk".into()), ..Default::default() };
+        let y = preview_effective_yaw(100.0, &f, 18.0, std::f32::consts::FRAC_PI_2);
+        assert!((y - (100.0 + PREVIEW_FOCUS_SWAY_DEG)).abs() < 1e-4);
+        // auto-spin 0 disables the sway.
+        assert_eq!(preview_effective_yaw(100.0, &f, 0.0, 1.0), 100.0);
+    }
+
+    #[test]
+    fn framing_fov_override() {
+        let f = PreviewFraming { fov_deg: Some(55.0), ..Default::default() };
+        assert_eq!(preview_projection_params(&f).0, 55_f32.to_radians());
     }
 
     #[test]

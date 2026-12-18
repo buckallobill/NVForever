@@ -1288,6 +1288,7 @@ mod tests {
                     wheel_f: None,
                     wheel_r: Some(wheel_r),
                     display_name: None,
+                    stand: None,
                 },
                 VehicleAssetName("assets/meshes/moto.glb".into()),
             ))

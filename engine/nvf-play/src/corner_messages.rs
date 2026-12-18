@@ -330,7 +330,7 @@ fn draw(
     mut kit: Local<crate::interface::Kept<Kit>>,
     state: Option<Res<State<crate::PlayState>>>,
     driven: Option<Res<crate::player::ViewDriven>>,
-    (kill_cam, vats, photo, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, crate::interface::HudRebuild),
+    (kill_cam, vats, photo, phase3f, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, Option<Res<crate::codemod_p3f::Phase3fBridge>>, crate::interface::HudRebuild),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -353,7 +353,9 @@ fn draw(
     // Photo mode holds them as a menu does, hidden with their clocks stopped, like the
     // rest of the HUD (`crate::photo_mode`; its "Photo saved" is its own).
     let photo = photo.is_some_and(|p| p.on);
-    let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo);
+    // A visible modal code-mod panel holds them as any menu does.
+    let modal = crate::codemod_p3f::Phase3fBridge::modal_hides_hud(phase3f.as_deref());
+    let held = held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), cut || photo || modal);
     if !despawned {
         for (_, mut v) in &mut roots {
             v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });

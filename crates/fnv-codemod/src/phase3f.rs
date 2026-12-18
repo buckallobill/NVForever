@@ -151,6 +151,127 @@ pub struct UiPreview3dSpec {
     pub bg_color: Rgba,
 }
 
+/// Maximum length of the optional framing query on a `preview-3d` asset path.
+pub const MAX_PREVIEW_FRAMING_QUERY_BYTES: usize = 512;
+
+/// Optional camera framing for a `preview-3d` widget.
+///
+/// Carried as a query suffix on the widget's `asset_path` so the compiled Luau script host and
+/// existing wasm components keep working unchanged (no WIT record change):
+/// `assets/meshes/car.glb?focus_node=trunk&focus_offset=0,0.1,0&distance=1.4&fov_deg=40`
+/// or `...?first_person=1&eye_node=seat_driver&eye_offset=0,0.65,0&focus_node=dash_bobble`.
+///
+/// Every field is optional; the default (no query) keeps the whole-vehicle turntable.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PreviewFraming {
+    /// glTF node whose world position the camera orbits/frames instead of the bounds centre.
+    pub focus_node: Option<String>,
+    /// Model-local metres added to the focus point.
+    pub focus_offset: [f32; 3],
+    /// Orbit distance in model metres; overrides the zoom-derived distance.
+    pub distance: Option<f32>,
+    /// Vertical field of view in degrees.
+    pub fov_deg: Option<f32>,
+    /// Place the camera at `eye_node` (+ `eye_offset`) looking at `focus_node`; no turntable.
+    pub first_person: bool,
+    pub eye_node: Option<String>,
+    /// Model-local metres added to the eye point.
+    pub eye_offset: [f32; 3],
+}
+
+impl PreviewFraming {
+    /// True when no framing field is set (legacy whole-model turntable).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn parse_framing_node(key: &str, value: &str) -> Result<String, String> {
+    if value.is_empty()
+        || value.len() > 64
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(format!("preview-3d {key} must be 1..=64 chars of [A-Za-z0-9_.-]"));
+    }
+    Ok(value.to_owned())
+}
+
+fn parse_framing_vec3(key: &str, value: &str) -> Result<[f32; 3], String> {
+    let mut out = [0.0_f32; 3];
+    let mut n = 0;
+    for part in value.split(',') {
+        if n >= 3 {
+            return Err(format!("preview-3d {key} must be x,y,z"));
+        }
+        let v: f32 = part
+            .trim()
+            .parse()
+            .map_err(|_| format!("preview-3d {key} must be x,y,z numbers"))?;
+        if !v.is_finite() || v.abs() > 100.0 {
+            return Err(format!("preview-3d {key} components must be finite within +/-100"));
+        }
+        out[n] = v;
+        n += 1;
+    }
+    if n != 3 {
+        return Err(format!("preview-3d {key} must be x,y,z"));
+    }
+    Ok(out)
+}
+
+/// Split a `preview-3d` asset path into the real glTF path and its optional framing query.
+pub fn split_preview_asset_path(raw: &str) -> Result<(&str, PreviewFraming), String> {
+    let Some((path, query)) = raw.split_once('?') else {
+        return Ok((raw, PreviewFraming::default()));
+    };
+    if query.len() > MAX_PREVIEW_FRAMING_QUERY_BYTES {
+        return Err(format!(
+            "preview-3d framing query must be at most {MAX_PREVIEW_FRAMING_QUERY_BYTES} bytes"
+        ));
+    }
+    let mut f = PreviewFraming::default();
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("preview-3d framing entry {pair:?} must be key=value"))?;
+        match key {
+            "focus_node" => f.focus_node = Some(parse_framing_node(key, value)?),
+            "eye_node" => f.eye_node = Some(parse_framing_node(key, value)?),
+            "focus_offset" => f.focus_offset = parse_framing_vec3(key, value)?,
+            "eye_offset" => f.eye_offset = parse_framing_vec3(key, value)?,
+            "distance" => {
+                let d: f32 = value
+                    .parse()
+                    .map_err(|_| "preview-3d distance must be a number".to_owned())?;
+                if !d.is_finite() || !(0.05..=50.0).contains(&d) {
+                    return Err("preview-3d distance must be finite in 0.05..=50 m".into());
+                }
+                f.distance = Some(d);
+            }
+            "fov_deg" => {
+                let d: f32 = value
+                    .parse()
+                    .map_err(|_| "preview-3d fov_deg must be a number".to_owned())?;
+                if !d.is_finite() || !(10.0..=120.0).contains(&d) {
+                    return Err("preview-3d fov_deg must be finite in 10..=120".into());
+                }
+                f.fov_deg = Some(d);
+            }
+            "first_person" => {
+                f.first_person = match value {
+                    "1" | "true" => true,
+                    "0" | "false" => false,
+                    _ => return Err("preview-3d first_person must be 0/1/true/false".into()),
+                };
+            }
+            other => return Err(format!("unknown preview-3d framing key {other:?}")),
+        }
+    }
+    Ok((path, f))
+}
+
 /// Retained widget kind.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UiWidgetKind {
@@ -588,7 +709,8 @@ pub fn validate_widget_spec(spec: &UiWidgetSpec) -> Result<UiWidgetSpec, String>
             })
         }
         UiWidgetKind::Preview3d(p) => {
-            validate_asset_path(&p.asset_path, &[".glb", ".gltf"], false, "preview-3d.asset-path")?;
+            let (base_path, _framing) = split_preview_asset_path(&p.asset_path)?;
+            validate_asset_path(base_path, &[".glb", ".gltf"], false, "preview-3d.asset-path")?;
             if !(MIN_PREVIEW_PX..=MAX_PREVIEW_PX).contains(&p.width_px)
                 || !(MIN_PREVIEW_PX..=MAX_PREVIEW_PX).contains(&p.height_px)
             {
@@ -690,5 +812,76 @@ pub fn validate_widget_value(value: &UiWidgetValue) -> Result<UiWidgetValue, Str
                 zoom: a.zoom,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_framing_tests {
+    use super::*;
+
+    #[test]
+    fn plain_path_has_default_framing() {
+        let (p, f) = split_preview_asset_path("assets/meshes/moto.glb").unwrap();
+        assert_eq!(p, "assets/meshes/moto.glb");
+        assert!(f.is_default());
+    }
+
+    #[test]
+    fn full_query_parses() {
+        let (p, f) = split_preview_asset_path(
+            "assets/meshes/car.glb?focus_node=dash_bobble&focus_offset=0,0.1,0&distance=1.4&fov_deg=40\
+             &first_person=1&eye_node=seat_driver&eye_offset=0,0.65,0",
+        )
+        .unwrap();
+        assert_eq!(p, "assets/meshes/car.glb");
+        assert_eq!(f.focus_node.as_deref(), Some("dash_bobble"));
+        assert_eq!(f.focus_offset, [0.0, 0.1, 0.0]);
+        assert_eq!(f.distance, Some(1.4));
+        assert_eq!(f.fov_deg, Some(40.0));
+        assert!(f.first_person);
+        assert_eq!(f.eye_node.as_deref(), Some("seat_driver"));
+        assert_eq!(f.eye_offset, [0.0, 0.65, 0.0]);
+    }
+
+    #[test]
+    fn bad_framing_is_rejected() {
+        for bad in [
+            "assets/a.glb?bogus=1",
+            "assets/a.glb?focus_node=",
+            "assets/a.glb?focus_node=a/b",
+            "assets/a.glb?focus_offset=1,2",
+            "assets/a.glb?focus_offset=1,2,nan",
+            "assets/a.glb?distance=0",
+            "assets/a.glb?fov_deg=500",
+            "assets/a.glb?first_person=maybe",
+            "assets/a.glb?distance",
+        ] {
+            assert!(split_preview_asset_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn widget_validation_accepts_framed_path_and_rejects_bad_base() {
+        let mk = |path: &str| UiWidgetSpec {
+            widget_id: "p".into(),
+            kind: UiWidgetKind::Preview3d(UiPreview3dSpec {
+                asset_path: path.into(),
+                width_px: 256,
+                height_px: 256,
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                zoom: 1.0,
+                auto_spin_deg_per_sec: 0.0,
+                bg_color: Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
+            }),
+            parent_tab: None,
+            order: 0,
+            grid_span: 1,
+        };
+        let ok = validate_widget_spec(&mk("assets/meshes/x.glb?focus_node=trunk")).unwrap();
+        let UiWidgetKind::Preview3d(p) = ok.kind else { panic!() };
+        assert_eq!(p.asset_path, "assets/meshes/x.glb?focus_node=trunk");
+        assert!(validate_widget_spec(&mk("../x.glb?focus_node=trunk")).is_err());
+        assert!(validate_widget_spec(&mk("assets/meshes/x.glb?nope=1")).is_err());
     }
 }
