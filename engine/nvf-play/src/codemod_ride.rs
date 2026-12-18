@@ -2469,6 +2469,28 @@ fn bike_angular_velocity(yaw: f32, yaw_rate: f32, lean_rate: f32, pitch_rate: f3
 
 // [design] Equivalent free-fall height for impact speed v under gravity g (v² / 2g),
 // passed straight into the game's fall-damage rule (`crate::falls::Fell`).
+/// [owner-feel 12-17] Crash damage was the full free-fall equivalent of the speed lost
+/// (a 27 m/s wipeout = a 38 m fall = instant death). Now it ramps from nothing at
+/// `CRASH_IMPACT_SPEED` to `CRASH_DAMAGE_MAX` hit points at `CRASH_DAMAGE_FULL_SPEED`, then
+/// is handed to the game's fall rule as the height that deals exactly that much.
+const CRASH_DAMAGE_MAX: f32 = 60.0;
+const CRASH_DAMAGE_FULL_SPEED: f32 = 2000.0;
+
+fn crash_fall_height(lost: f32) -> f32 {
+    if !lost.is_finite() {
+        return 0.0;
+    }
+    let share = ((lost - CRASH_IMPACT_SPEED) / (CRASH_DAMAGE_FULL_SPEED - CRASH_IMPACT_SPEED))
+        .clamp(0.0, 1.0);
+    let damage = CRASH_DAMAGE_MAX * share;
+    if damage <= 0.0 {
+        return 0.0;
+    }
+    let rules = crate::falls::FallRules::default();
+    rules.min + (damage / rules.mult).powf(1.0 / rules.exponent)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn equivalent_fall_height(speed: f32, gravity: f32) -> f32 {
     if !speed.is_finite() || speed <= 0.0 || !gravity.is_finite() || gravity <= 0.0 {
         return 0.0;
@@ -3467,7 +3489,6 @@ fn crash_mounted(
         "mod ride: crash lost={lost:.1} throw=[{:.1},{:.1},{:.1}]",
         kinematics.throw_vel.x, kinematics.throw_vel.y, kinematics.throw_vel.z
     );
-    let gravity = phys.as_deref().map_or(686.0, |p| p.world.params.gravity);
     let chassis_id = ride.chassis.get(&m.root).copied();
     if let Some(p) = phys.as_deref_mut() {
         if let Some(c) = p.player.as_mut() {
@@ -3513,7 +3534,7 @@ fn crash_mounted(
         });
         ride.crash_monitor = chassis_id.map(CrashMonitor::new);
     }
-    let height = equivalent_fall_height(lost, gravity);
+    let height = crash_fall_height(lost);
     if height > 0.0 {
         if let Some(fell) = fell.as_deref_mut() {
             fell.write(Fell {
@@ -6619,9 +6640,14 @@ mod tests {
     fn crash_fall_damage_follows_game_fall_rules() {
         let rules = crate::falls::FallRules::default();
         assert_eq!(rules.damage(equivalent_fall_height(700.0, 686.0)), 0.0);
-        let hard_h = equivalent_fall_height(1000.0, 686.0);
-        assert!(hard_h > crate::falls::DEFAULT_MIN);
-        assert!(rules.damage(hard_h) > 50.0);
+        // Crash damage ramps 0 -> CRASH_DAMAGE_MAX and never kills outright (owner 12-17).
+        assert_eq!(crash_fall_height(CRASH_IMPACT_SPEED), 0.0);
+        let mid = rules.damage(crash_fall_height(1350.0));
+        assert!((mid - 0.5 * CRASH_DAMAGE_MAX).abs() < 0.5, "{mid}");
+        let wipeout = rules.damage(crash_fall_height(1913.9));
+        assert!(wipeout > 40.0 && wipeout <= CRASH_DAMAGE_MAX + 0.5, "{wipeout}");
+        let huge = rules.damage(crash_fall_height(5000.0));
+        assert!((huge - CRASH_DAMAGE_MAX).abs() < 0.5, "{huge}");
     }
 
     #[test]
