@@ -875,6 +875,21 @@ impl PhysWorld {
         Ok(())
     }
 
+    /// The chassis pose to draw this frame (game units, quaternion xyzw): blended `alpha`
+    /// of a step between its pose before the last physics step and after it, as moved
+    /// clutter is drawn (`drawn.rs`). For drawing only; the simulation keeps the stepped pose.
+    pub fn drawn_vehicle_pose(&self, vehicle_id: u32, alpha: f32) -> Option<([f32; 3], [f32; 4])> {
+        let v = self.vehicles.get(&vehicle_id)?;
+        let body = self.w.bodies.get(v.body)?;
+        let pose = self.drawn_pose(v.body, body, alpha);
+        let k = self.k;
+        let q = pose.rotation;
+        Some((
+            [pose.translation.x / k, pose.translation.y / k, pose.translation.z / k],
+            [q.x, q.y, q.z, q.w],
+        ))
+    }
+
     /// Snapshot committed vehicle telemetry (game units).
     pub fn vehicle_state(&self, vehicle_id: u32) -> Option<VehicleTelemetry> {
         let v = self.vehicles.get(&vehicle_id)?;

@@ -111,10 +111,6 @@ struct LiveVehicle {
     controls: VehicleControls,
     remote_controls: Option<VehicleControls>,
     remote_pose_override: Option<([f32; 3], [f32; 4], f32)>,
-    /// Chassis pose after the two latest physics steps (older, newer). The car is drawn
-    /// blended between them by the step remainder, so it moves smoothly at any frame rate
-    /// instead of jumping once per physics step.
-    step_poses: (Option<([f32; 3], [f32; 4])>, Option<([f32; 3], [f32; 4])>),
     ai_drive: Option<AiDriveSpec>,
     ai_drive_dirty: bool,
     pending_forces: Vec<([f32; 3], [f32; 3])>,
@@ -356,7 +352,6 @@ impl Phase2dState {
                         controls: VehicleControls::default(),
                         remote_controls: None,
                         remote_pose_override: None,
-                        step_poses: (None, None),
                         ai_drive: None,
                         ai_drive_dirty: false,
                         pending_forces: Vec::new(),
@@ -1192,26 +1187,6 @@ impl Phase2dHost for Phase2dBridge {
     }
 }
 
-/// Pose drawn `alpha` (0..1) of the way from the older physics step to the newer one.
-/// A jump of more than ~5 m between steps (teleport, respawn) is drawn at the newer pose.
-fn blend_step_pose(
-    older: ([f32; 3], [f32; 4]),
-    newer: ([f32; 3], [f32; 4]),
-    alpha: f32,
-) -> ([f32; 3], [f32; 4]) {
-    let a = Vec3::from_array(older.0);
-    let b = Vec3::from_array(newer.0);
-    if a.distance(b) > 350.0 || !alpha.is_finite() {
-        return newer;
-    }
-    let t = alpha.clamp(0.0, 1.0);
-    let qa = Quat::from_array(older.1);
-    let qb = Quat::from_array(newer.1);
-    if qa.length_squared() < 1e-8 || qb.length_squared() < 1e-8 {
-        return (a.lerp(b, t).to_array(), newer.1);
-    }
-    (a.lerp(b, t).to_array(), qa.normalize().slerp(qb.normalize(), t).to_array())
-}
 
 fn is_valid_saved_vehicle_pose(pos: [f32; 3], rot: [f32; 4]) -> bool {
     let rot_len_sq =
@@ -1711,12 +1686,12 @@ pub(crate) fn post_physics_vehicles(
                             })
                             .collect(),
                     };
-                    let newest = (tel.pos, tel.rot);
-                    if v.step_poses.1 != Some(newest) {
-                        v.step_poses = (v.step_poses.1, Some(newest));
-                    }
-                    if let (Some(older), Some(_)) = v.step_poses {
-                        let (pos, rot) = blend_step_pose(older, newest, phys.draw_alpha());
+                    // Draw the chassis between its poses before and after the last physics
+                    // step (the engine's own per-body record), so frames with zero or two
+                    // steps do not jump.
+                    if let Some((pos, rot)) =
+                        phys.world.drawn_vehicle_pose(v.phys_id, phys.draw_alpha())
+                    {
                         v.last_state.pos = pos;
                         v.last_state.rot = rot;
                     }
@@ -2046,20 +2021,6 @@ impl Plugin for CodemodPhase2dPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn cars_are_drawn_between_physics_steps_and_snap_on_teleport() {
-        let q0 = Quat::IDENTITY.to_array();
-        let q1 = Quat::from_rotation_z(0.2).to_array();
-        let (p, r) = blend_step_pose(([0.0, 0.0, 0.0], q0), ([10.0, 0.0, 0.0], q1), 0.25);
-        assert!((p[0] - 2.5).abs() < 1e-4);
-        let yaw = Quat::from_array(r).to_euler(EulerRot::ZYX).0;
-        assert!((yaw - 0.05).abs() < 1e-3);
-        let (p, _) = blend_step_pose(([0.0; 3], q0), ([1000.0, 0.0, 0.0], q0), 0.25);
-        assert_eq!(p[0], 1000.0, "teleport draws the newer pose");
-        let (p, _) = blend_step_pose(([0.0; 3], q0), ([10.0, 0.0, 0.0], q0), f32::NAN);
-        assert_eq!(p[0], 10.0);
-    }
     use bevy::ecs::system::RunSystemOnce;
     use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
     use fnv_codemod::phase2d::{SeatRole, SeatSpec};
