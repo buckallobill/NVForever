@@ -14,7 +14,9 @@
 //! still, hides the player's body and folds in the shot's field of view as a cosmetic FOV
 //! multiplier (so aim/dialogue zoom never mistake it for a user FOV change). Exterior shots
 //! back the camera off along the view ray when a static collider lies between the focus and
-//! the camera (dynamic bodies, the vehicle itself included, are ignored).
+//! the camera (dynamic bodies and the framed vehicle's own collider are ignored: a bike's
+//! chassis is a keyframed static-layer body, which `no_dynamic` alone does not leave out, so
+//! the ray from a focus inside it hit at once and pulled the camera into the bike).
 
 use bevy::camera::primitives::Aabb;
 use bevy::prelude::*;
@@ -22,7 +24,7 @@ use nvf_play::codemod_p2a::fnv_codemod;
 use fnv_codemod::phase3f::PreviewFraming;
 use nvf_play::codemod_p2a::fnv_codemod::owned_handles::HandleToken;
 use nvf_play::codemod_p2b::{BodyVisibility, CameraLayerSpec, CameraLayerState};
-use nvf_play::codemod_ride::RideMesh;
+use nvf_play::codemod_ride::{RideMesh, RideToggle};
 use nvf_play::phys::PhysState;
 use nvf_play::vehicle_custom::VehicleHandleToken;
 use nvf_play::PlayerCamera;
@@ -212,6 +214,8 @@ pub struct LiveVehicleCamera {
     /// Cached local bounds of the framed vehicle `(root, centre, radius)`.
     bounds: Option<(Entity, Vec3, f32)>,
     layer_set: bool,
+    /// Shot key last written to the log (one line per shot change).
+    logged_key: Option<String>,
 }
 
 impl LiveVehicleCamera {
@@ -251,6 +255,19 @@ impl LiveVehicleCamera {
     /// Whether a shot is wanted (not just easing back out).
     pub fn has_shot(&self) -> bool {
         self.key.is_some()
+    }
+}
+
+/// The wall-ray filter for an exterior shot: statics only (no dynamic bodies, actors, object
+/// ignore layers or actor volumes), and never the framed vehicle's own keyframed collider
+/// (`own_chassis`, a bike's `RideToggle::chassis_ref`).
+pub fn wall_ray_filter(own_chassis: Option<u32>) -> fnv_phys::Filter {
+    fnv_phys::Filter {
+        exclude: own_chassis.map(fnv_phys::Key::Ref).into_iter().collect(),
+        no_dynamic: true,
+        no_actors: true,
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
+        ..Default::default()
     }
 }
 
@@ -297,6 +314,7 @@ pub fn live_vehicle_camera_system(
     mut cam_state: ResMut<LiveVehicleCamera>,
     mut layers: Option<ResMut<CameraLayerState>>,
     mut phys: Option<ResMut<PhysState>>,
+    ride: Option<Res<RideToggle>>,
     bikes: Query<(Entity, &VehicleHandleToken), With<RideMesh>>,
     children: Query<&Children>,
     names: Query<&Name>,
@@ -305,6 +323,10 @@ pub fn live_vehicle_camera_system(
     mut cams: Query<(&mut Transform, &Projection), With<PlayerCamera>>,
 ) {
     let shot = menus.as_deref().and_then(CodemodUiMenusState::live_vehicle_preview);
+    if shot.is_none() {
+        // Panel closed or no live shot on this page: the next shot logs again.
+        cam_state.logged_key = None;
+    }
     if shot.is_none() && !cam_state.has_shot() && cam_state.last_out.is_none() {
         if cam_state.layer_set {
             if let Some(l) = layers.as_deref_mut() {
@@ -346,6 +368,19 @@ pub fn live_vehicle_camera_system(
             };
             let focus_local = node_local(&shot.framing.focus_node);
             let eye_local = if shot.framing.first_person { node_local(&shot.framing.eye_node) } else { None };
+            let mut missing: Vec<&str> = Vec::new();
+            if focus_local.is_none() {
+                if let Some(n) = shot.framing.focus_node.as_deref() {
+                    missing.push(n);
+                }
+            }
+            if shot.framing.first_person && eye_local.is_none() {
+                if let Some(n) = shot.framing.eye_node.as_deref() {
+                    missing.push(n);
+                }
+            }
+            let own_chassis = if rendered.is_none() { ride.as_deref().and_then(|r| r.chassis_ref(root)) } else { None };
+            let mut wall_hit: Option<f32> = None;
             let cached = cam_state.bounds;
             let bounds = match cached {
                 Some((r, c, rad)) if r == root => (c, rad),
@@ -375,24 +410,19 @@ pub fn live_vehicle_camera_system(
             let mut tf = target.transform;
             if !target.first_person {
                 // Back off along the view ray in front of any static collider (walls, rocks,
-                // terrain) between the focus and the camera; dynamic bodies such as the
-                // vehicle itself do not count.
+                // terrain) between the focus and the camera; dynamic bodies and the framed
+                // vehicle's own collider do not count (a bike's keyframed chassis sits on the
+                // static layer around the focus: hitting it put the camera inside the bike).
                 if let Some(phys) = phys.as_deref_mut() {
                     let origin = nvf_play::space::to_game(target.focus);
                     let to = nvf_play::space::to_game(tf.translation);
                     let d = [to[0] - origin[0], to[1] - origin[1], to[2] - origin[2]];
                     let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                     if len > 1e-3 {
-                        let filter = fnv_phys::Filter {
-                            no_dynamic: true,
-                            no_actors: true,
-                            exclude_layers: fnv_phys::layers::object_ignores()
-                                .union(fnv_phys::layers::actor_volumes()),
-                            ..Default::default()
-                        };
                         let hit = phys
-                            .ray(origin, d, len + LIVE_CAMERA_WALL_MARGIN, filter)
+                            .ray(origin, d, len + LIVE_CAMERA_WALL_MARGIN, wall_ray_filter(own_chassis))
                             .map(|h| h.distance);
+                        wall_hit = hit;
                         let pos = pull_in_for_hit(target.focus, tf.translation, hit, LIVE_CAMERA_WALL_MARGIN);
                         if pos != tf.translation {
                             tf = look_from(pos, target.focus, frame.rotation * Vec3::NEG_Z);
@@ -405,7 +435,25 @@ pub fn live_vehicle_camera_system(
             if turn.abs() > 1e-5 {
                 tf.rotation = (Quat::from_rotation_y(turn) * tf.rotation).normalize();
             }
+            if cam_state.logged_key.as_deref() != Some(shot.key.as_str()) {
+                info!(
+                    "live vehicle camera: shot {:?} vehicle {:?} ({}, root {root:?}, scale {:.1}) focus {:?} camera {:?}{}{}{}",
+                    shot.key,
+                    shot.framing.vehicle,
+                    if rendered.is_some() { "car" } else { "bike" },
+                    frame.scale,
+                    target.focus.to_array(),
+                    tf.translation.to_array(),
+                    if target.first_person { " first person" } else { "" },
+                    wall_hit.map_or(String::new(), |h| format!(", wall hit at {h:.1} u")),
+                    if missing.is_empty() { String::new() } else { format!(", node lookup failed: {missing:?}") },
+                );
+                cam_state.logged_key = Some(shot.key.clone());
+            }
             desired = Some((shot.key, tf, target.fov));
+        } else if cam_state.logged_key.as_deref() != Some(shot.key.as_str()) {
+            warn!("live vehicle camera: shot {:?} names vehicle {:?}, which is not rendered", shot.key, shot.framing.vehicle);
+            cam_state.logged_key = Some(shot.key.clone());
         }
     }
     if desired.is_none() {
@@ -548,6 +596,84 @@ mod tests {
             let y = live_sway_yaw(40.0, &ext, 18.0, i as f32 * 0.1);
             assert!((y - 40.0).abs() <= PREVIEW_FOCUS_SWAY_DEG + 1e-4);
         }
+    }
+
+    #[test]
+    fn wall_ray_leaves_out_the_framed_bikes_own_chassis() {
+        let f = wall_ray_filter(Some(0x7E00_0001));
+        assert_eq!(f.exclude, vec![fnv_phys::Key::Ref(0x7E00_0001)]);
+        assert!(f.no_dynamic && f.no_actors && !f.no_terrain);
+        assert!(f.exclude_layers.contains(fnv_phys::layers::BIPED));
+        let car = wall_ray_filter(None);
+        assert!(car.exclude.is_empty());
+        assert!(car.no_dynamic && car.no_actors);
+    }
+
+    /// The moto-test bike: a mesh-instance root at 70 game units per glTF metre, +X forward,
+    /// nodes straight under the root (`moto` at the origin, `rider`, `steer`), parked turned.
+    fn bike_frame() -> VehicleFrame {
+        VehicleFrame {
+            translation: Vec3::new(-3000.0, 120.0, 800.0),
+            rotation: Quat::from_rotation_y(0.7) * Quat::from_rotation_x(-0.12),
+            scale: 70.0,
+        }
+    }
+
+    /// The bike body's bounds in glTF metres (moto.glb mesh 0 accessor min/max).
+    fn outside_bike_body(local_m: Vec3) -> bool {
+        let (min, max) = (Vec3::new(-0.87, 0.19, -0.30), Vec3::new(0.56, 1.17, 0.29));
+        local_m.cmplt(min).any() || local_m.cmpgt(max).any()
+    }
+
+    #[test]
+    fn bike_shots_sit_outside_the_bike_in_its_own_space() {
+        let f = bike_frame();
+        // Engine page: `focus_node=moto&focus_offset=0.3,0.35,0&distance=1.5`, yaw 40, pitch 10.
+        let engine = PreviewFraming {
+            focus_node: Some("moto".into()),
+            focus_offset: [0.3, 0.35, 0.0],
+            distance: Some(1.5),
+            vehicle: Some(5),
+            ..Default::default()
+        };
+        let t = live_camera_target(&engine, 40.0, 10.0, 1.0, f, Some(Vec3::ZERO), None, (Vec3::ZERO, 1.0));
+        let focus_m = f.to_local(t.focus);
+        assert!(close(focus_m, Vec3::new(0.3, 0.35, 0.0), 1e-3), "{focus_m}");
+        let cam_m = f.to_local(t.transform.translation);
+        assert!(((cam_m - focus_m).length() - 1.5).abs() < 1e-3);
+        assert!(outside_bike_body(cam_m), "engine camera inside the bike: {cam_m}");
+        assert!(cam_m.z > 0.9, "on the bike's side (+Z), not under or in it: {cam_m}");
+        assert!(cam_m.y > focus_m.y, "pitch 10 looks down");
+        // Storage page: rear seat from behind, yaw 245, pitch 14.
+        let rider = Vec3::new(-0.43, 0.858, 0.0);
+        let storage = PreviewFraming {
+            focus_node: Some("rider".into()),
+            focus_offset: [-0.3, -0.05, 0.0],
+            distance: Some(1.6),
+            vehicle: Some(5),
+            ..Default::default()
+        };
+        let t = live_camera_target(&storage, 245.0, 14.0, 1.0, f, Some(rider), None, (Vec3::ZERO, 1.0));
+        let cam_m = f.to_local(t.transform.translation);
+        assert!(outside_bike_body(cam_m), "storage camera inside the bike: {cam_m}");
+        assert!(cam_m.x < -0.9, "behind the bike: {cam_m}");
+        // Bobble page: first person 0.5 m above the rider marker, looking at the steer pivot.
+        let steer = Vec3::new(0.466, 1.06, 0.0);
+        let bobble = PreviewFraming {
+            first_person: true,
+            eye_node: Some("rider".into()),
+            eye_offset: [0.0, 0.5, 0.0],
+            focus_node: Some("steer".into()),
+            fov_deg: Some(70.0),
+            vehicle: Some(5),
+            ..Default::default()
+        };
+        let t = live_camera_target(&bobble, 0.0, 0.0, 1.0, f, Some(steer), Some(rider), (Vec3::ZERO, 1.0));
+        assert!(t.first_person);
+        let eye_m = f.to_local(t.transform.translation);
+        assert!(close(eye_m, rider + Vec3::new(0.0, 0.5, 0.0), 1e-3));
+        let fwd_m = f.rotation.conjugate() * t.transform.forward().as_vec3();
+        assert!(fwd_m.x > 0.9 && fwd_m.y < 0.0, "forward and down over the bars: {fwd_m}");
     }
 
     #[test]

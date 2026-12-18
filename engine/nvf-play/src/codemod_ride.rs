@@ -1172,6 +1172,12 @@ impl RideToggle {
         self.mounted.as_ref().filter(|_| self.enabled).map(|m| m.root)
     }
 
+    /// The keyframed chassis collider (`fnv_phys::Key::Ref` id) of a bike root, if it has
+    /// one: camera rays that frame the bike leave its own body out with it.
+    pub fn chassis_ref(&self, root: Entity) -> Option<u32> {
+        self.chassis.get(&root).copied()
+    }
+
     /// Whether the local player is actively riding a motorcycle.
     pub fn is_mounted(&self) -> bool {
         self.enabled && self.mounted.is_some()
