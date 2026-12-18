@@ -322,6 +322,9 @@ pub(crate) struct VehicleBody {
     pub submerged: f32,
     pending_forces: Vec<PendingForce>,
     pending_torques: Vec<[f32; 3]>,
+    /// A co-op guest's stand-in for the host's vehicle ([`PhysWorld::set_vehicle_proxy_pose`]):
+    /// kinematic, placed where the host says, never driven or dented here.
+    pub proxy: bool,
 }
 
 const GEAR_RATIOS: [f32; 5] = [3.40, 2.20, 1.52, 1.12, 0.86];
@@ -545,9 +548,47 @@ impl PhysWorld {
                 submerged: 0.0,
                 pending_forces: Vec::new(),
                 pending_torques: Vec::new(),
+                proxy: false,
             },
         );
         Ok(())
+    }
+
+    /// Make `vehicle_id` a co-op proxy of the host's vehicle at `position` (game units) and
+    /// `rotation` (quaternion xyzw): from then on its body is kinematic, solid to everything
+    /// else, moved only by these calls, never driven, and it makes no impacts. The first call
+    /// places it at once; later ones move it there by the next step. False when there is no
+    /// such vehicle or the pose is not finite.
+    pub fn set_vehicle_proxy_pose(&mut self, vehicle_id: u32, position: [f32; 3], rotation: [f32; 4]) -> bool {
+        if !finite3(position) {
+            return false;
+        }
+        let Some(rot) = sanitize_quat(rotation) else {
+            return false;
+        };
+        let k = self.k;
+        let pose = Pose::from_parts(Vector::new(position[0] * k, position[1] * k, position[2] * k), rot);
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        let Some(b) = self.w.bodies.get_mut(v.body) else {
+            return false;
+        };
+        let first = !v.proxy;
+        if first {
+            v.proxy = true;
+            v.controls = VehicleControls::default();
+            v.ai_drive = None;
+            v.pending_forces.clear();
+            v.pending_torques.clear();
+            b.set_body_type(RigidBodyType::KinematicPositionBased, true);
+            b.set_position(pose, true);
+        }
+        b.set_next_kinematic_position(pose);
+        if first {
+            self.mark_dirty(crate::world::DirtyBy::Other);
+        }
+        true
     }
 
     /// Remove a vehicle rigid body and collider from the physics world.
@@ -1069,6 +1110,10 @@ impl PhysWorld {
             .collect();
 
         for vid in vehicle_ids {
+            // A co-op proxy follows the host's pose alone (`set_vehicle_proxy_pose`).
+            if self.vehicles.get(&vid).is_some_and(|v| v.proxy) {
+                continue;
+            }
             let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
                 self.vehicles.get_mut(&vid).map(|v| {
                     let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
@@ -2027,6 +2072,10 @@ impl PhysWorld {
         let mut actor_hits = Vec::new();
         let mut seen_actors: BTreeSet<(u32, u32)> = BTreeSet::new();
         for (&vid, v) in &self.vehicles {
+            // A co-op proxy's hits are the host's to make.
+            if v.proxy {
+                continue;
+            }
             let threshold = v.spec.tuning.impact_threshold.max(10.0);
             let linvel = self
                 .w

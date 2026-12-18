@@ -136,6 +136,131 @@ struct LiveVehicle {
     paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
     /// Dents from hard impacts, kept until a mechanic repairs them (host-authoritative).
     damage: VehicleDamage,
+    /// Co-op guest: the host's vehicle this one stands for (its handle token there). A
+    /// guest draws, seats and collides with bound vehicles only; one of its own mod's
+    /// vehicles the host has no counterpart for stays hidden and unsimulated.
+    coop_net: Option<u64>,
+    /// Co-op guest: made by the engine for a host vehicle the guest's own mod did not
+    /// spawn (no mod holds its token); gone when the host's is, or when co-op ends.
+    coop_proxy: bool,
+}
+
+/// First handle token of the engine's co-op proxies ([`LiveVehicle::coop_proxy`]), far
+/// above any token a mod's handle table hands out.
+const COOP_PROXY_TOKEN_BASE: u64 = 1 << 62;
+
+/// A host vehicle as co-op carries it to the guests (`crate::coop_vehicles`): which it is
+/// (`net`, the host's handle token; the mod and key that define it), where, and how it looks.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoopVehicle {
+    pub net: u64,
+    pub mod_id: String,
+    pub vehicle_key: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub owner: crate::vehicle_custom::VehicleOwner,
+    pub engine_stage: u8,
+    pub armor_tier: u8,
+    pub storage_tier: u8,
+    pub bobble_asset: Option<String>,
+    pub bobble_marker: Option<String>,
+    pub paint: Option<crate::vehicle_custom::VehiclePaintSpec>,
+}
+
+impl CoopVehicle {
+    /// The same vehicle looking the same, wherever each stands.
+    pub fn same_look(&self, other: &CoopVehicle) -> bool {
+        CoopVehicle { pos: other.pos, rot: other.rot, ..self.clone() } == *other
+    }
+}
+
+/// What a co-op guest did with a host vehicle ([`Phase2dBridge::coop_apply_host_vehicle`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoopBind {
+    /// Not a guest: nothing.
+    NotGuest,
+    /// Already bound: its look updated.
+    Updated,
+    /// The guest's own mod's copy now stands for it.
+    Bound(HandleToken),
+    /// The engine made a proxy for it.
+    Proxy(HandleToken),
+    /// The guest has no definition of it (its mod is missing or older): not shown.
+    NoDefinition,
+}
+
+impl LiveVehicle {
+    /// A vehicle as a spawn makes it, nothing restored.
+    #[allow(clippy::too_many_arguments)]
+    fn fresh(
+        owner: OwnerScope,
+        token: HandleToken,
+        phys_id: u32,
+        trunk_base: Option<u32>,
+        vehicle_key: String,
+        spec: VehicleSpec,
+        pos: [f32; 3],
+        rot: [f32; 4],
+    ) -> Self {
+        let seat_count = spec.seats.len();
+        let wheel_count = spec.wheels.len();
+        LiveVehicle {
+            owner,
+            token,
+            phys_id,
+            trunk_base,
+            trunk_id: None,
+            trunk_world: None,
+            vehicle_key,
+            spec,
+            spawned_in_phys: false,
+            trunk_initialized: false,
+            restored_trunk_items: Vec::new(),
+            controls: VehicleControls::default(),
+            remote_controls: None,
+            remote_pose_override: None,
+            ai_drive: None,
+            ai_drive_dirty: false,
+            pending_forces: Vec::new(),
+            pending_torques: Vec::new(),
+            seats: vec![None; seat_count],
+            part_transforms: BTreeMap::new(),
+            last_state: VehicleState {
+                pos,
+                rot,
+                wheels: vec![WheelState::default(); wheel_count],
+                ..VehicleState::default()
+            },
+            last_gear: 1,
+            vehicle_owner: crate::vehicle_custom::VehicleOwner::None,
+            engine_stage: 0,
+            armor_tier: 0,
+            storage_tier: 0,
+            tuning_dirty: false,
+            bobble_asset: None,
+            bobble_marker: None,
+            paint: None,
+            damage: VehicleDamage::default(),
+            coop_net: None,
+            coop_proxy: false,
+        }
+    }
+
+    /// The host's owner, upgrades, bobblehead and paint (co-op guest).
+    fn apply_host_look(&mut self, rec: &CoopVehicle) {
+        let engine = rec.engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
+        let armor = rec.armor_tier.min(crate::vehicle_custom::ARMOR_TIER_MAX);
+        if self.engine_stage != engine || self.armor_tier != armor {
+            self.engine_stage = engine;
+            self.armor_tier = armor;
+            self.tuning_dirty = true;
+        }
+        self.storage_tier = rec.storage_tier.min(crate::vehicle_custom::STORAGE_TIER_MAX);
+        self.vehicle_owner = rec.owner;
+        self.bobble_asset.clone_from(&rec.bobble_asset);
+        self.bobble_marker.clone_from(&rec.bobble_marker);
+        self.paint.clone_from(&rec.paint);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +304,13 @@ struct Phase2dState {
     coop_guest_mode: bool,
     guest_seat_requests: Vec<GuestSeatRequest>,
     guest_driver_controls: Option<(HandleToken, VehicleControls)>,
+    /// The owner that defined each mod's vehicles, for the guest's co-op proxies.
+    def_owners: BTreeMap<String, OwnerScope>,
+    /// Co-op guest: the host vehicles (`coop_net`) whose trunk the local mod opened.
+    guest_trunk_requests: Vec<u64>,
+    /// Co-op guest: the host vehicles (`coop_net`) the local mod repaired.
+    guest_repair_requests: Vec<u64>,
+    next_proxy_token: u64,
 }
 
 impl Phase2dState {
@@ -204,6 +336,22 @@ impl Phase2dState {
             }
         }
         CODEMOD_VEHICLE_TRUNK_FORM_BASE
+    }
+
+    fn alloc_proxy_token(&mut self) -> HandleToken {
+        loop {
+            let raw = COOP_PROXY_TOKEN_BASE.wrapping_add(self.next_proxy_token);
+            self.next_proxy_token = self.next_proxy_token.wrapping_add(1);
+            if let Some(token) = HandleToken::new(raw).filter(|t| !self.vehicles.contains_key(t)) {
+                return token;
+            }
+        }
+    }
+
+    /// Co-op guest: a vehicle neither drawn, seated nor simulated (its own mod's, with no
+    /// host vehicle bound to it).
+    fn coop_hidden(&self, v: &LiveVehicle) -> bool {
+        self.coop_guest_mode && v.coop_net.is_none()
     }
 
     fn retire_joint(&mut self, token: HandleToken, reason: Option<&str>) {
@@ -303,9 +451,10 @@ impl Phase2dState {
                     .keys()
                     .filter(|(m, _)| m == &mod_id)
                     .count();
-                let key = (mod_id, spec.vehicle_key.clone());
+                let key = (mod_id.clone(), spec.vehicle_key.clone());
                 if mod_count < MAX_VEHICLE_DEFS_PER_MOD || self.defs.contains_key(&key) {
                     self.defs.insert(key, spec);
+                    self.def_owners.insert(mod_id, owner);
                 }
             }
             Phase2dCommand::SpawnVehicle {
@@ -415,6 +564,8 @@ impl Phase2dState {
                         bobble_marker: restored_bobble.then(|| "dash_bobble".to_owned()),
                         paint: restored_paint,
                         damage: restored_damage,
+                        coop_net: None,
+                        coop_proxy: false,
                     },
                 );
             }
@@ -501,14 +652,30 @@ impl Phase2dState {
                 }
             }
             Phase2dCommand::OpenVehicleTrunk { token } => {
+                // A guest's trunk is the host's (`crate::coop_vehicles`): it never places its own.
+                if self.coop_guest_mode {
+                    let net = self.vehicles.get(&token).filter(|v| v.owner == owner).and_then(|v| v.coop_net);
+                    if let Some(net) = net {
+                        if self.guest_trunk_requests.len() < MAX_PENDING_TRUNK_OPENS {
+                            self.guest_trunk_requests.push(net);
+                        }
+                    }
+                    return;
+                }
                 if self.pending_trunk_open.len() < MAX_PENDING_TRUNK_OPENS {
                     self.pending_trunk_open.push((owner, token));
                 }
             }
             Phase2dCommand::RepairVehicle { token } => {
-                // Host-authoritative: a guest's repair waits for the host's dents to sync.
-                // TODO(coop dents): forward a guest repair to the host.
+                // Host-authoritative: a guest's repair goes to the host
+                // (`crate::coop_vehicles`), and its dents come back from there.
                 if self.coop_guest_mode {
+                    let net = self.vehicles.get(&token).filter(|v| v.owner == owner).and_then(|v| v.coop_net);
+                    if let Some(net) = net {
+                        if self.guest_repair_requests.len() < MAX_PENDING_TRUNK_OPENS {
+                            self.guest_repair_requests.push(net);
+                        }
+                    }
                     return;
                 }
                 if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
@@ -583,6 +750,9 @@ impl Phase2dState {
                     self.retire_vehicle(tok);
                 }
                 self.defs.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                if self.def_owners.get(owner.mod_id.as_ref()) == Some(&owner) {
+                    self.def_owners.remove(owner.mod_id.as_ref());
+                }
                 self.pending_mount.retain(|(o, _, _, _)| o != &owner);
                 self.pending_dismount.retain(|(o, _, _)| o != &owner);
                 self.pending_trunk_open.retain(|(o, _)| o != &owner);
@@ -607,10 +777,8 @@ impl Phase2dBridge {
             .collect()
     }
 
-    /// Guest side: replace `token`'s dents with the host's.
-    // TODO(coop dents): call from the co-op receive path once dents ride the wire
-    // (next to `VehiclePaintSync` in `nvf_coop::net::PlayerState`, keyed by the same
-    // `vehicle_id` as paint; host side reads `vehicle_damage_snapshot`).
+    /// Guest side: replace `token`'s dents with the host's (`crate::coop_vehicles` sends
+    /// them, keyed by the host's vehicle; see [`Phase2dBridge::coop_set_dents`]).
     pub fn set_vehicle_dents_from_host(&self, token: HandleToken, dents: &[Dent]) {
         let mut st = self.lock();
         if let Some(v) = st.vehicles.get_mut(&token) {
@@ -623,6 +791,154 @@ impl Phase2dBridge {
                 };
             }
         }
+    }
+
+    /// Host: every live vehicle as co-op sends it to the guests, with its dents. Nothing on a
+    /// co-op guest (its vehicles are the host's).
+    pub fn coop_host_vehicles(&self) -> Vec<(CoopVehicle, VehicleDamage)> {
+        let st = self.lock();
+        if st.coop_guest_mode {
+            return Vec::new();
+        }
+        st.vehicles
+            .values()
+            .map(|v| {
+                (
+                    CoopVehicle {
+                        net: v.token.get(),
+                        mod_id: v.owner.mod_id.to_string(),
+                        vehicle_key: v.vehicle_key.clone(),
+                        pos: v.last_state.pos,
+                        rot: v.last_state.rot,
+                        owner: v.vehicle_owner,
+                        engine_stage: v.engine_stage,
+                        armor_tier: v.armor_tier,
+                        storage_tier: v.storage_tier,
+                        bobble_asset: v.bobble_asset.clone(),
+                        bobble_marker: v.bobble_marker.clone(),
+                        paint: v.paint.clone(),
+                    },
+                    v.damage.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Co-op guest: the host's vehicle `rec` is live. Already bound: its owner, upgrades,
+    /// bobblehead and paint take the host's (the pose stays the host's pose stream's). Else
+    /// the guest's own mod's copy of it (same mod and key, unbound, lowest token first, so
+    /// the host's order is kept) stands for it from now on, at the host's pose; else the
+    /// engine makes a proxy from the guest's own definition of it. A guest never simulates
+    /// a bound vehicle: it is a kinematic proxy (`pre_physics_vehicles`).
+    pub fn coop_apply_host_vehicle(&self, rec: &CoopVehicle) -> CoopBind {
+        let mut st = self.lock();
+        if !st.coop_guest_mode {
+            return CoopBind::NotGuest;
+        }
+        if let Some(v) = st.vehicles.values_mut().find(|v| v.coop_net == Some(rec.net)) {
+            v.apply_host_look(rec);
+            return CoopBind::Updated;
+        }
+        let local = st
+            .vehicles
+            .values()
+            .find(|v| {
+                v.coop_net.is_none()
+                    && !v.coop_proxy
+                    && v.owner.mod_id.as_ref() == rec.mod_id.as_str()
+                    && v.vehicle_key == rec.vehicle_key
+            })
+            .map(|v| v.token);
+        if let Some(tok) = local {
+            if let Some(v) = st.vehicles.get_mut(&tok) {
+                v.coop_net = Some(rec.net);
+                v.last_state.pos = rec.pos;
+                v.last_state.rot = rec.rot;
+                v.apply_host_look(rec);
+            }
+            return CoopBind::Bound(tok);
+        }
+        let key = (rec.mod_id.clone(), rec.vehicle_key.clone());
+        let (Some(spec), Some(owner)) = (st.defs.get(&key).cloned(), st.def_owners.get(&rec.mod_id).cloned()) else {
+            return CoopBind::NoDefinition;
+        };
+        let token = st.alloc_proxy_token();
+        let phys_id = st.alloc_phys_id();
+        let trunk_base = spec.trunk_capacity.map(|_| st.alloc_trunk_id());
+        let mut v = LiveVehicle::fresh(owner, token, phys_id, trunk_base, rec.vehicle_key.clone(), spec, rec.pos, rec.rot);
+        v.coop_net = Some(rec.net);
+        v.coop_proxy = true;
+        v.apply_host_look(rec);
+        st.phys_to_token.insert(phys_id, token);
+        st.vehicles.insert(token, v);
+        CoopBind::Proxy(token)
+    }
+
+    /// Co-op guest: the host's vehicle `net` is gone. An engine proxy goes; the guest's own
+    /// mod's copy is hidden again (its mod still holds it). False when none stood for it.
+    pub fn coop_remove_host_vehicle(&self, net: u64) -> bool {
+        let mut st = self.lock();
+        let Some((tok, proxy)) = st.vehicles.values().find(|v| v.coop_net == Some(net)).map(|v| (v.token, v.coop_proxy)) else {
+            return false;
+        };
+        if proxy {
+            st.retire_vehicle(tok);
+        } else if let Some(v) = st.vehicles.get_mut(&tok) {
+            v.coop_net = None;
+            v.remote_pose_override = None;
+            for s in &mut v.seats {
+                *s = None;
+            }
+        }
+        true
+    }
+
+    /// Co-op guest: replace the dents of the vehicle standing for the host's `net`.
+    pub fn coop_set_dents(&self, net: u64, dents: &[Dent]) -> bool {
+        let Some(tok) = self.coop_token(net) else { return false };
+        self.set_vehicle_dents_from_host(tok, dents);
+        true
+    }
+
+    /// Host: a guest's mechanic repaired the host's vehicle `net` (its dents are gone).
+    pub fn coop_repair(&self, net: u64) -> bool {
+        let mut st = self.lock();
+        if st.coop_guest_mode {
+            return false;
+        }
+        let Some(tok) = HandleToken::new(net) else { return false };
+        let Some(v) = st.vehicles.get_mut(&tok) else { return false };
+        v.damage.clear();
+        true
+    }
+
+    /// The local vehicle for the host's `net`: on the host its own token, on a guest the
+    /// one bound to it.
+    pub fn coop_token(&self, net: u64) -> Option<HandleToken> {
+        let st = self.lock();
+        if st.coop_guest_mode {
+            st.vehicles.values().find(|v| v.coop_net == Some(net)).map(|v| v.token)
+        } else {
+            HandleToken::new(net).filter(|t| st.vehicles.contains_key(t))
+        }
+    }
+
+    /// Co-op guest: what its view of the host's trunk of `net` is made of: the trunk's form
+    /// number (never placed as the guest's own trunk), the vehicle's name and where it is.
+    pub fn coop_trunk_view(&self, net: u64) -> Option<(u32, String, [f32; 3])> {
+        let st = self.lock();
+        let v = st.vehicles.values().find(|v| st.coop_guest_mode && v.coop_net == Some(net))?;
+        Some((v.trunk_base?, v.spec.name.clone(), v.last_state.pos))
+    }
+
+    /// Co-op guest: the host vehicles whose trunk the local mod opened since the last call.
+    pub fn take_guest_trunk_requests(&self) -> Vec<u64> {
+        std::mem::take(&mut self.lock().guest_trunk_requests)
+    }
+
+    /// Co-op guest: the host vehicles the local mod repaired since the last call.
+    pub fn take_guest_repair_requests(&self) -> Vec<u64> {
+        std::mem::take(&mut self.lock().guest_repair_requests)
     }
 
     pub(crate) fn set_ride_state(&self, ride: Option<fnv_codemod::phase2d::RideStateSnapshot>) {
@@ -662,11 +978,29 @@ impl Phase2dBridge {
             st.coop_guest_mode = guest;
             st.guest_seat_requests.clear();
             st.guest_driver_controls = None;
+            st.guest_trunk_requests.clear();
+            st.guest_repair_requests.clear();
             if !guest {
+                // Co-op is over: the host's vehicles go, the guest's own come back as they were.
+                let proxies: Vec<HandleToken> =
+                    st.vehicles.values().filter(|v| v.coop_proxy).map(|v| v.token).collect();
+                for tok in proxies {
+                    st.retire_vehicle(tok);
+                }
                 for v in st.vehicles.values_mut() {
                     v.remote_pose_override = None;
+                    v.coop_net = None;
                 }
             }
+            // Every body is made again: dynamic alone, a kinematic proxy as a guest.
+            let mut despawn = Vec::new();
+            for v in st.vehicles.values_mut() {
+                if v.spawned_in_phys {
+                    v.spawned_in_phys = false;
+                    despawn.push(v.phys_id);
+                }
+            }
+            st.pending_despawn_phys.extend(despawn);
         }
     }
 
@@ -685,6 +1019,7 @@ impl Phase2dBridge {
         let st = self.lock();
         st.vehicles
             .values()
+            .filter(|v| !st.coop_hidden(v))
             .map(|v| VehicleSeatSnapshot {
                 token: v.token,
                 mod_id: v.owner.mod_id.to_string(),
@@ -1001,6 +1336,7 @@ impl Phase2dBridge {
         let st = self.lock();
         st.vehicles
             .values()
+            .filter(|v| !st.coop_hidden(v))
             .map(|v| {
                 let driver_seat_idx = v
                     .spec
@@ -1083,6 +1419,10 @@ impl Phase2dBridge {
         for v in st.vehicles.values() {
             if vehicles.len() >= fnv_save::MAX_CODEMOD_SAVED_VEHICLES {
                 break;
+            }
+            // The host's vehicle, kept in the host's save.
+            if v.coop_proxy {
+                continue;
             }
             if !is_valid_saved_vehicle_pose(v.last_state.pos, v.last_state.rot) {
                 warn!(
@@ -1181,6 +1521,7 @@ impl Phase2dBridge {
             st.retire_vehicle(tok);
         }
         st.defs.clear();
+        st.def_owners.clear();
         st.pending_mount.clear();
         st.pending_dismount.clear();
         st.pending_trunk_open.clear();
@@ -1437,6 +1778,96 @@ pub fn place_dismounted_player(
     phys.prev_feet = spot;
 }
 
+/// The trunk container of `token` in `sim`, placed with its saved contents the first time
+/// it is needed. With `owner`, only for that owner's vehicle. `None` when the vehicle is
+/// gone or has no trunk, its trunk cannot be placed, or this game is a co-op guest: a
+/// guest's trunk is the host's (`crate::coop_vehicles`), so it never places its own.
+pub fn ensure_vehicle_trunk(
+    bridge: &Phase2dBridge,
+    sim: &mut crate::sim::SimState,
+    token: HandleToken,
+    owner: Option<&OwnerScope>,
+) -> Option<FormId> {
+    let vehicle = {
+        let st = bridge.lock();
+        if st.coop_guest_mode {
+            return None;
+        }
+        st.vehicles.get(&token).filter(|v| owner.is_none_or(|o| v.owner == *o)).cloned()
+    }?;
+    let base = vehicle.trunk_base?;
+    if let Some(tid) = vehicle.trunk_id {
+        let fid = FormId(tid);
+        if vehicle.trunk_world != Some(sim.world.instance_id())
+            || !sim.world.is_transient_reference(fid)
+            || !sim.world.peek(fid).is_some_and(|r| r.base == FormId(base))
+            || sim.world.inspect_inventory(fid).is_err()
+        {
+            warn!("codemod vehicle trunk reference is unavailable");
+            return None;
+        }
+        return Some(fid);
+    }
+    let base_id = FormId(base);
+    sim.forms.upsert_runtime_base(BaseForm {
+        id: base_id,
+        sig: *b"CONT",
+        edid: Some(format!("CodemodVehicleTrunk_{base:08X}")),
+        name: Some(format!("{} Trunk", vehicle.spec.name)),
+        script: None,
+        prompt: None,
+        voice_filter: false,
+        data: BaseData::Container(fnv_sim::forms::Container {
+            respawns: false,
+            entries: Vec::new(),
+        }),
+    });
+    let fid = match sim.world.place(base_id, None, vehicle.last_state.pos, [0.0; 3], 1) {
+        Ok(fid) => fid,
+        Err(error) => {
+            warn!("codemod vehicle trunk placement failed: {error}");
+            sim.forms.remove_runtime_base(base_id);
+            return None;
+        }
+    };
+    sim.world.mark_transient_reference(fid).expect("newly created trunk reference");
+    let mut success = true;
+    for it in &vehicle.restored_trunk_items {
+        let count = i32::try_from(it.count).unwrap_or(i32::MAX);
+        match sim.world.add_item(fid, FormId(it.item), count) {
+            Ok(added) if added == [(FormId(it.item), count)] => {}
+            Ok(_) => {
+                warn!("codemod vehicle trunk restore did not add the saved stack");
+                success = false;
+                break;
+            }
+            Err(error) => {
+                warn!("codemod vehicle trunk restore failed: {error}");
+                success = false;
+                break;
+            }
+        }
+    }
+    if !success {
+        let _ = sim.world.remove_all_items(fid);
+        let _ = sim.world.set_deleted(fid, true);
+        sim.forms.remove_runtime_base(base_id);
+        return None;
+    }
+    let mut st = bridge.lock();
+    let Some(v) = st.vehicles.get_mut(&token).filter(|v| owner.is_none_or(|o| v.owner == *o)) else {
+        let _ = sim.world.remove_all_items(fid);
+        let _ = sim.world.set_deleted(fid, true);
+        sim.forms.remove_runtime_base(base_id);
+        return None;
+    };
+    v.trunk_id = Some(fid.0);
+    v.trunk_world = Some(sim.world.instance_id());
+    v.trunk_initialized = true;
+    v.restored_trunk_items.clear();
+    Some(fid)
+}
+
 /// Pre-physics sync: spawn/despawn vehicle bodies in `PhysWorld`, push controls/forces/torques,
 /// and apply pending mount/dismount transitions (updating `PlayerSeat`).
 pub(crate) fn pre_physics_vehicles(
@@ -1468,9 +1899,18 @@ pub(crate) fn pre_physics_vehicles(
     }
 
     // 2. Spawn new vehicles into PhysWorld and push controls/AI/forces/torques.
+    let guest = st.coop_guest_mode;
     let tokens: Vec<HandleToken> = st.vehicles.keys().copied().collect();
     for tok in tokens {
         let Some(v) = st.vehicles.get_mut(&tok) else { continue };
+        // A co-op guest's own vehicle with no host vehicle bound to it is not in its world.
+        if guest && v.coop_net.is_none() {
+            if v.spawned_in_phys {
+                v.spawned_in_phys = false;
+                phys.world.remove_vehicle(v.phys_id);
+            }
+            continue;
+        }
         let mut just_spawned = false;
         if !v.spawned_in_phys {
             let spawn_spec = to_phys_spawn_spec(
@@ -1498,6 +1938,16 @@ pub(crate) fn pre_physics_vehicles(
             v.tuning_dirty = false;
             let upgraded = phys_tuning_for(&v.spec, v.engine_stage, v.armor_tier);
             phys.world.set_vehicle_tuning(v.phys_id, upgraded);
+        }
+        if guest {
+            // The host's vehicle: a kinematic proxy where the host says it is, never driven here.
+            phys.world.set_vehicle_proxy_pose(v.phys_id, v.last_state.pos, v.last_state.rot);
+            let occ: Vec<u32> = v.seats.iter().flatten().copied().collect();
+            phys.world.set_vehicle_occupants(v.phys_id, occ);
+            v.pending_forces.clear();
+            v.pending_torques.clear();
+            v.ai_drive_dirty = false;
+            continue;
         }
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;
@@ -1785,6 +2235,7 @@ pub(crate) fn post_physics_vehicles(
     {
         let mut st = bridge.lock();
         if let Some(phys) = phys.as_deref_mut() {
+            let guest = st.coop_guest_mode;
             // 1. Read committed telemetry from PhysWorld.
             for v in st.vehicles.values_mut() {
                 if !v.spawned_in_phys {
@@ -1794,6 +2245,8 @@ pub(crate) fn post_physics_vehicles(
                     v.last_state.pos = rpos;
                     v.last_state.rot = rrot;
                     v.last_state.speed_kmh = rspeed;
+                } else if guest {
+                    // A co-op proxy stays at the host's last pose.
                 } else if let Some(tel) = phys.world.vehicle_state(v.phys_id) {
                     v.last_gear = tel.gear;
                     v.last_state = VehicleState {
@@ -1990,85 +2443,7 @@ pub(crate) fn post_physics_vehicles(
             }
         }
         for (owner, token) in trunks_to_open {
-            let vehicle = {
-                let st = bridge.lock();
-                st.vehicles.get(&token).filter(|v| v.owner == owner).cloned()
-            };
-            let Some(vehicle) = vehicle else { continue };
-            let Some(base) = vehicle.trunk_base else { continue };
-            let fid = if let Some(tid) = vehicle.trunk_id {
-                let fid = FormId(tid);
-                if vehicle.trunk_world != Some(sim.world.instance_id())
-                    || !sim.world.is_transient_reference(fid)
-                    || !sim.world.peek(fid).is_some_and(|r| r.base == FormId(base))
-                    || sim.world.inspect_inventory(fid).is_err()
-                {
-                    warn!("codemod vehicle trunk reference is unavailable");
-                    continue;
-                }
-                fid
-            } else {
-                let base_id = FormId(base);
-                sim.forms.upsert_runtime_base(BaseForm {
-                    id: base_id,
-                    sig: *b"CONT",
-                    edid: Some(format!("CodemodVehicleTrunk_{base:08X}")),
-                    name: Some(format!("{} Trunk", vehicle.spec.name)),
-                    script: None,
-                    prompt: None,
-                    voice_filter: false,
-                    data: BaseData::Container(fnv_sim::forms::Container {
-                        respawns: false,
-                        entries: Vec::new(),
-                    }),
-                });
-                let fid = match sim.world.place(base_id, None, vehicle.last_state.pos, [0.0; 3], 1) {
-                    Ok(fid) => fid,
-                    Err(error) => {
-                        warn!("codemod vehicle trunk placement failed: {error}");
-                        sim.forms.remove_runtime_base(base_id);
-                        continue;
-                    }
-                };
-                sim.world.mark_transient_reference(fid).expect("newly created trunk reference");
-                let mut success = true;
-                for it in &vehicle.restored_trunk_items {
-                    let count = i32::try_from(it.count).unwrap_or(i32::MAX);
-                    match sim.world.add_item(fid, FormId(it.item), count) {
-                        Ok(added) if added == [(FormId(it.item), count)] => {}
-                        Ok(_) => {
-                            warn!("codemod vehicle trunk restore did not add the saved stack");
-                            success = false;
-                            break;
-                        }
-                        Err(error) => {
-                            warn!("codemod vehicle trunk restore failed: {error}");
-                            success = false;
-                            break;
-                        }
-                    }
-                }
-                if !success {
-                    let _ = sim.world.remove_all_items(fid);
-                    let _ = sim.world.set_deleted(fid, true);
-                    sim.forms.remove_runtime_base(base_id);
-                    continue;
-                }
-                {
-                    let mut st = bridge.lock();
-                    let Some(v) = st.vehicles.get_mut(&token).filter(|v| v.owner == owner) else {
-                        let _ = sim.world.remove_all_items(fid);
-                        let _ = sim.world.set_deleted(fid, true);
-                        sim.forms.remove_runtime_base(base_id);
-                        continue;
-                    };
-                    v.trunk_id = Some(fid.0);
-                    v.trunk_world = Some(sim.world.instance_id());
-                    v.trunk_initialized = true;
-                    v.restored_trunk_items.clear();
-                }
-                fid
-            };
+            let Some(fid) = ensure_vehicle_trunk(&bridge, sim, token, Some(&owner)) else { continue };
             if *state.get() == crate::PlayState::Playing {
                 open_container.write(crate::OpenContainer { container: fid.0 });
             }
@@ -2137,6 +2512,7 @@ pub struct CodemodPhase2dPlugin;
 impl Plugin for CodemodPhase2dPlugin {
     fn build(&self, app: &mut App) {
         crate::ScriptStep::CodeModVehicles.configure(app);
+        app.init_resource::<crate::coop_vehicles::CoopVehicles>();
         app.add_systems(
             Update,
             (
@@ -2145,6 +2521,10 @@ impl Plugin for CodemodPhase2dPlugin {
                 post_physics_vehicles
                     .in_set(crate::ScriptStep::CodeModVehicles)
                     .after(crate::PlaySet::Physics),
+                // The host's vehicles and trunks shared in co-op (after this frame's trunk opens).
+                crate::coop_vehicles::sync
+                    .in_set(crate::ScriptStep::CodeModVehicles)
+                    .after(post_physics_vehicles),
             )
                 .run_if(crate::codemods::host_active_or_standalone),
         );
@@ -2997,5 +3377,163 @@ mod tests {
         assert_eq!(bridge.vehicle_damage_snapshot()[0].1.revision, rev, "no rebuild for the same dents");
         bridge.set_vehicle_dents_from_host(token, &[]);
         assert!(bridge.vehicle_damage_snapshot()[0].1.dents.is_empty());
+    }
+
+    fn define(bridge: &Phase2dBridge, own: &OwnerScope, with_trunk: bool) {
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::DefineVehicle { spec: sample_spec(with_trunk) },
+        }]);
+    }
+
+    fn spawn(bridge: &Phase2dBridge, own: &OwnerScope, raw: u64) -> HandleToken {
+        let token = HandleToken::new(raw).unwrap();
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::SpawnVehicle {
+                token,
+                vehicle_key: "buggy".into(),
+                pos: [100.0, 200.0, 50.0],
+                rot: [0.0, 0.0, 0.0, 1.0],
+            },
+        }]);
+        token
+    }
+
+    /// The host's records of its vehicles, over the wire as a guest hears them.
+    fn heard_from(host: &Phase2dBridge) -> Vec<CoopVehicle> {
+        host.coop_host_vehicles()
+            .into_iter()
+            .map(|(rec, _)| match crate::coop_vehicles::Msg::decode(&crate::coop_vehicles::Msg::Vehicle(rec.clone()).encode()) {
+                Some(crate::coop_vehicles::Msg::Vehicle(heard)) => {
+                    assert_eq!(heard, rec, "a vehicle crosses the wire whole");
+                    heard
+                }
+                other => panic!("not a vehicle: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_hosts_vehicle_stands_on_a_guest_as_a_proxy_follows_the_host_and_goes_with_it() {
+        let own = owner("veh-mod");
+        let host = Phase2dBridge::new();
+        define(&host, &own, false);
+        let htok = spawn(&host, &own, 15);
+        host.test_set_vehicle_pose(htok, [500.0, 600.0, 70.0], [0.0, 0.0, 0.0, 1.0]);
+        host.set_vehicle_paint(htok, Some(crate::vehicle_custom::VehiclePaintSpec::new([10, 200, 10], 1, None, None)));
+        let heard = heard_from(&host);
+        assert_eq!(heard.len(), 1);
+        assert_eq!(heard[0].net, htok.get());
+
+        // The guest has the mod (its definition) but its mod spawned no such vehicle.
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        guest.set_coop_guest_mode(true);
+        assert!(guest.coop_host_vehicles().is_empty(), "a guest sends none of its own");
+        let CoopBind::Proxy(ptok) = guest.coop_apply_host_vehicle(&heard[0]) else { panic!("a proxy is made") };
+        let snap = guest.vehicles_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!((snap[0].token, snap[0].pos), (ptok, [500.0, 600.0, 70.0]));
+        assert_eq!(guest.render_snapshot()[0].paint, heard[0].paint);
+        assert_eq!(guest.coop_token(heard[0].net), Some(ptok));
+
+        // The host's pose stream moves it; a later record (a repaint) does not snap it back.
+        guest.set_remote_vehicle_pose(ptok, [540.0, 600.0, 70.0], [0.0, 0.0, 0.0, 1.0], 20.0);
+        let repainted = CoopVehicle { paint: Some(crate::vehicle_custom::VehiclePaintSpec::new([200, 10, 10], 2, None, None)), ..heard[0].clone() };
+        assert_eq!(guest.coop_apply_host_vehicle(&repainted), CoopBind::Updated);
+        assert_eq!(guest.vehicles_snapshot()[0].pos, [540.0, 600.0, 70.0]);
+        assert_eq!(guest.render_snapshot()[0].paint, repainted.paint);
+        let play = crate::script_draw::tests::play_over(&[]);
+        let sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        assert!(guest.build_save_section(&sim).is_none(), "the host's vehicle is the host's to save");
+
+        // Despawned on the host: gone here too.
+        assert!(guest.coop_remove_host_vehicle(heard[0].net));
+        assert!(guest.vehicles_snapshot().is_empty());
+        assert!(guest.lock().vehicles.is_empty());
+        assert_eq!(guest.coop_token(heard[0].net), None);
+    }
+
+    #[test]
+    fn a_guests_own_vehicle_is_hidden_until_the_host_has_it_then_stands_for_it() {
+        let own = owner("veh-mod");
+        let host = Phase2dBridge::new();
+        define(&host, &own, false);
+        let htok = spawn(&host, &own, 40);
+        host.test_set_vehicle_pose(htok, [900.0, 100.0, 60.0], [0.0, 0.0, 0.0, 1.0]);
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, false);
+        let first = spawn(&guest, &own, 12);
+        let second = spawn(&guest, &own, 13);
+        assert_eq!(guest.vehicles_snapshot().len(), 2, "alone, its own vehicles are there");
+        guest.set_coop_guest_mode(true);
+        assert!(guest.vehicles_snapshot().is_empty(), "in co-op, none the host does not have");
+        assert!(guest.render_snapshot().is_empty());
+        let heard = heard_from(&host);
+        assert_eq!(guest.coop_apply_host_vehicle(&heard[0]), CoopBind::Bound(first), "the lowest token binds first");
+        let snap = guest.vehicles_snapshot();
+        assert_eq!(snap.len(), 1);
+        assert_eq!((snap[0].token, snap[0].pos), (first, [900.0, 100.0, 60.0]));
+        // The host's vehicle goes: the guest's mod keeps its handle, hidden.
+        assert!(guest.coop_remove_host_vehicle(heard[0].net));
+        assert!(guest.vehicles_snapshot().is_empty());
+        assert_eq!(guest.lock().vehicles.len(), 2);
+        // Co-op over: its own vehicles come back.
+        guest.set_coop_guest_mode(false);
+        let back: Vec<HandleToken> = guest.vehicles_snapshot().iter().map(|v| v.token).collect();
+        assert_eq!(back, vec![first, second]);
+    }
+
+    #[test]
+    fn a_guest_never_places_its_own_trunk_for_a_host_vehicle() {
+        let play = crate::script_draw::tests::play_over(&[]);
+        let mut sim = crate::sim::SimState::new(play.lo, play.schema, play.index);
+        let own = owner("veh-mod");
+        let guest = Phase2dBridge::new();
+        define(&guest, &own, true);
+        let token = spawn(&guest, &own, 7);
+        guest.set_coop_guest_mode(true);
+        let rec = CoopVehicle {
+            net: 42,
+            mod_id: "veh-mod".into(),
+            vehicle_key: "buggy".into(),
+            pos: [1.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            owner: crate::vehicle_custom::VehicleOwner::None,
+            engine_stage: 0,
+            armor_tier: 0,
+            storage_tier: 0,
+            bobble_asset: None,
+            bobble_marker: None,
+            paint: None,
+        };
+        assert_eq!(guest.coop_apply_host_vehicle(&rec), CoopBind::Bound(token));
+        guest.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::OpenVehicleTrunk { token },
+        }]);
+        assert!(guest.lock().pending_trunk_open.is_empty(), "no trunk of its own is opened");
+        assert_eq!(guest.take_guest_trunk_requests(), vec![42], "the host's trunk is asked for");
+        assert_eq!(ensure_vehicle_trunk(&guest, &mut sim, token, None), None);
+        assert_eq!(ensure_vehicle_trunk(&guest, &mut sim, token, Some(&own)), None);
+        assert!(guest.test_trunk_id(token).is_none());
+        let (base, name, _) = guest.coop_trunk_view(42).expect("a view of the host's trunk");
+        assert_eq!(Some(base), guest.lock().vehicles[&token].trunk_base);
+        assert_eq!(name, "Buggy");
+        // A repair is the host's too.
+        guest.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::RepairVehicle { token },
+        }]);
+        assert_eq!(guest.take_guest_repair_requests(), vec![42]);
+        // An unbound vehicle of its own opens nothing at all.
+        let other = spawn(&guest, &own, 8);
+        guest.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::OpenVehicleTrunk { token: other },
+        }]);
+        assert!(guest.take_guest_trunk_requests().is_empty());
+        assert!(guest.lock().pending_trunk_open.is_empty());
     }
 }

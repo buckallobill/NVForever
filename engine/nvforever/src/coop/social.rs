@@ -464,6 +464,24 @@ impl GameRule for VehicleSeats {
     }
 }
 
+/// A guest's request about the host's shared vehicles (`nvf_play::coop_vehicles`): only to
+/// the host (table 0), and only a guest's kinds (trunk open, close, take, store,
+/// acknowledgement, repair); the vehicles, dents, trunk contents and grants are the host's.
+struct VehicleShare;
+
+impl GameRule for VehicleShare {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        if table != 0 {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        match nvf_play::coop_vehicles::Msg::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("vehicle share: unreadable")),
+            Some(m) if m.from_host() => Verdict::Drop(Reason::HostOnly),
+            Some(_) => Verdict::Accept,
+        }
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
@@ -512,6 +530,9 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a.register(game::CHAT, Rate { burst: 48.0, per_sec: 24.0 }, Box::new(ChatPart));
     // [design: guest enter/leave requests plus continuous driving controls at ~20-30 Hz.]
     a.register(game::VEHICLE_SEATS, Rate { burst: 48.0, per_sec: 36.0 }, Box::new(VehicleSeats));
+    // [design: a trunk move is one request per item kind moved and its acknowledgement; a
+    // "take all" or "store all" of a full trunk is a burst of up to a hundred or more.]
+    a.register(game::VEHICLES, Rate { burst: 320.0, per_sec: 80.0 }, Box::new(VehicleShare));
     a
 }
 
@@ -577,7 +598,9 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         };
         // A party-mode answer is for the one guest it names (its items are its own), and so
         // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        // So is the host's answer about a shared vehicle's trunk (`nvf_play::coop_vehicles`);
+        // its table [`game::EVERYONE`] goes to all.
+        let to = (host && (g == game::PARTY || g == game::CHAT || g == game::VEHICLES)).then(|| u8::try_from(table).ok()).flatten();
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
@@ -596,10 +619,10 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
-            // A guest's party-mode request, chat parts, and vehicle seat requests are the host's alone to take.
+            // A guest's party-mode request, chat parts, vehicle seat and shared-vehicle requests are the host's alone to take.
             if let Some(item) = a
                 .encode()
-                .filter(|_| a.game != game::PARTY && a.game != game::CHAT && a.game != game::VEHICLE_SEATS)
+                .filter(|_| a.game != game::PARTY && a.game != game::CHAT && a.game != game::VEHICLE_SEATS && a.game != game::VEHICLES)
             {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {

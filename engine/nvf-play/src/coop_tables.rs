@@ -65,6 +65,10 @@ pub mod game {
     /// vehicle pose updates (`crate::coop_vehicle_seats`; table 0 to the host, [`EVERYONE`]
     /// from the host).
     pub const VEHICLE_SEATS: u8 = 62;
+    /// The host's code-mod vehicles and their shared trunks (`crate::coop_vehicles`): the
+    /// host's vehicles, dents, trunk contents and answers (table [`EVERYONE`] or the guest's
+    /// id), a guest's trunk and repair requests (table 0, never relayed to other guests).
+    pub const VEHICLES: u8 = 63;
     /// The table of an action for every player.
     pub const EVERYONE: u32 = u32::MAX;
 

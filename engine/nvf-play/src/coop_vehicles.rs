@@ -1,0 +1,1409 @@
+//! Co-op: the host's code-mod vehicles and their trunks are the one set every player uses
+//! (`crate::coop_tables::game::VEHICLES`). Co-op is engine-level and the world is the host's:
+//!
+//! - **Vehicles.** The host sends each of its live vehicles ([`Msg::Vehicle`]: which mod and
+//!   key define it, where it stands, its owner, upgrades, bobblehead and paint), again when
+//!   its look changes, whole to a guest that joins, then [`Msg::Gone`] when it despawns, and
+//!   its dents ([`Msg::Dents`]) when they change. A guest's game stands each one up from its
+//!   own copy of the mod (`Phase2dBridge::coop_apply_host_vehicle`): the local mod's own
+//!   vehicle of that mod and key if it spawned one (so the mod's handle, its E key and its
+//!   trunk keep working), else an engine proxy made from the guest's definition. A guest
+//!   simulates none of them: each is a kinematic body where the host's pose stream
+//!   (`crate::coop_vehicle_seats::Msg::VehiclePose`) puts it. A vehicle a guest's mod spawns
+//!   that the host has no counterpart for is ignored: neither drawn, seated nor simulated
+//!   [design: a guest's world is the host's; the vehicles in it are the host's].
+//! - **Trunks [design: shared by all players, no duping].** Each vehicle has one trunk, the
+//!   host's container. A guest's mod opening a trunk opens a view of it ([`Msg::Open`]): an
+//!   empty transient container of the guest's own that only ever holds what the host last
+//!   said the trunk holds ([`Msg::Trunk`]). The container menu works on the view as on any
+//!   container; what the player moves is read back from it the next frame, the view is put
+//!   back as the host has it, and each move becomes a request to the host: a take
+//!   ([`Msg::Take`]) comes back out of the inventory until granted, a store ([`Msg::Put`])
+//!   is held out of the world until the host takes it. The host applies each request to
+//!   its container at once, in the order they reach it ([`HostTrunks`]): a take of N is
+//!   granted min(N, what is there), so of two last-item takes exactly one gets it. The
+//!   guest adds nothing before the grant ([`Msg::Granted`]), acknowledges it ([`Msg::Ack`]),
+//!   and every viewer gets the new contents. Taken units wait, out of the trunk, for that
+//!   acknowledgement, and stored ones wait, not yet in it: a guest that leaves first has
+//!   its takes put back and its stores refused, and gets its stored units back itself
+//!   ([`GuestTrunks::link_lost`]), so a link lost between a request and its grant creates
+//!   and loses nothing.
+//! - **Repairs.** A guest's mechanic repair goes to the host ([`Msg::Repair`]); the dents
+//!   come back from there.
+//!
+//! Items cross as (item, count): a weapon's condition and mods do not ride a trunk move yet
+//! (the trunk's save keeps none either).
+
+use bevy::prelude::*;
+use fnv_sim::FormId;
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::codemod_p2d::{CoopBind, CoopVehicle, Phase2dBridge};
+use crate::coop_tables::{game, Tables, R, W};
+use crate::menu::{ActiveMenu, Mode};
+use crate::vehicle_custom::{VehicleOwner, VehiclePaintSpec};
+use crate::vehicle_damage::{Dent, MAX_DENTS};
+
+/// World coordinate bounds matching `nvf_coop::guard::{WORLD_XY, WORLD_Z}`.
+const WORLD_XY: f32 = 1_000_000.0;
+const WORLD_Z: f32 = 100_000.0;
+/// Longest mod id or vehicle key on the wire.
+const KEY_MAX: usize = 64;
+/// Most stacks one trunk message carries (`nvf_coop::action::BLOB_MAX` is 1024 bytes).
+pub const TRUNK_ITEMS_MAX: usize = 120;
+/// Most units one take or store moves.
+pub const TRANSFER_MAX: i32 = 1_000_000;
+/// How often the host looks for new, changed and gone vehicles (seconds).
+const RECORD_EVERY: f32 = 0.2;
+/// How often the host sends every vehicle again whole (seconds), so a word lost on the
+/// way (a guest not yet taking actions) is made good.
+const RESEND_EVERY: f32 = 5.0;
+/// How often a guest stands the host's vehicles up again (seconds): a vehicle its mod
+/// spawns after the host's word binds then, and the host's look wins over the local mod's.
+const REBIND_EVERY: f32 = 1.0;
+/// How long a trunk view waits for its menu to show before it is given up (seconds).
+const VIEW_OPEN_WAIT: f32 = 3.0;
+
+/// The messages of [`game::VEHICLES`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum Msg {
+    /// Host -> everyone, or one joining guest: a live vehicle of the host's, whole.
+    Vehicle(CoopVehicle),
+    /// Host -> everyone: the host's vehicle `net` is gone.
+    Gone { net: u64 },
+    /// Host -> everyone: every dent of `net`.
+    Dents { net: u64, dents: Vec<Dent> },
+    /// Host -> a guest viewing it: what the trunk of `net` holds, (item, count), whole.
+    Trunk { net: u64, items: Vec<(u32, i32)> },
+    /// Host -> a guest: its request `req` is answered, `count` units granted (0: none).
+    Granted { req: u32, count: i32 },
+    /// Guest -> host: it opened the trunk of `net`.
+    Open { net: u64 },
+    /// Guest -> host: it closed the trunk of `net`.
+    Close { net: u64 },
+    /// Guest -> host: `count` of `base` from the trunk of `net`, please.
+    Take { net: u64, req: u32, base: u32, count: i32 },
+    /// Guest -> host: `count` of `base` into the trunk of `net` (held out of its world).
+    Put { net: u64, req: u32, base: u32, count: i32 },
+    /// Guest -> host: the grant of `req` arrived.
+    Ack { req: u32 },
+    /// Guest -> host: its mechanic repaired `net`.
+    Repair { net: u64 },
+}
+
+const TAG_VEHICLE: u8 = 1;
+const TAG_GONE: u8 = 2;
+const TAG_DENTS: u8 = 3;
+const TAG_TRUNK: u8 = 4;
+const TAG_GRANTED: u8 = 5;
+const TAG_OPEN: u8 = 10;
+const TAG_CLOSE: u8 = 11;
+const TAG_TAKE: u8 = 12;
+const TAG_PUT: u8 = 13;
+const TAG_ACK: u8 = 14;
+const TAG_REPAIR: u8 = 15;
+
+fn w_u64(w: &mut W, v: u64) {
+    w.u32(v as u32).u32((v >> 32) as u32);
+}
+
+fn r_u64(r: &mut R<'_>) -> Option<u64> {
+    let lo = r.u32()?;
+    let hi = r.u32()?;
+    Some((u64::from(hi) << 32) | u64::from(lo))
+}
+
+fn r_net(r: &mut R<'_>) -> Option<u64> {
+    r_u64(r).filter(|&n| n != 0)
+}
+
+fn r_count(r: &mut R<'_>, min: i32) -> Option<i32> {
+    i32::try_from(r.u32()?).ok().filter(|n| (min..=TRANSFER_MAX).contains(n))
+}
+
+fn r_key(r: &mut R<'_>) -> Option<String> {
+    r.str().filter(|s| !s.is_empty() && s.len() <= KEY_MAX)
+}
+
+fn r_opt_str(r: &mut R<'_>) -> Option<Option<String>> {
+    r.str().map(|s| (!s.is_empty()).then_some(s))
+}
+
+fn valid_pos(pos: [f32; 3]) -> bool {
+    pos.iter().all(|v| v.is_finite()) && pos[0].abs() <= WORLD_XY && pos[1].abs() <= WORLD_XY && pos[2].abs() <= WORLD_Z
+}
+
+fn valid_quat(rot: [f32; 4]) -> bool {
+    let n2 = rot.iter().map(|v| v * v).sum::<f32>();
+    rot.iter().all(|v| v.is_finite()) && (0.5..=1.5).contains(&n2)
+}
+
+fn owner_parts(o: VehicleOwner) -> (u8, u32) {
+    match o {
+        VehicleOwner::None => (0, 0),
+        VehicleOwner::Player => (1, 0),
+        VehicleOwner::CoopPlayer(p) => (2, u32::from(p)),
+        VehicleOwner::Npc(id) => (3, id),
+        VehicleOwner::Faction(id) => (4, id),
+    }
+}
+
+fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
+    match kind {
+        0 => Some(VehicleOwner::None),
+        1 => Some(VehicleOwner::Player),
+        2 => u8::try_from(id).ok().map(VehicleOwner::CoopPlayer),
+        3 => Some(VehicleOwner::Npc(id)),
+        4 => Some(VehicleOwner::Faction(id)),
+        _ => None,
+    }
+}
+
+impl Msg {
+    /// Whether only the host sends it.
+    pub fn from_host(&self) -> bool {
+        matches!(self, Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = W::default();
+        match self {
+            Msg::Vehicle(v) => {
+                w.u8(TAG_VEHICLE);
+                w_u64(&mut w, v.net);
+                w.str(&v.mod_id).str(&v.vehicle_key);
+                for c in v.pos {
+                    w.f32(c);
+                }
+                for c in v.rot {
+                    w.f32(c);
+                }
+                let (kind, id) = owner_parts(v.owner);
+                w.u8(kind).u32(id).u8(v.engine_stage).u8(v.armor_tier).u8(v.storage_tier);
+                w.str(v.bobble_asset.as_deref().unwrap_or("")).str(v.bobble_marker.as_deref().unwrap_or(""));
+                match &v.paint {
+                    None => {
+                        w.u8(0);
+                    }
+                    Some(p) => {
+                        w.u8(1).u8(p.rgb[0]).u8(p.rgb[1]).u8(p.rgb[2]).u8(p.stage).str(&p.material).str(&p.dir);
+                    }
+                }
+            }
+            Msg::Gone { net } => {
+                w.u8(TAG_GONE);
+                w_u64(&mut w, *net);
+            }
+            Msg::Dents { net, dents } => {
+                w.u8(TAG_DENTS);
+                w_u64(&mut w, *net);
+                let n = dents.len().min(MAX_DENTS);
+                w.u8(n as u8);
+                for d in &dents[..n] {
+                    for c in d.local_pos.iter().chain(d.normal_local.iter()) {
+                        w.f32(*c);
+                    }
+                    w.f32(d.radius).f32(d.depth);
+                }
+            }
+            Msg::Trunk { net, items } => {
+                w.u8(TAG_TRUNK);
+                w_u64(&mut w, *net);
+                let n = items.len().min(TRUNK_ITEMS_MAX);
+                w.u16(n as u16);
+                for &(base, count) in &items[..n] {
+                    w.u32(base).u32(count.max(0) as u32);
+                }
+            }
+            Msg::Granted { req, count } => {
+                w.u8(TAG_GRANTED).u32(*req).u32((*count).max(0) as u32);
+            }
+            Msg::Open { net } | Msg::Close { net } | Msg::Repair { net } => {
+                let tag = match self {
+                    Msg::Open { .. } => TAG_OPEN,
+                    Msg::Close { .. } => TAG_CLOSE,
+                    _ => TAG_REPAIR,
+                };
+                w.u8(tag);
+                w_u64(&mut w, *net);
+            }
+            Msg::Take { net, req, base, count } | Msg::Put { net, req, base, count } => {
+                w.u8(if matches!(self, Msg::Take { .. }) { TAG_TAKE } else { TAG_PUT });
+                w_u64(&mut w, *net);
+                w.u32(*req).u32(*base).u32((*count).max(0) as u32);
+            }
+            Msg::Ack { req } => {
+                w.u8(TAG_ACK).u32(*req);
+            }
+        }
+        w.0
+    }
+
+    /// A message, or `None` for one cut short, too long, out of bounds or of no kind.
+    pub fn decode(blob: &[u8]) -> Option<Msg> {
+        let mut r = R(blob);
+        let msg = match r.u8()? {
+            TAG_VEHICLE => {
+                let net = r_net(&mut r)?;
+                let mod_id = r_key(&mut r)?;
+                let vehicle_key = r_key(&mut r)?;
+                let pos = [r.f32()?, r.f32()?, r.f32()?];
+                let rot = [r.f32()?, r.f32()?, r.f32()?, r.f32()?];
+                if !valid_pos(pos) || !valid_quat(rot) {
+                    return None;
+                }
+                let kind = r.u8()?;
+                let id = r.u32()?;
+                let owner = owner_of(kind, id)?;
+                let engine_stage = r.u8()?.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
+                let armor_tier = r.u8()?.min(crate::vehicle_custom::ARMOR_TIER_MAX);
+                let storage_tier = r.u8()?.min(crate::vehicle_custom::STORAGE_TIER_MAX);
+                let bobble_asset = r_opt_str(&mut r)?;
+                let bobble_marker = r_opt_str(&mut r)?;
+                let paint = match r.u8()? {
+                    0 => None,
+                    1 => {
+                        let rgb = [r.u8()?, r.u8()?, r.u8()?];
+                        let stage = r.u8()?;
+                        let material = r.str()?;
+                        let dir = r.str()?;
+                        if !(crate::vehicle_custom::PAINT_STAGE_MIN..=crate::vehicle_custom::PAINT_STAGE_MAX).contains(&stage) {
+                            return None;
+                        }
+                        Some(VehiclePaintSpec { rgb, stage, material, dir })
+                    }
+                    _ => return None,
+                };
+                Msg::Vehicle(CoopVehicle {
+                    net,
+                    mod_id,
+                    vehicle_key,
+                    pos,
+                    rot,
+                    owner,
+                    engine_stage,
+                    armor_tier,
+                    storage_tier,
+                    bobble_asset,
+                    bobble_marker,
+                    paint,
+                })
+            }
+            TAG_GONE => Msg::Gone { net: r_net(&mut r)? },
+            TAG_DENTS => {
+                let net = r_net(&mut r)?;
+                let n = usize::from(r.u8()?);
+                if n > MAX_DENTS {
+                    return None;
+                }
+                let mut dents = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let local_pos = [r.f32()?, r.f32()?, r.f32()?];
+                    let normal_local = [r.f32()?, r.f32()?, r.f32()?];
+                    let radius = r.f32()?;
+                    let depth = r.f32()?;
+                    dents.push(Dent { local_pos, normal_local, radius, depth });
+                }
+                Msg::Dents { net, dents }
+            }
+            TAG_TRUNK => {
+                let net = r_net(&mut r)?;
+                let n = usize::from(r.u16()?);
+                if n > TRUNK_ITEMS_MAX {
+                    return None;
+                }
+                let mut items = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let base = r.u32()?;
+                    let count = r_count(&mut r, 1)?;
+                    if base == 0 {
+                        return None;
+                    }
+                    items.push((base, count));
+                }
+                Msg::Trunk { net, items }
+            }
+            TAG_GRANTED => {
+                let req = r.u32()?;
+                let count = r_count(&mut r, 0)?;
+                Msg::Granted { req, count }
+            }
+            TAG_OPEN => Msg::Open { net: r_net(&mut r)? },
+            TAG_CLOSE => Msg::Close { net: r_net(&mut r)? },
+            TAG_REPAIR => Msg::Repair { net: r_net(&mut r)? },
+            tag @ (TAG_TAKE | TAG_PUT) => {
+                let net = r_net(&mut r)?;
+                let req = r.u32()?;
+                let base = r.u32()?;
+                let count = r_count(&mut r, 1)?;
+                if base == 0 {
+                    return None;
+                }
+                if tag == TAG_TAKE {
+                    Msg::Take { net, req, base, count }
+                } else {
+                    Msg::Put { net, req, base, count }
+                }
+            }
+            TAG_ACK => Msg::Ack { req: r.u32()? },
+            _ => return None,
+        };
+        r.done().then_some(msg)
+    }
+}
+
+// ---- The host's trunks (pure, unit-tested) ----------------------------------------------
+
+/// The host's trunk containers, by the host vehicle they belong to.
+pub trait TrunkStore {
+    /// Whether the trunk of `net` is there (placed now, if it was not yet).
+    fn has(&mut self, net: u64) -> bool;
+    /// How many of `base` it holds.
+    fn count(&mut self, net: u64, base: u32) -> i32;
+    /// Take up to `n` of `base` out; how many came out.
+    fn remove(&mut self, net: u64, base: u32, n: i32) -> i32;
+    /// Put `n` of `base` in; how many went in.
+    fn add(&mut self, net: u64, base: u32, n: i32) -> i32;
+}
+
+/// One transfer granted and not yet acknowledged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Waiting {
+    net: u64,
+    base: u32,
+    count: i32,
+    put: bool,
+}
+
+/// The host's side of the shared trunks: who views which, and the grants waiting for the
+/// guest's acknowledgement (module notes).
+#[derive(Default, Debug)]
+pub struct HostTrunks {
+    viewers: BTreeMap<u64, BTreeSet<u8>>,
+    waiting: BTreeMap<(u8, u32), Waiting>,
+}
+
+impl HostTrunks {
+    /// Guest `peer` opened the trunk of `net`; false when there is no such trunk.
+    pub fn open(&mut self, store: &mut impl TrunkStore, peer: u8, net: u64) -> bool {
+        if !store.has(net) {
+            return false;
+        }
+        self.viewers.entry(net).or_default().insert(peer);
+        true
+    }
+
+    pub fn close(&mut self, peer: u8, net: u64) {
+        if let Some(v) = self.viewers.get_mut(&net) {
+            v.remove(&peer);
+            if v.is_empty() {
+                self.viewers.remove(&net);
+            }
+        }
+    }
+
+    fn views(&self, peer: u8, net: u64) -> bool {
+        self.viewers.get(&net).is_some_and(|v| v.contains(&peer))
+    }
+
+    /// The guests viewing the trunk of `net`.
+    pub fn viewers(&self, net: u64) -> Vec<u8> {
+        self.viewers.get(&net).map(|v| v.iter().copied().collect()).unwrap_or_default()
+    }
+
+    /// The trunks some guest views.
+    pub fn watched(&self) -> Vec<u64> {
+        self.viewers.keys().copied().collect()
+    }
+
+    /// Every guest the trunks know of (viewing, or with a grant waiting).
+    pub fn peers(&self) -> BTreeSet<u8> {
+        self.viewers.values().flatten().copied().chain(self.waiting.keys().map(|k| k.0)).collect()
+    }
+
+    /// Grants of `peer` still waiting for its acknowledgement.
+    pub fn waiting_for(&self, peer: u8) -> usize {
+        self.waiting.keys().filter(|k| k.0 == peer).count()
+    }
+
+    /// Guest `peer`'s take `req` of `want` of `base` from the trunk of `net`: what it gets,
+    /// min(`want`, what is there), out of the trunk at once; 0 when it does not view that
+    /// trunk or asked the same request before.
+    pub fn take(&mut self, store: &mut impl TrunkStore, peer: u8, net: u64, req: u32, base: u32, want: i32) -> i32 {
+        if want <= 0 || self.waiting.contains_key(&(peer, req)) || !self.views(peer, net) || !store.has(net) {
+            return 0;
+        }
+        let there = store.count(net, base);
+        if there <= 0 {
+            return 0;
+        }
+        let n = store.remove(net, base, want.min(there)).max(0);
+        if n > 0 {
+            self.waiting.insert((peer, req), Waiting { net, base, count: n, put: false });
+        }
+        n
+    }
+
+    /// Guest `peer`'s store `req` of `count` of `base` into the trunk of `net` (held out of
+    /// its world): what the host takes; it goes in on the acknowledgement.
+    pub fn put(&mut self, store: &mut impl TrunkStore, peer: u8, net: u64, req: u32, base: u32, count: i32) -> i32 {
+        if count <= 0 || count > TRANSFER_MAX || self.waiting.contains_key(&(peer, req)) || !self.views(peer, net) || !store.has(net) {
+            return 0;
+        }
+        self.waiting.insert((peer, req), Waiting { net, base, count, put: true });
+        count
+    }
+
+    /// Guest `peer` acknowledged the grant of `req`: a store goes into the trunk now. The
+    /// trunk it touched, if `req` was waiting.
+    pub fn ack(&mut self, store: &mut impl TrunkStore, peer: u8, req: u32) -> Option<u64> {
+        let w = self.waiting.remove(&(peer, req))?;
+        if w.put {
+            let added = store.add(w.net, w.base, w.count);
+            if added < w.count {
+                warn!("vehicle share: player {}'s {} of {:#010X} could not all go into the trunk of {} (it is gone): {added} did", peer + 1, w.count, w.base, w.net);
+            }
+        }
+        Some(w.net)
+    }
+
+    /// Guest `peer` left: it views nothing, its waiting takes go back into their trunks and
+    /// its waiting stores are refused (it gives those back to itself). The units put back.
+    pub fn peer_left(&mut self, store: &mut impl TrunkStore, peer: u8) -> i32 {
+        for v in self.viewers.values_mut() {
+            v.remove(&peer);
+        }
+        self.viewers.retain(|_, v| !v.is_empty());
+        let keys: Vec<(u8, u32)> = self.waiting.keys().filter(|k| k.0 == peer).copied().collect();
+        let mut back = 0;
+        for k in keys {
+            if let Some(w) = self.waiting.remove(&k) {
+                if !w.put {
+                    back += store.add(w.net, w.base, w.count);
+                }
+            }
+        }
+        back
+    }
+}
+
+// ---- A guest's requests (pure, unit-tested) ---------------------------------------------
+
+/// The guest player's inventory, for what the host grants or refuses.
+pub trait GuestInventory {
+    /// Put `n` of `base` in; how many went in.
+    fn add(&mut self, base: u32, n: i32) -> i32;
+}
+
+/// A guest's trunk requests waiting for the host's answer (module notes).
+#[derive(Default, Debug)]
+pub struct GuestTrunks {
+    next_req: u32,
+    waiting: BTreeMap<u32, Waiting>,
+}
+
+impl GuestTrunks {
+    fn next(&mut self) -> u32 {
+        self.next_req = self.next_req.wrapping_add(1);
+        self.next_req
+    }
+
+    /// A take of `count` of `base` from the trunk of `net` (the units already out of the
+    /// inventory again): the request to send.
+    pub fn take(&mut self, net: u64, base: u32, count: i32) -> Option<Msg> {
+        if count <= 0 {
+            return None;
+        }
+        let count = count.min(TRANSFER_MAX);
+        let req = self.next();
+        self.waiting.insert(req, Waiting { net, base, count, put: false });
+        Some(Msg::Take { net, req, base, count })
+    }
+
+    /// A store of `count` of `base` into the trunk of `net` (the units already out of the
+    /// player's world, held here): the request to send.
+    pub fn put(&mut self, net: u64, base: u32, count: i32) -> Option<Msg> {
+        if count <= 0 || count > TRANSFER_MAX {
+            return None;
+        }
+        let req = self.next();
+        self.waiting.insert(req, Waiting { net, base, count, put: true });
+        Some(Msg::Put { net, req, base, count })
+    }
+
+    /// The host granted `count` of request `req`: a take's units go into the inventory, a
+    /// store's ungranted rest comes back. The acknowledgement to send, when the host has a
+    /// grant waiting for it.
+    pub fn granted(&mut self, inv: &mut impl GuestInventory, req: u32, count: i32) -> Option<Msg> {
+        let w = self.waiting.remove(&req)?;
+        let n = count.clamp(0, w.count);
+        if w.put {
+            let back = w.count - n;
+            if back > 0 {
+                inv.add(w.base, back);
+            }
+        } else if n > 0 {
+            inv.add(w.base, n);
+        }
+        (n > 0).then_some(Msg::Ack { req })
+    }
+
+    /// The link to the host is gone: held stores come back (the host refuses what it had
+    /// not acknowledged), unanswered takes get nothing (the host puts them back). The units
+    /// given back.
+    pub fn link_lost(&mut self, inv: &mut impl GuestInventory) -> i32 {
+        std::mem::take(&mut self.waiting).into_values().filter(|w| w.put).map(|w| inv.add(w.base, w.count)).sum()
+    }
+
+    /// Requests waiting for the host.
+    pub fn waiting(&self) -> usize {
+        self.waiting.len()
+    }
+}
+
+/// What changed from `before` to `now`, per item: below zero taken, above zero stored.
+pub fn moved(before: &BTreeMap<u32, i32>, now: &BTreeMap<u32, i32>) -> Vec<(u32, i32)> {
+    let keys: BTreeSet<u32> = before.keys().chain(now.keys()).copied().collect();
+    keys.into_iter()
+        .filter_map(|k| {
+            let d = now.get(&k).copied().unwrap_or(0) - before.get(&k).copied().unwrap_or(0);
+            (d != 0).then_some((k, d))
+        })
+        .collect()
+}
+
+fn tally(items: impl Iterator<Item = (FormId, i32)>) -> BTreeMap<u32, i32> {
+    let mut out = BTreeMap::new();
+    for (item, n) in items {
+        if item.0 != 0 && n > 0 {
+            *out.entry(item.0).or_insert(0) += n;
+        }
+    }
+    out
+}
+
+// ---- The game side ----------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Role {
+    #[default]
+    Off,
+    Host,
+    Guest,
+}
+
+/// A guest's open view of a host trunk.
+struct View {
+    net: u64,
+    container: FormId,
+    /// What the host last said the trunk holds (what the view is put back to).
+    baseline: BTreeMap<u32, i32>,
+    shown: bool,
+    age: f32,
+}
+
+/// The co-op side of the shared vehicles (module notes).
+#[derive(Resource, Default)]
+pub struct CoopVehicles {
+    role: Role,
+    since: f32,
+    // Host.
+    resend: f32,
+    synced: BTreeSet<u8>,
+    sent: BTreeMap<u64, CoopVehicle>,
+    dents_sent: BTreeMap<u64, Vec<Dent>>,
+    trunks: HostTrunks,
+    trunk_sent: BTreeMap<u64, Vec<(u32, i32)>>,
+    // Guest.
+    heard: BTreeMap<u64, CoopVehicle>,
+    heard_dents: BTreeMap<u64, Vec<Dent>>,
+    guest: GuestTrunks,
+    view: Option<View>,
+    missing: BTreeSet<u64>,
+}
+
+struct HostStore<'a> {
+    bridge: &'a Phase2dBridge,
+    sim: &'a mut crate::sim::SimState,
+}
+
+impl HostStore<'_> {
+    fn trunk(&mut self, net: u64) -> Option<FormId> {
+        let token = self.bridge.coop_token(net)?;
+        crate::codemod_p2d::ensure_vehicle_trunk(self.bridge, self.sim, token, None)
+    }
+
+    fn contents(&mut self, net: u64) -> Vec<(u32, i32)> {
+        let Some(fid) = self.trunk(net) else { return Vec::new() };
+        let Ok(inv) = self.sim.world.inspect_inventory(fid) else { return Vec::new() };
+        let mut items: Vec<(u32, i32)> = tally(inv.iter()).into_iter().collect();
+        if items.len() > TRUNK_ITEMS_MAX {
+            warn!("vehicle share: the trunk of {net} holds {} stacks; the guests see the first {TRUNK_ITEMS_MAX}", items.len());
+            items.truncate(TRUNK_ITEMS_MAX);
+        }
+        items
+    }
+}
+
+impl TrunkStore for HostStore<'_> {
+    fn has(&mut self, net: u64) -> bool {
+        self.trunk(net).is_some()
+    }
+
+    fn count(&mut self, net: u64, base: u32) -> i32 {
+        let Some(fid) = self.trunk(net) else { return 0 };
+        self.sim.world.item_count(fid, FormId(base)).unwrap_or(0)
+    }
+
+    fn remove(&mut self, net: u64, base: u32, n: i32) -> i32 {
+        if n <= 0 {
+            return 0;
+        }
+        let Some(fid) = self.trunk(net) else { return 0 };
+        self.sim.world.remove_item(fid, FormId(base), n).unwrap_or(0)
+    }
+
+    fn add(&mut self, net: u64, base: u32, n: i32) -> i32 {
+        if n <= 0 {
+            return 0;
+        }
+        let Some(fid) = self.trunk(net) else { return 0 };
+        self.sim.world.add_item(fid, FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
+    }
+}
+
+struct PlayerInventory<'a>(&'a mut crate::sim::SimState);
+
+impl GuestInventory for PlayerInventory<'_> {
+    fn add(&mut self, base: u32, n: i32) -> i32 {
+        if n <= 0 {
+            return 0;
+        }
+        self.0.world.add_item(FormId::PLAYER_REF, FormId(base), n).map_or(0, |added| added.iter().map(|&(_, c)| c).sum())
+    }
+}
+
+fn send_to(tables: &mut Tables, peer: u8, msg: &Msg) {
+    tables.send(u32::from(peer), game::VEHICLES, msg.encode());
+}
+
+fn send_all(tables: &mut Tables, msg: &Msg) {
+    tables.send(game::EVERYONE, game::VEHICLES, msg.encode());
+}
+
+/// The menu shows `container`: its rows read again.
+fn refresh_menu(menu: Option<&mut ActiveMenu>, sim: &mut crate::sim::SimState, container: Option<FormId>) {
+    let Some(m) = menu.and_then(|a| a.0.as_mut()) else { return };
+    let showing = match m.mode {
+        Mode::Container(id) => container.is_none_or(|c| c == id),
+        _ => false,
+    };
+    if showing {
+        if let Err(e) = m.refresh(&mut sim.world) {
+            warn!("vehicle share: the trunk menu could not be read again: {e}");
+        }
+    }
+}
+
+/// The host's own ownership as a guest reads it: the host's player is player 0 there.
+fn for_guests(rec: &CoopVehicle, host_id: u8) -> CoopVehicle {
+    let mut rec = rec.clone();
+    if rec.owner == VehicleOwner::Player {
+        rec.owner = VehicleOwner::CoopPlayer(host_id);
+    }
+    rec
+}
+
+/// A vehicle the host says is this guest's is the player's own here.
+fn for_me(mut rec: CoopVehicle, me: u8) -> CoopVehicle {
+    if rec.owner == VehicleOwner::CoopPlayer(me) {
+        rec.owner = VehicleOwner::Player;
+    }
+    rec
+}
+
+/// The shared vehicles and trunks, each frame (module notes).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync(
+    time: Res<Time>,
+    mut share: ResMut<CoopVehicles>,
+    tables: Option<ResMut<Tables>>,
+    bridge: Option<Res<Phase2dBridge>>,
+    mut sim: Option<ResMut<crate::sim::SimState>>,
+    mut active_menu: Option<ResMut<ActiveMenu>>,
+    mut open_container: MessageWriter<crate::OpenContainer>,
+    state: Res<State<crate::PlayState>>,
+    mut next_state: ResMut<NextState<crate::PlayState>>,
+) {
+    let share = &mut *share;
+    let role = match tables.as_deref() {
+        Some(t) if t.on && t.me.is_some() => {
+            if t.host {
+                Role::Host
+            } else {
+                Role::Guest
+            }
+        }
+        _ => Role::Off,
+    };
+    let (Some(bridge), Some(sim)) = (bridge.as_deref(), sim.as_deref_mut()) else {
+        share.role = role;
+        return;
+    };
+    if role != share.role {
+        match share.role {
+            Role::Guest => leave_guest(share, sim, active_menu.as_deref_mut(), &*state, &mut *next_state),
+            Role::Host => leave_host(share, bridge, sim),
+            Role::Off => {}
+        }
+        share.role = role;
+        share.since = 0.0;
+    }
+    let Some(mut tables) = tables else { return };
+    let dt = time.delta_secs();
+    match role {
+        Role::Host => host_tick(share, &mut *tables, bridge, sim, active_menu.as_deref_mut(), dt),
+        Role::Guest => guest_tick(share, &mut *tables, bridge, sim, active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
+        Role::Off => {}
+    }
+}
+
+fn leave_host(share: &mut CoopVehicles, bridge: &Phase2dBridge, sim: &mut crate::sim::SimState) {
+    let mut store = HostStore { bridge, sim };
+    for peer in share.trunks.peers() {
+        let back = share.trunks.peer_left(&mut store, peer);
+        if back > 0 {
+            info!("vehicle share: co-op ended: {back} units player {} had not received went back into the trunks", peer + 1);
+        }
+    }
+    share.trunks = HostTrunks::default();
+    share.synced.clear();
+    share.sent.clear();
+    share.dents_sent.clear();
+    share.trunk_sent.clear();
+}
+
+fn leave_guest(
+    share: &mut CoopVehicles,
+    sim: &mut crate::sim::SimState,
+    menu: Option<&mut ActiveMenu>,
+    state: &State<crate::PlayState>,
+    next: &mut NextState<crate::PlayState>,
+) {
+    let back = share.guest.link_lost(&mut PlayerInventory(sim));
+    if back > 0 {
+        info!("vehicle share: the link to the host is gone: {back} stored units the host had not taken are back in the inventory");
+    }
+    if let Some(v) = share.view.take() {
+        close_view_menu(menu, v.container, state, next);
+        drop_view(sim, v.container);
+    }
+    share.heard.clear();
+    share.heard_dents.clear();
+    share.missing.clear();
+}
+
+fn host_tick(
+    share: &mut CoopVehicles,
+    tables: &mut Tables,
+    bridge: &Phase2dBridge,
+    sim: &mut crate::sim::SimState,
+    menu: Option<&mut ActiveMenu>,
+    dt: f32,
+) {
+    let me = tables.me.unwrap_or(0);
+    let guests: BTreeSet<u8> = tables.names.keys().copied().filter(|&id| id != me && id != 0).collect();
+    let mut touched = false;
+    {
+        let mut store = HostStore { bridge, sim: &mut *sim };
+        // Guests gone: their unacknowledged takes go back, their unacknowledged stores are
+        // refused (they keep them): nothing made, nothing lost.
+        let known: BTreeSet<u8> = share.synced.iter().copied().chain(share.trunks.peers()).collect();
+        for peer in known.difference(&guests).copied().collect::<Vec<_>>() {
+            share.synced.remove(&peer);
+            let back = share.trunks.peer_left(&mut store, peer);
+            if back > 0 {
+                touched = true;
+                info!("vehicle share: player {} left before its grants arrived: {back} units back in the trunks", peer + 1);
+            }
+        }
+        for (from, _table, blob) in tables.take_actions(game::VEHICLES) {
+            if !guests.contains(&from) {
+                continue;
+            }
+            let Some(msg) = Msg::decode(&blob) else { continue };
+            match msg {
+                Msg::Open { net } => {
+                    if share.trunks.open(&mut store, from, net) {
+                        // Its first contents go with the next send to every viewer.
+                        share.trunk_sent.remove(&net);
+                        info!("vehicle share: player {} opened the trunk of host vehicle {net}", from + 1);
+                    } else {
+                        warn!("vehicle share: player {} opened the trunk of host vehicle {net}, which has none here", from + 1);
+                        send_to(tables, from, &Msg::Trunk { net, items: Vec::new() });
+                    }
+                }
+                Msg::Close { net } => share.trunks.close(from, net),
+                Msg::Take { net, req, base, count } => {
+                    let n = share.trunks.take(&mut store, from, net, req, base, count);
+                    touched |= n > 0;
+                    info!("vehicle share: player {} took {base:#010X} x{n} of {count} from the trunk of host vehicle {net}", from + 1);
+                    send_to(tables, from, &Msg::Granted { req, count: n });
+                }
+                Msg::Put { net, req, base, count } => {
+                    let n = share.trunks.put(&mut store, from, net, req, base, count);
+                    info!("vehicle share: player {} stores {base:#010X} x{n} of {count} in the trunk of host vehicle {net}", from + 1);
+                    send_to(tables, from, &Msg::Granted { req, count: n });
+                }
+                Msg::Ack { req } => {
+                    touched |= share.trunks.ack(&mut store, from, req).is_some();
+                }
+                Msg::Repair { net } => {
+                    if bridge.coop_repair(net) {
+                        info!("vehicle share: player {} repaired host vehicle {net}", from + 1);
+                    }
+                }
+                // The host's own kinds; the guard drops them from a guest.
+                Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+            }
+        }
+        // Every viewer sees each trunk as it is now (the host's own moves included).
+        let watched = share.trunks.watched();
+        for &net in &watched {
+            let items = store.contents(net);
+            if share.trunk_sent.get(&net) != Some(&items) {
+                for peer in share.trunks.viewers(net) {
+                    send_to(tables, peer, &Msg::Trunk { net, items: items.clone() });
+                }
+                share.trunk_sent.insert(net, items);
+            }
+        }
+        share.trunk_sent.retain(|net, _| watched.contains(net));
+    }
+    if touched {
+        // The host's own trunk menu, if open, shows what the guests moved.
+        refresh_menu(menu, sim, None);
+    }
+
+    // The vehicles: new, changed and gone to everyone, all of them to a guest that joined.
+    share.since += dt;
+    share.resend += dt;
+    let fresh: Vec<u8> = guests.iter().copied().filter(|p| !share.synced.contains(p)).collect();
+    if share.since < RECORD_EVERY && fresh.is_empty() {
+        return;
+    }
+    share.since = 0.0;
+    let again = share.resend >= RESEND_EVERY;
+    if again {
+        share.resend = 0.0;
+    }
+    let now = bridge.coop_host_vehicles();
+    let live: BTreeSet<u64> = now.iter().map(|(v, _)| v.net).collect();
+    for (rec, damage) in &now {
+        let rec = for_guests(rec, me);
+        let net = rec.net;
+        for &peer in &fresh {
+            send_to(tables, peer, &Msg::Vehicle(rec.clone()));
+            if !damage.dents.is_empty() {
+                send_to(tables, peer, &Msg::Dents { net, dents: damage.dents.clone() });
+            }
+        }
+        if again || share.sent.get(&net).is_none_or(|old| !old.same_look(&rec)) {
+            send_all(tables, &Msg::Vehicle(rec.clone()));
+            share.sent.insert(net, rec);
+        }
+        let dents_changed = match share.dents_sent.get(&net) {
+            Some(old) => *old != damage.dents || (again && !damage.dents.is_empty()),
+            None => !damage.dents.is_empty(),
+        };
+        if dents_changed {
+            send_all(tables, &Msg::Dents { net, dents: damage.dents.clone() });
+            share.dents_sent.insert(net, damage.dents.clone());
+        }
+    }
+    let gone: Vec<u64> = share.sent.keys().copied().filter(|n| !live.contains(n)).collect();
+    for net in gone {
+        send_all(tables, &Msg::Gone { net });
+        share.sent.remove(&net);
+        share.dents_sent.remove(&net);
+        share.trunk_sent.remove(&net);
+    }
+    share.synced.extend(fresh);
+}
+
+fn apply_host_vehicle(share: &mut CoopVehicles, bridge: &Phase2dBridge, rec: &CoopVehicle) {
+    match bridge.coop_apply_host_vehicle(rec) {
+        CoopBind::Updated | CoopBind::NotGuest => {}
+        CoopBind::NoDefinition => {
+            if share.missing.insert(rec.net) {
+                warn!("vehicle share: the host's {}:{} ({}) has no definition here (is that mod missing or older?): not shown", rec.mod_id, rec.vehicle_key, rec.net);
+            }
+        }
+        bind => {
+            share.missing.remove(&rec.net);
+            info!("vehicle share: the host's {}:{} ({}) stands here as {bind:?}", rec.mod_id, rec.vehicle_key, rec.net);
+            // Its dents, heard before it could stand.
+            if let Some(d) = share.heard_dents.get(&rec.net) {
+                bridge.coop_set_dents(rec.net, d);
+            }
+        }
+    }
+}
+
+fn place_view(sim: &mut crate::sim::SimState, base: u32, name: &str, pos: [f32; 3]) -> Option<FormId> {
+    let base_id = FormId(base);
+    sim.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+        id: base_id,
+        sig: *b"CONT",
+        edid: Some(format!("CoopVehicleTrunkView_{base:08X}")),
+        name: Some(format!("{name} Trunk")),
+        script: None,
+        prompt: None,
+        voice_filter: false,
+        data: fnv_sim::forms::BaseData::Container(fnv_sim::forms::Container {
+            respawns: false,
+            entries: Vec::new(),
+        }),
+    });
+    match sim.world.place(base_id, None, pos, [0.0; 3], 1) {
+        Ok(fid) => {
+            let _ = sim.world.mark_transient_reference(fid);
+            Some(fid)
+        }
+        Err(e) => {
+            warn!("vehicle share: the trunk view could not be placed: {e}");
+            None
+        }
+    }
+}
+
+fn drop_view(sim: &mut crate::sim::SimState, container: FormId) {
+    let _ = sim.world.remove_all_items(container);
+    let _ = sim.world.set_deleted(container, true);
+}
+
+fn set_view(sim: &mut crate::sim::SimState, container: FormId, items: &BTreeMap<u32, i32>) {
+    let _ = sim.world.remove_all_items(container);
+    for (&base, &n) in items {
+        if n > 0 {
+            if let Err(e) = sim.world.add_item(container, FormId(base), n) {
+                warn!("vehicle share: {base:#010X} x{n} of the host's trunk cannot be shown: {e}");
+            }
+        }
+    }
+}
+
+fn close_view_menu(menu: Option<&mut ActiveMenu>, container: FormId, state: &State<crate::PlayState>, next: &mut NextState<crate::PlayState>) {
+    let Some(am) = menu else { return };
+    if am.0.as_ref().is_some_and(|m| matches!(m.mode, Mode::Container(id) if id == container)) {
+        am.0 = None;
+        if *state.get() == crate::PlayState::Menu {
+            next.set(crate::PlayState::Playing);
+        }
+    }
+}
+
+/// A guest: what the player moved in the trunk view since the last frame becomes requests
+/// to the host, and the view is put back as the host has it (module notes).
+fn reconcile_view(share: &mut CoopVehicles, tables: &mut Tables, sim: &mut crate::sim::SimState, menu: Option<&mut ActiveMenu>) {
+    let Some(v) = share.view.as_ref() else { return };
+    let (net, container) = (v.net, v.container);
+    let Ok(inv) = sim.world.inspect_inventory(container) else { return };
+    let now = tally(inv.iter());
+    let changes = moved(&v.baseline, &now);
+    if changes.is_empty() {
+        return;
+    }
+    let baseline = v.baseline.clone();
+    for (base, d) in changes {
+        let req = if d < 0 {
+            // Taken: the menu put the units in the inventory; out again until the host grants them.
+            let n = sim.world.remove_item(FormId::PLAYER_REF, FormId(base), -d).unwrap_or(0);
+            share.guest.take(net, base, n)
+        } else {
+            // Stored: held out of the world until the host takes them.
+            share.guest.put(net, base, d)
+        };
+        if let Some(req) = req {
+            send_to(tables, 0, &req);
+        }
+    }
+    set_view(sim, container, &baseline);
+    refresh_menu(menu, sim, Some(container));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn guest_tick(
+    share: &mut CoopVehicles,
+    tables: &mut Tables,
+    bridge: &Phase2dBridge,
+    sim: &mut crate::sim::SimState,
+    mut menu: Option<&mut ActiveMenu>,
+    open: &mut MessageWriter<crate::OpenContainer>,
+    (state, next): (&State<crate::PlayState>, &mut NextState<crate::PlayState>),
+    dt: f32,
+) {
+    let me = tables.me.unwrap_or(0);
+    // 1. The player's moves in the view, before the host's word puts the view back.
+    reconcile_view(share, tables, sim, menu.as_deref_mut());
+
+    // 2. The host's word.
+    for (from, _table, blob) in tables.take_actions(game::VEHICLES) {
+        if from != 0 {
+            continue;
+        }
+        let Some(msg) = Msg::decode(&blob) else { continue };
+        match msg {
+            Msg::Vehicle(rec) => {
+                let rec = for_me(rec, me);
+                apply_host_vehicle(share, bridge, &rec);
+                share.heard.insert(rec.net, rec);
+            }
+            Msg::Gone { net } => {
+                share.heard.remove(&net);
+                share.heard_dents.remove(&net);
+                share.missing.remove(&net);
+                if bridge.coop_remove_host_vehicle(net) {
+                    info!("vehicle share: the host's vehicle {net} is gone");
+                }
+            }
+            Msg::Dents { net, dents } => {
+                bridge.coop_set_dents(net, &dents);
+                share.heard_dents.insert(net, dents);
+            }
+            Msg::Trunk { net, items } => {
+                let Some(v) = share.view.as_mut().filter(|v| v.net == net) else { continue };
+                v.baseline = items.into_iter().collect();
+                let (container, baseline) = (v.container, v.baseline.clone());
+                set_view(sim, container, &baseline);
+                refresh_menu(menu.as_deref_mut(), sim, Some(container));
+            }
+            Msg::Granted { req, count } => {
+                if let Some(ack) = share.guest.granted(&mut PlayerInventory(sim), req, count) {
+                    send_to(tables, 0, &ack);
+                }
+                info!("vehicle share: the host answered request {req}: {count} granted");
+                refresh_menu(menu.as_deref_mut(), sim, share.view.as_ref().map(|v| v.container));
+            }
+            Msg::Open { .. } | Msg::Close { .. } | Msg::Take { .. } | Msg::Put { .. } | Msg::Ack { .. } | Msg::Repair { .. } => {}
+        }
+    }
+
+    // 3. The host's vehicles again now and then (module notes).
+    share.since += dt;
+    if share.since >= REBIND_EVERY {
+        share.since = 0.0;
+        let recs: Vec<CoopVehicle> = share.heard.values().cloned().collect();
+        for rec in &recs {
+            apply_host_vehicle(share, bridge, rec);
+        }
+    }
+
+    // 4. The local mod's trunk opens and repairs: the host's to answer.
+    for net in bridge.take_guest_trunk_requests() {
+        if let Some(v) = share.view.as_ref().filter(|v| v.net == net) {
+            if *state.get() == crate::PlayState::Playing {
+                open.write(crate::OpenContainer { container: v.container.0 });
+            }
+            continue;
+        }
+        if let Some(v) = share.view.take() {
+            send_to(tables, 0, &Msg::Close { net: v.net });
+            close_view_menu(menu.as_deref_mut(), v.container, state, next);
+            drop_view(sim, v.container);
+        }
+        let Some((base, name, pos)) = bridge.coop_trunk_view(net) else { continue };
+        let Some(container) = place_view(sim, base, &name, pos) else { continue };
+        info!("vehicle share: opening the host's trunk of vehicle {net}");
+        share.view = Some(View { net, container, baseline: BTreeMap::new(), shown: false, age: 0.0 });
+        send_to(tables, 0, &Msg::Open { net });
+        if *state.get() == crate::PlayState::Playing {
+            open.write(crate::OpenContainer { container: container.0 });
+        }
+    }
+    for net in bridge.take_guest_repair_requests() {
+        send_to(tables, 0, &Msg::Repair { net });
+    }
+
+    // 5. A view the player closed, or whose vehicle is gone, ends.
+    let done = match share.view.as_mut() {
+        Some(v) => {
+            let showing = menu
+                .as_deref()
+                .and_then(|a| a.0.as_ref())
+                .is_some_and(|m| matches!(m.mode, Mode::Container(id) if id == v.container));
+            v.age += dt;
+            v.shown |= showing;
+            let gone = bridge.coop_token(v.net).is_none();
+            (v.shown && !showing) || (!v.shown && v.age > VIEW_OPEN_WAIT) || gone
+        }
+        None => false,
+    };
+    if done {
+        if let Some(v) = share.view.take() {
+            send_to(tables, 0, &Msg::Close { net: v.net });
+            close_view_menu(menu.as_deref_mut(), v.container, state, next);
+            drop_view(sim, v.container);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Trunks as counts, for the host's side.
+    #[derive(Default)]
+    struct Trunks(BTreeMap<(u64, u32), i32>, BTreeSet<u64>);
+
+    impl Trunks {
+        fn with(net: u64, items: &[(u32, i32)]) -> Self {
+            let mut t = Trunks::default();
+            t.1.insert(net);
+            for &(b, n) in items {
+                t.0.insert((net, b), n);
+            }
+            t
+        }
+        fn total(&self, base: u32) -> i32 {
+            self.0.iter().filter(|((_, b), _)| *b == base).map(|(_, n)| *n).sum()
+        }
+    }
+
+    impl TrunkStore for Trunks {
+        fn has(&mut self, net: u64) -> bool {
+            self.1.contains(&net)
+        }
+        fn count(&mut self, net: u64, base: u32) -> i32 {
+            self.0.get(&(net, base)).copied().unwrap_or(0)
+        }
+        fn remove(&mut self, net: u64, base: u32, n: i32) -> i32 {
+            let have = self.0.entry((net, base)).or_insert(0);
+            let out = n.min(*have).max(0);
+            *have -= out;
+            out
+        }
+        fn add(&mut self, net: u64, base: u32, n: i32) -> i32 {
+            if !self.1.contains(&net) {
+                return 0;
+            }
+            *self.0.entry((net, base)).or_insert(0) += n;
+            n
+        }
+    }
+
+    /// A guest's inventory as counts.
+    #[derive(Default)]
+    struct Pack(BTreeMap<u32, i32>);
+
+    impl GuestInventory for Pack {
+        fn add(&mut self, base: u32, n: i32) -> i32 {
+            *self.0.entry(base).or_insert(0) += n;
+            n
+        }
+    }
+
+    impl Pack {
+        fn count(&self, base: u32) -> i32 {
+            self.0.get(&base).copied().unwrap_or(0)
+        }
+        fn remove(&mut self, base: u32, n: i32) -> i32 {
+            let have = self.0.entry(base).or_insert(0);
+            let out = n.min(*have);
+            *have -= out;
+            out
+        }
+    }
+
+    const NET: u64 = 0x0000_0001_0000_000C;
+    const STIMPAK: u32 = 0x0001_5169;
+
+    /// The host side of one guest request, over the wire both ways.
+    fn host_answers(host: &mut HostTrunks, trunks: &mut Trunks, peer: u8, req: Msg) -> Msg {
+        let req = Msg::decode(&req.encode()).expect("request parses");
+        let answer = match req {
+            Msg::Take { net, req, base, count } => Msg::Granted { req, count: host.take(trunks, peer, net, req, base, count) },
+            Msg::Put { net, req, base, count } => Msg::Granted { req, count: host.put(trunks, peer, net, req, base, count) },
+            other => panic!("not a transfer: {other:?}"),
+        };
+        Msg::decode(&answer.encode()).expect("answer parses")
+    }
+
+    fn granted(m: &Msg) -> (u32, i32) {
+        match *m {
+            Msg::Granted { req, count } => (req, count),
+            ref other => panic!("not a grant: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn every_message_round_trips_and_bad_ones_are_refused() {
+        let vehicle = CoopVehicle {
+            net: NET,
+            mod_id: "moto-test".into(),
+            vehicle_key: "highwayman".into(),
+            pos: [23220.0, -35010.0, 6985.0],
+            rot: [0.0, 0.0, 0.17, 0.98],
+            owner: VehicleOwner::Npc(0xFE7F_8000),
+            engine_stage: 1,
+            armor_tier: 2,
+            storage_tier: 3,
+            bobble_asset: Some("assets/meshes/bobble_ranger.glb".into()),
+            bobble_marker: Some("dash_bobble".into()),
+            paint: Some(VehiclePaintSpec { rgb: [200, 10, 10], stage: 2, material: "highwayman_atlas".into(), dir: "assets/textures-paint-highwayman".into() }),
+        };
+        let msgs = vec![
+            Msg::Vehicle(vehicle.clone()),
+            Msg::Vehicle(CoopVehicle { paint: None, bobble_asset: None, bobble_marker: None, owner: VehicleOwner::CoopPlayer(0), ..vehicle.clone() }),
+            Msg::Gone { net: NET },
+            Msg::Dents { net: NET, dents: vec![Dent { local_pos: [0.0, 84.0, 0.0], normal_local: [0.0, 1.0, 0.0], radius: 30.0, depth: 3.0 }] },
+            Msg::Trunk { net: NET, items: vec![(STIMPAK, 5), (0x0000_000F, 250)] },
+            Msg::Granted { req: 7, count: 0 },
+            Msg::Open { net: NET },
+            Msg::Close { net: NET },
+            Msg::Take { net: NET, req: 1, base: STIMPAK, count: 3 },
+            Msg::Put { net: NET, req: 2, base: STIMPAK, count: 2 },
+            Msg::Ack { req: 2 },
+            Msg::Repair { net: NET },
+        ];
+        for m in msgs {
+            let blob = m.encode();
+            assert!(blob.len() <= 1024, "{m:?} fits an action");
+            assert_eq!(Msg::decode(&blob), Some(m.clone()), "{m:?}");
+            assert_eq!(Msg::decode(&blob[..blob.len() - 1]), None, "cut short: {m:?}");
+        }
+        assert_eq!(Msg::decode(&[]), None);
+        assert_eq!(Msg::decode(&Msg::Take { net: NET, req: 1, base: STIMPAK, count: 0 }.encode()), None, "nothing to take");
+        assert_eq!(Msg::decode(&Msg::Open { net: 0 }.encode()), None, "no vehicle");
+        let far = Msg::Vehicle(CoopVehicle { pos: [0.0, 0.0, -470_000.0], ..vehicle });
+        assert_eq!(Msg::decode(&far.encode()), None, "out of the world");
+        assert!(Msg::Granted { req: 1, count: 1 }.from_host());
+        assert!(!Msg::Take { net: NET, req: 1, base: STIMPAK, count: 1 }.from_host());
+    }
+
+    #[test]
+    fn a_guest_take_is_granted_what_is_there_and_added_only_on_the_grant() {
+        let mut trunks = Trunks::with(NET, &[(STIMPAK, 2)]);
+        let mut host = HostTrunks::default();
+        let mut guest = GuestTrunks::default();
+        let mut pack = Pack::default();
+        assert!(host.open(&mut trunks, 1, NET));
+        let req = guest.take(NET, STIMPAK, 5).unwrap();
+        assert_eq!(pack.count(STIMPAK), 0, "nothing before the grant");
+        let answer = host_answers(&mut host, &mut trunks, 1, req);
+        let (req, n) = granted(&answer);
+        assert_eq!(n, 2, "a take of 5 gets the 2 there");
+        assert_eq!(trunks.count(NET, STIMPAK), 0);
+        let ack = guest.granted(&mut pack, req, n).expect("acknowledged");
+        assert_eq!(pack.count(STIMPAK), 2);
+        assert_eq!(host.ack(&mut trunks, 1, match ack { Msg::Ack { req } => req, _ => unreachable!() }), Some(NET));
+        assert_eq!(host.waiting_for(1), 0);
+        assert_eq!(trunks.total(STIMPAK) + pack.count(STIMPAK), 2, "conserved");
+        // A trunk it never opened gives nothing.
+        let mut other = Trunks::with(NET + 1, &[(STIMPAK, 4)]);
+        assert_eq!(host.take(&mut other, 1, NET + 1, 99, STIMPAK, 1), 0);
+    }
+
+    #[test]
+    fn a_guest_store_goes_in_on_the_acknowledgement_and_a_refusal_comes_back() {
+        let mut trunks = Trunks::with(NET, &[]);
+        let mut host = HostTrunks::default();
+        let mut guest = GuestTrunks::default();
+        let mut pack = Pack(BTreeMap::from([(STIMPAK, 5)]));
+        host.open(&mut trunks, 2, NET);
+        // The menu moved 3 into the view: held out of the world.
+        let held = pack.remove(STIMPAK, 3);
+        let req = guest.put(NET, STIMPAK, held).unwrap();
+        let (req, n) = granted(&host_answers(&mut host, &mut trunks, 2, req));
+        assert_eq!(n, 3);
+        assert_eq!(trunks.count(NET, STIMPAK), 0, "not in before the acknowledgement");
+        let ack = guest.granted(&mut pack, req, n).unwrap();
+        let Msg::Ack { req } = ack else { unreachable!() };
+        host.ack(&mut trunks, 2, req);
+        assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 2));
+        // A store into a trunk it does not view is refused whole and given back.
+        host.close(2, NET);
+        let held = pack.remove(STIMPAK, 2);
+        let req = guest.put(NET, STIMPAK, held).unwrap();
+        let (req, n) = granted(&host_answers(&mut host, &mut trunks, 2, req));
+        assert_eq!(n, 0);
+        assert_eq!(guest.granted(&mut pack, req, n), None, "nothing to acknowledge");
+        assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 2));
+        assert_eq!(guest.waiting(), 0);
+    }
+
+    #[test]
+    fn two_guests_taking_the_last_item_at_once_leave_it_with_exactly_one() {
+        let mut trunks = Trunks::with(NET, &[(STIMPAK, 1)]);
+        let mut host = HostTrunks::default();
+        let (mut g1, mut g2) = (GuestTrunks::default(), GuestTrunks::default());
+        let (mut p1, mut p2) = (Pack::default(), Pack::default());
+        host.open(&mut trunks, 1, NET);
+        host.open(&mut trunks, 2, NET);
+        // Both asked before either answer came back.
+        let r1 = g1.take(NET, STIMPAK, 1).unwrap();
+        let r2 = g2.take(NET, STIMPAK, 1).unwrap();
+        let a1 = host_answers(&mut host, &mut trunks, 1, r1);
+        let a2 = host_answers(&mut host, &mut trunks, 2, r2);
+        let (q1, n1) = granted(&a1);
+        let (q2, n2) = granted(&a2);
+        assert_eq!(n1 + n2, 1, "exactly one gets it");
+        if let Some(Msg::Ack { req }) = g1.granted(&mut p1, q1, n1) {
+            host.ack(&mut trunks, 1, req);
+        }
+        if let Some(Msg::Ack { req }) = g2.granted(&mut p2, q2, n2) {
+            host.ack(&mut trunks, 2, req);
+        }
+        assert_eq!(p1.count(STIMPAK) + p2.count(STIMPAK), 1);
+        assert_eq!(trunks.total(STIMPAK), 0);
+        // The same request again is not granted twice.
+        let mut again = Trunks::with(NET, &[(STIMPAK, 3)]);
+        let mut h = HostTrunks::default();
+        h.open(&mut again, 1, NET);
+        assert_eq!(h.take(&mut again, 1, NET, 5, STIMPAK, 1), 1);
+        assert_eq!(h.take(&mut again, 1, NET, 5, STIMPAK, 1), 0);
+    }
+
+    #[test]
+    fn a_link_lost_between_request_and_grant_makes_and_loses_nothing() {
+        // A take the host granted, the grant never arriving.
+        let mut trunks = Trunks::with(NET, &[(STIMPAK, 3)]);
+        let mut host = HostTrunks::default();
+        let mut guest = GuestTrunks::default();
+        let mut pack = Pack::default();
+        host.open(&mut trunks, 1, NET);
+        let req = guest.take(NET, STIMPAK, 2).unwrap();
+        let (_, n) = granted(&host_answers(&mut host, &mut trunks, 1, req));
+        assert_eq!((n, trunks.count(NET, STIMPAK)), (2, 1));
+        assert_eq!(host.peer_left(&mut trunks, 1), 2, "the host puts the take back");
+        assert_eq!(guest.link_lost(&mut pack), 0);
+        assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 0));
+
+        // A store the host granted, the grant never arriving.
+        let mut pack = Pack(BTreeMap::from([(STIMPAK, 4)]));
+        host.open(&mut trunks, 1, NET);
+        let held = pack.remove(STIMPAK, 4);
+        let req = guest.put(NET, STIMPAK, held).unwrap();
+        let (_, n) = granted(&host_answers(&mut host, &mut trunks, 1, req));
+        assert_eq!(n, 4);
+        assert_eq!(host.peer_left(&mut trunks, 1), 0, "a store not acknowledged is refused");
+        assert_eq!(guest.link_lost(&mut pack), 4, "the guest gives its held units back");
+        assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 4));
+
+        // A request that never reached the host.
+        let held = pack.remove(STIMPAK, 1);
+        guest.put(NET, STIMPAK, held).unwrap();
+        guest.take(NET, STIMPAK, 1).unwrap();
+        assert_eq!(guest.link_lost(&mut pack), 1);
+        assert_eq!((trunks.count(NET, STIMPAK), pack.count(STIMPAK)), (3, 4));
+        assert_eq!(host.peers().len(), 0);
+    }
+
+    #[test]
+    fn what_the_player_moved_in_the_view_reads_as_takes_and_stores() {
+        let before = BTreeMap::from([(STIMPAK, 5), (0x0F, 100)]);
+        let now = BTreeMap::from([(STIMPAK, 2), (0x0F, 100), (0x1234, 1)]);
+        assert_eq!(moved(&before, &now), vec![(0x1234, 1), (STIMPAK, -3)]);
+        assert!(moved(&before, &before).is_empty());
+    }
+}

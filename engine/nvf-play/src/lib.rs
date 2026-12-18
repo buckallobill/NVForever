@@ -80,6 +80,7 @@ pub mod coop_subtitles;
 pub mod coop_social;
 pub mod coop_tables;
 pub mod coop_vehicle_seats;
+pub mod coop_vehicles;
 pub mod coop_party;
 pub mod darts_foes;
 pub mod match_lobby;
