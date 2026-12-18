@@ -1624,6 +1624,12 @@ impl PhysWorld {
                 total_impulse += drag_dir * (aero_f * dt);
             }
 
+            // [owner-feel 12-17] Extra gravity while no wheel touches: jumps land instead of
+            // floating (the "flying" feel of arcade bikes). Real gravity on the ground.
+            if is_wheeled && grounded_count == 0 && !wheels.is_empty() {
+                total_impulse += Vector::new(0.0, 0.0, -AIR_EXTRA_GRAVITY * mass * gravity_mps2 * dt);
+            }
+
             // Anti-roll bar for multi-wheel vehicles.
             if matches!(drive_kind, DriveKind::Wheeled) && wheels.len() >= 2 && tuning.anti_roll > 0.0 {
                 for i in 0..wheels.len() {
@@ -2165,6 +2171,9 @@ impl PhysWorld {
 
 /// Offsets (share of the wheel radius, along the chassis forward axis) of the extra
 /// front/back ground probes each wheel casts besides its centre ray.
+/// Extra gravity (times g) on a wheeled vehicle with no wheel on the ground.
+const AIR_EXTRA_GRAVITY: f32 = 0.7;
+
 const WHEEL_PROBE_SHARES: [f32; 4] = [-0.75, -0.4, 0.4, 0.75];
 
 /// Pick the ground hit the round tyre meets first. A probe `dx` ahead of the wheel centre

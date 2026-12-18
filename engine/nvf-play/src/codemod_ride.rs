@@ -102,6 +102,8 @@ const AIR_MAX_ROLL_RATE: f32 = 180.0_f32.to_radians();
 const AIR_ROLL_DAMPING: f32 = 0.8;
 /// Air steering (roll/yaw) only starts after this long off the ground, so road hops ignore it.
 const AIR_CONTROL_DELAY: f32 = 0.45;
+/// Gravity multiplier while both wheels are off the ground.
+const AIR_GRAVITY_SCALE: f32 = 1.7;
 /// Sideways stick below this does nothing in the air.
 const AIR_STEER_DEADZONE: f32 = 0.25;
 /// Roll damping (1/s) during a brief hop, before air control starts.
@@ -2318,7 +2320,9 @@ impl Suspension {
         };
         for _ in 0..steps {
             let comp = self.compression(road, *z, up);
-            let mut accel = -gravity;
+            // [owner-feel 12-17] Heavier fall with both wheels off the ground, so jumps land
+            // instead of floating.
+            let mut accel = if comp == [0.0; 2] { -gravity * AIR_GRAVITY_SCALE } else { -gravity };
             let rel_vz = self.vz - road_vz;
             for i in 0..2 {
                 if comp[i] > 0.0 {
