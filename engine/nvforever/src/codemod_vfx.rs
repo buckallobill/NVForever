@@ -1113,6 +1113,7 @@ pub fn drive_vfx(
                                                     peg_r: named.get("peg_r").map(|n| n.0),
                                                     wheel_f: named.get("wheel_f").map(|n| n.0),
                                                     wheel_r: named.get("wheel_r").map(|n| n.0),
+                                                    stand: named.get("kickstand").copied(),
                                                     display_name: named.keys().find_map(|k| {
                                                         k.strip_prefix("display_name:")
                                                             .map(str::trim)

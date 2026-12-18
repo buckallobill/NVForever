@@ -180,7 +180,12 @@ pub fn install(lua: &Lua) -> Result<()> {
             ))
         })?,
     )?;
-    if nvforever_codemod::codemod::api_version() == "0.2" {
+    // script.call (engine functions by name) stays open from API 0.2 up: mods on 0.3
+    // still need it for SetVehiclePaint and the other engine-side calls.
+    if matches!(
+        nvforever_codemod::codemod::api_version().as_str(),
+        "0.2" | "0.3" | "0.3.1"
+    ) {
         script_tbl.set(
             "call",
             lua.create_function(
