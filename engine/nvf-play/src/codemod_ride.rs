@@ -5241,8 +5241,8 @@ mod tests {
         // Coming down from a wheelie nose-high on a bump (owner's 50.2 deg) is absorbed.
         assert!(!landing_throws_rider(&land(50.2, 15.1), 150.0));
         // A small hop landed badly still crashes.
-        assert!(landing_throws_rider(&land(65.0, 10.0), 120.0));
-        assert!(landing_throws_rider(&land(5.0, 60.0), 120.0));
+        assert!(landing_throws_rider(&land(75.0, 10.0), 120.0));
+        assert!(landing_throws_rider(&land(5.0, 70.0), 120.0));
         // Clean landings forgive a hard fall (owner's 12-17 clip: level landing at 1089 u/s).
         assert!(!landing_throws_rider(&land(10.0, 5.0), 800.0));
         assert!(!landing_throws_rider(&land(0.3, 6.1), 1089.0));
@@ -6792,15 +6792,15 @@ mod tests {
         assert!(crash.push_dir[2] > 0.5);
         assert!(crash.angvel[1] > 0.0);
         assert!(crash.throw_dir[0] > 0.99 && crash.throw_dir[1].abs() < 0.05);
-        // Downed bike tips onto the leaned right side and fall-damage message was emitted.
+        // Downed bike tips onto the leaned right side. A 600 u/s crash is under the damage
+        // ramp (CRASH_IMPACT_SPEED, owner 12-17), so no fall-damage message.
         assert!(world.resource::<RideToggle>().downed[&root].target_lean < 0.0);
         let falls: Vec<Fell> = world
             .resource::<Messages<Fell>>()
             .iter_current_update_messages()
             .copied()
             .collect();
-        assert_eq!(falls.len(), 1);
-        assert_eq!(falls[0].actor, FormId::PLAYER_REF);
+        assert!(falls.is_empty());
         // FOV restores cleanly once unmounted.
         let mut proj = Projection::Perspective(PerspectiveProjection {
             fov: 1.0 + FOV_GAIN,
@@ -8020,12 +8020,12 @@ mod tests {
         assert!(!out.landing_crash);
         assert!(out.landing_kick > 0.0 && out.landing_rate > LAND_SOFT_PITCH_RATE);
 
-        // Landing > 7 rad/s crashes.
+        // Landing > LAND_CRASH_PITCH_RATE (11 rad/s since 12-17) crashes.
         let mut s2 = Suspension::default();
         let mut z2 = 0.0;
         s2.force_wheelie(&mut z2, 0.08);
         s2.peak_rel_pitch = 0.35;
-        s2.pitch_rate = -8.0;
+        s2.pitch_rate = -12.5;
         let out2 = s2.step_with_pitch(
             &mut z2,
             [Some(0.0); 2],
