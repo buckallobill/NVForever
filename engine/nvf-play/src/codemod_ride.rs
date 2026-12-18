@@ -100,6 +100,17 @@ const AIR_YAW_DAMPING: f32 = 0.8;
 const AIR_ROLL_ACCEL: f32 = 4.5;
 const AIR_MAX_ROLL_RATE: f32 = 180.0_f32.to_radians();
 const AIR_ROLL_DAMPING: f32 = 0.8;
+/// Air steering (roll/yaw) only starts after this long off the ground, so road hops ignore it.
+const AIR_CONTROL_DELAY: f32 = 0.45;
+/// Sideways stick below this does nothing in the air.
+const AIR_STEER_DEADZONE: f32 = 0.25;
+/// Roll damping (1/s) during a brief hop, before air control starts.
+const SHORT_HOP_ROLL_DAMPING: f32 = 6.0;
+/// Ground snap: if the road just falls away (the drop needs less than this change in
+/// vertical speed, game units/s, ~1.7 m/s, and is under `SNAP_MAX_GAP` units) the bike
+/// follows it instead of hopping off every terrain facet edge going downhill.
+const SNAP_MAX_DV: f32 = 120.0;
+const SNAP_MAX_GAP: f32 = 12.0;
 const AIR_LAND_MAX_PITCH: f32 = 25.0_f32.to_radians();
 const AIR_LAND_MAX_LEAN: f32 = 20.0_f32.to_radians();
 const AIR_LAND_MAX_YAW: f32 = 45.0_f32.to_radians();
@@ -563,6 +574,8 @@ struct Mount {
     flight_yaw: Option<f32>,
     air_start_pitch: f32,
     air_flips: u32,
+    /// Seconds the bike has been off the ground in the current hop.
+    air_elapsed: f32,
     air_yaw_rate: f32,
     fp_air_pitch: f32,
     wheel_spin: [f32; 2],
@@ -829,6 +842,12 @@ impl Chase {
 // against the world like `Chase::clip_camera` and eased smoothly.
 const CRASH_CAM_BACK: f32 = 4.0 * 70.0;
 const CRASH_CAM_UP: f32 = 1.5 * 70.0;
+/// Height above the crash camera from which a ray looks down for the ground under it.
+const CRASH_CAM_GROUND_PROBE: f32 = 200.0;
+/// Extra gap kept between the crash camera's lens sphere and the ground.
+const CRASH_CAM_GROUND_CLEARANCE: f32 = 6.0;
+/// Most the ground check lifts the crash camera in one frame (game units).
+const CRASH_CAM_MAX_GROUND_LIFT: f32 = 120.0;
 const CRASH_CAM_PIVOT_UP: f32 = 18.0;
 const CRASH_CAM_RADIUS: f32 = 10.0;
 const CRASH_CAM_PULL_IN_TAU: f32 = 0.035;
@@ -967,6 +986,25 @@ impl CrashCamera {
                 if safe < ease_len {
                     out_pos =
                         space::to_bevy((origin + ease_delta * (safe / ease_len)).to_array());
+                }
+            }
+        }
+        // The sphere sweep can slip under sloped terrain; keep the lens above the ground
+        // under it with a straight-down ray (rays always see the heightfield).
+        {
+            let eye = Vec3::from_array(space::to_game(out_pos));
+            let filter = self.filter(phys);
+            let probe_top = eye + Vec3::Z * CRASH_CAM_GROUND_PROBE;
+            if let Some(hit) = phys.world.queries_no_hitvol().ray(
+                probe_top.to_array(),
+                [0.0, 0.0, -1.0],
+                2.0 * CRASH_CAM_GROUND_PROBE,
+                &filter,
+            ) {
+                let min_z = hit.point[2] + CRASH_CAM_RADIUS + CRASH_CAM_GROUND_CLEARANCE;
+                // A big rise means the ray met a roof or bridge deck above, not the ground.
+                if eye.z < min_z && min_z - eye.z <= CRASH_CAM_MAX_GROUND_LIFT {
+                    out_pos = space::to_bevy(eye.with_z(min_z).to_array());
                 }
             }
         }
@@ -1484,6 +1522,16 @@ fn airborne_motion(speed: f32, controls: RideControls, top: f32, dt: f32) -> (f3
     )
 }
 
+/// In the air the stick's stronger axis wins: pushing forward/back only pitches, and the
+/// sideways part a thumb always adds does not roll the bike. A clear sideways push still steers.
+fn air_steer_from_stick(steer: f32, weight_shift: f32) -> f32 {
+    if steer.abs() < AIR_STEER_DEADZONE || steer.abs() < weight_shift.abs() {
+        0.0
+    } else {
+        steer
+    }
+}
+
 fn step_air_angles(yaw: &mut f32, yaw_rate: &mut f32, bank: &mut Bank, steer: f32, dt: f32) {
     let dt = dt.clamp(0.0, MAX_DT);
     let steer = steer.clamp(-1.0, 1.0);
@@ -1990,6 +2038,7 @@ impl Suspension {
         let half_wb_u = self.half_wheelbase_u();
         let g_m = (gravity / UNITS_PER_M).max(0.1);
         let up = (self.pitch.cos() * input.lean.cos()).max(0.25);
+        let was_grounded = !self.airborne();
         self.comp = self.compression(road, *z, up);
         let span = (2.0 * half_wb_u * self.pitch.cos()).max(1.0);
         if !self.airborne() {
@@ -2287,6 +2336,25 @@ impl Suspension {
         }
         *z = z.max(min_z).max(floor);
         self.comp = self.compression(road, *z, up);
+        if was_grounded && self.airborne() {
+            if let [Some(f), Some(r)] = road {
+                let rise = half_wb_u * self.pitch.sin();
+                let need = |h: f32, axle: f32, sag: f32| -(sag + (h - axle) / up) * up;
+                let gap = need(f, *z + rise, SAG[0]).min(need(r, *z - rise, SAG[1]));
+                let grade = (f - r).atan2(span);
+                let road_vz_now = input.speed * grade.tan();
+                if gap > 0.0
+                    && gap <= SNAP_MAX_GAP
+                    && grade.abs() <= MAX_GRADE_ANGLE
+                    && self.vz - road_vz_now <= SNAP_MAX_DV
+                    && self.vz <= road_vz_now + SNAP_MAX_DV
+                {
+                    *z -= gap + 0.01;
+                    self.vz = self.vz.min(road_vz_now);
+                    self.comp = self.compression(road, *z, up);
+                }
+            }
+        }
         outcome
     }
 }
@@ -3706,10 +3774,20 @@ fn drive(
         if m.suspension.airborne() {
             // No tyre forces in flight, including drag and braking.
             let (distance, _) = airborne_motion(m.speed, controls, top, dt);
-            step_air_angles(&mut m.yaw, &mut m.air_yaw_rate, &mut m.bank, controls.steer, dt);
+            // A brief hop (a bump, a dip downhill) is not a jump: steering does not roll or
+            // yaw the bike in it, and roll carried from the road settles instead of growing.
+            m.air_elapsed += dt;
+            let air_steer = if m.air_elapsed < AIR_CONTROL_DELAY {
+                m.bank.velocity *= (-SHORT_HOP_ROLL_DAMPING * dt).exp();
+                0.0
+            } else {
+                air_steer_from_stick(controls.steer, controls.weight_shift)
+            };
+            step_air_angles(&mut m.yaw, &mut m.air_yaw_rate, &mut m.bank, air_steer, dt);
             let heading = *m.flight_yaw.get_or_insert(old);
             m.pos += Vec3::new(heading.cos(), heading.sin(), 0.0) * distance;
         } else {
+            m.air_elapsed = 0.0;
             m.flight_yaw = None;
             let gravity = phys.as_deref().map_or(686.0, |p| p.world.params.gravity);
             let mut drive_controls = controls;
@@ -4798,6 +4876,7 @@ fn mount(
         flight_yaw: None,
         air_start_pitch: pitch,
         air_flips: 0,
+        air_elapsed: 0.0,
         air_yaw_rate: 0.0,
         fp_air_pitch: 0.0,
         suspension: ride.parked.remove(&root).unwrap_or(Suspension {
@@ -8484,4 +8563,13 @@ mod tests {
             s2.rel_pitch().to_degrees()
         );
     }
+
+    #[test]
+    fn forward_stick_in_the_air_pitches_without_rolling() {
+        assert_eq!(air_steer_from_stick(0.4, 0.9), 0.0);
+        assert_eq!(air_steer_from_stick(-0.2, 0.0), 0.0);
+        assert_eq!(air_steer_from_stick(0.8, 0.3), 0.8);
+        assert_eq!(air_steer_from_stick(-1.0, 0.0), -1.0);
+    }
+
 }
