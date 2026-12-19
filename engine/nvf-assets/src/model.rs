@@ -2291,15 +2291,29 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
     };
 
-    let placed_cloth = PLACED.iter().find(|(reviewed, _)| *reviewed == path)
-        .filter(|_| base_mesh(&game, path))
-        .filter(|_| {
-            let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| {
-                !dec.blocks[o.block].as_ref().is_ok_and(|s| s.block_ref("skin_instance").is_none())
-            });
-            static_cloth_source(file.blocks.iter().map(|b| b.type_name.as_str()), has_skin)
-        })
-        .map(|&(_, kind)| kind);
+    let listed = PLACED.iter().find(|(reviewed, _)| *reviewed == path);
+    let from_base = listed.is_some() && base_mesh(&game, path);
+    let static_source = listed.is_some() && {
+        let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| {
+            !dec.blocks[o.block].as_ref().is_ok_and(|s| s.block_ref("skin_instance").is_none())
+        });
+        static_cloth_source(file.blocks.iter().map(|b| b.type_name.as_str()), has_skin)
+    };
+    let placed_cloth = listed.filter(|_| from_base && static_source).map(|&(_, kind)| kind);
+    if placed_cloth.is_none() {
+        let lower = path.to_ascii_lowercase();
+        if listed.is_some() || ["tent", "banner", "flag"].iter().any(|k| lower.contains(*k)) {
+            static TOLD: std::sync::Mutex<Option<HashSet<String>>> = std::sync::Mutex::new(None);
+            if TOLD.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert_with(HashSet::new).insert(path.to_string()) {
+                let why = match (listed.is_some(), from_base, static_source) {
+                    (false, _, _) => "path is not in the placed-cloth list",
+                    (_, false, _) => "mesh does not come from Fallout - Meshes.bsa",
+                    _ => "model has skin, controllers or sequences (static_cloth_source)",
+                };
+                bevy::log::info!("cloth: model {path}: no placed cloth support: {why}");
+            }
+        }
+    }
     let mut out = PreparedModel {
         placed_cloth,
         extra_data: Arc::new(crate::NifExtraData::from_decoded(&file, &dec)),

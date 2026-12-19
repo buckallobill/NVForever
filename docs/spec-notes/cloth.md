@@ -34,3 +34,11 @@ Publish capped translations against the rigid rest binding, with a tent cap of
 four model units or three percent of the span, whichever is smaller. Scaled
 placements also cap at four world units. Keep the original collision and
 restore the draw when it leaves the shared cloth budget.
+
+[design] A run must prove what cloth did. Worn shapes log one line each: rigged with
+the simulated bone count, or rejected with the reason; a rejected outfit region also
+logs the counts the region finder saw (drawn vertices, vertices clear of the legs,
+regions, the biggest one's depth, support and free hem, the fitted leg radii). Placed
+candidates log the first of each step or skip (offered, not an ordinary exterior draw,
+terrain-blend shape, no bounds yet, outside range or view, hidden, draw mesh changed)
+and, per prepared shape and support kind, one rigged or rejected line.
