@@ -8172,7 +8172,6 @@ mod tests {
         for (bp, upper) in [(3, true), (5, true), (3000, true), (6000, true), (4, false), (6, false), (0, false), (1000, false)] {
             assert_eq!(is_upper_arm_part(bp), upper, "{bp}");
         }
-        }
     }
 
     #[test]
