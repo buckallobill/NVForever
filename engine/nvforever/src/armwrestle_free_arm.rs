@@ -174,11 +174,17 @@ pub(crate) const SPLAY: f32 = 20.0 * std::f32::consts::PI / 180.0;
 /// The spread thumb's first segment, radians from the fingers' direction towards the thumb's
 /// side [design: the owner's drawing: leaving the palm's side diagonally, about 45 degrees up
 /// and out on the screen, towards the fingers rather than straight sideways; seen from the
-/// low camera that takes 30 here, the 45 degrees rendered 60 on the screen].
-pub(crate) const THUMB_BASE: f32 = 30.0 * std::f32::consts::PI / 180.0;
+/// low camera that takes about 38 here (30 was a little closed, 45 rendered 60 on the screen)].
+pub(crate) const THUMB_BASE: f32 = 38.0 * std::f32::consts::PI / 180.0;
 /// The thumb's middle and tip joints bend it by these, radians [design: the owner: "lain
 /// straight, not curled": none, all three segments run along the one 45 degree line].
 const THUMB_BEND: [f32; 2] = [0.0, 0.0];
+/// How far the thumb's segments slope towards the table (the share of each direction along the
+/// palm side) [design: small; [`keep_above_table`] holds the joints out of the wood anyway].
+const THUMB_SLOPE: f32 = 0.12;
+/// How high every thumb joint stays above the table top, game units [design: the thumb's
+/// half thickness and a little skin].
+const THUMB_CLEAR: f32 = 0.8;
 /// A gripping finger's bend at each joint (knuckle, middle, tip), radians [design: a closed
 /// fist, 70 to 90 degrees a joint].
 pub(crate) const GRIP_CURL: [f32; 3] = [1.35, 1.5, 1.3];
@@ -208,7 +214,7 @@ fn digit_dirs(a: Vec3, side: Vec3, p: Vec3, i: usize, grip: bool) -> [Vec3; 3] {
             // (`THUMB_BEND`), lying on the table: sloping down a little more at each joint
             // (towards the palm side, which faces the wood), so the pad rests on it.
             let mut angle = THUMB_BASE;
-            [(0.0_f32, 0.18_f32), (THUMB_BEND[0], 0.22), (THUMB_BEND[1], 0.25)].map(|(bend, down)| {
+            [(0.0_f32, THUMB_SLOPE), (THUMB_BEND[0], THUMB_SLOPE), (THUMB_BEND[1], THUMB_SLOPE)].map(|(bend, down)| {
                 angle -= bend;
                 [angle.cos(), angle.sin(), down]
             })
@@ -236,21 +242,56 @@ fn joint_rotation(rest: Quat, shaft: Vec3, target: Vec3, limit: f32) -> Quat {
     (bounded * rest).normalize()
 }
 
-fn pose_digit(rig: &ActorRig, chain: &[&str; 3], dirs: [Vec3; 3], thumb: bool, transforms: &mut Query<&mut Transform>) {
+/// Turn the segment directions `dirs` of a digit (`lens`: their lengths; `p`: the unit direction
+/// towards the table, in the same frame; `start`: the height of the digit's base above the
+/// table) up where they would put a joint or the tip lower than `min` above it: the segment's
+/// direction keeps its heading and gets the slope that ends it at `min` (at most 17 degrees up,
+/// never steeper down than asked).
+fn keep_above_table(mut dirs: [Vec3; 3], lens: [f32; 3], p: Vec3, start: f32, min: f32) -> [Vec3; 3] {
+    let mut h = start;
+    for (d, len) in dirs.iter_mut().zip(lens) {
+        let down = d.dot(p);
+        if len > 1e-4 {
+            let allowed = ((h - min) / len).clamp(-0.3, 1.0);
+            if down > allowed {
+                let flat = (*d - p * down).try_normalize().unwrap_or(*d);
+                *d = flat * (1.0 - allowed * allowed).sqrt() + p * allowed;
+            }
+        }
+        h -= len * d.dot(p);
+    }
+    dirs
+}
+
+/// Where the hand's origin is above the table, and the palm's direction towards it with the
+/// hand's scale, for keeping a digit out of the table ([`keep_above_table`]).
+type Ground = (f32, Vec3, f32);
+
+fn pose_digit(rig: &ActorRig, chain: &[&str; 3], dirs: [Vec3; 3], thumb: bool, ground: Option<Ground>, transforms: &mut Query<&mut Transform>) {
     let [Some(base), Some(mid), Some(end)] = chain.map(|name| rig.skel.by_name.get(name).copied()) else { return };
     let skel = &rig.skel;
     let limits = if thumb { [2.4, 1.6, 1.5] } else { [std::f32::consts::FRAC_PI_2, 1.92, 1.4] };
-    let mut parent = Quat::IDENTITY;
-    for (j, bone) in [base, mid, end].into_iter().enumerate() {
-        let rest = skel.locals[bone];
-        // A leaf without an end marker continues the incoming bind ray.
+    // A leaf without an end marker continues the incoming bind ray.
+    let axes: [Vec3; 3] = std::array::from_fn(|j| {
+        let rest = skel.locals[[base, mid, end][j]];
         let child = match j {
             0 => Some(mid),
             1 => Some(end),
             _ => skel.parents.iter().position(|&b| b == Some(end)),
         };
-        let axis = child.map_or_else(|| rest.rotation.inverse() * rest.translation, |c| skel.locals[c].translation);
-        let Some(shaft) = axis.try_normalize() else { return };
+        child.map_or_else(|| rest.rotation.inverse() * rest.translation, |c| skel.locals[c].translation)
+    });
+    let dirs = match ground {
+        Some((height, p, scale)) => {
+            let start = height - skel.locals[base].translation.dot(p) * scale;
+            keep_above_table(dirs, axes.map(|a| a.length() * scale), p, start, THUMB_CLEAR)
+        }
+        None => dirs,
+    };
+    let mut parent = Quat::IDENTITY;
+    for (j, bone) in [base, mid, end].into_iter().enumerate() {
+        let rest = skel.locals[bone];
+        let Some(shaft) = axes[j].try_normalize() else { return };
         let q = joint_rotation(rest.rotation, shaft, parent.inverse() * dirs[j], limits[j]);
         let Ok(mut tr) = transforms.get_mut(rig.nodes[bone]) else { return };
         tr.rotation = q;
@@ -260,7 +301,8 @@ fn pose_digit(rig: &ActorRig, chain: &[&str; 3], dirs: [Vec3; 3], thumb: bool, t
 
 enum HandPose {
     Rest,
-    Spread,
+    /// Flat on the table, the hand's origin this high above it.
+    Spread(f32),
     Grip(Vec3),
 }
 
@@ -271,7 +313,7 @@ pub(crate) fn fillet_hands(
     parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, globals: &Query<&GlobalTransform>,
 ) -> Option<(Entity, GlobalTransform, Vec3)> {
     let left = Vec3::Y.cross(forward);
-    lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * LEFT_PALM_DEPTH, forward,
+    lay_hand(root, rig, &LEFT, HandPose::Spread(LEFT_PALM_DEPTH), palm + Vec3::Y * LEFT_PALM_DEPTH, forward,
         left * 0.12 - forward - Vec3::Y * 0.35, |_| 1.0, parents, transforms, globals).ok()?;
     // The fist closed round the handle (`handle`: its axis, from the blade up to the
     // pommel; `grip`: the middle of the fist). The fingers wrap about that axis: they run
@@ -339,7 +381,7 @@ fn lay_hand(
             // The idle's curl can change sign. Use handedness for fillet
             // so straightening the fingers never flips a palm over.
             let p = match pose {
-                HandPose::Spread => -n,
+                HandPose::Spread(_) => -n,
                 HandPose::Grip(_) => n,
                 HandPose::Rest => match curl_tip(&names.fingers[1].map(node), transforms).map(|v| v.dot(n)) {
                     Some(c) if c.abs() > 0.2 => n * c.signum(),
@@ -421,7 +463,12 @@ fn lay_hand(
             let grip = matches!(pose, HandPose::Grip(_));
             for (i, chain) in names.fingers.iter().chain([&names.thumb]).enumerate() {
                 let dirs = digit_dirs(a, thumb_side, p, i, grip);
-                pose_digit(rig, chain, dirs, i == 4, transforms);
+                // The left hand's thumb lies on the table: keep its joints out of the wood.
+                let ground = match pose {
+                    HandPose::Spread(height) if i == 4 => Some((height, p, scale)),
+                    _ => None,
+                };
+                pose_digit(rig, chain, dirs, i == 4, ground, transforms);
             }
         }
     }
@@ -676,7 +723,7 @@ mod tests {
         let at = |d: Vec3| d.dot(side).atan2(d.dot(a)).to_degrees();
         for d in thumb {
             assert!((at(d) - THUMB_BASE.to_degrees()).abs() < 0.01, "{}", at(d));
-            assert!((25.0..=35.0).contains(&at(d)));
+            assert!((33.0..=43.0).contains(&at(d)));
         }
         // No bend at the middle and the tip joint (the slope to the wood alone, a few degrees).
         for pair in thumb.windows(2) {
@@ -684,10 +731,36 @@ mod tests {
         }
         // On or just above the table (the palm side faces the wood), never under the palm.
         for t in thumb {
-            assert!((0.1..0.35).contains(&t.dot(p)), "{}", t.dot(p));
+            assert!((0.05..0.35).contains(&t.dot(p)), "{}", t.dot(p));
         }
         assert!((SPLAY.to_degrees() - 20.0).abs() < 1e-3);
         assert_eq!(THUMB_BEND, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn thumb_joints_and_tip_stay_above_the_table() {
+        let (a, side, p) = (Vec3::Y, Vec3::X, Vec3::Z);
+        let dirs = digit_dirs(a, side, p, 4, false);
+        for lens in [[3.0, 2.5, 2.0], [4.0, 3.5, 3.0]] {
+            // The hand's origin height above the table less how far the thumb's base hangs from
+            // the palm plane: from just clear of the table to well above it.
+            for start in [0.9, 1.2, 1.6, 2.2, 3.0] {
+                let out = keep_above_table(dirs, lens, p, start, THUMB_CLEAR);
+                let mut h = start;
+                for (d, len) in out.iter().zip(lens) {
+                    assert!((d.length() - 1.0).abs() < 1e-4);
+                    h -= len * d.dot(p);
+                    assert!(h >= THUMB_CLEAR - 1e-3, "start {start} lens {lens:?}: {h}");
+                }
+                // Out from the palm all the same, and only lifted, never pushed down further.
+                for (o, d) in out.iter().zip(dirs) {
+                    assert!(o.dot(p) <= d.dot(p) + 1e-5);
+                    assert!(o.dot(side) > 0.3);
+                }
+            }
+        }
+        // High enough above the table, the asked slope stays as it is.
+        assert_eq!(keep_above_table(dirs, [3.0, 2.5, 2.0], p, 20.0, THUMB_CLEAR), dirs);
     }
 
     #[test]
@@ -720,8 +793,8 @@ mod tests {
         }
         // Its first segment lies further out to the side than the index finger's.
         assert!(thumb[0].dot(side) > index[0].dot(side));
-        // The tip is lower, nearer the wood, than the base.
-        assert!(thumb[2].dot(p) > thumb[0].dot(p));
+        // The tip is no higher than the base (the slope towards the wood is the same all along).
+        assert!(thumb[2].dot(p) >= thumb[0].dot(p) - 1e-5);
     }
 
     #[test]
