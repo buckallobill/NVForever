@@ -13,20 +13,26 @@ local boards = {
     { "MojaveOutpostBarracks01", 2100, 2699.69, 9448, 0 },
 }
 
--- [observed: FalloutNV.esm, PowerShell binary read of CELL children REFR
--- NAME/DATA and base OBND]. Diner tops are 55 above origin, casino tops 56.
--- Aim towards the open edge, keeping the gap row inside the tabletop.
+-- Original-mod locations [observed: the original Five Finger Fillet plugin's knife
+-- refs]. z is the original table top (place() adds the 23 the origin sits above the surface).
+-- Yaw points from the table out to the open side where the player stands (clockwise
+-- from north: east 90, south 180, west -90). The engine takes the stage yaw from the
+-- player's own heading, so the knife's yaw only sets how the knife lies [observed].
 local knives = {
-    -- 001083AA dinertable04NV (-451.67,-284.84,3456), east edge.
-    { "GSProspectorSaloonInterior", -438, -285, 3511, 90 },
-    -- 0011934A NVCasinoTableC (1455.04,850.5,11392), west between chairs.
-    { "BCSaloonInterior", 1417, 850, 11448, -90 },
-    -- 001614F2 NVCasinoTableC (2171,2182,13593), west opposite chairs.
-    { "FreesideAtomicWrangler", 2133, 2182, 13649, -90 },
-    -- 000A558C DinerTable02 (2860.34,3404.8,7296), east side.
-    { "VikkiAndVance", 2874, 3405, 7351, 90 },
-    -- 0014D44E dinertable04NV (2199,1842,9328), north side.
-    { "MojaveOutpostBarracks01", 2199, 1855, 9383, 0 },
+    -- Original location. dinertable01NV (-422.4,-579.9), booths north and south of it:
+    -- the open side is east.
+    { "GSProspectorSaloonInterior", -379.1, -576.6, 3511.3, 90 },
+    -- Original location. East end of a long table (bottles and glasses run west);
+    -- stools stand along its south side.
+    { "MojaveOutpostBarracks01", 2191.5, 2072.0, 9404.0, 180 },
+    -- Original location. NVCasinoTableC (1695.5,842.7): the knife is on the rim between
+    -- the chairs at south and west, so the player stands out that way (bearing 205).
+    { "BCSaloonInterior", 1677.1, 803.8, 11448.2, 205 },
+    -- Original location. North edge of the bar top (items run south from y=1961);
+    -- open floor to the north.
+    { "FreesideAtomicWrangler", 2623.1, 1961.1, 13666.6, 0 },
+    -- Original location. West edge of the bar top; the stools stand on the west.
+    { "VikkiAndVance", 2817.0, 4646.3, 7374.3, -90 },
 }
 
 local function place(object, rows, pitch, height)
