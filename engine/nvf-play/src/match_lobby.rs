@@ -487,7 +487,7 @@ pub fn orphaned(since: &mut Option<f32>, screen_open: bool, in_menu: bool, now: 
 
 /// Gives a table's hold on the controls back ([`table_hold_step`]).
 #[allow(clippy::too_many_arguments)]
-fn release_table_hold(
+pub(crate) fn release_table_hold(
     mut activated: MessageReader<crate::world_sounds::Activated>,
     sim: Res<crate::sim::SimState>,
     mut screens: (ResMut<crate::minigames::DartsScreen>, ResMut<crate::minigames::FilletScreen>, ResMut<crate::pool::PoolScreen>),
@@ -499,24 +499,28 @@ fn release_table_hold(
     (tables, extra): (Option<Res<Tables>>, Option<Res<crate::extra_games::ExtraGames>>),
 ) {
     let now = time.elapsed_secs();
-    // Outside a co-op session with the extra games on the mods' own scripts hold and give back
-    // their controls; this is not theirs to touch. A native screen left open when the session or
-    // the host's row ended is closed.
-    if !crate::coop_tables::native_on(tables.as_deref(), extra.as_deref()) {
+    // Solo darts owns its menu, but never a co-op table's script controls.
+    let native = crate::coop_tables::native_on(tables.as_deref(), extra.as_deref());
+    if !native {
         activated.clear();
-        if screens.0 .0.is_some() || screens.1 .0.is_some() || screens.2 .0.is_some() {
+        if screens.0 .0.as_ref().is_some_and(|d| d.opened_in_session || !crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref())) {
+            info!("darts: closed because the session ended or the host disabled extra games");
+            screens.0 .0 = None;
+        }
+        if screens.1 .0.is_some() || screens.2 .0.is_some() {
             info!("match lobby: the co-op session or the extra games ended: the table screen is closed");
-            (screens.0 .0, screens.1 .0, screens.2 .0) = (None, None, None);
+            (screens.1 .0, screens.2 .0) = (None, None);
         }
         *held = None;
         waiting.0 = None;
-        return;
     }
-    let table = activated.read().map(|a| a.reference).filter(|r| crate::table_spots::kind_of(&sim, *r).is_some()).last();
     let mut open = screens.0 .0.is_some() || screens.1 .0.is_some() || screens.2 .0.is_some();
     // A screen the game has left behind (the state is back to play): closed, or the player
     // would stand in front of keys nothing reads.
     if orphaned(&mut stuck, open, *state.get() == PlayState::Menu, now) {
+        if screens.0 .0.is_some() {
+            info!("darts: closed because the screen remained open outside PlayState::Menu");
+        }
         warn!("match lobby: a table screen was left open outside the menu state: closed");
         (screens.0 .0, screens.1 .0, screens.2 .0) = (None, None, None);
         open = false;
@@ -525,6 +529,10 @@ fn release_table_hold(
     if !open && waiting.0.is_some() {
         waiting.0 = None;
     }
+    if !native {
+        return;
+    }
+    let table = activated.read().map(|a| a.reference).filter(|r| crate::table_spots::kind_of(&sim, *r).is_some()).last();
     let Some(r) = table_hold_step(&mut held, table, open, now) else { return };
     let Some(g) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) else { return };
     let story = g.story_locked;

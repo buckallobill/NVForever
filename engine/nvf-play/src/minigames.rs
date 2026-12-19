@@ -218,6 +218,7 @@ pub struct Press {
 
 pub struct Darts {
     pub board: u32,
+    pub(crate) opened_in_session: bool,
     /// The board's frame (its reference's place), for the camera and the darts' models.
     pub frame: Option<BoardFrame>,
     /// The game's clock as last stepped (the darts' models follow it).
@@ -261,7 +262,7 @@ pub struct Darts {
     /// Players who asked to throw against this board.
     pub asking: Vec<u8>,
     pub settled: bool,
-    pub leave: bool,
+    leave_reason: Option<&'static str>,
     /// This player's throws so far.
     pub thrown: u32,
     /// Where this player stands now: at the line (true) or waiting (false).
@@ -495,9 +496,10 @@ fn check_placement(
     let frame = BoardFrame::of(r.pos, r.rot, r.scale);
     let face = frame.to_world([0.0, FACE_Y, 0.0]);
     let (s, c) = frame.theta.sin_cos();
-    let wall = phys.ray(face, [s, c, 0.0], 3.0, crate::table_spots::filter()).is_some();
+    let wall_distance = phys.ray(face, [s, c, 0.0], 2048.0, crate::table_spots::filter()).map(|hit| hit.distance);
+    let wall = wall_distance.is_some_and(|distance| distance <= 3.0);
     let clear = phys.ray(face, [-s, -c, 0.0], 120.0, crate::table_spots::filter()).is_none();
-    info!("darts placement: cell={cell:#010X} pos={:?} yaw={} deg wall_within_3={wall} clear_120={clear}", r.pos, frame.theta.to_degrees());
+    info!("darts placement: cell={cell:#010X} pos={:?} yaw={} deg wall_within_3={wall} clear_120={clear} face_to_wall={wall_distance:?}", r.pos, frame.theta.to_degrees());
     *checked = Some(key);
 }
 
@@ -560,6 +562,7 @@ fn open(
             }
             dscreen.0 = Some(Darts {
                 board: a.reference,
+                opened_in_session: tables.is_some(),
                 frame,
                 now,
                 page: Page::Main,
@@ -588,7 +591,7 @@ fn open(
                 leaving: None,
                 asking: Vec::new(),
                 settled: true,
-                leave: false,
+                leave_reason: None,
                 thrown: 0,
                 stands_up: None,
                 stands_own: false,
@@ -800,7 +803,7 @@ fn guest_bets(d: &mut Darts, b: &crate::coop_tables::StakeView, owner: u8, me: u
             if let Some(t) = tables.as_deref_mut() {
                 t.send(d.board, game::DARTS, DartsAction::Leave.encode());
             }
-            d.leave = true;
+            d.leave_reason = Some("owner announced an invalid stake");
             return;
         }
         let funds = b.seats.iter().find(|s| s.0 == owner).map_or(v, |s| s.1);
@@ -940,7 +943,7 @@ fn darts_keys(
                     info!("darts: left the staked match: {} caps lost", d.held);
                     d.bets_done = true;
                 }
-                d.leave = true;
+                d.leave_reason = Some("player pressed Leave or Escape");
             }
         }
         return;
@@ -1349,7 +1352,7 @@ fn darts_step(
                             info!("darts: left the staked match: {} caps lost", d.held);
                             d.bets_done = true;
                         }
-                        d.leave = true;
+                        d.leave_reason = Some("pending leave acknowledged or timed out");
                     }
                 }
                 if staking {
@@ -1420,7 +1423,7 @@ fn darts_step(
                     }
                     // The owner's darts in the air are never heard of again.
                     d.flights.retain(|f| f.2 < REMOTE);
-                    d.leave = true;
+                    d.leave_reason = Some("board owner left or timed out");
                 }
             }
             None => {}
@@ -1645,7 +1648,7 @@ fn darts_step(
             info!("darts: match over, side {w} won (stake {})", d.stake);
         }
     }
-    if d.leave && d.flights.is_empty() {
+    if d.leave_reason.is_some() && d.flights.is_empty() {
         next.set(PlayState::Playing);
     }
 }
@@ -2052,7 +2055,7 @@ fn fillet_step(
 /// Leaving: a stake not settled is settled (fillet before its first round: back).
 fn close(mut d: ResMut<DartsScreen>, mut f: ResMut<FilletScreen>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
     if let Some(d) = d.0.take() {
-        info!("darts: closed ({} throws)", d.throws);
+        info!("darts: closed at {:#010X} ({} throws): {}", d.board, d.throws, d.leave_reason.unwrap_or("PlayState exited Menu externally"));
     }
     if let Some(f) = f.0.take() {
         if let Some(d) = f.duel.as_ref().filter(|d| d.foe.is_some() && !d.confirmed && d.result.is_none()) {
@@ -2637,22 +2640,47 @@ fn draw_race(p: &mut ChildSpawnerCommands, d: &Duel, g: &fillet::Game, now: f32,
 mod tests {
     use super::*;
 
+    fn peer(base: FormId, next: u32, room: FormId) -> (SimState, FormId) {
+        let mut sim = SimState::over_placed([]);
+        sim.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
+            id: base, sig: *b"ACTI", edid: Some(BOARD_KEY.into()), name: Some("Dartboard".into()),
+            script: None, prompt: None, voice_filter: false, data: fnv_sim::forms::BaseData::Activator,
+        });
+        sim.world.number_created_from(next);
+        let id = sim.world.place_as(board_ref(room), base, Some(room), [0.0; 3], [0.0; 3]).unwrap();
+        sim.forms.bind_content("another-mod", BOARD_KEY, base);
+        assert!(!is_board(&sim, id.0));
+        sim.forms.bind_content(PACKAGE, BOARD_KEY, base);
+        assert!(claims(&sim, id.0));
+        (sim, id)
+    }
+
+    #[test]
+    fn solo_board_survives_lobby_cleanup_on_activation_and_in_menu() {
+        use crate::world_sounds::Activated;
+        let (sim, board) = peer(FormId(0xFE7F_8001), 0xFF00_0100, FormId(0x000D_7845));
+        let mut app = App::new();
+        app.insert_resource(sim)
+            .insert_resource(State::new(PlayState::Playing))
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<Time>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<DartsScreen>()
+            .init_resource::<FilletScreen>()
+            .init_resource::<crate::pool::PoolScreen>()
+            .init_resource::<crate::match_lobby::WaitingScreen>()
+            .add_message::<Activated>()
+            .add_systems(Update, (open, crate::match_lobby::release_table_hold).chain());
+        app.world_mut().write_message(Activated { reference: board.0 });
+        app.update();
+        assert_eq!(app.world().resource::<DartsScreen>().0.as_ref().unwrap().board, board.0);
+        app.insert_resource(State::new(PlayState::Menu)).insert_resource(Tables::default());
+        app.update();
+        assert!(app.world().resource::<DartsScreen>().0.is_some());
+    }
+
     #[test]
     fn peers_with_different_allocators_share_the_board_and_table_view() {
-        fn peer(base: FormId, next: u32, room: FormId) -> (SimState, FormId) {
-            let mut sim = SimState::over_placed([]);
-            sim.forms.upsert_runtime_base(fnv_sim::forms::BaseForm {
-                id: base, sig: *b"ACTI", edid: Some(BOARD_KEY.into()), name: Some("Dartboard".into()),
-                script: None, prompt: None, voice_filter: false, data: fnv_sim::forms::BaseData::Activator,
-            });
-            sim.world.number_created_from(next);
-            let id = sim.world.place_as(board_ref(room), base, Some(room), [0.0; 3], [0.0; 3]).unwrap();
-            sim.forms.bind_content("another-mod", BOARD_KEY, base);
-            assert!(!is_board(&sim, id.0));
-            sim.forms.bind_content(PACKAGE, BOARD_KEY, base);
-            assert!(claims(&sim, id.0));
-            (sim, id)
-        }
         let room = FormId(0x000D_7845);
         let (_, host) = peer(FormId(0xFE7F_8001), 0xFF00_0100, room);
         let (guest_sim, guest) = peer(FormId(0xFE7F_8020), 0xFF80_0000, room);
