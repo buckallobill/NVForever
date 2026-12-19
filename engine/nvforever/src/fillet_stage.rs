@@ -6,7 +6,6 @@
 
 use crate::furniture::{BodyClip, BodyOverride};
 use crate::player_body::PlayerBody;
-use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use fnv_game::fillet::{self, Strike};
 use fnv_sim::FormId;
@@ -311,9 +310,17 @@ fn lamp(
     };
     let intensity = crate::lights::lumens(LAMP * smootherstep(t.progress), crate::sky::light_unit());
     let at = to_bevy(t.at(LAMP_AT).to_array());
+    if !at.is_finite() || !intensity.is_finite() {
+        return;
+    }
     if let Ok((_, mut light, mut tr)) = lamps.single_mut() {
         light.intensity = intensity;
         tr.translation = at;
+        return;
+    }
+    // Like the drinking stage's fill light (`drink_stage.rs`): none on the layers (the engine's
+    // own layer handling of lights, `place_layers`, tags it), and not before it has any light.
+    if t.progress <= 0.0 {
         return;
     }
     commands.spawn((
@@ -321,7 +328,6 @@ fn lamp(
         StageLamp,
         PointLight { color: crate::lights::display_color([1.0, 0.82, 0.58]), intensity, range: LAMP_RANGE, shadow_maps_enabled: false, ..default() },
         Transform::from_translation(at),
-        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER]),
     ));
 }
 
