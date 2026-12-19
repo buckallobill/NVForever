@@ -31,7 +31,7 @@ const HANDLE_MID: f32 = 0.18;
 /// The blade leans this far from straight down, towards the player's left and a little
 /// forward, radians [design: the fist stays right of the left hand and the overhead
 /// camera sees the whole blade beside it instead of behind the fist].
-const LEAN: f32 = 50.0 * std::f32::consts::PI / 180.0;
+const LEAN: f32 = 35.0 * std::f32::consts::PI / 180.0;
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
@@ -71,6 +71,8 @@ struct Table {
     tip: Vec3,
     holder: Option<Entity>,
     progress: f32,
+    /// The table is being left: the body comes back with the camera's move out.
+    leaving: bool,
     from: Transform,
     original: Vec<(Entity, Transform)>,
     head: Option<(Entity, Entity)>,
@@ -110,6 +112,7 @@ fn stage(
     if let Some(t) = staged.table.as_mut() {
         let playing = f.is_some_and(|f| f.knife == t.knife);
         t.progress = advance(t.progress, real.delta_secs(), playing);
+        t.leaving = !playing;
     }
     if staged.table.as_ref().is_some_and(|t| t.progress <= 0.0 && f.is_none_or(|f| f.knife != t.knife)) {
         let t = staged.table.take().unwrap();
@@ -156,7 +159,7 @@ fn stage(
         }).collect();
         staged.table = Some(Table {
             knife: f.knife, anchor, yaw: player.heading, pov: control.pov, weapon_out: control.weapon_out,
-            idle, model, tip, holder: None, progress: 0.0, from, original, head,
+            idle, model, tip, holder: None, progress: 0.0, leaving: false, from, original, head,
         });
     }
     let Some(t) = staged.table.as_ref() else { return };
@@ -299,7 +302,9 @@ fn blend_body(
             }
         }
     }
-    let visible = t.head.and_then(|(root, head)| {
+    // Going in, only the forearms and hands are drawn from the first frame (the head, hat and
+    // torso would pass the camera on its way to the table); going out the body returns.
+    let visible = t.leaving && t.head.and_then(|(root, head)| {
         let camera = transforms.get(cams.single().ok()?).ok()?.translation;
         let neck = crate::armwrestle_free_arm::world_of(head, root, &parents, &transforms, &globals)?;
         let forward = Quat::from_rotation_y(-t.yaw) * Vec3::NEG_Z;

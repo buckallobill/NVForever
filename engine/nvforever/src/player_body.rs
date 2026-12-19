@@ -3500,14 +3500,37 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     arms
 }
 
-/// Whether skin partition `bp` is a shoulder or an upper arm (not a forearm, 4 and 6).
-fn is_upper_arm_part(bp: u16) -> bool {
-    matches!(bp, 3 | 5 | 3000 | 4000 | 5000 | 6000)
+/// Whether partition body part `bp` may be a shoulder or an upper arm: the arms' torso
+/// sections (3000-6000) unless their weights say otherwise, the arm parts themselves (3-6)
+/// only by their weights, for those run from the shoulder to the wrist, hands included
+/// ([`first_person::is_arm_limb_part`]).
+fn is_upper_arm_part(bp: u16, weighted: Option<bool>) -> bool {
+    match bp {
+        3000 | 4000 | 5000 | 6000 => weighted.unwrap_or(true),
+        3..=6 => weighted == Some(true),
+        _ => false,
+    }
+}
+
+/// Whether a partition whose vertices weigh most on `top_bones` (each vertex's heaviest bone)
+/// lies on the shoulder and upper arm alone: none, or under a twentieth, of them on a forearm,
+/// its twist bone, the hand or a finger. `None` when no vertex has a bone to go by.
+fn upper_arm_weighted<'a>(top_bones: impl IntoIterator<Item = &'a str>) -> Option<bool> {
+    let (mut lower, mut all) = (0usize, 0usize);
+    for b in top_bones {
+        let n = b.to_ascii_lowercase();
+        all += 1;
+        if ["forearm", "foretwist", "hand", "finger"].iter().any(|k| n.contains(k)) {
+            lower += 1;
+        }
+    }
+    (all > 0).then_some(lower * 20 < all)
 }
 
 /// Per shape of part `u`, whether it is only a shoulder or upper arm of an arm shape
 /// (`arms`: per shape, as [`body_arm_shapes`]). A shape of both upper and lower partitions
-/// is split, the upper one pushed after the others.
+/// is split, the upper one pushed after the others. Forearms and hands (also the arm parts
+/// 3 and 5 that run down to the wrist) stay.
 fn body_upper_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool]) -> Vec<bool> {
     let n = u.part.shapes.len().min(arms.len());
     let mut upper = vec![false; u.part.shapes.len()];
@@ -3516,7 +3539,13 @@ fn body_upper_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool]) 
         if !arms[si] || s.cap {
             continue;
         }
-        let split: Vec<bool> = s.partitions.iter().map(|p| !p.cap && !p.indices.is_empty() && is_upper_arm_part(p.body_part)).collect();
+        let cpu = part_mesh(u, si, meshes);
+        let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
+        let split: Vec<bool> = s
+            .partitions
+            .iter()
+            .map(|p| !p.cap && !p.indices.is_empty() && is_upper_arm_part(p.body_part, upper_arm_weighted(partition_top_bones(cpu, p, bones))))
+            .collect();
         if !split.iter().any(|&x| x) {
             continue;
         }
@@ -6219,9 +6248,10 @@ fn drive_body(
         state.casing_entity = None;
         state.weapon_aim = None;
         let seen = if o.serial == crate::fillet_stage::SERIAL {
-            // Keep the last partition until the final camera and blended head
-            // are available later this Update. Enter with the whole rig.
-            Seen::fillet(body.third.seen.is_none_or(|seen| !seen.arms_only))
+            // Forearms and hands alone from the first frame of the move in: the whole rig
+            // showed the head, hat and torso to the camera on its way to the table. The
+            // stage's blend (`fillet_visibility`) brings the body back on the way out.
+            Seen::fillet(false)
         } else {
             Seen::on_furniture(third_view, own_body, state.out_of_view, o.lying)
         };
@@ -8169,9 +8199,22 @@ mod tests {
 
     #[test]
     fn upper_arm_partitions_are_the_shoulders_and_upper_arms_only() {
-        for (bp, upper) in [(3, true), (5, true), (3000, true), (6000, true), (4, false), (6, false), (0, false), (1000, false)] {
-            assert_eq!(is_upper_arm_part(bp), upper, "{bp}");
+        // The arm parts 3-6 run to the wrist: upper only when no vertex weighs on the forearm or hand.
+        for (bp, weighted, upper) in [
+            (3000, None, true), (6000, Some(true), true), (5000, Some(false), false),
+            (3, Some(true), true), (5, Some(true), true), (3, Some(false), false), (5, None, false),
+            (4, Some(true), true), (0, Some(true), false), (1000, None, false),
+        ] {
+            assert_eq!(is_upper_arm_part(bp, weighted), upper, "{bp} {weighted:?}");
         }
+    }
+
+    #[test]
+    fn upper_arm_weights_keep_the_forearm_and_hand() {
+        assert_eq!(upper_arm_weighted(["Bip01 L UpperArm", "Bip01 L UpArmTwistBone", "Bip01 L Clavicle"]), Some(true));
+        assert_eq!(upper_arm_weighted(["Bip01 R UpperArm", "Bip01 R Forearm", "Bip01 R Hand"]), Some(false));
+        assert_eq!(upper_arm_weighted(["Bip01 L Hand"]), Some(false));
+        assert_eq!(upper_arm_weighted(std::iter::empty::<&str>()), None);
     }
 
     #[test]
