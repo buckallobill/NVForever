@@ -165,9 +165,9 @@ fn hand_rotation(a: Vec3, p: Vec3, along: Vec3, palm: Vec3) -> Quat {
     Quat::from_mat3(&(basis(along, palm) * basis(a, p).transpose())).normalize()
 }
 
-/// The spread hand's angle between neighbouring fingers [design: wide, about 17 degrees;
+/// The spread hand's angle between neighbouring fingers [design: wide, about 20 degrees;
 /// the five gaps of `minigames::GAP_AT` lie on that fan].
-pub(crate) const SPLAY: f32 = 17.0 * std::f32::consts::PI / 180.0;
+pub(crate) const SPLAY: f32 = 20.0 * std::f32::consts::PI / 180.0;
 /// The spread thumb's angle out from the index finger, radians [design: lying out on the
 /// table about 38 degrees from the index, the joints nearly straight].
 const THUMB_OUT: f32 = 38.0 * std::f32::consts::PI / 180.0;
@@ -631,13 +631,13 @@ mod tests {
             for i in 0..4 {
                 let dirs = digit_dirs(a, side, palm, i, false);
                 if let Some(last) = previous {
-                    assert!((last.angle_between(dirs[0]).to_degrees() - 17.0).abs() < 0.01);
+                    assert!((last.angle_between(dirs[0]).to_degrees() - 20.0).abs() < 0.01);
                 }
                 previous = Some(dirs[0]);
                 for ray in dirs {
                     let q = joint_rotation(bind, Vec3::Y, ray, 0.5);
                     assert!(q.angle_between(bind) <= 0.5);
-                    assert!((rotation * q * Vec3::Y).dot(forward) > 0.89);
+                    assert!((rotation * q * Vec3::Y).dot(forward) > 0.85);
                     assert!((rotation * q * Vec3::Y).y.abs() < 1e-5);
                 }
             }
@@ -659,7 +659,7 @@ mod tests {
             assert!(pair[0].angle_between(pair[1]).to_degrees() < 10.0);
         }
         // Wider than before and still within the joints' reach.
-        assert!((SPLAY.to_degrees() - 17.0).abs() < 1e-3);
+        assert!((SPLAY.to_degrees() - 20.0).abs() < 1e-3);
     }
 
     #[test]

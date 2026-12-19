@@ -31,7 +31,7 @@ const HANDLE_MID: f32 = 0.18;
 /// The blade leans this far from straight down, towards the player's left and a little
 /// forward, radians [design: the fist stays right of the left hand and the overhead
 /// camera sees the whole blade beside it instead of behind the fist].
-const LEAN: f32 = 25.0 * std::f32::consts::PI / 180.0;
+const LEAN: f32 = 12.0 * std::f32::consts::PI / 180.0;
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
@@ -39,9 +39,9 @@ const LEAN: f32 = 25.0 * std::f32::consts::PI / 180.0;
 // three units for skin depth. Leave room above the table for the full handle.
 const POSE_ORIGIN: Vec3 = Vec3::new(7.0, -32.0, -85.0);
 pub(crate) const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
-// [design] The player's own eye, about 26 behind the gap row and 40 above the table, looking
-// down about 60 degrees at the hands (it was 62 up and 13 behind: nearly straight down, far).
-const CAMERA_TARGET: Vec3 = Vec3::new(5.0, -26.0, 40.0);
+// [design] Over the left wrist, 17 behind the gap row and 28 above the table, looking down about
+// 64 degrees: the hand fills a quarter of the frame and the forearm falls below it.
+const CAMERA_TARGET: Vec3 = Vec3::new(3.0, -17.0, 28.0);
 const PROMPTS: [Vec3; 5] = {
     let mut points = [Vec3::ZERO; 5];
     let mut i = 0;
@@ -443,7 +443,7 @@ mod tests {
                     assert!(fist.y > p.y + 5.0);
                     assert!((fist - p).length() > 12.0);
                     // To the player's right of the tip and the table's near side of it.
-                    assert!((fist - p).dot(-left) > 7.0, "{}", (fist - p).dot(-left));
+                    assert!((fist - p).dot(-left) > 3.0, "{}", (fist - p).dot(-left));
                     assert!((fist - p).dot(forward) < 0.0);
                 }
             }
