@@ -152,9 +152,10 @@ pub(crate) fn fillet_hands(
     let left = Vec3::Y.cross(forward);
     lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * PALM_DEPTH, forward,
         left - forward, |_| 1.0, parents, transforms, globals).ok()?;
-    // Palm faces inward. Curl around a vertical handle two units inside it.
-    lay_hand(root, rig, &RIGHT, HandPose::Grip(left), grip - left * 2.0, forward,
-        -left - forward, |_| 1.0, parents, transforms, globals).ok()?;
+    // Wrist to the right of the handle, thumb up, fingers curling back
+    // towards the player. Keep the elbow low and outside the gap row.
+    lay_hand(root, rig, &RIGHT, HandPose::Grip(-forward), grip + forward * 2.0, left,
+        -left - Vec3::Y, |_| 1.0, parents, transforms, globals).ok()?;
     let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
     Some((hand, world_of(hand, root, parents, transforms, globals)?))
 }
@@ -207,10 +208,16 @@ fn lay_hand(
             let t = (t - a * t.dot(a)).try_normalize()?;
             let n = t.cross(a).normalize();
             let tip = curl_tip(&names.fingers[1].map(node), transforms);
-            let p = match tip.map(|v| v.dot(n)) {
-                Some(c) if c.abs() > 0.2 => n * c.signum(),
-                _ if (rot(&gh) * n).y < 0.0 => n,
-                _ => -n,
+            // The idle's curl can change sign. Use handedness for fillet
+            // so straightening the fingers never flips a palm over.
+            let p = match pose {
+                HandPose::Spread => -n,
+                HandPose::Grip(_) => n,
+                HandPose::Rest => match tip.map(|v| v.dot(n)) {
+                    Some(c) if c.abs() > 0.2 => n * c.signum(),
+                    _ if (rot(&gh) * n).y < 0.0 => n,
+                    _ => -n,
+                },
             };
             Some((a, p, k.length() * PALM_MID, t))
         })
@@ -264,18 +271,36 @@ fn lay_hand(
             let Ok(l0) = transforms.get(first).copied() else { continue };
             let spread = l0.rotation * Vec3::X;
             let straight = match pose {
-                HandPose::Spread => (a + thumb_side * (1.5 - index as f32) * 0.32).normalize(),
+                HandPose::Spread => {
+                    // Index through little run right to left. Aim each ray
+                    // between adjacent stab sites from its own knuckle.
+                    let gaps = nvf_play::minigames::GAP_AT;
+                    let (x, y) = gaps[3 - index];
+                    let (u, v) = gaps[4 - index];
+                    let target = a * (reach - crate::fillet_stage::PALM.y + (y + v) * 0.5)
+                        + thumb_side * ((x + u) * 0.5) + p * 1.5;
+                    (target - l0.translation).normalize_or(a)
+                }
                 HandPose::Grip(_) => a,
                 HandPose::Rest => (spread - p * spread.dot(p)).normalize_or(a),
             };
-            let curl = if matches!(pose, HandPose::Grip(_)) { [0.85, 1.15, 0.8] } else { REST_CURL };
+            let curl = match pose {
+                HandPose::Grip(_) => [0.85, 1.15, 0.8],
+                HandPose::Spread => [0.0; 3],
+                HandPose::Rest => REST_CURL,
+            };
             let dirs = curl.iter().scan(0.0, |sum, c| {
                 *sum += c;
                 Some(Quat::from_axis_angle(bend, *sum) * straight)
             });
             lay(&bones, dirs, w, transforms);
         }
-        let dirs = THUMB_DIRS.iter().map(|d| (a * d[0] + thumb_side * d[1] + p * d[2]).normalize());
+        let thumb = match pose {
+            HandPose::Rest => THUMB_DIRS,
+            HandPose::Spread => [[0.25, 1.0, 0.25], [0.45, 1.0, 0.15], [0.65, 1.0, 0.1]],
+            HandPose::Grip(_) => [[0.3, 0.8, 0.8], [0.8, 0.1, 0.9], [0.9, -0.5, 0.1]],
+        };
+        let dirs = thumb.iter().map(|d| (a * d[0] + thumb_side * d[1] + p * d[2]).normalize());
         lay(&names.thumb.map(node), dirs, w, transforms);
     }
     Ok(laid(h))

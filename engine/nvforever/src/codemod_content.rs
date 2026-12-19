@@ -168,6 +168,11 @@ fn spawn_model_entity(
 #[derive(Component)]
 pub(crate) struct StaticNif(String, u32);
 
+/// Keep the placement identifiable after StaticNif is consumed. Only its
+/// meshes carry RefVisual for picking.
+#[derive(Component)]
+pub(crate) struct StaticNifRoot(pub u32);
+
 /// Resolve game assets separately because ModelCtx also borrows the mesh/image stores.
 pub(crate) fn load_static_nifs(
     pending: Query<(Entity, &StaticNif)>,
@@ -273,7 +278,7 @@ pub fn drive_codemod_content(
                     scale: Vec3::splat(entry.scale),
                 };
                 let entity = commands.spawn((
-                    StaticNif(path, ref_id), transform, Visibility::Inherited,
+                    StaticNif(path, ref_id), StaticNifRoot(ref_id), transform, Visibility::Inherited,
                 )).id();
                 state.runtime_entities.insert(ref_id, (entry, entity));
                 continue;

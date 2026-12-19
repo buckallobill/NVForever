@@ -17,10 +17,11 @@ use nvf_play::minigames::{self, FPage, FPose, FilletScreen, FilletStage, GAP_AT}
 use nvf_play::player::Player;
 use nvf_play::sim::SimState;
 use nvf_play::space::to_bevy;
-use nvf_play::{PlayerCamera, RefVisual};
+use nvf_play::PlayerCamera;
+use crate::codemod_content::StaticNifRoot;
 use std::sync::Arc;
 
-const SERIAL: u32 = 0xF111_E700;
+pub(crate) const SERIAL: u32 = 0xF111_E700;
 const CAMERA_MOVE: f32 = 1.0;
 const HEAD_ARC: f32 = 14.0;
 const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
@@ -28,10 +29,10 @@ const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 30 behind the gap row.
 // The palm centre is seven units behind the gaps. The arm solver adds
-// three units for skin depth. At 60 degrees down the lens sees the row centre.
+// three units for skin depth. Leave room above the table for the full handle.
 const POSE_ORIGIN: Vec3 = Vec3::new(0.0, -30.0, -85.0);
-const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
-const CAMERA_TARGET: Vec3 = Vec3::new(0.0, -21.0, 36.4);
+pub(crate) const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
+const CAMERA_TARGET: Vec3 = Vec3::new(0.0, -14.0, 52.0);
 const PROMPTS: [Vec3; 5] = {
     let mut points = [Vec3::ZERO; 5];
     let mut i = 0;
@@ -57,6 +58,7 @@ struct Table {
     anchor: Vec3,
     yaw: f32,
     pov: Pov,
+    weapon_out: bool,
     idle: Arc<Clip>,
     model: Arc<PreparedModel>,
     tip: Vec3,
@@ -89,7 +91,7 @@ fn stage(
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
     real: Res<Time<Real>>,
     mut commands: Commands,
-    mut visuals: Query<(&RefVisual, &mut Visibility)>,
+    mut visuals: Query<(&StaticNifRoot, &mut Visibility)>,
 ) {
     out.present = true;
     out.flat_at = staged.failed;
@@ -108,6 +110,7 @@ fn stage(
             body.0 = None;
         }
         control.pov = t.pov;
+        control.weapon_out = t.weapon_out;
         if let Some(e) = t.holder {
             commands.entity(e).try_despawn();
         }
@@ -126,20 +129,19 @@ fn stage(
         let Some(pos) = sim.world.peek(id).map(|r| r.pos).or_else(|| sim.refs.get(id).map(|r| r.pos)) else { return };
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
         let idle = ctx.clip(r"meshes\characters\_male\locomotion\mtidle.kf");
-        let model = models.model(KNIFE);
-        let bounds = model.as_ref().and_then(|m| m.bounds);
-        let (Some(idle), Some(model), Some((lo, hi))) = (idle, model, bounds) else {
-            warn!("fillet: missing vanilla idle, knife or bounds, using flat hand");
+        let model = models.model_with_cpu(KNIFE);
+        let tip = model.as_deref().and_then(knife_tip);
+        let (Some(idle), Some(model), Some(tip)) = (idle, model, tip) else {
+            warn!("fillet: missing vanilla idle, knife or geometry, using flat hand");
             staged.failed = Some(f.knife);
             out.flat_at = staged.failed;
             return;
         };
-        // CombatKnife's long end is +Y. Bounds include the NIF root.
-        let tip = Vec3::new((lo.x + hi.x) * 0.5, hi.y, (lo.z + hi.z) * 0.5);
         let top = phys.as_deref_mut().and_then(|p| minigames::knife_top(p, f.knife, pos));
-        let anchor = Vec3::new(pos[0], pos[1], top.unwrap_or(pos[2] - tip.y + 2.0));
+        // The code mod places the reference origin 23 units above the surface.
+        let anchor = Vec3::new(pos[0], pos[1], top.unwrap_or(pos[2] - 23.0));
         staged.table = Some(Table {
-            knife: f.knife, anchor, yaw: player.heading, pov: control.pov,
+            knife: f.knife, anchor, yaw: player.heading, pov: control.pov, weapon_out: control.weapon_out,
             idle, model, tip, holder: None, since: now, from: None, leaving: None,
         });
     }
@@ -158,14 +160,25 @@ fn stage(
     out.on = true;
 }
 
+// Match the placed reference: replace the NIF root, retaining shape transforms.
+// The point is the furthest +Y vertex, off the centre of the blade's bounds.
+fn knife_tip(model: &PreparedModel) -> Option<Vec3> {
+    model.shapes.iter().filter_map(|shape| {
+        let mesh = shape.cpu.as_deref()?;
+        let bevy::mesh::VertexAttributeValues::Float32x3(vertices) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)? else { return None };
+        vertices.iter().map(|&v| shape.transform.transform_point3(Vec3::from_array(v)))
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+    }).max_by(|a, b| a.y.total_cmp(&b.y))
+}
+
 // The rules own contact time. Interpolate the tip to the table or, on a
 // mistake, to the neighbouring finger, then return it to the ready position.
 fn stroke(pose: FPose, relative: f32) -> Vec3 {
-    let ready = Vec3::new(11.0, 0.0, 9.0);
+    let ready = Vec3::new(12.0, -5.0, 4.0);
     let (gap, strike, duration) = match pose {
         FPose::Stab(g) => (g, Strike::Hit, fillet::HIT_SECONDS),
         FPose::Miss(g) => (g, Strike::Miss, fillet::MISS_SECONDS),
-        FPose::Win => return ready + Vec3::Z * 8.0,
+        FPose::Win => return ready + Vec3::Z * 2.0,
         FPose::Ready => return ready,
     };
     let i = usize::from(gap - 1);
@@ -177,6 +190,14 @@ fn stroke(pose: FPose, relative: f32) -> Vec3 {
     let down = fillet::Game::contact_after(strike);
     let span = if relative < 0.0 { down } else { duration - down };
     target.lerp(ready, smootherstep(relative.abs() / span))
+}
+
+fn knife_pose(yaw: f32, point: Vec3, tip: Vec3) -> bevy::math::Affine3A {
+    // The placed reference pitches +Y down. Turn the blade a quarter turn
+    // about that vertical axis to present its broad face from the side.
+    let rotation = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - yaw)
+        * Quat::from_rotation_x(std::f32::consts::PI);
+    bevy::math::Affine3A::from_rotation_translation(rotation, point - rotation * tip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,13 +212,14 @@ fn pose_hands(
     let point = f.map_or_else(|| stroke(FPose::Ready, 0.0), |f| stroke(f.pose.1, time.elapsed_secs() - f.busy_until));
     let world = |v| to_bevy(t.at(v).to_array());
     let forward = (world(Vec3::Y) - world(Vec3::ZERO)).normalize();
-    // +Y blade to Bevy -Y, with the cutting edge turned across the row.
-    let rotation = Quat::from_rotation_y(-t.yaw) * Quat::from_rotation_x(std::f32::consts::PI);
-    let grip = world(point) - rotation * t.tip;
+    let knife = knife_pose(t.yaw, world(point), t.tip);
+    let grip = knife.transform_point3(Vec3::ZERO);
     let Some((hand, hand_world)) = crate::armwrestle_free_arm::fillet_hands(
         root, &rig, world(PALM), grip, forward, &parents, &mut transforms, &globals,
     ) else { return };
-    let local = hand_world.affine().inverse() * bevy::math::Affine3A::from_rotation_translation(rotation, grip) * t.model.root;
+    // Cancel inherited actor scale. The handle origin and the hand solver
+    // share one world-space grip, with the reference at unit scale.
+    let local = hand_world.affine().inverse() * knife;
     let transform = Transform::from_matrix(Mat4::from(local));
     if let Some(holder) = t.holder {
         if let Ok(mut tr) = transforms.get_mut(holder) {
@@ -226,9 +248,8 @@ fn camera(mut staged: ResMut<Staged>, real: Res<Time<Real>>, mut out: ResMut<Fil
     let Ok((mut cam, camera)) = cams.single_mut() else { return };
     let from = *t.from.get_or_insert(*cam);
     let at = to_bevy(t.at(CAMERA_TARGET).to_array());
-    let pitch = 60.0_f32.to_radians();
-    let ahead = Vec3::new(t.yaw.sin() * pitch.cos(), t.yaw.cos() * pitch.cos(), -pitch.sin());
-    let target = Transform::from_translation(at).looking_at(to_bevy((t.at(CAMERA_TARGET) + ahead).to_array()), Vec3::Y);
+    let focus = to_bevy(t.at(PALM * 0.5).to_array());
+    let target = Transform::from_translation(at).looking_at(focus, Vec3::Y);
     // Reverse the camera move on exit.
     let k = match t.leaving {
         Some(end) => smootherstep((end - real.elapsed_secs()) / CAMERA_MOVE),
@@ -250,6 +271,21 @@ fn camera(mut staged: ResMut<Staged>, real: Res<Time<Real>>, mut out: ResMut<Fil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaled_wrist_keeps_the_blade_vertical_at_unit_scale_and_on_target() {
+        let tip = Vec3::new(0.5, 25.0, -1.0);
+        let hand = bevy::math::Affine3A::from_scale_rotation_translation(
+            Vec3::splat(1.15), Quat::from_rotation_z(0.7), Vec3::new(12.0, 25.0, 4.0),
+        );
+        for point in PROMPTS {
+            let local = hand.inverse() * knife_pose(1.2, point, tip);
+            let holder = Transform::from_matrix(Mat4::from(local));
+            let placed = hand * holder.compute_affine();
+            assert!(placed.transform_point3(tip).distance(point) < 1e-4);
+            assert!(placed.transform_vector3(Vec3::Y).distance(Vec3::NEG_Y) < 1e-4);
+        }
+    }
 
     #[test]
     fn clean_contacts_land_on_the_projected_row_and_misses_clear_the_table() {

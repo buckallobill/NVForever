@@ -408,6 +408,7 @@ pub struct Fillet {
     pub flash_until: f32,
     pub hit_until: f32,
     pub busy_until: f32,
+    held: [bool; 4],
     leave_reason: Option<&'static str>,
     pub settled: bool,
     /// The pose the player's hand plays now, and a count that changes with each new one
@@ -668,6 +669,7 @@ fn open(
                 flash_until: 0.0,
                 hit_until: 0.0,
                 busy_until: 0.0,
+                held: [false; 4],
                 leave_reason: None,
                 settled: true,
                 pose: (0, FPose::Ready),
@@ -1702,6 +1704,15 @@ const RACE_KEYS: [(crate::bindings::Control, Key); 4] = [
     (crate::bindings::Control::RaceRight, Key::D),
 ];
 
+// Sample even during contact and recovery. A held control cannot start a
+// second stab, even if a device sends repeated press events. Preserve chords.
+fn fillet_press(held: &mut [bool; 4], sample: [(bool, bool); 4]) -> Option<Vec<Key>> {
+    let fresh = sample.iter().zip(*held).any(|(&(_, edge), was)| edge && !was);
+    *held = sample.map(|(down, _)| down);
+    fresh.then(|| RACE_KEYS.iter().zip(sample)
+        .filter_map(|(&(_, key), (down, edge))| (down || edge).then_some(key)).collect())
+}
+
 fn knife_sound(last: u32, entropy: u64) -> u32 {
     let draw = ChaCha8Rng::seed_from_u64(entropy).next_u32();
     if last == 0 { 1 + draw % 4 } else { 1 + (last + draw % 3) % 4 }
@@ -1719,6 +1730,7 @@ fn fillet_keys(
     mut last_sound: Local<u32>,
 ) {
     let Some(f) = screen.0.as_mut() else { return };
+    let press = fillet_press(&mut f.held, RACE_KEYS.map(|(c, _)| (keys.pressed(c), keys.just_pressed(c))));
     let now = time.elapsed_secs();
     let coop = tables.as_deref().is_some_and(|t| t.on);
     use crate::bindings::Control;
@@ -1876,10 +1888,7 @@ fn fillet_keys(
             if now < f.busy_until || g.state != FState::Prompt {
                 return;
             }
-            if !RACE_KEYS.iter().any(|(c, _)| keys.just_pressed(*c)) {
-                return;
-            }
-            let down: Vec<Key> = RACE_KEYS.iter().filter(|(c, _)| keys.pressed(*c)).map(|(_, k)| *k).collect();
+            let Some(down) = press else { return };
             // The stab starts now (its clip with it) and counts at its contact.
             let Some(strike) = g.strike_of(&down) else { return };
             f.pose = (f.pose.0 + 1, if strike == Strike::Hit { FPose::Stab(g.gap) } else { FPose::Miss(g.gap) });
@@ -2620,7 +2629,7 @@ fn draw_fillet(p: &mut ChildSpawnerCommands, f: &Fillet, stage: &FilletStage, no
             // The count in the HUD's score panel; the clock as a bar in the HUD colour.
             use crate::casino_hud::{help_line, score_panel, ScoreRow};
             let mut rows = vec![
-                ScoreRow { name: trf("Round {n}/{n2}", &[("n", &g.round.max(1)), ("n2", &fillet::ROUNDS)]), score: format!("{}/{}", g.hits, fillet::required(g.round.max(1))), note: "stabs".into(), up: true },
+                ScoreRow { name: trf("Round {n}/{n2}", &[("n", &g.round.max(1)), ("n2", &fillet::ROUNDS)]), score: format!("{}/{}", g.hits, fillet::required(g.round.max(1))), note: tr("hits").into(), up: true },
                 ScoreRow { name: tr("Mistakes").into(), score: format!("{}/{}", g.mistakes, fillet::MAX_MISTAKES), note: String::new(), up: false },
             ];
             if let Some(c) = g.clock {
@@ -2684,6 +2693,33 @@ fn draw_race(p: &mut ChildSpawnerCommands, d: &Duel, g: &fillet::Game, now: f32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_held_wrong_key_costs_one_mistake_and_idle_prompts_cost_none() {
+        for stake in [0, fillet::BET_MIN] {
+            let mut rng = ChaCha8Rng::seed_from_u64(7);
+            let mut g = fillet::Game::new(stake, Key::W);
+            g.start_round(&mut rng);
+            let prompt = (g.key, g.gap);
+            let mut held = [false; 4];
+            let mut sample = [(false, false); 4];
+            sample[usize::from((g.key.index() + 1) % 4)] = (true, true);
+            for _ in 0..120 {
+                if let Some(keys) = fillet_press(&mut held, sample) {
+                    assert_eq!(g.press(&keys, &mut rng), Some(Strike::Miss));
+                }
+                g.tick(1.0 / 60.0);
+            }
+            assert_eq!((g.key, g.gap), prompt);
+            assert_eq!((g.hits, g.mistakes), (0, 1));
+            for _ in 0..120 {
+                assert!(fillet_press(&mut held, [(false, false); 4]).is_none());
+                g.tick(1.0);
+            }
+            assert_eq!(g.mistakes, 1);
+            assert_eq!(g.state, if stake == 0 { FState::Prompt } else { FState::Lost });
+        }
+    }
 
     fn peer(base: FormId, next: u32, room: FormId) -> (SimState, FormId) {
         let mut sim = SimState::over_placed([]);
