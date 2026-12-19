@@ -7,13 +7,13 @@
 use crate::furniture::{BodyClip, BodyOverride};
 use crate::player_body::PlayerBody;
 use bevy::prelude::*;
-use fnv_game::fillet::{self, Strike};
+use fnv_game::fillet::{self, State as FState, Strike};
 use fnv_sim::FormId;
 use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::control::{PlayerControl, Pov};
-use nvf_play::minigames::{self, FPage, FPose, FilletScreen, FilletStage, GAP_AT};
+use nvf_play::minigames::{self, FPage, FPose, FilletScreen, FilletStage};
 use nvf_play::player::Player;
 use nvf_play::sim::SimState;
 use nvf_play::space::to_bevy;
@@ -46,7 +46,7 @@ const LEAN: f32 = 30.0 * std::f32::consts::PI / 180.0;
 
 /// Table-local (x right, y away) where the fist leans towards, level: right of the hands and
 /// a little behind the gap row, in the upper right of the view.
-const FIST_SIDE: Vec2 = Vec2::new(6.0, -4.0);
+const FIST_SIDE: Vec2 = Vec2::new(6.0, -8.0);
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
@@ -57,15 +57,43 @@ pub(crate) const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
 // [design] Over the left wrist, 17 behind the gap row and 28 above the table, looking down about
 // 64 degrees: the hand fills a quarter of the frame and the forearm falls below it.
 const CAMERA_TARGET: Vec3 = Vec3::new(3.0, -17.0, 28.0);
-const PROMPTS: [Vec3; 5] = {
-    let mut points = [Vec3::ZERO; 5];
-    let mut i = 0;
-    while i < 5 {
-        points[i] = Vec3::new(GAP_AT[i].0, GAP_AT[i].1, 0.4);
-        i += 1;
-    }
-    points
-};
+/// Where the knife goes in each gap, table-local, left to right (x right, y away): the webs
+/// between the finger bases of the posed left hand, the outer two beside the little finger and
+/// between the index and the thumb [design: from the hand's own pose, `finger_angle`,
+/// knuckles `KNUCKLE` apart on the line through `PALM`, a web `WEB` out along each finger; the
+/// tip landed by the fingertips when the row was `minigames::GAP_AT`, which is for the flat
+/// fallback].
+static PROMPTS: std::sync::LazyLock<[Vec3; 5]> = std::sync::LazyLock::new(gap_points);
+const KNUCKLE: f32 = 2.0;
+const WEB: f32 = 5.0;
+
+fn gap_points() -> [Vec3; 5] {
+    use crate::armwrestle_free_arm::{finger_angle, THUMB_BASE};
+    let finger = |i: usize| {
+        let a = finger_angle(i);
+        Vec2::new((1.5 - i as f32) * KNUCKLE + WEB * a.sin(), PALM.y + WEB * a.cos())
+    };
+    let (index, middle, ring, little) = (finger(0), finger(1), finger(2), finger(3));
+    let thumb = Vec2::new(index.x - 0.2 + 3.5 * THUMB_BASE.sin(), PALM.y - 3.0 + 3.5 * THUMB_BASE.cos());
+    let at = |v: Vec2| Vec3::new(v.x, v.y, 0.4);
+    [
+        at(little + (little - ring) / 2.0),
+        at((little + ring) / 2.0),
+        at((ring + middle) / 2.0),
+        at((middle + index) / 2.0),
+        at((index + thumb) / 2.0),
+    ]
+}
+
+/// The knife's height over the table while it waits for a key, above the prompted gap.
+const HOVER: f32 = 2.0;
+/// Where the knife waits before the first prompt, table-local.
+const READY: Vec3 = Vec3::new(9.0, -6.0, 5.0);
+
+/// The waiting place over gap `gap` (1 to 5).
+fn hover(gap: u8) -> Vec3 {
+    PROMPTS[usize::from(gap.clamp(1, 5) - 1)].with_z(HOVER)
+}
 
 pub struct FilletStagePlugin;
 
@@ -88,6 +116,10 @@ struct Table {
     tip: Vec3,
     holder: Option<Entity>,
     progress: f32,
+    /// Where the knife waits (table-local), easing to the hover over the prompted gap, and
+    /// the last gap prompted (0: none yet).
+    rest: Vec3,
+    gap: u8,
     /// The table is being left: the body comes back with the camera's move out.
     leaving: bool,
     from: Transform,
@@ -176,7 +208,7 @@ fn stage(
         }).collect();
         staged.table = Some(Table {
             knife: f.knife, anchor, yaw: player.heading, pov: control.pov, weapon_out: control.weapon_out,
-            idle, model, tip, holder: None, progress: 0.0, leaving: false, from, original, head,
+            idle, model, tip, holder: None, progress: 0.0, rest: READY, gap: 0, leaving: false, from, original, head,
         });
     }
     let Some(t) = staged.table.as_ref() else { return };
@@ -207,8 +239,13 @@ fn knife_tip(model: &PreparedModel) -> Option<Vec3> {
 
 // The rules own contact time. Interpolate the tip to the table or, on a
 // mistake, to the neighbouring finger, then return it to the ready position.
+#[cfg(test)]
 fn stroke(pose: FPose, relative: f32) -> Vec3 {
-    let ready = Vec3::new(9.0, -6.0, 5.0);
+    stroke_from(pose, relative, READY)
+}
+
+/// [`stroke`] starting from and returning to `ready`.
+fn stroke_from(pose: FPose, relative: f32, ready: Vec3) -> Vec3 {
     let (gap, strike, duration) = match pose {
         FPose::Stab(g) => (g, Strike::Hit, fillet::HIT_SECONDS),
         FPose::Miss(g) => (g, Strike::Miss, fillet::MISS_SECONDS),
@@ -262,14 +299,20 @@ fn fist_point(knife: &bevy::math::Affine3A, tip: Vec3) -> Vec3 {
 
 #[allow(clippy::too_many_arguments)]
 fn pose_hands(
-    mut staged: ResMut<Staged>, screen: Res<FilletScreen>, time: nvf_play::pause::AidTime,
+    mut staged: ResMut<Staged>, screen: Res<FilletScreen>, time: nvf_play::pause::AidTime, real: Res<Time<Real>>,
     bodies: Res<PlayerBody>, mut commands: Commands, parents: Query<&ChildOf>,
     mut transforms: Query<&mut Transform>, globals: Query<&GlobalTransform>,
 ) {
     let Some(t) = staged.table.as_mut() else { return };
     let Some((root, rig)) = bodies.third_rig() else { return };
     let f = screen.0.as_ref().filter(|f| f.knife == t.knife);
-    let point = f.map_or_else(|| stroke(FPose::Ready, 0.0), |f| stroke(f.pose.1, time.elapsed_secs() - f.busy_until));
+    // Waiting for a key, the tip hovers over the gap prompted now (eased from where it was).
+    if let Some(g) = f.and_then(|f| f.game.as_ref()).filter(|g| g.state == FState::Prompt && (1..=5).contains(&g.gap)) {
+        t.gap = g.gap;
+    }
+    let goal = if t.gap > 0 { hover(t.gap) } else { READY };
+    t.rest = t.rest.lerp(goal, 1.0 - (-10.0 * real.delta_secs()).exp());
+    let point = f.map_or(t.rest, |f| stroke_from(f.pose.1, time.elapsed_secs() - f.busy_until, t.rest));
     let world = |v| to_bevy(t.at(v).to_array());
     let forward = (world(Vec3::Y) - world(Vec3::ZERO)).normalize();
     let mut knife = knife_pose(t.yaw, world(point), t.tip, point);
@@ -470,7 +513,7 @@ mod tests {
         let hand = bevy::math::Affine3A::from_scale_rotation_translation(
             Vec3::splat(1.15), Quat::from_rotation_z(0.7), Vec3::new(12.0, 25.0, 4.0),
         );
-        for point in PROMPTS {
+        for point in *PROMPTS {
             let local = hand.inverse() * knife_pose(1.2, point, tip, point);
             let holder = Transform::from_matrix(Mat4::from(local));
             let placed = hand * holder.compute_affine();
@@ -530,6 +573,27 @@ mod tests {
         assert!((29..=31).contains(&frames));
         // The body is back (arms-only off) while the camera is still short of the head.
         assert!(shown_at.is_some_and(|k| k > 0.0 && k < 1.0));
+    }
+
+    #[test]
+    fn waiting_knife_hovers_over_the_prompted_gap_and_the_gaps_clear_the_fingers() {
+        for gap in 1..=5u8 {
+            let h = hover(gap);
+            let g = PROMPTS[usize::from(gap - 1)];
+            assert!(h.truncate().distance(g.truncate()) < 1e-4);
+            assert!((1.0..=4.0).contains(&h.z), "{}", h.z);
+            // The waiting pose is the hover itself, and the stab starts and ends there.
+            assert_eq!(stroke_from(FPose::Ready, 0.0, h), h);
+            assert_eq!(stroke_from(FPose::Stab(gap), -1.0, h).truncate(), h.truncate());
+        }
+        // Left to right, between the finger bases: behind the fingertips (y below the palm + 6),
+        // ahead of the knuckle line, and in order.
+        for w in PROMPTS.windows(2) {
+            assert!(w[0].x < w[1].x);
+        }
+        for g in PROMPTS.iter() {
+            assert!(g.y > PALM.y && g.y < PALM.y + 6.0, "{}", g.y);
+        }
     }
 
     #[test]

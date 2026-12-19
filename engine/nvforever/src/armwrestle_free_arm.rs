@@ -102,6 +102,9 @@ const OUT: f32 = 14.0;
 /// Bip01 L Hand, in its bind space): the palm side reaches 2.8 to 3.2 from the line
 /// between the wrist and the knuckles; 3.0 lets the palm's middle just touch].
 const PALM_DEPTH: f32 = 3.0;
+/// The left hand's palm height above the wood in the fillet view, a little lower than the
+/// right's (the hand read as hovering) [design].
+const LEFT_PALM_DEPTH: f32 = 2.2;
 /// The fingers' turn inwards from straight towards the opponent, radians [design: about
 /// 25 degrees, the hand angled in as it lies].
 const TURN_IN: f32 = 0.45;
@@ -171,10 +174,10 @@ pub(crate) const SPLAY: f32 = 20.0 * std::f32::consts::PI / 180.0;
 /// The spread thumb's first segment, radians from the fingers' direction towards the thumb's
 /// side [design: the owner's drawing: leaving the palm's side diagonally, about 45 degrees up
 /// and out, towards the fingers rather than straight sideways].
-const THUMB_BASE: f32 = 45.0 * std::f32::consts::PI / 180.0;
-/// How far the middle and the tip joint bend the thumb back towards the index finger, radians
-/// [design: the drawing's relaxed thumb with a visible knuckle: about 30 and 22 degrees].
-const THUMB_BEND: [f32; 2] = [30.0 * std::f32::consts::PI / 180.0, 22.0 * std::f32::consts::PI / 180.0];
+pub(crate) const THUMB_BASE: f32 = 45.0 * std::f32::consts::PI / 180.0;
+/// The thumb's middle and tip joints bend it by these, radians [design: the owner: "lain
+/// straight, not curled": none, all three segments run along the one 45 degree line].
+const THUMB_BEND: [f32; 2] = [0.0, 0.0];
 /// A gripping finger's bend at each joint (knuckle, middle, tip), radians [design: a closed
 /// fist, 70 to 90 degrees a joint].
 pub(crate) const GRIP_CURL: [f32; 3] = [1.35, 1.5, 1.3];
@@ -185,7 +188,12 @@ const FINGER_PRESS: f32 = 0.1;
 
 /// The direction of finger `i` (0 index to 3 little) of the spread hand, in the hand's
 /// (along, thumb side) plane: the fan centred on the middle.
-fn finger_angle(i: usize) -> f32 {
+pub(crate) fn finger_angle(i: usize) -> f32 {
+    // The index stands only half a splay out from the middle finger (the owner: it went too far
+    // towards the thumb); the other three keep the fan.
+    if i == 0 {
+        return finger_angle(1) + SPLAY / 2.0;
+    }
     (1.5 - i as f32) * SPLAY
 }
 
@@ -262,7 +270,7 @@ pub(crate) fn fillet_hands(
     parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, globals: &Query<&GlobalTransform>,
 ) -> Option<(Entity, GlobalTransform, Vec3)> {
     let left = Vec3::Y.cross(forward);
-    lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * PALM_DEPTH, forward,
+    lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * LEFT_PALM_DEPTH, forward,
         left * 0.12 - forward - Vec3::Y * 0.35, |_| 1.0, parents, transforms, globals).ok()?;
     // The fist closed round the handle (`handle`: its axis, from the blade up to the
     // pommel; `grip`: the middle of the fist). The fingers wrap about that axis: they run
@@ -643,7 +651,9 @@ mod tests {
             for i in 0..4 {
                 let dirs = digit_dirs(a, side, palm, i, false);
                 if let Some(last) = previous {
-                    assert!((last.angle_between(dirs[0]).to_degrees() - 20.0).abs() < 0.01);
+                    // The index stands 10 degrees from the middle finger, the others a splay apart.
+                    let want = if i == 1 { 10.0 } else { 20.0 };
+                    assert!((last.angle_between(dirs[0]).to_degrees() - want).abs() < 0.01);
                 }
                 previous = Some(dirs[0]);
                 for ray in dirs {
@@ -658,24 +668,33 @@ mod tests {
     }
 
     #[test]
-    fn spread_thumb_leaves_the_palm_at_45_degrees_and_curls_back_towards_the_index() {
+    fn spread_thumb_lies_straight_along_one_45_degree_line() {
         let (a, side, p) = (Vec3::Y, Vec3::X, Vec3::Z);
         let thumb = digit_dirs(a, side, p, 4, false);
         // The angle of each segment from the fingers' direction, towards the thumb's side.
         let at = |d: Vec3| d.dot(side).atan2(d.dot(a)).to_degrees();
-        assert!((at(thumb[0]) - 45.0).abs() < 1.0, "{}", at(thumb[0]));
-        // Flexed at the middle (25-35) and the tip joint (20-30), towards the index.
-        let (b1, b2) = (at(thumb[0]) - at(thumb[1]), at(thumb[1]) - at(thumb[2]));
-        assert!((25.0..=35.0).contains(&b1), "{b1}");
-        assert!((20.0..=30.0).contains(&b2), "{b2}");
-        // The tip does not reach further out than the middle joint does (it curls back in).
-        let reach = |n: usize| thumb[..n].iter().map(|d| d.dot(side)).sum::<f32>();
-        assert!(reach(3) < reach(2));
+        for d in thumb {
+            assert!((at(d) - 45.0).abs() < 0.01, "{}", at(d));
+        }
+        // No bend at the middle and the tip joint (the slope to the wood alone, a few degrees).
+        for pair in thumb.windows(2) {
+            assert!(pair[0].angle_between(pair[1]).to_degrees() < 4.0);
+        }
         // On or just above the table (the palm side faces the wood), never under the palm.
         for t in thumb {
             assert!((0.1..0.35).contains(&t.dot(p)), "{}", t.dot(p));
         }
         assert!((SPLAY.to_degrees() - 20.0).abs() < 1e-3);
+        assert_eq!(THUMB_BEND, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn index_stands_half_a_splay_from_the_middle_finger() {
+        let gap = (finger_angle(0) - finger_angle(1)).to_degrees();
+        assert!((gap - 10.0).abs() < 1e-3, "{gap}");
+        for i in 1..3 {
+            assert!(((finger_angle(i) - finger_angle(i + 1)).to_degrees() - 20.0).abs() < 1e-3);
+        }
     }
 
     #[test]
