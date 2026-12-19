@@ -283,10 +283,12 @@ fn blade_dir(yaw: f32) -> Vec3 {
 
 /// The knife's place with its tip at `point`; `tip` is the tip vertex in the model.
 fn knife_pose(yaw: f32, point: Vec3, tip: Vec3) -> bevy::math::Affine3A {
-    // The placed reference pitches +Y down. Turn the blade a quarter turn
-    // about that vertical axis to present its broad face from the side,
-    // then lean it (the tip goes to `point`, the world scale stays 1).
-    let base = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - yaw)
+    // The placed reference pitches +Y down. The blade's flat (its local x, 4.9 wide against
+    // 1.6 thick) faces the player, who looks along the table's forward: local x lies across the
+    // view, along the table's right (a 90 degree roll about the
+    // blade axis from the placed reference, whose flat faced sideways to the view).
+    // Then lean it (the tip goes to `point`, the world scale stays 1).
+    let base = Quat::from_rotation_y(-yaw)
         * Quat::from_rotation_x(std::f32::consts::PI);
     let rotation = Quat::from_rotation_arc(Vec3::NEG_Y, blade_dir(yaw)) * base;
     bevy::math::Affine3A::from_rotation_translation(rotation, point - rotation * tip)
@@ -631,6 +633,31 @@ mod tests {
                     let drawn = (hand * holder.compute_affine()).transform_point3(tip);
                     // Within a tenth of a pixel of the gap's own point on the screen.
                     assert!(screen(drawn).distance(screen(target)) < 0.1, "gap {gap} z {z} yaw {yaw}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blade_flat_faces_the_camera_on_every_gap() {
+        let tip = Vec3::new(0.0, 25.0, 0.0);
+        for yaw in [0.0_f32, 0.8, -2.3, 3.0] {
+            let at = |v: Vec3| to_bevy((Quat::from_rotation_z(-yaw) * v).to_array());
+            let eye = at(CAMERA_TARGET);
+            for gap in 1..=5u8 {
+                for z in [hover(gap).z, 0.0, 3.5] {
+                    let knife = knife_pose(yaw, at(PROMPTS[usize::from(gap - 1)].with_z(z)), tip);
+                    let middle = knife.transform_point3(Vec3::Y * tip.y * 0.5);
+                    let view = (middle - eye).normalize();
+                    let across = knife.transform_vector3(Vec3::X).normalize();
+                    // The blade's local x within 25 degrees of perpendicular to the view: the flat shows.
+                    let seen = across.dot(view).abs().asin().to_degrees();
+                    assert!(seen <= 25.0, "gap {gap} z {z} yaw {yaw}: {seen}");
+                    // Its width (4.9) against its thickness (1.6) on the screen at the middle: 3 to 1 at best, for the
+                    // blade runs nearly along the view from above (a flat cannot face that), so at least 2.5 to 1.
+                    let flat = across.cross(view).length();
+                    let edge = knife.transform_vector3(Vec3::Z).normalize().cross(view).length();
+                    assert!(4.9 * flat >= 2.5 * 1.6 * edge, "gap {gap} z {z} yaw {yaw}: {flat} {edge}");
                 }
             }
         }
