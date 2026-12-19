@@ -86,7 +86,7 @@ pub use render_fx::{
 };
 pub use anim_ik::{
     ActiveRagdollSpec, AnimIkHandleKind, IkLimb, IkSolver, IkSubject, IkTargetSpec,
-    OwnedHandle as AnimIkOwnedHandle, RagdollBoneGroup, SkinnedRigSpec,
+    OwnedHandle as AnimIkOwnedHandle, RagdollBoneGroup, RigChainDrive, RigChainSpec, SkinnedRigSpec,
 };
 pub use ui_menus::{
     OwnedHandle as UiMenuOwnedHandle, UiButtonSpec, UiGridSlot, UiHandleKind,

@@ -1,5 +1,6 @@
 //! Render-only cloth for worn outfits and placed references.
 
+pub(crate) mod chains;
 mod gen;
 mod placed;
 mod solver;

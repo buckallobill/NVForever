@@ -34,3 +34,24 @@ Publish capped translations against the rigid rest binding, with a tent cap of
 four model units or three percent of the span, whichever is smaller. Scaled
 placements also cap at four world units. Keep the original collision and
 restore the draw when it leaves the shared cloth budget.
+
+## Code-mod chains
+
+- [design] 2–8 nodes including the pin, up to 8 named chains per rig. Simulate
+  up to 16 rigs in owner/token order independently of the outfit budget.
+- [design] Use 70 world units/m and 9.81 m/s². Clamp positive frame time to
+  1/240–1/20 s, subdivide at 120 Hz (6 steps maximum), 5 constraint iterations.
+  Reset above 40 m/s and cap inertial acceleration at 50 m/s².
+- [design] Stiffness 0–1 multiplies a root joint coefficient of 100 (solver
+  spring scale 4), tapering linearly to 35% at the tip. Swing limit 0.30 rad
+  per segment. Extend the final incoming vector for the virtual end. Degenerate
+  offsets below 1e-10 m² use 0.15 m along local +Y.
+- [design] Damping 0–15/s uses exponential retention. Drag 0–20/s multiplies
+  relative air velocity. Interpret the existing full-strength outdoor gust
+  sample divided by 70 as m/s. Wind multiplier 0–2, gravity fraction 0–1.
+  Apply existing strength gains 0.5, 0.75, 1 to local angles once.
+- [design] Drive acceleration ±100 m/s² per world component. Agitation 0–1
+  adds a lateral sinusoid on world X at 11 rad/s and up to 3 m/s².
+- [hypothesis] The API example's stiffness 0.55, damping 7/s, drag 2/s,
+  gravity 0.3 and wind scale 1 are starting values for a light tail. Check
+  visually at rest and during acceleration before treating them as tuned.

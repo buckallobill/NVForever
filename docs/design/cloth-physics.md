@@ -405,3 +405,23 @@ loading proceed independently of cloth preparation.
    and native strength, finalize LOD and work caps, and check the
    cache follow-up under churn. Land the vanilla smoke with motion and
    rigid controls, then validate co-op, visual quality and frame cost.
+
+## Code-mod chains
+
+An owned skinned glTF rig can carry named [secondary chains](../codemods/api-0.3.md#secondary-chains).
+The host checks the package scene before committing a declaration, including when
+spawn and declaration share a callback. Binding checks the live hierarchy again.
+The rig owns its solver states, so handle teardown also removes the chains.
+
+After visual overrides and before propagation, compose the anchor from current
+local transforms. Solve in a world-aligned frame translating with that anchor.
+Its velocity gives relative airflow and its acceleration supplies inertial lag.
+The first pivot follows the anchor at its posed offset. A virtual endpoint
+extends the last segment so even a single simulated joint can turn. Each frame
+uses the current clip, joint overrides and IK as the rest pose. Only local
+rotations are composed onto that pose. The next rig update writes a fresh pose.
+
+The existing cloth joint solver provides springs, distance and cone constraints,
+substeps and reset. Chains sample outdoor cloth wind and apply cloth strength to
+the final offsets. They have a separate rig budget and use no outfit collision
+or mesh generation. Turning cloth off keeps declarations and drops dynamic state.

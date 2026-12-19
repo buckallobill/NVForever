@@ -1230,3 +1230,11 @@ overhaul; kept here as the design for the native or generic replacement.
 - **Used by** the motion overhaul's first-person slide. Checked: unit tests
   `view_offsets_stay_in_range` and `stunned_actors_are_held_still`; the mod's smoke
   `codemod-motion-overhaul-slide-first-person` [observed 2026-12-12, on the fork].
+
+## Secondary motion on owned rigs
+
+The inherited `anim_ik` API exposes `set_rig_chain`, `drive_rig_chain` and
+`clear_rig_chain` under `anim.rig`. See the [Luau example and bounds](../codemods/api-0.3.md#secondary-chains)
+and [cloth scheduling](cloth-physics.md#code-mod-chains). The engine derives
+motion from the posed anchor even for kinematically moved rigs. This needs
+neither an actor nor a motion-tier physics body.

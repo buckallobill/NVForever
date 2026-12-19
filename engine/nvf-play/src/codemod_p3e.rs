@@ -65,6 +65,7 @@ pub enum Phase3eEngineOp {
         token: HandleToken,
         joint_name: String,
     },
+    RigChain { owner: OwnerScope, token: HandleToken, id: String, change: fnv_codemod::phase3e::ChainChange },
     DestroySkinnedRig {
         owner: OwnerScope,
         token: HandleToken,
@@ -99,9 +100,12 @@ pub struct ActiveRagdollLayer {
     pub spec: ActiveRagdollSpec,
 }
 
+type ChainValidator = dyn Fn(&str, &str, &[String]) -> Result<(), String> + Send + Sync;
+
 #[derive(Default)]
 struct Inner {
-    rigs: BTreeMap<(OwnerScope, HandleToken), String>,
+    rigs: BTreeMap<(OwnerScope, HandleToken), fnv_codemod::phase3e::ChainRegistry>,
+    validator: Option<Arc<ChainValidator>>,
     ik_layers: BTreeMap<(OwnerScope, LayerName), IkTargetSpec>,
     ragdoll_layers: BTreeMap<(OwnerScope, LayerName), ActiveRagdollSpec>,
     engine_ops: Vec<Phase3eEngineOp>,
@@ -115,6 +119,10 @@ pub struct Phase3eBridge {
 }
 
 impl Phase3eBridge {
+    pub fn set_chain_validator(&self, f: impl Fn(&str, &str, &[String]) -> Result<(), String> + Send + Sync + 'static) {
+        self.lock().validator = Some(Arc::new(f));
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -188,6 +196,15 @@ impl Phase3eBridge {
 }
 
 impl Phase3eHost for Phase3eBridge {
+    fn chains(&self, owner: &OwnerScope, token: HandleToken) -> Option<fnv_codemod::phase3e::ChainRegistry> {
+        self.lock().rigs.get(&(owner.clone(), token)).cloned()
+    }
+
+    fn validate_chain_path(&self, owner: &OwnerScope, path: &str, bones: &[String]) -> Result<(), String> {
+        let validate = self.lock().validator.clone().ok_or("rig hierarchy unavailable")?;
+        validate(&owner.mod_id, path, bones)
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         let mut inner = self.lock();
         for action in actions {
@@ -196,7 +213,9 @@ impl Phase3eHost for Phase3eBridge {
                     Phase3eCommand::SpawnSkinnedRig { token, spec } => {
                         inner
                             .rigs
-                            .insert((owner.clone(), *token), spec.asset_path.clone());
+                            .insert((owner.clone(), *token), fnv_codemod::phase3e::ChainRegistry {
+                                path: spec.asset_path.clone(), ..Default::default()
+                            });
                         inner.engine_ops.push(Phase3eEngineOp::SpawnSkinnedRig {
                             owner: owner.clone(),
                             token: *token,
@@ -271,6 +290,14 @@ impl Phase3eHost for Phase3eBridge {
                                 token: *token,
                                 joint_name: joint_name.clone(),
                             });
+                    }
+                    Phase3eCommand::RigChain { token, id, change } => {
+                        if let Some(registry) = inner.rigs.get_mut(&(owner.clone(), *token)) {
+                            registry.apply(id, change);
+                            inner.engine_ops.push(Phase3eEngineOp::RigChain {
+                                owner: owner.clone(), token: *token, id: id.clone(), change: change.clone(),
+                            });
+                        }
                     }
                     Phase3eCommand::DestroySkinnedRig { token } => {
                         inner.rigs.remove(&(owner.clone(), *token));

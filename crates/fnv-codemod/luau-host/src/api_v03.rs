@@ -1654,6 +1654,46 @@ pub fn install(lua: &Lua) -> Result<()> {
         })?,
     )?;
 
+    aik.set("set_rig_chain", lua.create_function(|lua, (handle, t): (Value, Table)| {
+        let h = extract_anim_ik_handle(&handle)?;
+        let bones = t.get::<Table>("bones")?.sequence_values::<String>()
+            .take(9).collect::<Result<Vec<_>>>()?;
+        let number = |key: &str| checked_f32(&t.get::<Value>(key)?, key);
+        let spec = anim_ik::RigChainSpec {
+            id: t.get("id")?, bones,
+            stiffness: number("stiffness")?, damping: number("damping")?,
+            drag: number("drag")?, gravity: number("gravity")?, wind_scale: number("wind_scale")?,
+        };
+        match anim_ik::set_rig_chain(h, &spec) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("drive_rig_chain", lua.create_function(|lua, (handle, id, t): (Value, String, Table)| {
+        let h = extract_anim_ik_handle(&handle)?;
+        let number = |key: &str| match t.get::<Value>(key)? {
+            Value::Nil => Ok(None),
+            v => checked_f32(&v, key).map(Some),
+        };
+        let drive = anim_ik::RigChainDrive {
+            accel: match t.get::<Value>("accel")? {
+                Value::Nil => None,
+                v => Some(parse_vec3(&v, "accel")?),
+            },
+            wind_scale: number("wind_scale")?, agitation: number("agitation")?,
+        };
+        match anim_ik::drive_rig_chain(h, &id, drive) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+    aik.set("clear_rig_chain", lua.create_function(|lua, (handle, id): (Value, String)| {
+        match anim_ik::clear_rig_chain(extract_anim_ik_handle(&handle)?, &id) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
+        }
+    })?)?;
+
     aik.set(
         "destroy_skinned_rig",
         lua.create_function(|lua, handle: Value| {

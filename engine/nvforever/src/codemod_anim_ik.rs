@@ -48,6 +48,9 @@ impl Plugin for CodemodAnimIkPlugin {
             app.add_plugins(BoneOverridePlugin);
         }
         app.init_resource::<AnimIkRuntime>()
+            .add_systems(PostUpdate, crate::cloth::chains::simulate
+                .after(BoneOverrideSystems::Apply)
+                .before(bevy::transform::TransformSystems::Propagate))
             .add_systems(
                 Update,
                 (
@@ -103,6 +106,7 @@ pub struct LiveSkinnedRig {
     pub named_nodes: BTreeMap<String, usize>,
     pub animations: Vec<ParsedGltfAnimation>,
     pub active_clips: Vec<RigClipLayer>,
+    pub(crate) chains: BTreeMap<String, crate::cloth::chains::Chain>,
     pub joint_overrides: BTreeMap<usize, RigJointOverride>,
     pub morphs: Vec<crate::codemod_gltf::RigMorph>,
     /// Synthetic world-reference FormID registered in `PhysWorld` and `Phase4bBridge`
@@ -869,6 +873,7 @@ fn drain_anim_ik_ops(
                             animations: spawned.animations,
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
+                            chains: BTreeMap::new(),
                             morphs: spawned.morphs,
                             vats_ref_id: None,
                         };
@@ -963,6 +968,11 @@ fn drain_anim_ik_ops(
             } => {
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     rig.stop_clip(&clip_name, blend_out_secs);
+                }
+            }
+            Phase3eEngineOp::RigChain { owner, token, id, change } => {
+                if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
+                    crate::cloth::chains::change(rig, id, change);
                 }
             }
             Phase3eEngineOp::SetRigJointOverride {
@@ -1647,6 +1657,7 @@ mod tests {
                 },
             ],
             joint_overrides: BTreeMap::new(),
+            chains: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
         };
@@ -1712,6 +1723,7 @@ mod tests {
             animations: Vec::new(),
             active_clips: Vec::new(),
             joint_overrides: BTreeMap::new(),
+            chains: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
         };
@@ -1762,6 +1774,7 @@ mod tests {
             animations: Vec::new(),
             active_clips: Vec::new(),
             joint_overrides: BTreeMap::new(),
+            chains: BTreeMap::new(),
             morphs: Vec::new(),
             vats_ref_id: None,
         };

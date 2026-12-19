@@ -52,6 +52,75 @@ pub struct SkinnedRigSpec {
     pub speed: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChainSpec {
+    pub bones: Vec<String>,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub drag: f32,
+    pub gravity: f32,
+    pub wind_scale: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ChainDrive {
+    pub accel: [f32; 3],
+    pub wind_scale: Option<f32>,
+    pub agitation: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChainChange {
+    Set(ChainSpec),
+    Drive(ChainDrive),
+    Clear,
+}
+
+#[derive(Clone, Default)]
+pub struct ChainRegistry {
+    pub path: String,
+    pub ids: std::collections::BTreeSet<String>,
+}
+
+impl ChainRegistry {
+    pub fn apply(&mut self, id: &str, change: &ChainChange) {
+        match change {
+            ChainChange::Set(_) => { self.ids.insert(id.to_owned()); }
+            ChainChange::Clear => { self.ids.remove(id); }
+            ChainChange::Drive(_) => {}
+        }
+    }
+
+    pub fn validate(&self, id: &str, change: &ChainChange) -> Result<(), String> {
+        if validate_name("chain id", id)? != id {
+            return Err("chain id cannot have surrounding whitespace".into());
+        }
+        let valid = |v: f32, max| (0.0..=max).contains(&v);
+        match change {
+            ChainChange::Set(s) => {
+                if !self.ids.contains(id) && self.ids.len() >= 8 {
+                    return Err("at most 8 chains per rig".into());
+                }
+                if !(MIN_CUSTOM_CHAIN_BONES..=MAX_CUSTOM_CHAIN_BONES).contains(&s.bones.len())
+                    || s.bones.iter().any(String::is_empty)
+                    || !valid(s.stiffness, 1.) || !valid(s.damping, 15.)
+                    || !valid(s.drag, 20.) || !valid(s.gravity, 1.) || !valid(s.wind_scale, 2.) {
+                    return Err("invalid rig chain bones or parameters".into());
+                }
+            }
+            ChainChange::Drive(d) => {
+                if !self.ids.contains(id) || !valid(d.agitation, 1.)
+                    || !valid(d.wind_scale.unwrap_or(0.), 2.)
+                    || d.accel.iter().any(|a| !valid(a.abs(), 100.)) {
+                    return Err("unknown rig chain or invalid drive".into());
+                }
+            }
+            ChainChange::Clear => {}
+        }
+        Ok(())
+    }
+}
+
 /// Procedural IK solver algorithm.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IkSolver {
@@ -149,6 +218,7 @@ pub enum Phase3eCommand {
         token: HandleToken,
         joint_name: String,
     },
+    RigChain { token: HandleToken, id: String, change: ChainChange },
     DestroySkinnedRig {
         token: HandleToken,
     },
@@ -187,6 +257,14 @@ pub enum Phase3eAction {
 
 /// Host bridge for Phase 3E (`anim-ik`).
 pub trait Phase3eHost: Send + Sync {
+    fn chains(&self, _owner: &OwnerScope, _token: HandleToken) -> Option<ChainRegistry> {
+        None
+    }
+
+    fn validate_chain_path(&self, _owner: &OwnerScope, _path: &str, _bones: &[String]) -> Result<(), String> {
+        Err("rig hierarchy unavailable".into())
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]);
 
     /// Number of currently active IK layers owned by `mod_id`.

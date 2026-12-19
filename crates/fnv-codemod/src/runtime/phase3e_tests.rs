@@ -50,6 +50,14 @@ impl RecordingPhase3eHost {
 }
 
 impl Phase3eHost for RecordingPhase3eHost {
+    fn validate_chain_path(&self, _: &OwnerScope, path: &str, bones: &[String]) -> Result<(), String> {
+        if path == "assets/rig.glb" && bones == ["Pin", "Tip"] {
+            Ok(())
+        } else {
+            Err("unknown chain path".into())
+        }
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
         for action in actions {
@@ -283,6 +291,27 @@ end
     let (_, rec_luau, _) = run_pkg(tmp.path(), luau_pkg);
     assert_eq!(cmds_rust, rec_luau.commands(), "Rust == Luau command parity");
 
+}
+
+#[test]
+fn rig_chains_are_validated_in_spawn_transaction() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(tmp.path(), "chains", "0.3", r#""anim.rig""#, GuestKind::Luau,
+        Some(r#"
+function on_init()
+    local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))
+    local s = {id="tail", bones={"Pin","tip"}, stiffness=0.5, damping=6, drag=2, gravity=0.3, wind_scale=1}
+    local ok, err = anim_ik.set_rig_chain(r, s)
+    assert(ok == nil and err ~= nil)
+    s.bones[2] = "Tip"
+    assert(anim_ik.set_rig_chain(r, s))
+    assert(anim_ik.drive_rig_chain(r, "tail", {agitation=0.5}))
+    assert(anim_ik.clear_rig_chain(r, "tail"))
+    assert(not anim_ik.drive_rig_chain(r, "tail", {}))
+end
+"#));
+    let (_, rec, _) = run_pkg(tmp.path(), pkg);
+    assert_eq!(rec.commands().iter().filter(|c| matches!(c, Phase3eCommand::RigChain { .. })).count(), 3);
 }
 
 #[test]

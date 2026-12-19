@@ -1888,6 +1888,46 @@ impl BuildBudget {
     }
 }
 
+pub(crate) fn validate_chain_path(
+    bridge: &Phase2aBridge,
+    limits: &CodeModAssetBudget,
+    owner: &str,
+    path: &str,
+    bones: &[String],
+) -> Result<(), String> {
+    let bytes = bridge.read_mod_asset(owner, path, &[".glb", ".gltf"], limits.max_file_bytes)?;
+    let json = if path.to_ascii_lowercase().ends_with(".glb") {
+        split_glb_chunks(&bytes)?.0
+    } else {
+        bytes.as_slice()
+    };
+    let root: GltfRoot = serde_json::from_slice(json).map_err(|e| e.to_string())?;
+    if root.nodes.len() > limits.max_nodes {
+        return Err("rig exceeds node budget".into());
+    }
+    let roots = if root.scenes.is_empty() {
+        let mut child = vec![false; root.nodes.len()];
+        for node in &root.nodes {
+            for &i in &node.children {
+                *child.get_mut(i).ok_or("invalid node index")? = true;
+            }
+        }
+        (0..child.len()).filter(|&i| !child[i]).collect()
+    } else {
+        root.scenes.get(root.scene.unwrap_or(0)).ok_or("invalid scene")?.nodes.clone()
+    };
+    let mut stack: Vec<_> = roots.into_iter().rev().map(|i| (i, None)).collect();
+    let mut names = BTreeMap::new();
+    let mut parents = BTreeMap::new();
+    while let Some((i, parent)) = stack.pop() {
+        let node = root.nodes.get(i).ok_or("invalid node index")?;
+        if parents.insert(i, parent).is_some() { return Err("repeated rig node".into()); }
+        if let Some(name) = &node.name { names.entry(name.clone()).or_insert(i); }
+        stack.extend(node.children.iter().rev().map(|&j| (j, Some(i))));
+    }
+    crate::cloth::chains::resolve(bones, &names, &parents).map(|_| ())
+}
+
 fn split_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), String> {
     if bytes.len() < 12 {
         return Err("GLB header truncated".into());
