@@ -3991,6 +3991,9 @@ fn follow_npcs(
             if coop.npcs.remove(&r).is_some() {
                 info!("co-op: the host disabled {}: not followed here any more", g.data.name(FormId(r)));
             }
+            if end_knockdown_unseen(g, FormId(r)) {
+                info!("co-op: the host disabled {} while it lay knocked down: it is not drawn here, and its knockdown ends with no get-up", g.data.name(FormId(r)));
+            }
         }
     }
     if let Some(sim) = sim.as_deref_mut() {
@@ -4232,7 +4235,7 @@ fn follow_npcs(
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does
     // ([`follow_knockdowns`]).
-    for (id, down) in follow_knockdowns(g, &coop.npcs) {
+    for (id, down) in follow_knockdowns(g, &coop.npcs, &coop.host_disabled) {
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
         } else {
@@ -4286,12 +4289,16 @@ fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim:
 /// ground [observed: report R-QDRWBUFL, #6094]. A guest knocks down no NPC of the host's
 /// itself (its hits go to the host, `CombatStats::relay`), so whatever lies here and is up
 /// on the host gets up, however it came to lie [design].
-fn follow_knockdowns(g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>) -> Vec<(FormId, bool)> {
+///
+/// One the host disabled (`host_disabled`) is not laid down from a sample that still has
+/// the flag: the host keeps it on a body it left lying, and the guest does not draw the
+/// NPC while it is disabled ([`end_knockdown_unseen`], #8415).
+fn follow_knockdowns(g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>, host_disabled: &HashSet<u32>) -> Vec<(FormId, bool)> {
     let mut changed = Vec::new();
     for (&r, t) in npcs {
         let Some(&(_, s)) = t.samples.back() else { continue };
         let id = FormId(r);
-        if g.is_dead(id) || s.has(npc_flag::DEAD) {
+        if g.is_dead(id) || s.has(npc_flag::DEAD) || host_disabled.contains(&r) {
             continue;
         }
         let lying = g.knockout(id).is_some_and(|k| k.lying());
@@ -4316,6 +4323,22 @@ fn follow_knockdowns(g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>) -> V
     }
     changed.sort_by_key(|(id, _)| id.0);
     changed
+}
+
+/// The host disabled `id` while it lay knocked down here (a guest's copy of the host's
+/// NPC): nothing is drawn of it now, so its knockdown ends where it lies, with no get-up
+/// (a get-up would run for a body nobody sees, and the clip ending would show the NPC
+/// risen), and the held-down flag goes with it. Returns whether a knockdown ended. The
+/// host's own states for it are not followed while it is disabled ([`follow_knockdowns`]),
+/// and are again once the host enables it [design, #8415].
+fn end_knockdown_unseen(g: &mut fnv_game::Game, id: FormId) -> bool {
+    if !g.knockout(id).is_some_and(|k| k.lying()) {
+        return false;
+    }
+    let e = g.extra.entry(id).or_default();
+    e.unconscious = false;
+    e.knocked_out = None;
+    true
 }
 
 
@@ -6532,32 +6555,68 @@ mod tests {
         t.heard(0.0, ede_state(at, 0));
         npcs.insert(EDE, t);
         // Hovering, up on the host: nothing to do here.
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
         assert!(!lying(&g, EDE));
         // The host's ED-E goes down from the guest's hit: down here, held down.
         npcs.get_mut(&EDE).unwrap().heard(0.1, ede_state(at, npc_flag::KNOCKED));
-        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), true)]);
+        assert_eq!(follow_knockdowns(&mut g, &npcs, &HashSet::new()), vec![(FormId(EDE), true)]);
         assert!(lying(&g, EDE) && g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "down and held down here");
         // Still down on the host: no change, and this game's own clock does not get it up.
         npcs.get_mut(&EDE).unwrap().heard(0.2, ede_state(at, npc_flag::KNOCKED));
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
         g.time += 60.0;
         let _ = g.tick_knockouts(1.0);
         assert!(lying(&g, EDE), "held down while the host's lies");
         // The host's states pause (ED-E forgotten here), and come back with it up.
         npcs.clear();
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
         let mut t = NpcTrack::default();
         t.heard(5.0, ede_state(at, 0));
         npcs.insert(EDE, t);
-        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), false)]);
+        assert_eq!(follow_knockdowns(&mut g, &npcs, &HashSet::new()), vec![(FormId(EDE), false)]);
         let k = g.knockout(FormId(EDE)).expect("getting up");
         assert!(k.rising.is_some() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "it gets up");
         // Its get-up clip over (`knockouts.rs`), the knock-down is over.
         g.finish_getting_up(FormId(EDE));
         assert!(g.knockout(FormId(EDE)).is_none() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.out_cold()));
         // And nothing more happens while the host's stays up.
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
+    }
+
+    /// #8415: the host disables an NPC while it lies knocked down. The guest's copy ends
+    /// its knockdown where it lies, with no get-up, and a later sample of the host's that
+    /// still has the knocked flag (the host keeps it on a body it left lying) does not lay
+    /// it down again; once the host enables it, the guest follows the host again.
+    #[test]
+    fn a_host_npc_disabled_while_knocked_down_ends_its_knockdown_with_no_get_up() {
+        let mut g = bare_game();
+        let at = [5954.0, 6523.0, 13980.0];
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.heard(0.0, ede_state(at, npc_flag::KNOCKED));
+        npcs.insert(EDE, t);
+        let mut disabled = HashSet::new();
+        assert_eq!(follow_knockdowns(&mut g, &npcs, &disabled), vec![(FormId(EDE), true)]);
+        assert!(lying(&g, EDE));
+        // The host disables it while it lies: forgotten here, and its knockdown ends.
+        disabled.insert(EDE);
+        npcs.remove(&EDE);
+        assert!(end_knockdown_unseen(&mut g, FormId(EDE)));
+        assert!(g.knockout(FormId(EDE)).is_none(), "no knockout left to run a get-up from");
+        assert!(!g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious || e.out_cold()), "not held down");
+        // Nothing to end a second time.
+        assert!(!end_knockdown_unseen(&mut g, FormId(EDE)));
+        // A sample that still has the flag (the host's disabled body lies on): not laid down again.
+        let mut t = NpcTrack::default();
+        t.heard(1.0, ede_state(at, npc_flag::KNOCKED));
+        npcs.insert(EDE, t);
+        assert!(follow_knockdowns(&mut g, &npcs, &disabled).is_empty());
+        assert!(!lying(&g, EDE), "not laid down from the host's flag while disabled");
+        // Enabled again: the guest follows the host again.
+        disabled.remove(&EDE);
+        assert_eq!(follow_knockdowns(&mut g, &npcs, &disabled), vec![(FormId(EDE), true)]);
+        npcs.get_mut(&EDE).unwrap().heard(2.0, ede_state(at, 0));
+        assert_eq!(follow_knockdowns(&mut g, &npcs, &disabled), vec![(FormId(EDE), false)]);
     }
 
     /// Lying here however it came to (a knock-down this game started itself, with no
@@ -6573,7 +6632,7 @@ mod tests {
         let mut t = NpcTrack::default();
         t.heard(0.0, ede_state([0.0, 0.0, 100.0], 0));
         npcs.insert(EDE, t);
-        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), false)]);
+        assert_eq!(follow_knockdowns(&mut g, &npcs, &HashSet::new()), vec![(FormId(EDE), false)]);
         assert!(!lying(&g, EDE));
         // Dead on the host: not stood up here.
         let mut g = bare_game();
@@ -6582,7 +6641,7 @@ mod tests {
         let mut t = NpcTrack::default();
         t.heard(0.0, ede_state([0.0, 0.0, 100.0], npc_flag::DEAD));
         npcs.insert(EDE, t);
-        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
         assert!(lying(&g, EDE));
     }
 
