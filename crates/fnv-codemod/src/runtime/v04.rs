@@ -1665,6 +1665,87 @@ impl rig_chains::Host for Data {
 mod tests {
     use super::*;
 
+    fn chain_data(api: crate::ApiVersion) -> Data {
+        use crate::modifiers::{InstanceGeneration, OwnerScope, TierKind};
+        use std::sync::{Arc, Mutex};
+        let host = super::super::Host::new(None, 7, std::time::Duration::ZERO).unwrap();
+        let initial = super::super::initial_rngs(7, "chains", crate::Runtime::ScriptHost, false);
+        let rng = Arc::new(Mutex::new(initial.guest));
+        let wasi_rng = initial
+            .wasi
+            .map_or_else(|| Arc::clone(&rng), |r| Arc::new(Mutex::new(r)));
+        let wasi = super::super::wasi::State::new(
+            "chains",
+            host.start_time,
+            wasi_rng,
+            initial.wasi_seed,
+            None,
+        );
+        Data {
+            id: "chains".into(),
+            api,
+            scope: super::super::ownership::TierScope::new(
+                Arc::clone(&host.scope),
+                OwnerScope::new(host.session, "chains", InstanceGeneration(1), TierKind::Gameplay),
+            ),
+            time: host.time,
+            wasi,
+            visual_log: None,
+            visual_state: None,
+            motion: false,
+            kernels: Default::default(),
+            keys: None,
+            rng,
+            loaded: Arc::clone(&host.loaded),
+            loaded_api: Arc::clone(&host.loaded_api),
+            bridge: Default::default(),
+            permissions: ["anim.rig".to_owned()].into_iter().collect(),
+            prefix: String::new(),
+            mod_index: 0,
+            instance_id: 0,
+            init: true,
+            storage: Default::default(),
+            extensions: Default::default(),
+            in_hook: false,
+            in_shutdown: false,
+            in_audio_decide: false,
+            audio_hook_registered: false,
+            audio_hook_categories: Default::default(),
+            audio_clamp_warned: false,
+            limits: super::super::Limits {
+                used: 0,
+                total: Arc::new(super::super::MemoryBudget {
+                    used: std::sync::atomic::AtomicUsize::new(0),
+                    cap: 1024 * 1024,
+                }),
+                reclaim: None,
+            },
+        }
+    }
+
+    #[test]
+    fn rig_chain_claim_is_denied_below_api_04() {
+        for api in [crate::ApiVersion::V03, crate::ApiVersion::V031] {
+            let data = chain_data(api);
+            // The permission is held (inherited anim.rig), so only the api gate can refuse.
+            assert!(data.permissions.contains("anim.rig"));
+            let err = data
+                .v04_claim_stage("rig-chains", "anim.rig")
+                .err()
+                .expect("a pre-0.4 api must be refused");
+            assert!(matches!(err.code, ErrorCode::Denied), "wrong code for {}", api.as_str());
+            assert_eq!(
+                err.message,
+                format!(
+                    "rig-chains requires api = \"0.4\" (manifest declares api = \"{}\")",
+                    api.as_str()
+                )
+            );
+        }
+        let data = chain_data(crate::ApiVersion::V04);
+        assert!(data.v04_claim_stage("rig-chains", "anim.rig").is_ok());
+    }
+
     #[test]
     fn flags_convert_bit_for_bit() {
         let f = to_action_flags(ActionFlags(ActionFlags::JUMP | ActionFlags::ACTIVATE));
