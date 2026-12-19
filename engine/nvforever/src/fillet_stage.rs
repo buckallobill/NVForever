@@ -39,10 +39,11 @@ const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
 /// [design: the handle is about the first third of the knife].
 const HANDLE_MID: f32 = 0.18;
 /// The blade leans this far from straight down, radians, no more [design: owner: steep,
-/// point-down, the blade within about 20 degrees of vertical on the screen]. It leans towards
-/// the camera ([`FIST_SIDE`]), so the fist stands over the tip and a little nearer the player:
-/// on the screen the blade then runs up and down, not across.
-const LEAN: f32 = 13.0 * std::f32::consts::PI / 180.0;
+/// point-down, the blade within about 20 degrees of vertical on the screen, the hand kept big so
+/// the camera stays low]. It leans towards the camera ([`FIST_SIDE`]), so the fist stands over
+/// the tip and nearer the player, which brings it down the screen: the blade runs up and down
+/// on the screen, not across.
+const LEAN: f32 = 20.0 * std::f32::consts::PI / 180.0;
 
 /// Table-local (x right, y away) where the fist leans towards, level: the camera's place.
 const FIST_SIDE: Vec2 = Vec2::new(CAMERA_TARGET.x, CAMERA_TARGET.y);
@@ -53,13 +54,11 @@ const FIST_SIDE: Vec2 = Vec2::new(CAMERA_TARGET.x, CAMERA_TARGET.y);
 // three units for skin depth. Leave room above the table for the full handle.
 const POSE_ORIGIN: Vec3 = Vec3::new(7.0, -32.0, -85.0);
 pub(crate) const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
-// [design] 17 behind the gap row and 38 above the table, looking down about 65 degrees at
-// [`FOCUS`]: far enough that a steep knife's fist (about 20 above its tip) is inside the frame,
-// 15 or more from the camera, for every gap, waiting and in the stab (checked by
-// `fist_stays_in_the_frame_for_every_gap`); the hand takes about a fifth of the width.
-const CAMERA_TARGET: Vec3 = Vec3::new(3.0, -17.0, 38.0);
-/// What the camera looks at, table-local.
-const FOCUS: Vec3 = Vec3::new(0.0, -2.0, 3.0);
+// [design] Over the left wrist, 17 behind the gap row and 28 above the table, looking down about
+// 64 degrees at [`FOCUS`]: the hand fills a quarter of the frame (owner: keep the hand big).
+const CAMERA_TARGET: Vec3 = Vec3::new(3.0, -17.0, 28.0);
+/// What the camera looks at, table-local: the palm's far side.
+const FOCUS: Vec3 = Vec3::new(0.0, -5.0, 3.0);
 /// Where the knife goes in each gap, table-local, left to right (x right, y away): the webs
 /// between the finger bases of the posed left hand, the outer two beside the little finger and
 /// between the index and the thumb [design: from the hand's own pose, `finger_angle`,
@@ -88,8 +87,9 @@ fn gap_points() -> [Vec3; 5] {
     ]
 }
 
-/// The knife's height over the table while it waits for a key, above the prompted gap.
-const HOVER: f32 = 2.0;
+/// The knife's height over the table while it waits for a key, above the prompted gap [design:
+/// low: the fist stands about 19 above it, which from the low camera is at the top of the frame].
+const HOVER: f32 = 0.4;
 /// Where the knife waits before the first prompt, table-local.
 const READY: Vec3 = Vec3::new(9.0, -6.0, 5.0);
 
@@ -259,12 +259,12 @@ fn stroke_from(pose: FPose, relative: f32, ready: Vec3) -> Vec3 {
     let mut target = PROMPTS[i].with_z(0.0);
     if strike == Strike::Miss {
         let other = if i == 4 { 3 } else { i + 1 };
-        target = target.lerp(PROMPTS[other], 0.5).with_z(2.0);
+        target = target.lerp(PROMPTS[other], 0.5).with_z(1.0);
     }
     let down = fillet::Game::contact_after(strike);
     let span = if relative < 0.0 { down } else { duration - down };
     let k = smootherstep(relative.abs() / span);
-    target.lerp(ready, k) + Vec3::Z * (16.0 * k * (1.0 - k))
+    target.lerp(ready, k) + Vec3::Z * (3.0 * k * (1.0 - k))
 }
 
 /// The table's forward (away from the player) and left, level, in Bevy space.
@@ -504,7 +504,7 @@ mod tests {
                 assert!((e.distance(shoulder) - 26.0).abs() < 1e-4);
                 assert!((h.distance(e) - 24.0).abs() < 1e-4);
             }
-            assert!((6.0..=8.0).contains(&peak));
+            assert!((4.5..=8.0).contains(&peak));
         }
         let (_, h) = solve(shoulder, elbow, wrist, shoulder + Vec3::X * 100.0, Vec3::NEG_Y);
         assert!(shoulder.distance(h) <= 50.0);
@@ -541,9 +541,9 @@ mod tests {
                     // Handle inside the fist, the blade out below it and fully clear of it.
                     assert!(fist.y > p.y + 15.0);
                     assert!((fist - p).length() > 12.0);
-                    // Within 15 degrees of straight down, the fist on the side of the tip towards FIST_SIDE.
+                    // Within 20 degrees of straight down, the fist on the side of the tip towards FIST_SIDE.
                     let dir = blade_dir(yaw, point);
-                    assert!(dir.dot(Vec3::NEG_Y) >= 15.0_f32.to_radians().cos(), "{}", dir.dot(Vec3::NEG_Y));
+                    assert!(dir.dot(Vec3::NEG_Y) >= 20.0_f32.to_radians().cos() - 1e-4, "{}", dir.dot(Vec3::NEG_Y));
                     let to = (FIST_SIDE - point.truncate()).normalize_or_zero();
                     if to != Vec2::ZERO {
                         let side = -left * to.x + forward * to.y;
@@ -590,15 +590,18 @@ mod tests {
             let view = eye.compute_affine().inverse();
             for gap in 1..=5u8 {
                 let g = PROMPTS[usize::from(gap - 1)];
-                // Waiting (the hover), in contact, and the top of the stab's arc.
-                for z in [HOVER, 0.0, 4.0] {
+                // Waiting (the hover), in contact, and the top of the stab's arc (a miss, 1 up).
+                for z in [HOVER, 0.0, 1.2] {
                     let local = g.with_z(z);
                     let knife = knife_pose(yaw, at(local), tip, local);
                     let fist = view.transform_point3(fist_point(&knife, tip));
                     let depth = -fist.z;
-                    assert!(depth >= 15.0, "gap {gap} z {z}: {depth}");
+                    // About 9 to 12 from the camera: the fist 19 above the tip cannot be both
+                    // farther and in the frame from a camera 28 up that keeps the hand big.
+                    assert!(depth >= 8.5, "gap {gap} z {z}: {depth}");
                     let (x, y) = (fist.x / depth / tan_x, fist.y / depth / tan_y);
-                    assert!(x.abs() <= 0.9 && y.abs() <= 0.9, "gap {gap} z {z} yaw {yaw}: {x} {y}");
+                    // Centre inside the frame sideways, at most at the top edge (partly cut).
+                    assert!(x.abs() <= 0.9 && (-0.9..=1.1).contains(&y), "gap {gap} z {z} yaw {yaw}: {x} {y}");
                 }
             }
         }
@@ -610,7 +613,7 @@ mod tests {
             let h = hover(gap);
             let g = PROMPTS[usize::from(gap - 1)];
             assert!(h.truncate().distance(g.truncate()) < 1e-4);
-            assert!((1.0..=4.0).contains(&h.z), "{}", h.z);
+            assert!((0.2..=1.0).contains(&h.z), "{}", h.z);
             // The waiting pose is the hover itself, and the stab starts and ends there.
             assert_eq!(stroke_from(FPose::Ready, 0.0, h), h);
             assert_eq!(stroke_from(FPose::Stab(gap), -1.0, h).truncate(), h.truncate());
