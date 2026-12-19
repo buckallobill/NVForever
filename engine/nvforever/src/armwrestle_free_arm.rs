@@ -267,7 +267,7 @@ pub(crate) fn fillet_hands(
     let along = (across - handle * across.dot(handle)).try_normalize()?;
     let normal = handle.cross(along);
     let right = lay_hand(root, rig, &RIGHT, HandPose::Grip(normal), grip - normal * PALM_DEPTH, along,
-        -left - Vec3::Y * 0.5 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
+        -left - Vec3::Y * 0.9 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
     let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
     Some((hand, world_of(hand, root, parents, transforms, globals)?, right.reached - right.wrist))
 }

@@ -38,12 +38,15 @@ const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
 /// The fist closes this share of the knife's length from the pommel (the handle's middle)
 /// [design: the handle is about the first third of the knife].
 const HANDLE_MID: f32 = 0.18;
-/// The blade leans this far from straight down, radians, tip forward of the fist (the fist
-/// toward the player and a little right of the tip) [design: from the low camera over the left
-/// wrist the fist at 17 above the tip is off the top of the frame; at about 28 degrees it is
-/// 16 above and 8 nearer the player, in the upper middle, and the blade stays near-vertical on
-/// the screen].
-const LEAN: f32 = 28.0 * std::f32::consts::PI / 180.0;
+/// The blade leans this far from straight down, radians, no more [design: owner: point-down
+/// within about 30 degrees]. It leans so the fist is on the side of the tip towards
+/// [`FIST_SIDE`], which the low camera over the left wrist sees (straight above the tip the
+/// fist is a few units under the camera, off the top of the frame).
+const LEAN: f32 = 30.0 * std::f32::consts::PI / 180.0;
+
+/// Table-local (x right, y away) where the fist leans towards, level: right of the hands and
+/// a little behind the gap row, in the upper right of the view.
+const FIST_SIDE: Vec2 = Vec2::new(6.0, -4.0);
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
@@ -230,21 +233,25 @@ fn table_axes(yaw: f32) -> (Vec3, Vec3) {
     (forward, Vec3::Y.cross(forward))
 }
 
-/// Where the blade points, from the fist to the tip: down, leaning forward and a little left.
-fn blade_dir(yaw: f32) -> Vec3 {
+/// Where the blade points, from the fist to the tip (`tip`: its table-local place): down,
+/// leaning [`LEAN`] so the fist is on the [`FIST_SIDE`] side of the tip.
+fn blade_dir(yaw: f32, tip: Vec3) -> Vec3 {
     let (forward, left) = table_axes(yaw);
-    let lean = (forward * 0.97 + left * 0.25).normalize();
-    (Vec3::NEG_Y * LEAN.cos() + lean * LEAN.sin()).normalize()
+    let to = FIST_SIDE - tip.truncate();
+    let to = to.try_normalize().unwrap_or(Vec2::NEG_Y);
+    let toward = -left * to.x + forward * to.y;
+    (Vec3::NEG_Y * LEAN.cos() - toward * LEAN.sin()).normalize()
 }
 
-/// The knife's place with its tip at `point`; `tip` is the tip vertex in the model.
-fn knife_pose(yaw: f32, point: Vec3, tip: Vec3) -> bevy::math::Affine3A {
+/// The knife's place with its tip at `point` (table-local `local`); `tip` is the tip vertex in
+/// the model.
+fn knife_pose(yaw: f32, point: Vec3, tip: Vec3, local: Vec3) -> bevy::math::Affine3A {
     // The placed reference pitches +Y down. Turn the blade a quarter turn
     // about that vertical axis to present its broad face from the side,
     // then lean it (the tip goes to `point`, the world scale stays 1).
     let base = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - yaw)
         * Quat::from_rotation_x(std::f32::consts::PI);
-    let rotation = Quat::from_rotation_arc(Vec3::NEG_Y, blade_dir(yaw)) * base;
+    let rotation = Quat::from_rotation_arc(Vec3::NEG_Y, blade_dir(yaw, local)) * base;
     bevy::math::Affine3A::from_rotation_translation(rotation, point - rotation * tip)
 }
 
@@ -265,11 +272,11 @@ fn pose_hands(
     let point = f.map_or_else(|| stroke(FPose::Ready, 0.0), |f| stroke(f.pose.1, time.elapsed_secs() - f.busy_until));
     let world = |v| to_bevy(t.at(v).to_array());
     let forward = (world(Vec3::Y) - world(Vec3::ZERO)).normalize();
-    let mut knife = knife_pose(t.yaw, world(point), t.tip);
+    let mut knife = knife_pose(t.yaw, world(point), t.tip, point);
     // The hand's target is the fist on the handle, solved from the tip's place, not the wrist.
     let grip = fist_point(&knife, t.tip);
     let Some((hand, hand_world, correction)) = crate::armwrestle_free_arm::fillet_hands(
-        root, &rig, world(PALM), grip, forward, -blade_dir(t.yaw), &parents, &mut transforms, &globals,
+        root, &rig, world(PALM), grip, forward, -blade_dir(t.yaw, point), &parents, &mut transforms, &globals,
     ) else { return };
     // Cancel inherited actor scale. The handle's middle and the hand solver
     // share one world-space grip, with the reference at unit scale.
@@ -443,7 +450,7 @@ mod tests {
             for frame in 0..=20 {
                 let point = stroke(FPose::Stab(gap), -down * frame as f32 / 20.0);
                 peak = peak.max(point.z);
-                let knife = knife_pose(0.0, to_bevy(point.to_array()), tip);
+                let knife = knife_pose(0.0, to_bevy(point.to_array()), tip, point);
                 let grip = fist_point(&knife, tip);
                 let target = grip - normal * 2.0 - along * 5.0;
                 let (e, h) = solve(shoulder, elbow, wrist, target, Vec3::X - Vec3::Y * 0.5 + Vec3::Z * 0.2);
@@ -464,11 +471,11 @@ mod tests {
             Vec3::splat(1.15), Quat::from_rotation_z(0.7), Vec3::new(12.0, 25.0, 4.0),
         );
         for point in PROMPTS {
-            let local = hand.inverse() * knife_pose(1.2, point, tip);
+            let local = hand.inverse() * knife_pose(1.2, point, tip, point);
             let holder = Transform::from_matrix(Mat4::from(local));
             let placed = hand * holder.compute_affine();
             assert!(placed.transform_point3(tip).distance(point) < 1e-4);
-            assert!(placed.transform_vector3(Vec3::Y).distance(blade_dir(1.2)) < 1e-4);
+            assert!(placed.transform_vector3(Vec3::Y).distance(blade_dir(1.2, point)) < 1e-4);
             assert!((placed.transform_vector3(Vec3::Y).length() - 1.0).abs() < 1e-4);
         }
     }
@@ -482,15 +489,20 @@ mod tests {
                 for frame in 0..=10 {
                     let point = stroke(pose, -0.1 * frame as f32);
                     let p = to_bevy(point.to_array());
-                    let knife = knife_pose(yaw, p, tip);
+                    let knife = knife_pose(yaw, p, tip, point);
                     let fist = fist_point(&knife, tip);
                     assert!(knife.transform_point3(tip).distance(p) < 1e-3);
                     // Handle inside the fist, the blade out below it and fully clear of it.
                     assert!(fist.y > p.y + 5.0);
                     assert!((fist - p).length() > 12.0);
-                    // To the player's right of the tip (a little) and well on the near side of it.
-                    assert!((fist - p).dot(-left) > 1.0, "{}", (fist - p).dot(-left));
-                    assert!((fist - p).dot(forward) < -5.0, "{}", (fist - p).dot(forward));
+                    // Within 30 degrees of straight down, the fist on the side of the tip towards FIST_SIDE.
+                    let dir = blade_dir(yaw, point);
+                    assert!(dir.dot(Vec3::NEG_Y) >= LEAN.cos() - 1e-4, "{}", dir.dot(Vec3::NEG_Y));
+                    let to = (FIST_SIDE - point.truncate()).normalize_or_zero();
+                    if to != Vec2::ZERO {
+                        let side = -left * to.x + forward * to.y;
+                        assert!((fist - p).dot(side) > 5.0, "{}", (fist - p).dot(side));
+                    }
                 }
             }
         }
