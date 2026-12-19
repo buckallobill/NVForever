@@ -1400,6 +1400,10 @@ struct Drawn {
     /// One the first-person rig has its own of (arms, hands, gloves, the Pip-Boy): not
     /// seen while that rig's arms are up in front of the body.
     arm: bool,
+    /// Of an arm's shoulder or upper arm (body parts 3, 5 and their torso sections): the
+    /// Five Finger Fillet table camera looks down over the shoulders, where these filled the
+    /// bottom of the view; only forearms and hands are drawn there.
+    upper: bool,
 }
 
 /// Where a layer's time is after going round the repeated part of its clip, `start` to
@@ -3496,6 +3500,36 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     arms
 }
 
+/// Whether skin partition `bp` is a shoulder or an upper arm (not a forearm, 4 and 6).
+fn is_upper_arm_part(bp: u16) -> bool {
+    matches!(bp, 3 | 5 | 3000 | 4000 | 5000 | 6000)
+}
+
+/// Per shape of part `u`, whether it is only a shoulder or upper arm of an arm shape
+/// (`arms`: per shape, as [`body_arm_shapes`]). A shape of both upper and lower partitions
+/// is split, the upper one pushed after the others.
+fn body_upper_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool]) -> Vec<bool> {
+    let n = u.part.shapes.len().min(arms.len());
+    let mut upper = vec![false; u.part.shapes.len()];
+    for si in 0..n {
+        let s = &u.part.shapes[si];
+        if !arms[si] || s.cap {
+            continue;
+        }
+        let split: Vec<bool> = s.partitions.iter().map(|p| !p.cap && !p.indices.is_empty() && is_upper_arm_part(p.body_part)).collect();
+        if !split.iter().any(|&x| x) {
+            continue;
+        }
+        if s.partitions.iter().zip(&split).all(|(p, &x)| x || p.cap || p.indices.is_empty()) {
+            upper[si] = true;
+            continue;
+        }
+        split_shape(u, meshes, si, &split);
+    }
+    upper.resize(u.part.shapes.len(), true);
+    upper
+}
+
 /// Per shape of part `u` of the third-person body, whether it is of the head (`whole`: the
 /// head itself, the hair or headgear, every shape; `by_shape`: a piece covering the upper
 /// body and a head slot, [`first_person::head_by_shape`], its hood alone). Of such a piece
@@ -3750,6 +3784,24 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         a.resize(h.len(), false);
         a
     }).collect();
+    // The arm shapes' shoulders and upper arms, split off (third person only; the table
+    // camera of Five Finger Fillet draws the forearms and hands alone).
+    let mut arms = arms;
+    let mut hide = hide;
+    let upper: Vec<Vec<bool>> = uses
+        .iter_mut()
+        .zip(arms.iter_mut().zip(hide.iter_mut()))
+        .map(|((_, u), (a, h))| {
+            if view != View::Third {
+                return vec![false; a.len()];
+            }
+            let up = body_upper_shapes(u, &mut ctx.models.meshes, a);
+            // A split pushed shapes after the others: the same arm shapes, not head ones.
+            a.resize(up.len(), true);
+            h.resize(up.len(), false);
+            up
+        })
+        .collect();
     let part_index: Vec<usize> = uses.iter().map(|(i, _)| *i).collect();
     let mut uses: Vec<PartUse> = uses.into_iter().map(|(_, u)| u).collect();
     if view == View::First {
@@ -3775,7 +3827,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         });
     }
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
-        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s] })
+        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s], upper: upper[p][s] })
         .collect();
     if view == View::Third {
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
@@ -5413,7 +5465,7 @@ impl Seen {
     }
 
     fn part(self, d: &Drawn) -> bool {
-        self.body && (!self.arms_only || d.arm) && (self.head || !d.head) && (self.arms || !d.arm)
+        self.body && (!self.arms_only || (d.arm && !d.upper)) && (self.head || !d.head) && (self.arms || !d.arm)
     }
 
     /// A shape of the weapon model: the ones on a bone of their own (the minigun's
@@ -8085,7 +8137,7 @@ mod tests {
             skeleton: String::new(), skel: Arc::new(PreparedSkeleton::default()), nodes: vec![root], base_scale: 1.0,
         });
         let mut pb = PlayerBody::synthetic_script_models(rig(third), Some(rig(first)));
-        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true });
+        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true, upper: false });
         world.insert_resource(pb);
         for outside in [true, false] {
             world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
@@ -8104,9 +8156,22 @@ mod tests {
     fn fillet_restores_head_and_torso_together() {
         let normal = Seen::fillet(true);
         for (head, arm, visible) in [(false, true, true), (true, false, false), (false, false, false)] {
-            let shape = Drawn { entity: Entity::PLACEHOLDER, head, arm };
+            let shape = Drawn { entity: Entity::PLACEHOLDER, head, arm, upper: false };
             assert_eq!(Seen::fillet(false).part(&shape), visible);
             assert!(normal.part(&shape));
+        }
+        // Arms only while the stage is up: forearms and hands, not shoulders or upper arms.
+        let upper = Drawn { entity: Entity::PLACEHOLDER, head: false, arm: true, upper: true };
+        assert!(!Seen::fillet(false).part(&upper));
+        assert!(Seen::fillet(true).part(&upper));
+        assert!(Seen::fillet(false).part(&Drawn { upper: false, ..upper }));
+    }
+
+    #[test]
+    fn upper_arm_partitions_are_the_shoulders_and_upper_arms_only() {
+        for (bp, upper) in [(3, true), (5, true), (3000, true), (6000, true), (4, false), (6, false), (0, false), (1000, false)] {
+            assert_eq!(is_upper_arm_part(bp), upper, "{bp}");
+        }
         }
     }
 

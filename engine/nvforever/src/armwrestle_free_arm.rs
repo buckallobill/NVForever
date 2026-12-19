@@ -165,19 +165,41 @@ fn hand_rotation(a: Vec3, p: Vec3, along: Vec3, palm: Vec3) -> Quat {
     Quat::from_mat3(&(basis(along, palm) * basis(a, p).transpose())).normalize()
 }
 
+/// The spread hand's angle between neighbouring fingers [design: wide, about 17 degrees;
+/// the five gaps of `minigames::GAP_AT` lie on that fan].
+pub(crate) const SPLAY: f32 = 17.0 * std::f32::consts::PI / 180.0;
+/// The spread thumb's angle out from the index finger, radians [design: lying out on the
+/// table about 38 degrees from the index, the joints nearly straight].
+const THUMB_OUT: f32 = 38.0 * std::f32::consts::PI / 180.0;
+/// A gripping finger's bend at each joint (knuckle, middle, tip), radians [design: a closed
+/// fist, 70 to 90 degrees a joint].
+pub(crate) const GRIP_CURL: [f32; 3] = [1.35, 1.5, 1.3];
+
+/// The direction of finger `i` (0 index to 3 little) of the spread hand, in the hand's
+/// (along, thumb side) plane: the fan centred on the middle.
+fn finger_angle(i: usize) -> f32 {
+    (1.5 - i as f32) * SPLAY
+}
+
 fn digit_dirs(a: Vec3, side: Vec3, p: Vec3, i: usize, grip: bool) -> [Vec3; 3] {
     if i == 4 {
         let thumb = if grip {
-            [[0.3, 0.8, 0.8], [0.8, 0.1, 0.9], [0.9, -0.5, 0.1]]
+            // Wrapped over the curled fingers: out, then across the palm, the tip across.
+            [[0.5, 0.55, 0.65], [0.35, 0.2, 0.95], [-0.1, -0.7, 0.7]]
         } else {
-            [[0.4, 1.0, 0.12], [0.65, 1.0, 0.05], [0.8, 1.0, 0.0]]
+            // Out beyond the index by `THUMB_OUT`, lying flat (a hair towards the table).
+            let base = finger_angle(0) + THUMB_OUT;
+            [0.0_f32, 0.05, 0.09].map(|more| {
+                let t = base + more;
+                [t.cos(), t.sin(), 0.06 - more * 0.5]
+            })
         };
         return thumb.map(|[x, y, z]| (a * x + side * y + p * z).normalize());
     }
-    let angle = if grip { 0.0 } else { (15.0 - i as f32 * 10.0).to_radians() };
+    let angle = if grip { 0.0 } else { finger_angle(i) };
     let ray = a * angle.cos() + side * angle.sin();
     let mut flex = 0.0_f32;
-    let curl = if grip { [0.95, 1.35, 0.85] } else { [0.0; 3] };
+    let curl = if grip { GRIP_CURL } else { [0.0; 3] };
     curl.map(|bend| {
         flex += bend;
         ray * flex.cos() + p * flex.sin()
@@ -196,7 +218,7 @@ fn joint_rotation(rest: Quat, shaft: Vec3, target: Vec3, limit: f32) -> Quat {
 fn pose_digit(rig: &ActorRig, chain: &[&str; 3], dirs: [Vec3; 3], thumb: bool, transforms: &mut Query<&mut Transform>) {
     let [Some(base), Some(mid), Some(end)] = chain.map(|name| rig.skel.by_name.get(name).copied()) else { return };
     let skel = &rig.skel;
-    let limits = if thumb { [1.4, 1.0, 1.3] } else { [std::f32::consts::FRAC_PI_2, 1.92, 1.4] };
+    let limits = if thumb { [2.4, 1.6, 1.5] } else { [std::f32::consts::FRAC_PI_2, 1.92, 1.4] };
     let mut parent = Quat::IDENTITY;
     for (j, bone) in [base, mid, end].into_iter().enumerate() {
         let rest = skel.locals[bone];
@@ -224,17 +246,19 @@ enum HandPose {
 /// Reuse the measured palm frame and two-bone reach for both fillet hands.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fillet_hands(
-    root: Entity, rig: &ActorRig, palm: Vec3, grip: Vec3, forward: Vec3,
+    root: Entity, rig: &ActorRig, palm: Vec3, grip: Vec3, forward: Vec3, handle: Vec3,
     parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, globals: &Query<&GlobalTransform>,
 ) -> Option<(Entity, GlobalTransform, Vec3)> {
     let left = Vec3::Y.cross(forward);
     lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * PALM_DEPTH, forward,
         left * 0.12 - forward - Vec3::Y * 0.35, |_| 1.0, parents, transforms, globals).ok()?;
-    // Wrist to the right of the handle, thumb up, fingers curling back
-    // towards the player. Keep the elbow low and outside the gap row.
-    let along = (left + forward * 0.45).normalize();
-    let normal = Vec3::Y.cross(along);
-    let right = lay_hand(root, rig, &RIGHT, HandPose::Grip(normal), grip - normal * 2.0, along,
+    // The fist closed round the handle (`handle`: its axis, from the blade up to the
+    // pommel; `grip`: the middle of the fist). The fingers wrap about that axis: they run
+    // across it, the palm normal across both. Keep the elbow low and outside the gap row.
+    let across = (left + forward * 0.45).normalize();
+    let along = (across - handle * across.dot(handle)).try_normalize()?;
+    let normal = handle.cross(along);
+    let right = lay_hand(root, rig, &RIGHT, HandPose::Grip(normal), grip - normal * PALM_DEPTH, along,
         -left - Vec3::Y * 0.5 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
     let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
     Some((hand, world_of(hand, root, parents, transforms, globals)?, right.reached - right.wrist))
@@ -607,17 +631,55 @@ mod tests {
             for i in 0..4 {
                 let dirs = digit_dirs(a, side, palm, i, false);
                 if let Some(last) = previous {
-                    assert!((last.angle_between(dirs[0]).to_degrees() - 10.0).abs() < 0.01);
+                    assert!((last.angle_between(dirs[0]).to_degrees() - 17.0).abs() < 0.01);
                 }
                 previous = Some(dirs[0]);
                 for ray in dirs {
-                    let q = joint_rotation(bind, Vec3::Y, ray, 0.4);
-                    assert!(q.angle_between(bind) <= 0.4);
-                    assert!((rotation * q * Vec3::Y).dot(forward) > 0.96);
+                    let q = joint_rotation(bind, Vec3::Y, ray, 0.5);
+                    assert!(q.angle_between(bind) <= 0.5);
+                    assert!((rotation * q * Vec3::Y).dot(forward) > 0.89);
                     assert!((rotation * q * Vec3::Y).y.abs() < 1e-5);
                 }
             }
         }
+    }
+
+    #[test]
+    fn spread_thumb_lies_out_flat_30_to_45_degrees_from_the_index() {
+        let (a, side, p) = (Vec3::Y, Vec3::X, Vec3::Z);
+        let index = digit_dirs(a, side, p, 0, false);
+        let thumb = digit_dirs(a, side, p, 4, false);
+        for (t, i) in thumb.iter().zip(&index) {
+            let out = t.angle_between(*i).to_degrees();
+            assert!((30.0..=45.0).contains(&out), "{out}");
+            // Flat: within a few degrees of the palm plane, never under the palm.
+            assert!((0.0..0.13).contains(&t.dot(p)), "{}", t.dot(p));
+        }
+        for pair in thumb.windows(2) {
+            assert!(pair[0].angle_between(pair[1]).to_degrees() < 10.0);
+        }
+        // Wider than before and still within the joints' reach.
+        assert!((SPLAY.to_degrees() - 17.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn right_fist_closes_each_finger_joint_70_to_90_degrees() {
+        for c in GRIP_CURL {
+            assert!((70.0..=90.0).contains(&c.to_degrees()), "{c}");
+        }
+        for i in 0..4 {
+            let dirs = digit_dirs(Vec3::Y, Vec3::X, Vec3::Z, i, true);
+            let mut before = Vec3::Y;
+            for (d, c) in dirs.iter().zip(GRIP_CURL) {
+                assert!((before.angle_between(*d) - c).abs() < 1e-4);
+                before = *d;
+            }
+            // Each curls into the palm side.
+            assert!(dirs[0].z > 0.9);
+        }
+        // The thumb wraps over the fingers: palm side, then across.
+        let thumb = digit_dirs(Vec3::Y, Vec3::X, Vec3::Z, 4, true);
+        assert!(thumb[1].z > 0.8 && thumb[2].x < 0.0);
     }
 
     #[test]
