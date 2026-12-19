@@ -399,6 +399,7 @@ pub struct Duel {
 
 pub struct Fillet {
     pub knife: u32,
+    pub(crate) opened_in_session: bool,
     pub page: FPage,
     pub bet: u32,
     pub game: Option<fillet::Game>,
@@ -407,7 +408,7 @@ pub struct Fillet {
     pub flash_until: f32,
     pub hit_until: f32,
     pub busy_until: f32,
-    pub leave: bool,
+    leave_reason: Option<&'static str>,
     pub settled: bool,
     /// The pose the player's hand plays now, and a count that changes with each new one
     /// (nvforever `fillet_stage.rs` poses the arms at contact).
@@ -658,6 +659,7 @@ fn open(
             info!("fillet: open at 0x{:08X}{}", a.reference, if offer.is_some() { " (a race challenge is open)" } else if busy.is_some() { " (another player is at it)" } else { "" });
             fscreen.0 = Some(Fillet {
                 knife: a.reference,
+                opened_in_session: tables.is_some(),
                 page: offer.map(|o| FPage::Offer(o.0)).or(busy.map(FPage::Busy)).unwrap_or(FPage::Main),
                 bet: fillet::BET_MIN,
                 game: None,
@@ -666,7 +668,7 @@ fn open(
                 flash_until: 0.0,
                 hit_until: 0.0,
                 busy_until: 0.0,
-                leave: false,
+                leave_reason: None,
                 settled: true,
                 pose: (0, FPose::Ready),
                 pending: None,
@@ -1728,7 +1730,7 @@ fn fillet_keys(
             f.page = FPage::Main;
             f.status = tr("Challenge withdrawn.").into();
         } else {
-            f.leave = true;
+            f.leave_reason = Some("player pressed Leave or Escape");
         }
         return;
     }
@@ -1835,7 +1837,7 @@ fn fillet_keys(
                             let before = fillet::player_health(&mut rt.game);
                             // A miss that would kill: the table is left first [observed: Tick].
                             if before <= fillet::DAMAGE as f64 {
-                                f.leave = true;
+                                f.leave_reason = Some("a miss would kill the player");
                             }
                             let left = fillet::hurt_player(&mut rt.game, fillet::DAMAGE);
                             info!("fillet: a miss, {} health left", left);
@@ -2089,7 +2091,7 @@ fn fillet_step(
             info!("fillet: game over ({:?}), {back} caps back", g.state);
         }
     }
-    if f.leave {
+    if f.leave_reason.is_some() {
         next.set(PlayState::Playing);
     }
 }
@@ -2100,6 +2102,7 @@ fn close(mut d: ResMut<DartsScreen>, mut f: ResMut<FilletScreen>, mut script: Op
         info!("darts: closed at {:#010X} ({} throws): {}", d.board, d.throws, d.leave_reason.unwrap_or("PlayState exited Menu externally"));
     }
     if let Some(f) = f.0.take() {
+        info!("fillet: closed at {:#010X}: {}", f.knife, f.leave_reason.unwrap_or("PlayState exited Menu externally"));
         if let Some(d) = f.duel.as_ref().filter(|d| d.foe.is_some() && !d.confirmed && d.result.is_none()) {
             if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                 give_caps(rt, &mut sim, d.bet as i64);
@@ -2699,8 +2702,17 @@ mod tests {
 
     #[test]
     fn solo_board_survives_lobby_cleanup_on_activation_and_in_menu() {
-        use crate::world_sounds::Activated;
         let (sim, board) = peer(FormId(0xFE7F_8001), 0xFF00_0100, FormId(0x000D_7845));
+        let mut app = lobby_app(sim);
+        app.world_mut().write_message(crate::world_sounds::Activated { reference: board.0 });
+        app.update();
+        assert_eq!(app.world().resource::<DartsScreen>().0.as_ref().unwrap().board, board.0);
+        app.insert_resource(State::new(PlayState::Menu)).insert_resource(Tables::default());
+        app.update();
+        assert!(app.world().resource::<DartsScreen>().0.is_some());
+    }
+
+    fn lobby_app(sim: SimState) -> App {
         let mut app = App::new();
         app.insert_resource(sim)
             .insert_resource(State::new(PlayState::Playing))
@@ -2711,14 +2723,9 @@ mod tests {
             .init_resource::<FilletScreen>()
             .init_resource::<crate::pool::PoolScreen>()
             .init_resource::<crate::match_lobby::WaitingScreen>()
-            .add_message::<Activated>()
+            .add_message::<crate::world_sounds::Activated>()
             .add_systems(Update, (open, crate::match_lobby::release_table_hold).chain());
-        app.world_mut().write_message(Activated { reference: board.0 });
-        app.update();
-        assert_eq!(app.world().resource::<DartsScreen>().0.as_ref().unwrap().board, board.0);
-        app.insert_resource(State::new(PlayState::Menu)).insert_resource(Tables::default());
-        app.update();
-        assert!(app.world().resource::<DartsScreen>().0.is_some());
+        app
     }
 
     #[test]
@@ -2731,8 +2738,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn package_knife_is_distinct_from_the_board_in_the_same_room() {
+    fn placed_knife() -> (SimState, FormId) {
         let mut sim = SimState::over_placed([]);
         let room = FormId(0x0010_6185);
         let base = FormId(0xFE7F_8002);
@@ -2746,6 +2752,29 @@ mod tests {
         sim.forms.bind_content("another-mod", KNIFE_KEY, base);
         assert!(!is_knife(&sim, id.0));
         sim.forms.bind_content(PACKAGE, KNIFE_KEY, base);
+        (sim, id)
+    }
+
+    #[test]
+    fn solo_knife_survives_lobby_cleanup_on_activation_and_in_menu() {
+        for inactive_tables in [false, true] {
+            let (sim, knife) = placed_knife();
+            let mut app = lobby_app(sim);
+            if inactive_tables {
+                app.insert_resource(Tables::default());
+            }
+            app.world_mut().write_message(crate::world_sounds::Activated { reference: knife.0 });
+            app.update();
+            assert_eq!(app.world().resource::<FilletScreen>().0.as_ref().unwrap().knife, knife.0);
+            app.insert_resource(State::new(PlayState::Menu));
+            app.update();
+            assert!(app.world().resource::<FilletScreen>().0.is_some());
+        }
+    }
+
+    #[test]
+    fn package_knife_is_distinct_from_the_board_in_the_same_room() {
+        let (sim, id) = placed_knife();
         assert!(claims(&sim, id.0) && is_knife(&sim, id.0) && !is_board(&sim, id.0));
         assert!(matches!(crate::table_spots::kind_of(&sim, id.0), Some(crate::table_spots::Kind::Fillet)));
     }

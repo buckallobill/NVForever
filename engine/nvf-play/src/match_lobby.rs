@@ -499,17 +499,22 @@ pub(crate) fn release_table_hold(
     (tables, extra): (Option<Res<Tables>>, Option<Res<crate::extra_games::ExtraGames>>),
 ) {
     let now = time.elapsed_secs();
-    // Solo darts owns its menu, but never a co-op table's script controls.
+    // Solo darts and fillet own their menus, but never a co-op table's script controls.
     let native = crate::coop_tables::native_on(tables.as_deref(), extra.as_deref());
     if !native {
         activated.clear();
-        if screens.0 .0.as_ref().is_some_and(|d| d.opened_in_session || !crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref())) {
+        let solo_allowed = crate::coop_tables::darts_on(tables.as_deref(), extra.as_deref());
+        if screens.0 .0.as_ref().is_some_and(|d| d.opened_in_session || !solo_allowed) {
             info!("darts: closed because the session ended or the host disabled extra games");
             screens.0 .0 = None;
         }
-        if screens.1 .0.is_some() || screens.2 .0.is_some() {
+        if screens.1 .0.as_ref().is_some_and(|f| f.opened_in_session || !solo_allowed) {
+            info!("fillet: closed because the session ended or the host disabled extra games");
+            screens.1 .0 = None;
+        }
+        if screens.2 .0.is_some() {
             info!("match lobby: the co-op session or the extra games ended: the table screen is closed");
-            (screens.1 .0, screens.2 .0) = (None, None);
+            screens.2 .0 = None;
         }
         *held = None;
         waiting.0 = None;
@@ -520,6 +525,9 @@ pub(crate) fn release_table_hold(
     if orphaned(&mut stuck, open, *state.get() == PlayState::Menu, now) {
         if screens.0 .0.is_some() {
             info!("darts: closed because the screen remained open outside PlayState::Menu");
+        }
+        if screens.1 .0.is_some() {
+            info!("fillet: closed because the screen remained open outside PlayState::Menu");
         }
         warn!("match lobby: a table screen was left open outside the menu state: closed");
         (screens.0 .0, screens.1 .0, screens.2 .0) = (None, None, None);
