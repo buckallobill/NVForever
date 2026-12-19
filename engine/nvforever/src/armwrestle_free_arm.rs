@@ -175,6 +175,10 @@ const THUMB_OUT: f32 = 38.0 * std::f32::consts::PI / 180.0;
 /// fist, 70 to 90 degrees a joint].
 pub(crate) const GRIP_CURL: [f32; 3] = [1.35, 1.5, 1.3];
 
+/// How far the spread hand's straight fingers slope towards the table, radians [design: the
+/// palm is `PALM_DEPTH` above the wood, the finger tips rest on it].
+const FINGER_PRESS: f32 = 0.1;
+
 /// The direction of finger `i` (0 index to 3 little) of the spread hand, in the hand's
 /// (along, thumb side) plane: the fan centred on the middle.
 fn finger_angle(i: usize) -> f32 {
@@ -187,17 +191,21 @@ fn digit_dirs(a: Vec3, side: Vec3, p: Vec3, i: usize, grip: bool) -> [Vec3; 3] {
             // Wrapped over the curled fingers: out, then across the palm, the tip across.
             [[0.5, 0.55, 0.65], [0.35, 0.2, 0.95], [-0.1, -0.7, 0.7]]
         } else {
-            // Out beyond the index by `THUMB_OUT`, lying flat (a hair towards the table).
+            // Out beyond the index by `THUMB_OUT`, lying on the table: sloping down a little
+            // more at each joint (towards the palm side, which faces the wood), so the tip
+            // rests on it instead of hovering at the palm's height.
             let base = finger_angle(0) + THUMB_OUT;
-            [0.0_f32, 0.05, 0.09].map(|more| {
+            [(0.0_f32, 0.18_f32), (0.05, 0.22), (0.09, 0.25)].map(|(more, down)| {
                 let t = base + more;
-                [t.cos(), t.sin(), 0.06 - more * 0.5]
+                [t.cos(), t.sin(), down]
             })
         };
         return thumb.map(|[x, y, z]| (a * x + side * y + p * z).normalize());
     }
     let angle = if grip { 0.0 } else { finger_angle(i) };
-    let ray = a * angle.cos() + side * angle.sin();
+    // Spread, the fingers are straight and press a little towards the table (the palm side).
+    let press = if grip { 0.0 } else { FINGER_PRESS };
+    let ray = (a * angle.cos() + side * angle.sin()) * press.cos() + p * press.sin();
     let mut flex = 0.0_f32;
     let curl = if grip { GRIP_CURL } else { [0.0; 3] };
     curl.map(|bend| {
@@ -638,7 +646,8 @@ mod tests {
                     let q = joint_rotation(bind, Vec3::Y, ray, 0.5);
                     assert!(q.angle_between(bind) <= 0.5);
                     assert!((rotation * q * Vec3::Y).dot(forward) > 0.85);
-                    assert!((rotation * q * Vec3::Y).y.abs() < 1e-5);
+                    let y = (rotation * q * Vec3::Y).y;
+                    assert!((-0.11..=0.0).contains(&y), "{y}");
                 }
             }
         }
@@ -653,13 +662,37 @@ mod tests {
             let out = t.angle_between(*i).to_degrees();
             assert!((30.0..=45.0).contains(&out), "{out}");
             // Flat: within a few degrees of the palm plane, never under the palm.
-            assert!((0.0..0.13).contains(&t.dot(p)), "{}", t.dot(p));
+            assert!((0.1..0.35).contains(&t.dot(p)), "{}", t.dot(p));
         }
         for pair in thumb.windows(2) {
             assert!(pair[0].angle_between(pair[1]).to_degrees() < 10.0);
         }
         // Wider than before and still within the joints' reach.
         assert!((SPLAY.to_degrees() - 20.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn spread_fingers_are_straight_and_the_thumb_lies_to_the_side_down_on_the_table() {
+        let (a, side, p) = (Vec3::Y, Vec3::X, Vec3::Z);
+        for i in 0..4 {
+            let dirs = digit_dirs(a, side, p, i, false);
+            // No bend at any joint, and no curl under the palm.
+            for pair in dirs.windows(2) {
+                assert!(pair[0].angle_between(pair[1]) < 1e-4);
+            }
+            for d in dirs {
+                assert!((0.0..0.12).contains(&d.dot(p)), "{}", d.dot(p));
+            }
+        }
+        let index = digit_dirs(a, side, p, 0, false);
+        let thumb = digit_dirs(a, side, p, 4, false);
+        for (t, i) in thumb.iter().zip(&index) {
+            // To the side of the index, level with or below the palm plane (p faces the table).
+            assert!(t.dot(side) > i.dot(side));
+            assert!(t.dot(p) >= i.dot(p));
+        }
+        // The tip is lower, nearer the wood, than the base.
+        assert!(thumb[2].dot(p) > thumb[0].dot(p));
     }
 
     #[test]
