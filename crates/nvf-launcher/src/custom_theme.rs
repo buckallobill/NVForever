@@ -821,7 +821,7 @@ mod tests {
     /// write_sample_themes -- --ignored` writes four themes to look at with
     /// `NVF_LAUNCHER_SHOT`: hot pink, a light one, an unreadable one and one from an older format.
     #[test]
-    #[ignore]
+    #[ignore = "screenshot aid: writes sample themes to NVF_THEME_SAMPLES"]
     fn write_sample_themes() {
         let Some(dir) = std::env::var_os("NVF_THEME_SAMPLES").map(PathBuf::from) else { return };
         let simple = |name: &str, base: &'static str, bg: Color32, accent: Color32| {

@@ -2,7 +2,7 @@
 //! in the opening): a box in the middle of the screen asking for the character's name,
 //! the name as typed, and Ok (docs/spec-notes/chargen.md §2).
 
-use super::draw::{Align, Ctx, Which, BODY_BASE, BODY_H, LINE_PITCH, THICK};
+use super::draw::{cap_base, first_line, ink_centre_x, Align, Ctx, Which, BODY_BASE, BODY_H, LINE_PITCH, THICK};
 use crate::interface::{amber, at, set_line, u};
 use bevy::prelude::*;
 use crate::ui_pointer::Button;
@@ -38,6 +38,11 @@ pub const OK_SETTING: &str = "sOk";
 ///
 /// How dark the box makes what is behind it: by eye, about the message box's; darker
 /// since the owner's playtest list 7 item 2 (`crate::interface::TOP_MENU_SHADE`).
+///
+/// With Sharp on the boxes' own backing stands in for the picture, over the box only and
+/// sharp edged, baked with the brackets (`crate::vector_menu`) [design:
+/// "make sure that all in-game boxes have the same non-blurred background box"]; the
+/// game's font keeps upstream's picture.
 const SHADE: f32 = crate::interface::TOP_MENU_SHADE;
 
 /// The name menu's state.
@@ -206,18 +211,40 @@ pub(crate) fn fit_layout(
     Some((draw_scale, pad))
 }
 
+/// Centre Sharp's Ok by its ink across and its capitals down (#8183).
+fn ok_label_place(face: &crate::interface::Face, ok: &str, ok_x: f32, ok_y: f32, ok_w: f32, ok_h: f32) -> (f32, f32) {
+    let line = first_line(&face.font, ok);
+    let x = ink_centre_x(face, &line, ok_x + ok_w / 2.0, 1.0);
+    let top = cap_base(face, ok_y + ok_h / 2.0, 1.0) - BODY_BASE;
+    (x, top)
+}
+
 /// Spawn the box under `root` (a full-screen node that places its child).
 pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
     let bright = amber(255.0);
     let size = m.size();
     root.spawn(Node { width: u(size.x), height: u(size.y), ..default() }).with_children(|p| {
-        let behind = at(-BEHIND, -BEHIND, size.x + 2.0 * BEHIND, size.y + 2.0 * BEHIND);
-        let shade = Color::srgba(0.0, 0.0, 0.0, SHADE);
-        if c.image(p, "interface\\shared\\background\\solid_black.dds", behind.clone(), shade, ()).is_none() {
-            p.spawn((behind, BackgroundColor(shade)));
+        if c.sharp() {
+            // Both brackets and the backing in one drawing, the backing on their pixels.
+            let (w, h, k) = (size.x, size.y, crate::chargen::draw::CORNER);
+            let d = crate::vector_menu::Drawing::new(w, h)
+                .hline(0.0, w, 0.0)
+                .vline(0.0, 0.0, TOP_CORNER)
+                .vline_left(w, 0.0, TOP_CORNER)
+                .hline_up(0.0, w, h)
+                .vline(0.0, h - k, h)
+                .vline_left(w, h - k, h)
+                .fill(0.0, 0.0, w, h);
+            c.drawing(p, &d, 0.0, 0.0, bright);
+        } else {
+            let behind = at(-BEHIND, -BEHIND, size.x + 2.0 * BEHIND, size.y + 2.0 * BEHIND);
+            let shade = Color::srgba(0.0, 0.0, 0.0, SHADE);
+            if c.image(p, "interface\\shared\\background\\solid_black.dds", behind.clone(), shade, ()).is_none() {
+                p.spawn((behind, BackgroundColor(shade)));
+            }
+            c.top_bracket(p, 0.0, 0.0, size.x, TOP_CORNER, bright);
+            c.bottom_bracket(p, 0.0, size.y - THICK, size.x, bright);
         }
-        c.top_bracket(p, 0.0, 0.0, size.x, TOP_CORNER, bright);
-        c.bottom_bracket(p, 0.0, size.y - THICK, size.x, bright);
         c.text(p, Which::Glow, &m.prompt, size.x / 2.0, PROMPT_Y, Align::Centre, bright);
         // The name, each line centred, the whole in the middle of the box's height (a
         // script's text wraps at the box's width less the margins [hypothesis]).
@@ -235,7 +262,14 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
         if m.hover_ok && m.can_finish() {
             c.outline(p, ok_x, ok_y, ok_w, ok_h, amber(200.0));
         }
-        c.text(p, Which::Body, &m.ok, ok_x + ok_w - BUTTON_PAD, ok_y + BUTTON_PAD, Align::Right, color);
+        // Sharp centres the ink in the hover outline. The game font keeps
+        // texteditmenu.xml's right alignment and top padding (chargen §5).
+        if c.sharp() {
+            let (x, top) = ok_label_place(c.face(Which::Body), &m.ok, ok_x, ok_y, ok_w, ok_h);
+            c.text(p, Which::Body, &m.ok, x, top, Align::Left, color);
+        } else {
+            c.text(p, Which::Body, &m.ok, ok_x + ok_w - BUTTON_PAD, ok_y + BUTTON_PAD, Align::Right, color);
+        }
         p.spawn((Button, OkButton, at(ok_x, ok_y, ok_w, ok_h)));
     });
 }
@@ -289,5 +323,32 @@ mod tests {
                 assert!(top_px + BOX.y * px_per_u <= view.y * 0.52, "Ok stays above soft keyboard @ {view:?} {scale}");
             }
         }
+    }
+
+    #[test]
+    fn the_ok_word_is_centred_in_its_button_by_its_ink_and_capitals() {
+        use crate::interface::{plain_font, Face};
+        // The game font's way, as in `draw`'s tests: pictures 10 wide, an advance of 7
+        // (3 past the last picture), capitals' ink 22 high (ascent 24, height 26).
+        let mut font = plain_font(31.0, 12.0);
+        for c in b'A'..=b'Z' {
+            font.glyphs[usize::from(c)] = fnv_font::Glyph { uv: [0.0, 0.0, 1.0, 1.0], width: 10.0, height: 26.0, before: 0.0, after: -3.0, ascent: 24.0 };
+        }
+        let face = Face { font, image: None, vector: None };
+        let line = first_line(&face.font, "OK");
+        let (ok_x, ok_y) = (100.0, 200.0);
+        let ok_w = line.width + 2.0 * BUTTON_PAD;
+        let ok_h = BODY_H + 2.0 * BUTTON_PAD;
+        let (x, top) = ok_label_place(&face, "OK", ok_x, ok_y, ok_w, ok_h);
+        // Across: the ink runs from the start to 3 past the advances' end; its middle
+        // is the button's.
+        let (l, r) = super::super::draw::ink_span(&face, &line);
+        assert_eq!((l, r), (0.0, 17.0));
+        assert_eq!(x + (l + r) / 2.0, ok_x + ok_w / 2.0);
+        // Down: the capitals standing on the word's baseline (its top plus BODY_BASE,
+        // where `Ctx::text` puts them) have their middle on the button's middle. The
+        // old nominal top stood them 11.5 high.
+        assert_eq!(crate::chargen::draw::cap_mid(&face, top + BODY_BASE, 1.0), ok_y + ok_h / 2.0);
+        assert_eq!(crate::chargen::draw::cap_mid(&face, ok_y + BUTTON_PAD + BODY_BASE, 1.0), ok_y + ok_h / 2.0 - 11.5);
     }
 }

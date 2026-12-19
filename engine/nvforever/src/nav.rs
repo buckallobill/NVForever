@@ -728,14 +728,19 @@ fn step_motion(step: Vec2, turned: f32, heading: f32, scale: f32, dt: f32, movin
     }
     let speed = if dt > 0.0 && moving { step.length() / dt } else { 0.0 };
     let velocity = if strafe && speed > 0.0 {
-        // The step in the body's axes (x right, y forward; heading 0 faces +y).
-        let (s, c) = heading.sin_cos();
-        let v = step / dt / scale;
-        [v.x * c - v.y * s, v.x * s + v.y * c]
+        body_velocity(step / dt, heading, scale)
     } else {
         [0.0, speed / scale]
     };
     Some((velocity, if dt > 0.0 { -turned / dt } else { 0.0 }))
+}
+
+/// A velocity in game axes (units a second, x east, y north) in a body's own axes and
+/// `scale` (x right, y forward; heading 0 faces +y), as the locomotion takes it.
+pub(crate) fn body_velocity(v: Vec2, heading: f32, scale: f32) -> [f32; 2] {
+    let (s, c) = heading.sin_cos();
+    let v = v / scale;
+    [v.x * c - v.y * s, v.x * s + v.y * c]
 }
 
 /// `--follow-npc`: the camera behind the first traveller, a little above, looking at it.

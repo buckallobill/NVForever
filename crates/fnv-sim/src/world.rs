@@ -505,8 +505,10 @@ pub struct Snapshot {
 /// bit 2 "Match PC Below Minimum Level") and zone assignment overrides
 /// (`SetRefEncounterZone`, `SetCellEncounterZone`, `SetWorldspaceEncounterZone`).
 /// Carried across same-run loads in [`WorldSession`], not saved in [`Snapshot`].
+/// Public so a cache of levels can tell whether any override changed
+/// ([`World::zone_overrides`]); its fields stay private to the crate.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ZoneSession {
+pub struct ZoneSession {
     pub(crate) min_levels: BTreeMap<FormId, i8>,
     pub(crate) match_levels: BTreeMap<FormId, bool>,
     pub(crate) ref_zones: BTreeMap<FormId, Option<FormId>>,
@@ -731,6 +733,11 @@ pub struct World<'a> {
     /// The player may equip a broken weapon (the player's Equip Broken Items tweak, set by
     /// the game layer, [`World::set_player_equips_broken`]) [design: docs/design/tweaks.md].
     player_equips_broken: bool,
+    /// The names scripts gave forms (SetName and its family) and those a save baked in,
+    /// over the records' FULL: the game layer keeps them and copies them here
+    /// ([`World::set_renamed`]) so the menus, which see only the world, show them (#7305).
+    /// Not saved; the stamp is the game layer's count of rename changes.
+    renamed: (u64, std::sync::Arc<BTreeMap<FormId, String>>),
     /// The player's key is not used on a lock: the engine sets it while the player's
     /// Pick Locks Even With Key tweak and Shift are on (NVForever's tweaks,
     /// docs/design/tweaks.md); not saved.
@@ -855,6 +862,7 @@ impl<'a> World<'a> {
             settings_generation: 0,
             power_armor_training: false,
             player_equips_broken: false,
+            renamed: (0, std::sync::Arc::default()),
             player_ignores_keys: false,
             no_lock_encounter_zone_levels: false,
             zone_levels: BTreeMap::new(),
@@ -1031,6 +1039,29 @@ impl<'a> World<'a> {
     /// Whether the player may equip a broken weapon (else [`SimError::Broken`]).
     pub fn set_player_equips_broken(&mut self, on: bool) {
         self.player_equips_broken = on;
+    }
+
+    /// The names set at run time ([`World::renamed`]), stamped with the game layer's
+    /// count of rename changes ([`World::renamed_stamp`]).
+    pub fn set_renamed(&mut self, stamp: u64, names: std::sync::Arc<BTreeMap<FormId, String>>) {
+        self.renamed = (stamp, names);
+    }
+
+    /// The stamp of the names [`World::set_renamed`] gave last: 0 for none.
+    pub fn renamed_stamp(&self) -> u64 {
+        self.renamed.0
+    }
+
+    /// The name a script gave `form` at run time, or a save baked in (SetName and its
+    /// family; the game layer's GetName reads the same), over its record's FULL.
+    pub fn renamed(&self, form: FormId) -> Option<&str> {
+        self.renamed.1.get(&form).map(String::as_str)
+    }
+
+    /// All of [`World::renamed`]'s names, shared: for a reader that names items while it
+    /// holds the world mutably.
+    pub fn renames(&self) -> std::sync::Arc<BTreeMap<FormId, String>> {
+        self.renamed.1.clone()
     }
 
     /// Whether the player's carried key is left unused on a lock ([`World::activate`]).
@@ -1341,6 +1372,8 @@ impl<'a> World<'a> {
             }
         }
         // A weapon held in the hands before one thrown or laid, then the highest damage.
+        // One that can hurt nothing (the binoculars, `Item::can_hurt`) is never taken: an
+        // actor carrying only such leaves its hands empty and fights unarmed (#7803).
         // A 0%-condition broken weapon is skipped as broken armour is (#7054): outfitting
         // sets it equipped without `World::equip`'s broken check, and a review would pick
         // it, have `equip` refuse it and try nothing else [design: the owner's rule,
@@ -1349,7 +1382,7 @@ impl<'a> World<'a> {
         // so a stack with a sound unit stays a choice and one with no condition is whole.
         let mut weapon: Option<((bool, f32), FormId)> = None;
         for &i in &carried {
-            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs) else { continue };
+            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs && it.can_hurt()) else { continue };
             if inv.condition_in_use(i).is_none_or(|c| c <= 0.0) {
                 continue;
             }
@@ -2327,6 +2360,13 @@ impl<'a> World<'a> {
     /// [design, #7365].
     pub fn settings_generation(&self) -> u64 {
         self.settings_generation
+    }
+
+    /// The session's encounter-zone overrides (`SetZoneMinLevel`, `SetZoneFlag`,
+    /// `SetRef/Cell/WorldspaceEncounterZone`): a cache of zones or levels built from them
+    /// stays good while a copy of these compares equal [design, #2866].
+    pub fn zone_overrides(&self) -> &ZoneSession {
+        &self.zone_session
     }
 
     /// Carried weight against capacity. Capacity = fAVDCarryWeightsBase +
@@ -3370,7 +3410,10 @@ impl<'a> World<'a> {
                 let s = self.get(target)?;
                 let (cell, pos, rot, owner) = (s.cell, s.pos, s.rot, s.extra.owner.or(owner).filter(|&o| o != FormId::PLAYER_REF));
                 let placed = self.place(*item, cell, pos, rot, 1)?;
-                self.get(placed)?.extra.owner = owner;
+                let left = self.get(placed)?;
+                left.extra.owner = owner;
+                // As a dropped item is: in co-op the one copy every player sees and takes.
+                left.player_drop = true;
                 Outcome::Disarmed { item: *item, placed: Some(placed) }
             }
             BaseData::Projectile { item: None, .. } => Outcome::NoDefault { sig: "PROJ".into() },

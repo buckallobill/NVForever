@@ -1,13 +1,63 @@
 //! Mod-list rules that do not draw the window: names, priority,
 //! a profile comparison, archive names, and a pack of the three list files.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// A folder at the top of the mods folder that is not a mod: an asset or installer folder, a
 /// folder the game writes, a separator's (`fnv_install::plugins::not_a_mod_folder`).
 pub fn is_tool_dir(name: &str) -> bool {
     fnv_install::plugins::not_a_mod_folder(name)
+}
+
+/// Each mod's plugins, `mod<TAB>plugin` a line, in the launcher home: what a mod held when its
+/// folder was last there, so a missing mod's plugins can keep their places.
+pub const MOD_PLUGINS: &str = "mod-plugins.txt";
+
+/// [`MOD_PLUGINS`] by mod name in lower case. A line without a tab is skipped.
+pub fn read_mod_plugins(text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((name, plugin)) = line.trim_start_matches('\u{feff}').split_once('\t') {
+            out.entry(name.to_ascii_lowercase()).or_default().insert(plugin.trim_end().to_string());
+        }
+    }
+    out
+}
+
+pub fn mod_plugins_text(map: &BTreeMap<String, BTreeSet<String>>) -> String {
+    map.iter().flat_map(|(name, plugins)| plugins.iter().map(move |plugin| format!("{name}\t{plugin}\r\n"))).collect()
+}
+
+/// The mod folders under `mods`, in name order. `None` when the folder could not be read.
+pub fn mod_folders(mods: &Path) -> Option<Vec<String>> {
+    let mut found: Vec<String> = std::fs::read_dir(mods)
+        .ok()?
+        .flatten()
+        // A directory link is a mod folder. A file is not.
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+        .filter(|name| !is_tool_dir(name))
+        .collect();
+    found.sort_by_key(|name| name.to_ascii_lowercase());
+    Some(found)
+}
+
+/// `mod-order.txt` of `home_root` with every folder of `mods` it does not name added at the
+/// bottom, off, and the names added. `None` when nothing is new, or when there is no list yet
+/// (then everything is on). The game loads a folder the list does not name, so this runs before
+/// a start.
+pub fn list_with_new_folders(home_root: &Path, mods: &Path) -> Option<(Vec<fnv_install::mod_order::ModLine>, Vec<String>)> {
+    let text = std::fs::read_to_string(home_root.join("mod-order.txt")).ok()?;
+    let mut rows = fnv_install::mod_order::read_mod_order(&text);
+    let mut added = Vec::new();
+    for name in mod_folders(mods)? {
+        if !rows.iter().any(|row| !row.separator && row.name.eq_ignore_ascii_case(&name)) {
+            added.push(name.clone());
+            rows.push(fnv_install::mod_order::ModLine::module(name, false));
+        }
+    }
+    (!added.is_empty()).then_some((rows, added))
 }
 
 /// A mod's priority as the Priority column shows it: 0 at the top, one more per mod down the
@@ -25,41 +75,7 @@ pub fn new_mod_position(rows: usize, below: Option<usize>) -> usize {
     below.map_or(rows, |i| i.saturating_add(1).min(rows))
 }
 
-/// The folders a mod puts below `Data` whose files the game (or a script extender) reads loose
-/// [design: the installer's list, used for "does this hold game files" and "where is the mod's
-/// root"]. It is wider than the engine's file-system list: `config`, `uio` and `plugins` are
-/// taken to hold files the extenders read [hypothesis].
-pub const DATA_FOLDERS: &[&str] = &[
-    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
-];
-
-/// `name` is one of [`DATA_FOLDERS`], without regard to case.
-pub fn is_data_folder(name: &str) -> bool {
-    DATA_FOLDERS.iter().any(|n| n.eq_ignore_ascii_case(name))
-}
-
-/// A plugin or an archive: a file the game loads from the top of `Data`.
-pub fn is_plugin_or_archive(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
-}
-
-/// What a folder holds, for the line under its name. `files` are Data-relative keys
-/// (`mod_file_keys`). A folder holds game files when it has a plugin or an archive, or a file
-/// below one of [`DATA_FOLDERS`]; a sound-only, interface-only or NVSE-only mod is not "no game
-/// files".
-pub fn folder_kind(files: &[String]) -> &'static str {
-    if files.is_empty() {
-        return "empty";
-    }
-    let game = files.iter().any(|f| {
-        let mut parts = f.split(['/', '\\']);
-        let first = parts.next().unwrap_or(f);
-        let last = f.rsplit(['/', '\\']).next().unwrap_or(f);
-        is_plugin_or_archive(last) || (parts.next().is_some() && is_data_folder(first))
-    });
-    if game { "" } else { "no game files" }
-}
+pub use crate::mod_archive::{folder_kind, is_mo2_meta};
 
 /// What a mod's folder holds for the game: `data` for files the game reads below `Data`,
 /// `game-root` for files it reads beside the game's program (a `.dll`, an `.ini`, an `.exe`),
@@ -85,14 +101,6 @@ pub fn folder_type(files: &[String], roots: &[String]) -> &'static str {
     }
 }
 
-/// Mod Organizer 2's per-mod `meta.ini` at the top of a mod folder [observed: a Mod Organizer 2
-/// instance's `mods` folder read on 2026-12-02, where 1798 of its 1803 mod folders hold one;
-/// the one opened starts with a `[General]` section holding `modid`, `version`,
-/// `installationFile` and `notes`] [design: the game never reads it].
-pub fn is_mo2_meta(name: &str) -> bool {
-    name.eq_ignore_ascii_case("meta.ini")
-}
-
 /// Archive file names in a mod folder. The mod list does not print them.
 #[allow(dead_code)]
 pub fn bsa_names(files: &[String]) -> Vec<String> {
@@ -111,16 +119,18 @@ pub fn bsa_names(files: &[String]) -> Vec<String> {
 
 /// Loose files in `incoming` that an enabled mod already has.
 pub fn clashes_with(incoming: &[String], enabled: &[(&str, &[String])]) -> Vec<String> {
-    let mut out = Vec::new();
-    for file in incoming {
-        let key = file.replace('\\', "/").to_ascii_lowercase();
-        for (mod_name, files) in enabled {
-            if files.iter().any(|f| f.replace('\\', "/").eq_ignore_ascii_case(&key)) {
-                out.push(format!("{file}  (also in {mod_name})"));
-                break;
+    let key = |file: &str| file.replace('\\', "/").to_ascii_lowercase();
+    // Each new file's key, and the first enabled mod found to have it: one pass over the new
+    // files and one over the installed ones.
+    let mut owners: HashMap<String, Option<&str>> = incoming.iter().map(|f| (key(f), None)).collect();
+    for (mod_name, files) in enabled {
+        for file in *files {
+            if let Some(owner) = owners.get_mut(&key(file)) {
+                owner.get_or_insert(mod_name);
             }
         }
     }
+    let mut out: Vec<String> = incoming.iter().filter_map(|file| owners[&key(file)].map(|mod_name| format!("{file}  (also in {mod_name})"))).collect();
     out.sort();
     out.dedup();
     out
@@ -616,6 +626,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mod_plugins_file_round_trips_by_name_without_case() {
+        let map = read_mod_plugins("\u{feff}Pack\tOne.esp\r\npack\tTwo.esp\r\nno tab\r\n");
+        assert_eq!(map["pack"].iter().collect::<Vec<_>>(), ["One.esp", "Two.esp"]);
+        assert_eq!(read_mod_plugins(&mod_plugins_text(&map)), map);
+    }
+
+    #[test]
+    fn new_folders_are_listed_off_only_once_there_is_a_list() {
+        let home = std::env::temp_dir().join(format!("nvf-new-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let mods = home.join("mods");
+        for name in ["Listed", "Copied In", "meshes"] {
+            std::fs::create_dir_all(mods.join(name)).unwrap();
+        }
+        assert!(list_with_new_folders(&home, &mods).is_none(), "no list yet: every folder stays on");
+        std::fs::write(home.join("mod-order.txt"), "+Gone\r\n+Listed\r\n").unwrap();
+        let (rows, added) = list_with_new_folders(&home, &mods).unwrap();
+        assert_eq!(added, ["Copied In"], "the hand-copied folder is the one added");
+        let seen: Vec<(&str, bool)> = rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
+        assert_eq!(seen, [("Listed", true), ("Gone", true), ("Copied In", false)]);
+        std::fs::write(home.join("mod-order.txt"), fnv_install::mod_order::modlist_text(&rows)).unwrap();
+        assert!(list_with_new_folders(&home, &mods).is_none());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
     fn tool_folders_are_not_mods() {
         assert!(is_tool_dir("Meshes"));
         assert!(is_tool_dir("fomod"));
@@ -735,5 +771,25 @@ mod tests {
         assert!(n <= 2);
         assert!(newest_history(&dir).is_some());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clash_names_the_first_enabled_mod_that_has_the_file() {
+        let list = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let first = list(&[r"Meshes\A.nif", "meshes/a.nif", "textures/c.dds"]);
+        let second = list(&["MESHES/a.NIF", "textures/b.dds", "Textures\\C.dds"]);
+        let incoming = list(&["meshes/a.nif", "Textures\\B.dds", "textures/c.dds", "textures/c.dds", "meshes/A.nif", "new.txt"]);
+        let got = clashes_with(&incoming, &[("First", &first), ("Second", &second)]);
+        assert_eq!(
+            got,
+            [
+                "Textures\\B.dds  (also in Second)",
+                "meshes/A.nif  (also in First)",
+                "meshes/a.nif  (also in First)",
+                "textures/c.dds  (also in First)",
+            ]
+        );
+        assert!(clashes_with(&incoming, &[]).is_empty());
+        assert!(clashes_with(&[], &[("First", &first)]).is_empty());
     }
 }

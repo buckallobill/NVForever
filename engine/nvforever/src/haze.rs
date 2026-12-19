@@ -517,7 +517,7 @@ fn update_haze(
         }
     });
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
-    let preset_atmo = presets.as_deref().map(|t| t.effective_values(in_studio).atmosphere);
+    let preset_atmo = presets.as_deref().map(|t| t.effective_atmosphere(in_studio, sky.interior.is_some(), sky.sun_elevation()));
     let preset_haze = preset_atmo.map_or(1.0, |a| a.haze);
     let fog_density = preset_atmo.map_or(1.0, |a| a.fog_density);
     let multiplier = if preset_haze == 1.0 { base_multiplier } else { base_multiplier * preset_haze };
@@ -527,7 +527,7 @@ fn update_haze(
     let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
     let power = sky.fog_power();
     let wind_now = f32::from(sky.weather.wind_speed);
-    let wind = sky.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.fade);
+    let wind = sky.look.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.look.fade);
     let w = weight(near, far, power, strength);
     let d = density(near, far, power, strength, wind, multiplier);
     let far_now = effective_far(near, far);

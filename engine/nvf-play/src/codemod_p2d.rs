@@ -457,6 +457,38 @@ impl Phase2dBridge {
             .collect()
     }
 
+    /// Snapshot live 2D.1 vehicle joint endpoint segments `(anchor_a_world, anchor_b_world)`
+    /// for Pillar 7 (`3G`) DevTools wireframe gizmos.
+    pub fn snapshot_joint_segments(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let st = self.lock();
+        let mut out = Vec::new();
+        for joint in st.joints.values() {
+            let Some(va) = st.vehicles.get(&joint.spec.vehicle_a) else {
+                continue;
+            };
+            let pa = [
+                va.last_state.pos[0] + joint.spec.anchor_a[0],
+                va.last_state.pos[1] + joint.spec.anchor_a[1],
+                va.last_state.pos[2] + joint.spec.anchor_a[2],
+            ];
+            let pb = match joint.spec.target {
+                fnv_codemod::phase2d::VehicleJointTarget::Vehicle(tok_b) => {
+                    let Some(vb) = st.vehicles.get(&tok_b) else {
+                        continue;
+                    };
+                    [
+                        vb.last_state.pos[0] + joint.spec.anchor_b[0],
+                        vb.last_state.pos[1] + joint.spec.anchor_b[1],
+                        vb.last_state.pos[2] + joint.spec.anchor_b[2],
+                    ]
+                }
+                fnv_codemod::phase2d::VehicleJointTarget::WorldRef(_) => joint.spec.anchor_b,
+            };
+            out.push((pa, pb));
+        }
+        out
+    }
+
     pub fn report_load_failed(&self, token: HandleToken) {
         let mut st = self.lock();
         if let Some(owner) = st.vehicles.get(&token).map(|v| v.owner.clone()) {
@@ -1315,13 +1347,14 @@ pub struct CodemodPhase2dPlugin;
 
 impl Plugin for CodemodPhase2dPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModVehicles.configure(app);
         app.add_systems(
             Update,
             (
                 pre_physics_vehicles
                     .in_set(crate::PlaySet::Input),
                 post_physics_vehicles
-                    .in_set(crate::PlaySet::Scripts)
+                    .in_set(crate::ScriptStep::CodeModVehicles)
                     .after(crate::PlaySet::Physics),
             )
                 .run_if(crate::codemods::host_active_or_standalone),
@@ -1444,7 +1477,7 @@ mod tests {
             use fnv_sim::forms::{Item, ItemKind};
             sim.forms.upsert_runtime_base(BaseForm {
                 id: FormId(0x1234), sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false,
-                data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, weight: Some(0.5),
+                data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5),
                     slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
                     armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
                     weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,
@@ -1519,7 +1552,7 @@ mod tests {
         let mut sim = world.resource_mut::<crate::sim::SimState>();
         sim.forms.upsert_runtime_base(BaseForm {
             id: item_id, sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false,
-            data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, weight: Some(0.5),
+            data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5),
                 slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
                 armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
                 weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,

@@ -228,7 +228,9 @@ pub static NVF_RTGI_VIEW_BIND_GROUPS: AtomicU64 = AtomicU64::new(0);
 /// NVForever RTGI volume: the pipelines to watch, and the volume texture of the view bind group
 /// bound at the last draw through one of them that was issued ([`NvfRtgiDrawn`]). nvforever's
 /// bounce light on entry inserts it once and fills `readers` only while a volume waits for its
-/// first draw; without it, or with no pipelines in it, nothing is watched.
+/// first draw and then while its first seconds of steady frames are followed (nvforever
+/// `rtgi_volume/entry/lost.rs` `SHOWN_SECS`, #8069); without it, or with no pipelines in it, nothing is
+/// watched.
 #[derive(Resource, Default)]
 pub struct NvfRtgiDrawWatch {
     pub readers: bevy_platform::collections::HashSet<CachedRenderPipelineId>,

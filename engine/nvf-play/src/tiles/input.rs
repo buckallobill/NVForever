@@ -1979,4 +1979,97 @@ End"#
         assert_eq!(pause_overlay_input_root(&ui, true), Some(root), "active Help overlay routes StartMenu pointer input on Page::Main");
         assert_eq!(pause_overlay_input_root(&ui, false), None, "unrequested surface stays None");
     }
+
+    #[test]
+    fn mods_page_same_tile_pointer_and_pc_button_preserves_pulse_and_text_capture_gates_key() {
+        let mut state = crate::script::ScriptState::over_no_plugins();
+        let src = fnv_ui::MemSource::default().with(
+            r"menus\options\start_menu.xml",
+            r#"<menu name="StartMenu">
+              <class>&StartMenu;</class>
+              <_PCButton_E> ActionBtn </_PCButton_E>
+              <_HelpMenu+Search>0</_HelpMenu+Search>
+              <rect name="NOGLOW_BRANCH">
+                <locus>1</locus><x>0</x><y>0</y>
+                <hotrect name="ActionBtn">
+                  <id>7</id><target>1</target>
+                  <x>100</x><y>100</y><width>120</width><height>40</height>
+                </hotrect>
+              </rect>
+            </menu>"#,
+        );
+        {
+            let game = &mut state.rt.as_mut().unwrap().game;
+            game.ui_files = Some(Box::new(fnv_ui::MemSource::default()));
+            game.ui_tree.load_menu(&src, r"menus\options\start_menu.xml").unwrap();
+            game.ui_tree.update();
+        }
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<crate::pad::PadGlyphs>()
+            .init_resource::<MessageClick>()
+            .init_resource::<WaitSliderCheck>()
+            .init_resource::<PointerAid>()
+            .init_resource::<super::super::container_menu::ContainerTiles>()
+            .init_resource::<super::super::container_menu::TileWheelTitle>()
+            .insert_resource(crate::pause::Paused(true))
+            .insert_resource(crate::pause::Page::Mods)
+            .insert_resource(super::super::vanilla::TileMenus { start: true, ..Default::default() })
+            .insert_resource(state)
+            .add_message::<bevy::input::mouse::MouseWheel>()
+            .add_message::<crate::menu::MenuInput>()
+            .add_message::<crate::wait::WaitInput>()
+            .add_message::<crate::crafting::RecipeInput>()
+            .add_message::<crate::repair::RepairServicesInput>()
+            .add_message::<crate::tutorial_menu::TutorialInput>()
+            .add_systems(Update, feed);
+
+        let clicked = |app: &App| {
+            app.world()
+                .resource::<crate::script::ScriptState>()
+                .rt
+                .as_ref()
+                .unwrap()
+                .game
+                .ui_tree
+                .get_float("StartMenu/NOGLOW_BRANCH/ActionBtn/clicked")
+        };
+
+        // Without text capture, same-frame pointer press + _PCButton_E on ActionBtn holds 1, 1, 0.
+        app.world_mut().resource_mut::<PointerAid>().due.push((0.0, AidPointer::At { x: 140.0, y: 120.0, click: true }));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyE);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyE);
+        assert_eq!(clicked(&app), Some(1.0));
+        app.update();
+        assert_eq!(clicked(&app), Some(1.0));
+        app.update();
+        assert_eq!(clicked(&app), Some(0.0));
+
+        // With text capture active, KeyE is gated (key-only does not click), while pointer still pulses 1, 1, 0.
+        {
+            let mut st = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            let ui = &mut st.rt.as_mut().unwrap().game.ui_tree;
+            ui.set_float("StartMenu/_HelpMenu+Search", 1.0);
+            ui.update_values();
+        }
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(KeyCode::KeyE);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::KeyE);
+        assert_eq!(clicked(&app), Some(0.0), "text capture suppresses _PCButton_E");
+
+        app.world_mut().resource_mut::<PointerAid>().due.push((0.0, AidPointer::At { x: 140.0, y: 120.0, click: true }));
+        app.update();
+        assert_eq!(clicked(&app), Some(1.0));
+        app.update();
+        assert_eq!(clicked(&app), Some(1.0));
+        app.update();
+        assert_eq!(clicked(&app), Some(0.0));
+    }
 }

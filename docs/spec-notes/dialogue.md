@@ -459,7 +459,8 @@ radio.md §5):
 places Run Immediately results at conversation generation. It does not define the precise
 selection point used here.
 
-[design] NVForever runs begin, then the flagged end, when the selected line starts:
+[design] NVForever runs begin, then the flagged end, when the selected line starts
+(except a Goodbye line between actors, below):
 player conversation (`crates/fnv-game/src/dialogue.rs`, `speak`), actor conversation,
 Say/SayTo and hello (`crates/fnv-game/src/game.rs`, `say_line`), and radio
 (`crates/fnv-game/src/radio.rs`, `radio_line_begins`). Line/state publication and response
@@ -469,6 +470,37 @@ the replacement. Completion, interruption and snapshot/load do not repeat that e
 Radio completion still dispatches its line-end notification, but skips the flagged end
 script; interruption has no completion call (`engine/nvf-play/src/radio.rs`). These are
 shared runtime timing choices, not a claim of an observed original selection point.
+
+**A Goodbye line between actors keeps its end for the end of the line** (#3407,
+[hypothesis]). In a conversation between actors (`LineKind::Conversation`), a line that
+has both Goodbye and Run Immediately runs its begin result as it starts and its end result
+when it is over, as a line without the flag does; cut short (the speaker disabled, dead or
+saying another line), its end result runs as it is cut, once, so that what the flag
+promised (the results are not lost with the line) still holds
+(`game::end_waits_for_line`, `Game::cut_line`). Every other line with the flag keeps the
+rule above: the player's conversations and their farewells, a Goodbye greeting, Say/SayTo,
+hellos, radio, and a line between actors without Goodbye. The evidence, and why it is a
+hypothesis:
+
+- [documented] The flag's only description is the one above (results at conversation
+  generation, "not when the line is spoken"). It does not say when a conversation between
+  two actors counts as generated, nor how the flag combines with Goodbye.
+- [observed: Fallout3.esm through TTW, as read for #2239 and #4126] Mister Burke's arrest
+  talk is `MS11BattleTopic`, eight Conversation lines started by Lucas Simms' Say To
+  package `MS11SimmsBattle`. Its last line, Burke's INFO 0x0603DA1A (9.18 s of voice), has
+  Goodbye and Run Immediately, and its end result sets `MS11.battle` to 2. That ends
+  Burke's seated package, and Simms' script (`LucasSimmsScript`: `BurkeShouldShootMe`,
+  Burke off his chair, a 3 s timer, `UseWeapon`) has Burke shoot within seconds, inside
+  the line.
+- [observed: owner's report of the original, #2235] "Simms confronts Burke, Burke answers
+  him and then turns on Simms and tries to kill him". Two player reports on NVForever
+  (v0.8.1, v0.9.0, #3407) say Burke fires before his line ends, which they took as a fault.
+- [hypothesis] So in the original the end result of that line comes after the line, or
+  something else holds Burke until it is over. The narrower of the two readings is taken:
+  only a Goodbye line of a conversation between actors, the one kind the observation
+  covers. Whether the original runs such an end at the line's start, at its end, or in
+  between, and whether a non-Goodbye line between actors behaves the same, is observer
+  check 3407-run-immediately-goodbye-between-actors.
 
 [design] Synthetic ordering, completion, interruption, replacement and saved speech
 coverage is in `crates/fnv-game/tests/dialogue.rs`; existing Goodbye coverage remains there.
@@ -1148,7 +1180,13 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   or its package changed) [stand-in]. While they walk, wait and talk, neither does what
   its package has it do (no sandbox choice, no patrol), and the engine keeps whoever
   waits or talks where it stands; afterwards each goes back to its package's place, a
-  sandboxing actor going on from where it is, as after a push [hypothesis]. Both
+  sandboxing actor going on from where it is, as after a push [hypothesis]. A patroller
+  taken from a point during the point's idle time goes back to that point for the rest
+  of the wait (not arriving afresh: no second run of the point's script or topic) and
+  faces the point's heading again; one that stayed on its point turns back to it (#6519,
+  the NCR veteran ranger at the Legate's camp, 10,000 s at his point, who stood turned to
+  his partner after greeting him) [observed: the report's log; hypothesis: the original's
+  return]. Both
   actors rest a time drawn the same way when a conversation ends before either starts
   another [hypothesis: without it, in the engine in Vault 3 the same two Fiends started a
   second conversation the moment the first ended].
@@ -1176,6 +1214,7 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
 | Magic effects, SayTo and Say lines of other actors | stand still, as in any menu | [the existing menu rules; hypothesis] |
 | A GameMode script that starts the conversation (StartConversation) | the rest of that frame's GameMode scripts wait until it is over | [the existing rule for a menu opened during GameMode; hypothesis] |
 | `GetTalkedToPC` | 1 once a conversation with the player has started; SayTo lines do not count | [documented: GetTalkedToPC; hypothesis on SayTo] |
+| `GetTalkedToPCParam` | Same as `GetTalkedToPC`, taking the actor reference as parameter 0 instead of the calling / run-on reference. [hypothesis] Returns 0 for null, missing, non-actor, or base forms. `SayTo` does not count | [documented: [GECK wiki GetTalkedToPCParam](https://geckwiki.com/index.php?title=GetTalkedToPCParam); hypothesis on null, missing, non-actor, and base forms and SayTo] |
 | `GetDialogueEmotion` | the emotion type of the response being said, else 0 | [documented: GetDialogueEmotion for the codes] |
 | `StartConversation player [topic]` | starts the conversation at once; ignored while one runs or when the actor has no line; the walk to the player needs AI packages | [documented: StartConversation; stand-in for the walk] |
 | `StartConversation <npc> [topic]` | the two actors talk to each other in the world (§5.1): no menu, the player overhears; `IsTalking` is 1 for the one saying a line | [documented: StartConversation, Conversation Tab; hypotheses in §5.1] |

@@ -194,6 +194,45 @@ pub fn is_bed(marker_id: u8) -> bool {
     (1..=9).contains(&marker_id)
 }
 
+/// The marker ID of a standing work spot: a bar, a stove, a workbench, a terminal
+/// [observed: 30 bases, 526 placed references; the IDLE tree's `NonSitFurniture` group is
+/// under `GetFurnitureMarkerID == 22`, furniture.md §2-3].
+pub const WORK_SPOT_MARKER: u8 = 22;
+
+/// Whether a marker ID is a standing work spot's ([`WORK_SPOT_MARKER`]).
+pub fn is_work_spot(marker_id: u8) -> bool {
+    marker_id == WORK_SPOT_MARKER
+}
+
+/// How an actor gets onto furniture.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GetOn {
+    /// By playing this clip.
+    Clip(Pick),
+    /// By stepping onto the entry point: no clip, the actor's own standing pose, on at
+    /// once (a work spot with no clip at all).
+    Step,
+}
+
+/// How an actor gets onto furniture with marker `marker_id`, given the tree's getting-on
+/// pick `on` and its loop `stay` (furniture.md §7, Work spots, #5550):
+/// - the getting-on clip when the tree names one (a BarKeep's leaf, which has no
+///   `GetSitting` condition, names one for every phase) [observed: the tree];
+/// - a work spot with only a loop is got onto by the loop, as the BarKeep's one clip
+///   does both ways [design: The Pitt's `DLCPittSlaveDynamicIdle`, `GetSitting == 1`];
+/// - a work spot with neither is stepped onto [design: the original keeps its bartenders
+///   on their spots for hours, npc-behaviour-compare.md §15.8; how it gets them there is
+///   observer check 5550-work-spot-step-on];
+/// - anything else with no getting-on clip: `None`, refused.
+pub fn get_on_by(marker_id: u8, on: Option<Pick>, stay: Option<&Pick>) -> Option<GetOn> {
+    match (on, stay) {
+        (Some(p), _) => Some(GetOn::Clip(p)),
+        (None, _) if !is_work_spot(marker_id) => None,
+        (None, Some(stay)) => Some(GetOn::Clip(stay.clone())),
+        (None, None) => Some(GetOn::Step),
+    }
+}
+
 /// An actor using furniture, as the IDLE conditions see it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct User {
@@ -317,6 +356,20 @@ struct Node {
     clip: Option<String>,
     conds: Vec<Cond>,
     children: Vec<usize>,
+    /// "Must Return a File" checked ([`crate::idle::Idle::must_return_file`]).
+    must_return_file: bool,
+}
+
+/// What [`UseIdles`]'s walk below a node found.
+enum Walk {
+    Found(Pick),
+    /// The idle picked names no clip and its "Must Return a File" is not checked:
+    /// nothing is played and no further sibling is tried [documented: GECK wiki Idle
+    /// Animations].
+    Stop,
+    /// The node's conditions failed, or it was picked with no clip and the flag checked:
+    /// its next sibling is tried.
+    Miss,
 }
 
 /// The clip an IDLE names for a user.
@@ -381,7 +434,7 @@ impl UseIdles {
         let clip = (idle.model_kind() == crate::idle::ModelKind::Kf).then(|| idle.model_path()).flatten();
         let children = idles.children(Some(id)).into_iter().filter_map(|c| self.add(idles, lo, c, path)).collect();
         path.pop();
-        self.nodes.push(Node { id, edid: idle.edid.clone(), clip, conds, children });
+        self.nodes.push(Node { id, edid: idle.edid.clone(), clip, conds, children, must_return_file: idle.must_return_file() });
         Some(self.nodes.len() - 1)
     }
 
@@ -437,7 +490,9 @@ impl UseIdles {
     /// The clip for a user: siblings are tried in their stored order and the first whose
     /// conditions hold is entered; inside it the same again; an idle that names a clip
     /// and has no passing child with one is the answer; a passing idle that leads to no
-    /// clip is passed over for its next sibling [hypothesis: the order rule is the
+    /// clip is passed over for its next sibling while its "Must Return a File" is
+    /// checked, and ends the walk with no clip when it is not [documented: GECK wiki Idle
+    /// Animations, #7378; hypothesis: the order rule is the
     /// owner's "first eligible from the top" for stored lists; the tree puts special
     /// cases before the general one throughout, furniture.md §3].
     pub fn pick(&self, user: &User) -> Option<Pick> {
@@ -447,18 +502,32 @@ impl UseIdles {
     /// [`UseIdles::pick`] in a game: `world` answers the conditions that are about the
     /// game's state, not the user.
     pub fn pick_in(&self, user: &User, world: World) -> Option<Pick> {
-        self.roots.iter().find_map(|&r| self.walk(r, user, world))
+        for &r in &self.roots {
+            match self.walk(r, user, world) {
+                Walk::Found(pick) => return Some(pick),
+                Walk::Stop => return None,
+                Walk::Miss => {}
+            }
+        }
+        None
     }
 
-    fn walk(&self, n: usize, user: &User, world: World) -> Option<Pick> {
+    fn walk(&self, n: usize, user: &User, world: World) -> Walk {
         let node = &self.nodes[n];
         if !all_hold(&node.conds, user, world) {
-            return None;
+            return Walk::Miss;
         }
-        node.children
-            .iter()
-            .find_map(|&c| self.walk(c, user, world))
-            .or_else(|| node.clip.clone().map(|clip| Pick { idle: node.id, edid: node.edid.clone(), clip }))
+        for &c in &node.children {
+            match self.walk(c, user, world) {
+                Walk::Miss => {}
+                w => return w,
+            }
+        }
+        match node.clip.clone() {
+            Some(clip) => Walk::Found(Pick { idle: node.id, edid: node.edid.clone(), clip }),
+            None if node.must_return_file => Walk::Miss,
+            None => Walk::Stop,
+        }
     }
 }
 
@@ -813,7 +882,7 @@ mod tests {
     }
 
     fn node(id: u32, clip: Option<&str>, conds: Vec<Cond>, children: Vec<usize>) -> Node {
-        Node { id: FormId(id), edid: None, clip: clip.map(str::to_string), conds, children }
+        Node { id: FormId(id), edid: None, clip: clip.map(str::to_string), conds, children, must_return_file: true }
     }
 
     /// A tree shaped like the game's chair idles: fast exits before the plain ones, a
@@ -926,6 +995,39 @@ mod tests {
         assert_eq!(at(&stay, NO_WORLD).as_deref(), Some("plain_loop"));
     }
 
+    /// A tree shaped like the work spots' group (#5550): under `GetFurnitureMarkerID ==
+    /// 22`, `NonSitFurniture` picks by `IsCurrentFurnitureObj`; the bar's leaf has no
+    /// `GetSitting` condition, the loop-only leaf asks `GetSitting == 1`, and a third base
+    /// has no leaf. Own structure, for this test.
+    #[test]
+    fn a_work_spot_is_got_onto_by_its_clip_its_loop_or_a_step() {
+        let obj = |id: u32| Cond { param1: Some(FormId(id)), ..cond(func::IS_CURRENT_FURNITURE_OBJ, 0, 1.0) };
+        let (bar, loop_only, bench) = (FormId(0xB24DB), FormId(0x777), FormId(0x888));
+        let nodes = vec![
+            node(1, Some("barkeeping"), vec![obj(bar.0)], vec![]),
+            node(2, Some("work_loop"), vec![obj(loop_only.0), cond(func::GET_SITTING, 0, 1.0)], vec![]),
+            node(3, None, vec![cond(func::GET_FURNITURE_MARKER_ID, 0, 22.0)], vec![0, 1]),
+            node(4, None, vec![Cond { or: true, ..cond(func::GET_SITTING, 2, 0.0) }, cond(func::GET_SLEEPING, 2, 0.0)], vec![2]),
+        ];
+        let t = UseIdles { nodes, roots: vec![3] };
+        let by = |base: FormId, marker: u8| {
+            let at = |state| t.pick(&User { furniture_base: base, ..user(state, marker) });
+            get_on_by(marker, at(state::GETTING_ON), at(state::LOOP).as_ref()).map(|g| match g {
+                GetOn::Clip(p) => p.clip,
+                GetOn::Step => "step".to_string(),
+            })
+        };
+        // The bar's one leaf, both ways (the BarKeep's SpecialIdle_barkeeper03).
+        assert_eq!(by(bar, 22).as_deref(), Some("barkeeping"));
+        // Only a loop: it gets the actor on.
+        assert_eq!(by(loop_only, 22).as_deref(), Some("work_loop"));
+        // Nothing for this spot: stepped onto.
+        assert_eq!(by(bench, 22).as_deref(), Some("step"));
+        // A seat with no clip is still refused.
+        assert_eq!(by(bench, 14), None);
+        assert!(is_work_spot(WORK_SPOT_MARKER) && !is_work_spot(14) && !is_bed(WORK_SPOT_MARKER));
+    }
+
     #[test]
     fn picks_by_state_and_marker() {
         let t = tree();
@@ -951,6 +1053,21 @@ mod tests {
         // for it: the plain exit after it is taken.
         let attacked = User { attacked: true, ..user(state::GETTING_OFF, 11) };
         assert_eq!(clip(&t, &attacked).as_deref(), Some("left_exit"));
+    }
+
+    /// "Must Return a File" not checked (DATA bit 0x80 set) on the fast group: picked
+    /// with no clip, it ends the walk, and the plain exit after it is not tried
+    /// [documented: GECK wiki Idle Animations, #7378]. A pick below it is unchanged.
+    #[test]
+    fn an_empty_pick_without_must_return_a_file_ends_the_walk() {
+        let mut t = tree();
+        t.nodes[4].must_return_file = false;
+        let attacked = User { attacked: true, ..user(state::GETTING_OFF, 11) };
+        assert_eq!(clip(&t, &attacked), None);
+        let alerted = User { alerted: true, ..user(state::GETTING_OFF, 14) };
+        assert_eq!(clip(&t, &alerted).as_deref(), Some("front_exit_fast"));
+        // The group's conditions failing still passes it over.
+        assert_eq!(clip(&t, &user(state::GETTING_OFF, 11)).as_deref(), Some("left_exit"));
     }
 
     #[test]

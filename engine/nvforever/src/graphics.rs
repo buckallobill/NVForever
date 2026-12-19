@@ -287,6 +287,10 @@ pub struct Graphics {
     /// switch; `NVF_SSGI=1`/`0`/`debug` overrides it in a build with the developer aids)
     /// [design, #3827].
     pub ssgi: bool,
+    /// Screen-space reflections on authored materials (surface_buffer/reflect.rs; off in every
+    /// preset, fixed at the start, the row on with a reflection cube puts the thin surface buffer
+    /// on and keeps the world view HDR) [design, #6151].
+    pub screen_space_reflections: bool,
     /// The sun's light in the air (medium_air_demand.rs; a prototype, off in every preset)
     /// [design, #3032 stage 3].
     pub volumetric_light: bool,
@@ -347,7 +351,7 @@ impl Reflections {
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
 /// shadow-filter, full-detail, distant-object, cloud-level, reflection and bounce-look choices
 /// that are not vanilla's, in the order of [`Graphics::describe`].
-pub const KEYS: [&str; 41] = [
+pub const KEYS: [&str; 42] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -382,6 +386,7 @@ pub const KEYS: [&str; 41] = [
     "physical-pbr",
     "subsurface-scattering",
     "ssgi",
+    "screen-space-reflections",
     "distant-lights",
     "authored-reflections-scene",
     "rt-bounce-light",
@@ -427,7 +432,7 @@ impl Graphics {
             light_shafts: on,
             water_reflections: on,
             water_effects: on,
-            water_mirror: true,
+            water_mirror: default_water_mirror_for(cfg!(target_os = "android")),
             shadow_filter: ShadowFilteringMethod::Gaussian,
             // Off in both looks, so `enhanced` (quality.rs `enhanced_keys`) leaves it out.
             mesh_terrain_blend: false,
@@ -475,6 +480,9 @@ impl Graphics {
             physical_pbr: false,
             subsurface_scattering: false,
             ssgi: false,
+            // Off in every preset: an experiment of our own [design, #6151; the fork owner's
+            // decision, 2026-12-12].
+            screen_space_reflections: false,
             // Off in every preset: a prototype of our own [design, #3032 stage 3].
             volumetric_light: false,
             // Off in every preset: additions of our own that need ray tracing [design, #3009].
@@ -535,6 +543,7 @@ impl Graphics {
             "physical-pbr" => &mut self.physical_pbr,
             "subsurface-scattering" => &mut self.subsurface_scattering,
             "ssgi" => &mut self.ssgi,
+            crate::surface_buffer::reflect::KEY => &mut self.screen_space_reflections,
             AUTHORED_MATERIALS_KEY => &mut self.authored_materials,
             "distant-lights" => &mut self.distant_lights,
             "volumetric-light" => &mut self.volumetric_light,
@@ -633,8 +642,11 @@ impl Graphics {
             (self.aerial_perspective, "aerial perspective"),
             (self.night_sky_detail, "night sky detail"),
             (self.physical_pbr, "physical PBR lighting"),
-            (self.subsurface_scattering, "subsurface scattering"),
+            // The effect needs Physical lighting (main.rs logs it off without it), so the
+            // line names it only when that is on (#8524).
+            (self.subsurface_scattering && self.physical_pbr, "subsurface scattering"),
             (self.ssgi, "screen-space global illumination"),
+            (self.screen_space_reflections, "screen-space reflections on authored materials"),
             (self.distant_lights, "distant lights"),
             (self.rt_bounce_light, "ray-traced bounce light"),
             (self.rt_bounce_light && self.rt_bounce_outdoors, "ray-traced bounce light outdoors"),
@@ -670,7 +682,21 @@ impl Graphics {
 /// observed 2026-11-16 with the cascades of that time: 0.2-0.3 ms a frame at Goodsprings,
 /// RTX 5070 Ti, 2560 × 1440 (docs/design/frame-rate-audit.md §12)], and the sun's Quality
 /// cascades are laid out for the side chosen (sky.rs `shadow_cascade_layout`).
-const SHADOW_MAP: usize = 2048;
+const SHADOW_MAP: usize = if cfg!(target_os = "android") { 1024 } else { 2048 };
+
+/// Default sun shadow map side per target platform: `1024` on Android (~20 MiB for 5
+/// depth layers instead of ~80.3 MiB at `2048`), keeping Desktop at `2048` [design, #7981].
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_shadow_map_for(is_android: bool) -> usize {
+    if is_android { 1024 } else { 2048 }
+}
+
+/// Default planar water mirror pass per platform: enabled on Desktop, disabled by default
+/// on Android so water keeps hardware TBDR Early-Z without binding the fragment SSBO
+/// visibility counter [design, #7983].
+fn default_water_mirror_for(is_android: bool) -> bool {
+    !is_android
+}
 
 /// The settings page's Shadow resolution choices, in its order: the side of
 /// `DirectionalLightShadowMap`, [`SHADOW_MAP`] first [engineering choice, #2843]. Bevy
@@ -683,6 +709,9 @@ const SHADOW_MAP: usize = 2048;
 /// on Quality by day in first person, four sun cascades and the arms' one, about 240 MiB more; on Performance
 /// (three, no arms shade light) about 144 MiB more; with the flashlight on 48 MiB more
 /// again, and its shadow pass draws 4096² too. Not measured.
+#[cfg(target_os = "android")]
+pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("1024", 1024), ("2048", 2048)];
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("2048", 2048), ("4096", 4096)];
 
 /// The Shadow resolution row's choice now (an index into [`SHADOW_RESOLUTIONS`]; a side
@@ -764,9 +793,78 @@ pub(crate) fn log_shadow_map(map: Option<Res<DirectionalLightShadowMap>>) {
 pub const FINE_SHADOW_REACH: f32 = 1.5;
 
 /// The multisampling of the main view: `--msaa`, then the settings page's anti-aliasing
-/// choice; used while [`Graphics::screen_aa`] is off.
+/// choice; used while [`Graphics::screen_aa`] is off. A count the device does not offer
+/// is lowered when the setting is written ([`supported_samples`]) and the row's choices
+/// leave it out ([`aa_choice_names`]), so the view never asks for a count its formats
+/// cannot take (#7298).
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MsaaSetting(pub Msaa);
+
+/// The formats the main view's multisampled targets are created in, which a sample count
+/// must be supported on: the colour (`Rgba8UnormSrgb`, or `Rgba16Float` while the view is
+/// HDR — glow, an upscaler, HDR output, physical lighting) and the depth (`Depth32Float`,
+/// Bevy's `CORE_3D_DEPTH_FORMAT`). The log of #7298 names the first two targets that
+/// failed: `main_texture_sampled` in `Rgba8UnormSrgb` and `view_depth_texture` in
+/// `Depth32Float`.
+pub const VIEW_SAMPLE_FORMATS: [bevy::render::render_resource::TextureFormat; 3] = [
+    bevy::render::render_resource::TextureFormat::Rgba8UnormSrgb,
+    bevy::render::render_resource::TextureFormat::Rgba16Float,
+    bevy::render::render_resource::TextureFormat::Depth32Float,
+];
+
+/// Which sample counts the adapter allows for [`VIEW_SAMPLE_FORMATS`] (#7298): the WebGPU
+/// spec guarantees only 1 and 4 samples for these formats, so 2 and 8 are the adapter's
+/// to give. Bevy requests `TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES` by default
+/// (`WgpuSettings::features`), so the adapter's own list is what texture creation checks.
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MsaaSupport(u32);
+
+impl MsaaSupport {
+    /// Every count offered (1, 2, 4 and 8): what stands in without an adapter (unit tests
+    /// with no renderer).
+    pub const ALL: MsaaSupport = MsaaSupport(1 | 2 | 4 | 8);
+
+    /// Whether `samples` is supported.
+    pub fn supports(self, samples: u32) -> bool {
+        samples == 1 || (self.0 & samples != 0 && samples & (samples - 1) == 0)
+    }
+}
+
+impl Default for MsaaSupport {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+/// The sample counts 2, 4 and 8 the adapter allows for every format in
+/// [`VIEW_SAMPLE_FORMATS`], from what it says of a format's flags.
+pub fn msaa_support(features: impl Fn(bevy::render::render_resource::TextureFormat) -> bevy::render::render_resource::TextureFormatFeatures) -> MsaaSupport {
+    let bits = [2u32, 4, 8]
+        .into_iter()
+        .filter(|&n| VIEW_SAMPLE_FORMATS.iter().all(|&f| features(f).flags.sample_count_supported(n)))
+        .fold(0, |mask, n| mask | n);
+    MsaaSupport(bits)
+}
+
+/// [`msaa_support`] of the adapter in use.
+pub fn adapter_msaa_support(adapter: &bevy::render::renderer::RenderAdapter) -> MsaaSupport {
+    msaa_support(|format| adapter.get_texture_format_features(format))
+}
+
+/// `asked` lowered to the highest count the adapter supports at or below it (off is 1):
+/// the view's targets are never created at a count the adapter does not list (#7298).
+pub fn supported_samples(asked: Msaa, support: MsaaSupport) -> Msaa {
+    [Msaa::Sample8, Msaa::Sample4, Msaa::Sample2, Msaa::Off]
+        .into_iter()
+        .find(|m| m.samples() <= asked.samples() && support.supports(m.samples()))
+        .unwrap_or(Msaa::Off)
+}
+
+/// The adapter's multisampling support as the app holds it; with no adapter recorded
+/// (tests) every count is taken.
+pub fn msaa_support_in(world: &World) -> MsaaSupport {
+    world.get_resource::<MsaaSupport>().copied().unwrap_or_default()
+}
 
 /// The settings page's anti-aliasing choices, in its order: the multisampling levels,
 /// then the anti-aliasing after the picture.
@@ -795,12 +893,26 @@ pub fn aa_choice(world: &World) -> usize {
     AA_CHOICES.iter().position(|&(_, a, m)| a == aa && (aa != ScreenAa::Off || m == msaa)).unwrap_or(0)
 }
 
+/// The choices the anti-aliasing row shows: [`AA_CHOICES`] without a multisampling count
+/// the adapter does not support for [`VIEW_SAMPLE_FORMATS`] (#7298: a device whose list
+/// is `{1, 4, 8}` is not offered 2x).
+pub fn aa_choice_names(world: &World) -> Vec<String> {
+    let support = msaa_support_in(world);
+    AA_CHOICES.iter().filter(|&&(_, _, m)| support.supports(m.samples())).map(|c| c.0.to_string()).collect()
+}
+
 /// Choose anti-aliasing `i` of [`AA_CHOICES`]: a multisampling level is also the one the
-/// others give back to when chosen away from; the others keep the level.
+/// others give back to when chosen away from; the others keep the level. A level the
+/// adapter does not support is lowered to the nearest it does ([`supported_samples`]) and
+/// said once (#7298).
 pub fn set_aa_choice(world: &mut World, i: usize) {
-    let (_, aa, msaa) = AA_CHOICES[i.min(AA_CHOICES.len() - 1)];
+    let (name, aa, msaa) = AA_CHOICES[i.min(AA_CHOICES.len() - 1)];
     if aa == ScreenAa::Off {
-        world.resource_mut::<MsaaSetting>().0 = msaa;
+        let wanted = supported_samples(msaa, msaa_support_in(world));
+        if wanted != msaa {
+            info!("graphics: multisampling {name} is not supported by this device's view formats; using {}", msaa_name(wanted));
+        }
+        world.resource_mut::<MsaaSetting>().0 = wanted;
     }
     world.resource_mut::<Graphics>().screen_aa = aa;
 }
@@ -1073,6 +1185,28 @@ impl Plugin for GraphicsPlugin {
             });
         }
     }
+
+    /// Read the adapter's sample counts for the view's formats once the renderer has its
+    /// adapter (#7298), and lower a `--msaa 2` (or a saved 2x) the device cannot draw.
+    /// No render app (unit tests): no adapter is recorded and every count stands.
+    fn finish(&self, app: &mut App) {
+        let support = app
+            .get_sub_app(bevy::render::RenderApp)
+            .map(|render| {
+                render
+                    .world()
+                    .get_resource::<bevy::render::renderer::RenderAdapter>()
+                    .map_or(MsaaSupport(0), adapter_msaa_support)
+            })
+            .unwrap_or_default();
+        app.insert_resource(support);
+        let mut setting = app.world_mut().resource_mut::<MsaaSetting>();
+        let drawn = supported_samples(setting.0, support);
+        if drawn != setting.0 {
+            info!("graphics: multisampling {} is not supported by this device's view formats; using {}", msaa_name(setting.0), msaa_name(drawn));
+            setting.0 = drawn;
+        }
+    }
 }
 
 /// The sun's shadows of a `--graphics-cycle` set: `start` (on, distance, cascade layout,
@@ -1251,7 +1385,7 @@ fn apply(
     fsr_support: Res<crate::fsr::FsrSupport>,
     status: Option<Res<UpscalerStatus>>,
     mut sky: ResMut<SkyState>,
-    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
+    cams: Query<(Entity, &Msaa, Option<&FsrUpscaling>, Option<&DlssUpscaling>, Option<&crate::upscaler::sgsr2::Sgsr2Upscaling>, Option<&crate::upscaler::scale::BilinearUpscaling>, Has<crate::taa::TemporalAa>, Has<Fxaa>, Has<Smaa>), With<FlyCam>>,
     suns: Query<(Entity, &DirectionalLight), With<Sun>>,
     eye: Res<crate::eye_adapt::EyeCurve>,
     cutouts: Option<ResMut<nvf_assets::nif_material::BlendedCutouts>>,
@@ -1269,17 +1403,22 @@ fn apply(
     let upscaler = crate::upscaler::effective_temporal(g.upscaler, fsr_support.0, status.as_deref());
     // FSR's preparation and pass draw FSR and MetalFX alike (`metalfx` picks the reconstruction).
     let (fsr, dlss, sgsr2, metalfx) = (upscaler.fsr_pipeline(), upscaler.dlss(), upscaler.sgsr2(), upscaler.metalfx().is_some());
-    let temporal = upscaler != UpscalerChoice::Off;
-    // A plain render scale (upscaler/scale.rs, macOS full screen below the display's size):
-    // only without a temporal upscaler, which already draws below the window's size. It needs
-    // the single-sampled HDR view the upscalers' common preparation needs.
+    let temporal = upscaler.is_temporal();
+    // The Upscaler row's Bilinear (#2414, upscaler/scale.rs): the plain render scale at the
+    // mode's size. Not temporal: no motion vectors, jitter or history; FXAA and SMAA stay.
+    let bilinear = upscaler.bilinear();
+    // A plain render scale (upscaler/scale.rs, full screen below the display's size on
+    // macOS and Wayland, or with no video mode of that size): only without an upscaler
+    // (temporal or Bilinear), which already draws below the window's size. It needs the
+    // single-sampled HDR view the upscalers' common preparation needs.
     let asked_scale = scale_wanted.and_then(|w| w.0);
-    let scale = asked_scale.filter(|_| !temporal);
+    let upscaling = upscaler != UpscalerChoice::Off;
+    let scale = asked_scale.filter(|_| !upscaling);
     // Said when a temporal upscaler takes the render scale's place, since `window_mode`
     // announced the scale without knowing the upscaler.
     // (A static: `apply` is at Bevy's limit of system parameters.)
     static SET_ASIDE: std::sync::Mutex<Option<(UVec2, UpscalerChoice)>> = std::sync::Mutex::new(None);
-    let aside = asked_scale.filter(|_| temporal).map(|s| (s, upscaler));
+    let aside = asked_scale.filter(|_| upscaling).map(|s| (s, upscaler));
     if let Ok(mut said) = SET_ASIDE.lock() {
         if *said != aside {
             if let Some((s, u)) = aside {
@@ -1288,7 +1427,7 @@ fn apply(
             *said = aside;
         }
     }
-    let single_sampled = temporal || scale.is_some();
+    let single_sampled = temporal || scale.is_some() || bilinear.is_some();
     // TAA steps aside under the render scale as under an upscaler: its jitter and mip bias
     // would be the scale's zeros (`scale::policy`), and it would resolve the stretched picture.
     let taa_on = g.screen_aa == ScreenAa::Taa && !single_sampled;
@@ -1298,9 +1437,10 @@ fn apply(
         cutouts.set_if_neq(nvf_assets::nif_material::BlendedCutouts(temporal));
     }
     let want_msaa = if g.screen_aa == ScreenAa::Off && !single_sampled { msaa.0 } else { Msaa::Off };
-    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, taa, fxaa, smaa)| {
+    let aa_matches = cams.iter().all(|(_, actual_msaa, actual_fsr, actual_dlss, actual_sgsr2, actual_bilinear, taa, fxaa, smaa)| {
         *actual_msaa == want_msaa && actual_fsr.map(|f| (f.quality, f.metalfx)) == fsr.map(|q| (q, metalfx)) && actual_dlss.map(|d| d.quality) == dlss
             && actual_sgsr2.map(|s| s.0) == sgsr2
+            && actual_bilinear.map(|b| b.0) == bilinear
             && taa == taa_on
             && fxaa == (g.screen_aa == ScreenAa::Fxaa && !temporal)
             && smaa == (g.screen_aa == ScreenAa::Smaa && !temporal)
@@ -1324,6 +1464,7 @@ fn apply(
     let sgsr2_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.sgsr2() != sgsr2);
     let fsr_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.fsr_pipeline() != fsr);
     let dlss_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.dlss() != dlss);
+    let bilinear_changed = done.as_ref().is_none_or(|(_, _, _, effective, ..)| effective.bilinear() != bilinear);
     *done = Some((*g, msaa.0, fsr_support.0, upscaler, entities, air, hdr, scale));
     if let Some(mut work) = work {
         work.graphics += 1;
@@ -1362,7 +1503,9 @@ fn apply(
         // the glow and the upscaler say [design, #3032 decision 10]; the light in the air of
         // stage 3 likewise.
         // Physical lighting works on linear light up to the tonemapper (§3.25).
-        if temporal || g.volumetric_clouds || scale.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) {
+        // The screen-space reflections (#6151) read the surface buffer, which HDR views alone get
+        // (surface_buffer.rs `decide`), and add to the picture in linear light.
+        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
             e.insert(bevy::camera::Hdr);
         }
         // Eye adaptation (eye_adapt.rs) and the bright pass need the HDR view; each has
@@ -1412,6 +1555,16 @@ fn apply(
             e.insert((crate::upscaler::sgsr2::Sgsr2Upscaling(quality), TemporalJitter::default(), MipBias(-1.0)));
         } else {
             e.remove::<crate::upscaler::sgsr2::Sgsr2Upscaling>();
+        }
+        match bilinear {
+            Some(quality) => {
+                // As the render scale below: the common preparation's view query needs the
+                // jitter and mip bias, both zero (`scale::bilinear_policy`).
+                e.insert((crate::upscaler::scale::BilinearUpscaling(quality), TemporalJitter::default(), MipBias(0.0)));
+            }
+            None => {
+                e.remove::<crate::upscaler::scale::BilinearUpscaling>();
+            }
         }
         if !temporal {
             e.remove::<bevy::core_pipeline::prepass::MotionVectorPrepass>();
@@ -1482,6 +1635,9 @@ fn apply(
     }
     if let Some(quality) = sgsr2.filter(|_| sgsr2_changed) {
         info!("graphics: SGSR 2 {} active; native anti-aliasing off", quality.name());
+    }
+    if let Some(quality) = bilinear.filter(|_| bilinear_changed) {
+        info!("graphics: Bilinear {} active; no motion vectors or temporal pass, multisampling and TAA off", quality.name());
     }
 }
 
@@ -1581,6 +1737,80 @@ mod tests {
             assert!(!app.world().entity(camera).contains::<RenderScale>());
             assert_native_aa(&app, camera, selected);
         }
+    }
+
+    /// The Upscaler row's Bilinear (#2414): single-sampled and HDR with zero jitter and mip bias,
+    /// no motion vectors and no temporal upscaler's component, TAA set aside but FXAA and SMAA
+    /// kept; it is not temporal; Off restores the native choice exactly, nothing left behind.
+    #[test]
+    fn bilinear_has_no_motion_vectors_or_temporal_pass_and_off_restores_the_native_choice() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::upscaler::scale::BilinearUpscaling;
+        use crate::upscaler::prep::{self, UpscaleSettings};
+        use crate::upscaler::{Session, Unavailable};
+        // A session where nothing temporal can run: Bilinear draws all the same.
+        let none = Session {
+            streamline_loaded: false,
+            dlss: crate::upscaler::DlssState::Unavailable(Unavailable::NotWindows),
+            fsr: Some(Unavailable::FsrUnsupported),
+            sgsr2: Some(Unavailable::Sgsr2Unsupported),
+            metalfx: Some(Unavailable::MetalFxUnsupported),
+        };
+        for selected in [ScreenAa::Off, ScreenAa::Taa, ScreenAa::Fxaa, ScreenAa::Smaa] {
+            for quality in [UpscaleQuality::Quality, UpscaleQuality::Performance] {
+                let (mut app, camera) = aa_app(selected, false);
+                app.insert_resource(UpscalerStatus::new(none));
+                app.update();
+                assert_native_aa(&app, camera, selected);
+
+                let requested = UpscalerChoice::Bilinear(quality);
+                app.world_mut().resource_mut::<Graphics>().upscaler = requested;
+                app.world_mut().resource_mut::<UpscalerStatus>().update(requested);
+                app.update();
+                let entity = app.world().entity(camera);
+                assert_eq!(entity.get::<BilinearUpscaling>(), Some(&BilinearUpscaling(quality)), "{selected:?}");
+                assert!(!entity.contains::<bevy::core_pipeline::prepass::MotionVectorPrepass>(), "no motion vectors");
+                assert!(!entity.contains::<FsrUpscaling>() && !entity.contains::<DlssUpscaling>() && !entity.contains::<crate::upscaler::sgsr2::Sgsr2Upscaling>(), "no temporal pass");
+                assert!(!entity.contains::<crate::taa::TemporalAa>(), "TAA steps aside");
+                assert!(!entity.contains::<crate::upscaler::scale::RenderScale>());
+                assert_eq!(entity.get::<TemporalJitter>().map(|j| j.offset), Some(Vec2::ZERO), "no jitter");
+                assert_eq!(entity.get::<MipBias>().map(|m| m.0), Some(0.0), "no mip bias");
+                assert_eq!(*entity.get::<Msaa>().unwrap(), Msaa::Off);
+                assert!(entity.contains::<bevy::camera::Hdr>());
+                assert_eq!(entity.contains::<Fxaa>(), selected == ScreenAa::Fxaa, "FXAA stays");
+                assert_eq!(entity.contains::<Smaa>(), selected == ScreenAa::Smaa, "SMAA stays");
+                assert!(!crate::upscaler::temporal_active(app.world()) && !fsr_active(app.world()));
+                assert_eq!(app.world().resource::<Graphics>().screen_aa, selected, "the saved native AA choice is kept");
+                // The render world's settings for this camera: Bilinear, at FSR's size, no jitter.
+                let settings = prep::camera_settings(None, None, None, false).or(entity.get::<BilinearUpscaling>().map(|b| UpscaleSettings::Bilinear(b.0))).unwrap();
+                let policy = prep::policy(settings, UVec2::new(1920, 1080), &wgpu::Limits::default(), |_| panic!("not DLSS")).unwrap();
+                assert_eq!((policy.render_size, policy.jitter_phases, policy.mip_bias), (quality.render_size(UVec2::new(1920, 1080)), 0, 0.0));
+
+                app.world_mut().resource_mut::<Graphics>().upscaler = UpscalerChoice::Off;
+                app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Off);
+                app.update();
+                assert!(!app.world().entity(camera).contains::<BilinearUpscaling>());
+                assert_native_aa(&app, camera, selected);
+            }
+        }
+    }
+
+    /// Bilinear wins over the macOS render scale, as a temporal upscaler does.
+    #[test]
+    fn bilinear_sets_the_render_scale_aside() {
+        let _hdr = crate::hdr::test_lock();
+        use crate::upscaler::scale::{BilinearUpscaling, RenderScale, RenderScaleWanted};
+        let (mut app, camera) = aa_app(ScreenAa::Off, true);
+        app.insert_resource(RenderScaleWanted(Some(UVec2::new(1920, 1080))));
+        let requested = UpscalerChoice::Bilinear(crate::upscaler::UpscaleQuality::Balanced);
+        app.world_mut().resource_mut::<Graphics>().upscaler = requested;
+        let mut status = UpscalerStatus::new(crate::upscaler::Session::default());
+        status.update(requested);
+        app.insert_resource(status);
+        app.update();
+        let entity = app.world().entity(camera);
+        assert!(entity.contains::<BilinearUpscaling>());
+        assert!(!entity.contains::<RenderScale>());
     }
 
     /// A temporal upscaler wins over the render scale: no `RenderScale` while FSR draws.
@@ -1840,18 +2070,28 @@ mod tests {
     /// without the resource reads the first choice and gets one when a choice is made.
     #[test]
     fn shadow_resolution_choices_set_the_map_side() {
+        let expected = if cfg!(target_os = "android") {
+            [("1024", 1024), ("2048", 2048)]
+        } else {
+            [("2048", 2048), ("4096", 4096)]
+        };
+        assert_eq!(SHADOW_RESOLUTIONS, expected);
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         assert_eq!(shadow_resolution_choice(&world), 0);
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
         assert_eq!(shadow_resolution_choice(&world), 1);
         set_shadow_resolution_choice(&mut world, 0);
         assert_eq!(world.resource::<DirectionalLightShadowMap>().size, SHADOW_MAP);
         assert_eq!(shadow_resolution_choice(&world), 0);
         // Past the end: the last choice.
         set_shadow_resolution_choice(&mut world, 9);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
-        assert_eq!(SHADOW_RESOLUTIONS[0].1, SHADOW_MAP, "the default first");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
+        assert_eq!(default_side, SHADOW_MAP, "the default first");
+        assert_eq!(default_shadow_map_for(false), 2048);
+        assert_eq!(default_shadow_map_for(true), 1024);
     }
 
     /// The split profile draws the maps one step smaller and the row keeps the player's
@@ -1863,19 +2103,21 @@ mod tests {
         assert_eq!(split_map_side(2048), 1024);
         assert_eq!(split_map_side(1024), 1024, "not under the floor");
         assert_eq!(split_map_side(512), 512, "never larger than chosen");
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
         apply_shadow_map(&mut world, true);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 1024);
-        assert_eq!(shadow_resolution_choice(&world), 0, "the row still reads 2048");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, split_map_side(default_side));
+        assert_eq!(shadow_resolution_choice(&world), 0, "the row still reads the default");
         apply_shadow_map(&mut world, false);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 2048);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, default_side);
         set_shadow_resolution_choice(&mut world, 1);
         apply_shadow_map(&mut world, true);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 2048);
-        assert_eq!(shadow_resolution_choice(&world), 1, "the row still reads 4096");
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, split_map_side(second_side));
+        assert_eq!(shadow_resolution_choice(&world), 1, "the row still reads the second choice");
         apply_shadow_map(&mut world, false);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
     }
 
     /// The Shadow resolution row puts the cascades laid out for the new side on the sun at
@@ -1883,6 +2125,8 @@ mod tests {
     #[test]
     fn a_new_resolution_puts_its_cascades_on_the_sun_at_once() {
         use crate::sky::CascadeLayout;
+        let default_side = SHADOW_RESOLUTIONS[0].1;
+        let second_side = SHADOW_RESOLUTIONS[1].1;
         let mut world = World::new();
         // The test build's derived default leaves the distance and reach at 0 (the game's
         // SkyState starts at DEFAULT_SHADOW_DISTANCE and a reach of 1).
@@ -1895,20 +2139,20 @@ mod tests {
         world.insert_resource(sky);
         world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
         let day = |map| crate::sky::shadow_cascades(crate::sky::DEFAULT_SHADOW_DISTANCE, 1.0, CascadeLayout::Quality, map);
-        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, day(2048))).id();
+        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: true, ..default() }, day(default_side))).id();
         let config = |w: &World| {
             let c = w.get::<CascadeShadowConfig>(sun).unwrap();
             (c.bounds.clone(), c.overlap_proportion)
         };
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(config(&world), (day(4096).bounds, day(4096).overlap_proportion));
+        assert_eq!(config(&world), (day(second_side).bounds, day(second_side).overlap_proportion));
         set_shadow_resolution_choice(&mut world, 0);
-        assert_eq!(config(&world), (day(2048).bounds, day(2048).overlap_proportion));
+        assert_eq!(config(&world), (day(default_side).bounds, day(default_side).overlap_proportion));
         // With the shadows off the map changes and the cascades stay.
         world.resource_mut::<SkyState>().shadows = false;
         set_shadow_resolution_choice(&mut world, 1);
-        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
-        assert_eq!(config(&world).0, day(2048).bounds);
+        assert_eq!(world.resource::<DirectionalLightShadowMap>().size, second_side);
+        assert_eq!(config(&world).0, day(default_side).bounds);
         // The key's cascades: none faded or off, the moon's single one by night.
         let key = SunShadowKey { phase: SunShadows::Moon, shadows: true, distance: 8000.0, reach: 1.5, cascades: CascadeLayout::Quality, map: 4096 };
         assert_eq!(key.wanted().unwrap().bounds, vec![MOON_SHADOW_DISTANCE]);
@@ -1924,7 +2168,7 @@ mod tests {
         world.resource_mut::<SkyState>().shadows = true;
         world.resource_mut::<SkyState>().shadow_distance = 0.0;
         set_shadow_resolution_choice(&mut world, 0);
-        assert_eq!(config(&world).0, day(2048).bounds);
+        assert_eq!(config(&world).0, day(default_side).bounds);
     }
 
     /// The Shadow resolution row changes the key's map size: Quality's layout follows it
@@ -2000,6 +2244,17 @@ mod tests {
         assert_eq!(graphics, vec![vanilla, Graphics::only(&["taa".into(), "light-shafts".into()]).unwrap(), enhanced, vanilla, vanilla]);
         assert_eq!(cycle.iter().map(|c| c.no_sun_shadows).collect::<Vec<_>>(), vec![false, false, false, true, false]);
         assert_eq!((cycle[4].shadow_distance, cycle[4].cascades), (Some(8000.0), Some(3)));
+    }
+
+    /// #8524: the `graphics:` line names subsurface scattering only when Physical lighting
+    /// is on, the condition the effect itself needs (main.rs logs it off without it).
+    #[test]
+    fn subsurface_scattering_is_named_only_with_physical_lighting() {
+        let mut g = Graphics::preset(Preset::Vanilla);
+        g.subsurface_scattering = true;
+        assert!(!g.describe().contains("subsurface scattering"), "named without Physical lighting");
+        g.physical_pbr = true;
+        assert!(g.describe().contains("subsurface scattering"), "not named with Physical lighting");
     }
 
     #[test]
@@ -2095,13 +2350,22 @@ mod tests {
 
     #[test]
     fn water_mirror_is_vanilla_and_can_be_switched_off() {
-        assert!(Graphics::preset(Preset::Vanilla).water_mirror && Graphics::preset(Preset::Enhanced).water_mirror);
+        let default_mirror = !cfg!(target_os = "android");
+        assert_eq!(Graphics::preset(Preset::Vanilla).water_mirror, default_mirror);
+        assert_eq!(Graphics::preset(Preset::Enhanced).water_mirror, default_mirror);
+        assert!(default_water_mirror_for(false));
+        assert!(!default_water_mirror_for(true));
         let off = Graphics::only(&["no-water-mirror".into()]).expect("no-water-mirror");
         assert!(!off.water_mirror);
         assert_eq!(off.describe(), "light glow, no mirrored water");
+        let on = Graphics::only(&["water-mirror".into()]).expect("water-mirror");
+        assert!(on.water_mirror);
         let mut g = Graphics::preset(Preset::Vanilla);
         *g.switch("water-mirror").expect("settings key") = false;
         assert_eq!(g, off);
+        let mut g_on = Graphics::preset(Preset::Vanilla);
+        *g_on.switch("water-mirror").expect("settings key") = true;
+        assert_eq!(g_on, on);
     }
 
     #[test]
@@ -2359,10 +2623,64 @@ mod tests {
         assert!(already_added.is_plugin_added::<bevy::render::diagnostic::RenderDiagnosticsPlugin>());
         assert!(already_added.world().contains_resource::<MeasuringDiagnostics>(), "a measuring path marks the run even when the plugin was there");
 
-        // The overlay's request: true only for the call that added the plugin.
+        // The overlay's request: true only for the call that added it.
         let mut overlay = App::new();
         assert!(add_render_diagnostics(&mut overlay));
         assert!(!add_render_diagnostics(&mut overlay));
         assert!(!overlay.world().contains_resource::<MeasuringDiagnostics>());
+    }
+
+    /// The adapter's feature flags for a given sample count, as the device reports them:
+    /// `{1, 4, 8}` is what the Lavapipe run of #7298 listed.
+    fn features_of(counts: &'static [u32]) -> impl Fn(bevy::render::render_resource::TextureFormat) -> bevy::render::render_resource::TextureFormatFeatures {
+        use bevy::render::render_resource::{TextureFormatFeatureFlags as Flags, TextureFormatFeatures, TextureUsages};
+        let flags = counts.iter().fold(Flags::empty(), |f, &c| match c {
+            2 => f | Flags::MULTISAMPLE_X2,
+            4 => f | Flags::MULTISAMPLE_X4,
+            8 => f | Flags::MULTISAMPLE_X8,
+            _ => f,
+        });
+        move |_| TextureFormatFeatures { allowed_usages: TextureUsages::empty(), flags }
+    }
+
+    #[test]
+    fn msaa_support_reads_the_adapters_list_for_the_view_formats() {
+        use bevy::render::render_resource::TextureFormat;
+        // #7298: Lavapipe lists {1, 4, 8}; 2 is outside the spec's guaranteed {1, 4} and the
+        // adapter's list, so 2x is not offered and a 2x setting is lowered to off.
+        let lavapipe = msaa_support(features_of(&[1, 4, 8]));
+        assert!(lavapipe.supports(1) && lavapipe.supports(4) && lavapipe.supports(8));
+        assert!(!lavapipe.supports(2), "2 is not in the adapter's list");
+        assert_eq!(supported_samples(Msaa::Sample2, lavapipe), Msaa::Off);
+        assert_eq!(supported_samples(Msaa::Sample8, lavapipe), Msaa::Sample8);
+        // An adapter without 8 falls back to 4, not to a count it lacks.
+        let no_eight = msaa_support(features_of(&[1, 4]));
+        assert_eq!(supported_samples(Msaa::Sample8, no_eight), Msaa::Sample4);
+        // Every count offered keeps the choice.
+        let all = msaa_support(features_of(&[1, 2, 4, 8]));
+        assert_eq!(supported_samples(Msaa::Sample2, all), Msaa::Sample2);
+        // A format that lacks the count takes it out even when the others have it: the
+        // depth target is Depth32Float, whose list can differ from the colour's.
+        let depth_gates = msaa_support(|f| {
+            if f == TextureFormat::Depth32Float { features_of(&[1, 4])(f) } else { features_of(&[1, 2, 4, 8])(f) }
+        });
+        assert!(!depth_gates.supports(2), "the depth format gates the count too");
+    }
+
+    #[test]
+    fn anti_aliasing_row_hides_2x_and_refuses_it_where_the_adapter_lacks_it() {
+        let mut app = App::new();
+        app.insert_resource(Graphics::preset(Preset::Vanilla))
+            .insert_resource(MsaaSetting(Msaa::Off))
+            .insert_resource(MsaaSupport(1 | 4 | 8));
+        let names: Vec<String> = aa_choice_names(app.world());
+        assert_eq!(names, ["Off", "4x", "8x", "FXAA", "SMAA", "TAA"], "2x is not offered on {{1, 4, 8}}");
+        // A saved or smoke-picked 2x lands on off, not on a count the device lacks.
+        set_aa_choice(app.world_mut(), 1);
+        assert_eq!(app.world().resource::<MsaaSetting>().0, Msaa::Off);
+        // With no adapter recorded (unit tests) every count is offered.
+        let mut open = App::new();
+        open.insert_resource(Graphics::preset(Preset::Vanilla)).insert_resource(MsaaSetting(Msaa::Off));
+        assert!(aa_choice_names(open.world()).contains(&"2x".to_string()));
     }
 }

@@ -419,6 +419,16 @@ way, and the exact precedence when `SetEssential` or `SetFemale` has already run
 same actor, remain uncaptured; overrides retain the module's session-only lifetime (not
 saved in `GameSnapshot`).
 
+[hypothesis] `SetEssential` writes the named base's own ACBS Essential bit
+([observed: save-files.md, NPC_ change flag bit 1]), so `essential_flagged` reads its
+write on the same Base Data source as the bit (`base_data_source`), not on the placed
+base (#7072): `SetEssential` on a template reaches every child whose `Use Base Data`
+chain ends there, over any number of links, and `SetEssential` on a child (or a middle
+link) whose own Base Data comes from a template is hidden by the template, as its own
+ACBS bit is. An actor without a Base Data template reads its own base, as before.
+[design] A reference placed with a leveled list (`LVLN`/`LVLC`) or a temporary clone
+still reads the write on its placed base.
+
 ## 11. Live `ARMO` flag, slot, trait, and repair-list overrides (`armor_overrides.rs`)
 
 [documented: https://geckwiki.com/index.php?title=SetEquipmentSlotsMask,

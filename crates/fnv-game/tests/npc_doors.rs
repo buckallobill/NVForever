@@ -727,6 +727,16 @@ fn a_package_locking_a_load_door_locks_its_partners_lock() {
 
 /// A second cell, the package's location: DoorPlainREF stands in it.
 const LOCATION_CELL: u32 = 0x931;
+const LOCATION_PACK: u32 = 0x951;
+
+fn set_door_locked(g: &mut Game, door: FormId, lock: bool) {
+    if lock {
+        g.world.lock(g.world.lock_source(door), None).unwrap();
+    } else {
+        g.world.unlock(door).unwrap();
+    }
+    assert_eq!(g.world.lock_of(door).unwrap().locked, lock);
+}
 
 /// A game running packages whose walker's script package `flag`s the doors at the
 /// location, the cell LOCATION_CELL. The departure door (DoorLetsREF, the walker's cell)
@@ -734,7 +744,6 @@ const LOCATION_CELL: u32 = 0x931;
 fn location_game(f: &mut Fixture, flag: u32, locked: bool) -> Game<'_> {
     use fnv_game::package::{Location, LocationKind, PackageDef};
     use fnv_sim::refs::Lock;
-    const PACK: u32 = 0x951;
     let (depart, there) = (FormId(REF_LETS), FormId(REF_PLAIN));
     for d in [depart, there] {
         f.refs.refs.get_mut(&d).unwrap().lock = Some(Lock { level: 25, key: None, leveled: false });
@@ -743,21 +752,16 @@ fn location_game(f: &mut Fixture, flag: u32, locked: bool) -> Game<'_> {
     f.refs.by_cell.entry(FormId(LOCATION_CELL)).or_default().push(there);
     f.refs.refs.get_mut(&there).unwrap().cell = Some(FormId(LOCATION_CELL));
     let location = Some(Location { kind: LocationKind::InCell(Some(FormId(LOCATION_CELL))), radius: 0 });
-    f.data.package_defs.insert(FormId(PACK), PackageDef { flags: flag, location, ..Default::default() });
+    f.data.package_defs.insert(FormId(LOCATION_PACK), PackageDef { flags: flag, location, ..Default::default() });
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..GameConfig::default() });
     g.new_game();
     for d in [depart, there] {
-        if locked {
-            g.world.lock(g.world.lock_source(d), None).unwrap();
-        } else {
-            g.world.unlock(d).unwrap();
-        }
-        assert_eq!(g.world.lock_of(d).unwrap().locked, locked);
+        set_door_locked(&mut g, d, locked);
     }
     let npc = FormId(NPC_REF);
-    g.extra.entry(npc).or_default().script_package = Some(FormId(PACK));
-    assert_eq!(g.evaluate_package(npc), Some(FormId(PACK)));
+    g.extra.entry(npc).or_default().script_package = Some(FormId(LOCATION_PACK));
+    assert_eq!(g.evaluate_package(npc), Some(FormId(LOCATION_PACK)));
     g
 }
 
@@ -816,6 +820,183 @@ fn unlock_doors_at_location_headless_applies_only_in_the_locations_cell() {
     }
     assert!(!locked(&g, REF_PLAIN), "the location's door at the next periodic choice");
     assert!(locked(&g, REF_LETS), "the departure cell's door stays locked");
+}
+
+fn location_list_game(f: &mut Fixture, flag: u32, locked: bool) -> Game<'_> {
+    f.data.actors.get_mut(&FormId(NPC)).unwrap().packages = vec![FormId(LOCATION_PACK)];
+    use fnv_game::package::{Location, LocationKind, PackageDef};
+    use fnv_sim::refs::Lock;
+    let (depart, there) = (FormId(REF_LETS), FormId(REF_PLAIN));
+    for d in [depart, there] {
+        f.refs.refs.get_mut(&d).unwrap().lock = Some(Lock { level: 25, key: None, leveled: false });
+    }
+    f.refs.by_cell.get_mut(&FormId(CELL)).unwrap().retain(|&r| r != there);
+    f.refs.by_cell.entry(FormId(LOCATION_CELL)).or_default().push(there);
+    f.refs.refs.get_mut(&there).unwrap().cell = Some(FormId(LOCATION_CELL));
+    let location = Some(Location { kind: LocationKind::InCell(Some(FormId(LOCATION_CELL))), radius: 0 });
+    f.data.package_defs.insert(FormId(LOCATION_PACK), PackageDef { flags: flag, location, ..Default::default() });
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..GameConfig::default() });
+    g.new_game();
+    for d in [depart, there] {
+        set_door_locked(&mut g, d, locked);
+    }
+    let npc = FormId(NPC_REF);
+    assert_eq!(g.evaluate_package(npc), Some(FormId(LOCATION_PACK)));
+    g
+}
+
+fn add_script_package(g: &mut Game, actor: FormId, package: FormId) {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::ArgValue;
+    let ctx = Ctx { unit: "test".into(), opcode: 0x1097, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    g.call_function(&ctx, &[ArgValue::Value(Value::Ref(package.0))]);
+}
+
+fn reset_ai(g: &mut Game, actor: FormId) {
+    use fnv_game::functions::Ctx;
+    let ctx = Ctx { unit: "test".into(), opcode: 0x11FA, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    g.call_function(&ctx, &[]);
+}
+
+/// #7858: restarting the same package (invalidated-errand reevaluation, `ResetAI`, or
+/// `AddScriptPackage` re-add after goal met) must respect `at_package_location` for the
+/// "at location" door flags — leaving departure-cell doors untouched while away and while
+/// `AiPhase::Travelling`, and applying them once the actor is at the package's location.
+#[test]
+fn restart_package_applies_at_location_doors_only_when_at_location() {
+    use fnv_game::ai::AiPhase;
+    use fnv_game::package::flags;
+    let npc = FormId(NPC_REF);
+    let pack = FormId(LOCATION_PACK);
+
+    for (flag, initial, want) in [
+        (flags::LOCK_DOORS_AT_LOCATION, false, true),
+        (flags::UNLOCK_DOORS_AT_LOCATION, true, false),
+    ] {
+        // 1a. Away in departure cell: invalidated-errand restart, ResetAI, and
+        // AddScriptPackage re-add must not touch departure doors.
+        let mut f = fixture();
+        let mut g = location_list_game(&mut f, flag, initial);
+        assert_eq!(locked(&g, REF_LETS), initial);
+        g.finish_invalidated_package(npc, pack);
+        assert_eq!(g.evaluate_package(npc), Some(pack));
+        assert_eq!(locked(&g, REF_LETS), initial, "departure door untouched on invalidated restart away (flag {flag:#x})");
+        assert!(g.package_door_notes.is_empty());
+
+        g.package_goal_met(npc);
+        reset_ai(&mut g, npc);
+        assert_eq!(g.extra[&npc].current_package, Some(pack));
+        assert_eq!(locked(&g, REF_LETS), initial, "departure door untouched on ResetAI away (flag {flag:#x})");
+        assert!(g.package_door_notes.is_empty());
+
+        let mut f_script = fixture();
+        let mut g_script = location_game(&mut f_script, flag, initial);
+        g_script.package_goal_met(npc);
+        add_script_package(&mut g_script, npc, pack);
+        assert_eq!(g_script.extra[&npc].current_package, Some(pack));
+        assert!(!g_script.extra[&npc].package_goal_met);
+        assert_eq!(locked(&g_script, REF_LETS), initial, "departure door untouched on AddScriptPackage restart away (flag {flag:#x})");
+        assert!(g_script.package_door_notes.is_empty());
+
+        // 1b. Travelling even inside LOCATION_CELL: invalidated restart, ResetAI, and
+        // AddScriptPackage re-add must not touch either door while AiPhase::Travelling.
+        g.set_ai_phase(npc, Some(AiPhase::Travelling));
+        g.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+        g.finish_invalidated_package(npc, pack);
+        assert_eq!(g.evaluate_package(npc), Some(pack));
+        assert_eq!(locked(&g, REF_PLAIN), initial, "location door untouched while Travelling on invalidated restart (flag {flag:#x})");
+        assert_eq!(locked(&g, REF_LETS), initial);
+        assert!(g.package_door_notes.is_empty());
+
+        g.package_goal_met(npc);
+        reset_ai(&mut g, npc);
+        assert_eq!(locked(&g, REF_PLAIN), initial, "location door untouched while Travelling on ResetAI (flag {flag:#x})");
+        assert!(g.package_door_notes.is_empty());
+
+        g_script.set_ai_phase(npc, Some(AiPhase::Travelling));
+        g_script.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+        g_script.package_goal_met(npc);
+        add_script_package(&mut g_script, npc, pack);
+        assert_eq!(locked(&g_script, REF_PLAIN), initial, "location door untouched while Travelling on AddScriptPackage restart (flag {flag:#x})");
+        assert_eq!(locked(&g_script, REF_LETS), initial);
+        assert!(g_script.package_door_notes.is_empty());
+
+        // 2. At the package location: restart applies the "at location" flag to the location
+        // cell's door while leaving the departure cell untouched.
+        let mut f = fixture();
+        let mut g = location_list_game(&mut f, flag, initial);
+        g.set_ai_phase(npc, Some(AiPhase::There));
+        g.finish_invalidated_package(npc, pack);
+        g.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+        assert!(g.at_package_location(npc, pack));
+        assert_eq!(locked(&g, REF_PLAIN), initial);
+        assert_eq!(g.evaluate_package(npc), Some(pack));
+        assert_eq!(locked(&g, REF_PLAIN), want, "location door updates on invalidated restart at location (flag {flag:#x})");
+        assert_eq!(locked(&g, REF_LETS), initial);
+        assert_eq!(g.package_door_notes.len(), 1);
+
+        // Same via ResetAI while at the package location.
+        set_door_locked(&mut g, FormId(REF_PLAIN), initial);
+        g.world.get(npc).unwrap().cell = Some(FormId(CELL));
+        g.package_goal_met(npc);
+        g.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+        assert_eq!(locked(&g, REF_PLAIN), initial);
+        reset_ai(&mut g, npc);
+        assert_eq!(locked(&g, REF_PLAIN), want, "location door updates on ResetAI at location (flag {flag:#x})");
+        assert_eq!(locked(&g, REF_LETS), initial);
+        assert_eq!(g.package_door_notes.len(), 2);
+
+        // Same via AddScriptPackage re-add while at the package location.
+        let mut f_script = fixture();
+        let mut g_script = location_game(&mut f_script, flag, initial);
+        g_script.set_ai_phase(npc, Some(AiPhase::There));
+        g_script.package_goal_met(npc);
+        g_script.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+        assert_eq!(locked(&g_script, REF_PLAIN), initial);
+        add_script_package(&mut g_script, npc, pack);
+        assert_eq!(locked(&g_script, REF_PLAIN), want, "location door updates on AddScriptPackage restart at location (flag {flag:#x})");
+        assert_eq!(locked(&g_script, REF_LETS), initial);
+        assert_eq!(g_script.package_door_notes.len(), 1);
+    }
+}
+
+/// Control case for #7858: `LOCK_DOORS_AT_START` and `UNLOCK_DOORS_AT_START` still apply
+/// immediately in the actor's current (departure) cell when the same package restarts.
+#[test]
+fn restart_package_still_applies_at_start_doors_in_current_cell() {
+    use fnv_game::ai::AiPhase;
+    use fnv_game::package::flags;
+    let npc = FormId(NPC_REF);
+    let pack = FormId(LOCATION_PACK);
+
+    for (flag, initial, want) in [
+        (flags::LOCK_DOORS_AT_START, false, true),
+        (flags::UNLOCK_DOORS_AT_START, true, false),
+    ] {
+        let mut f = fixture();
+        let mut g = location_list_game(&mut f, flag, initial);
+        assert_eq!(locked(&g, REF_LETS), want);
+        assert_eq!(locked(&g, REF_PLAIN), initial);
+
+        set_door_locked(&mut g, FormId(REF_LETS), initial);
+        g.set_ai_phase(npc, Some(AiPhase::Travelling));
+        g.finish_invalidated_package(npc, pack);
+        assert_eq!(g.evaluate_package(npc), Some(pack));
+        assert_eq!(locked(&g, REF_LETS), want, "at-start flag applies on invalidated restart (flag {flag:#x})");
+
+        set_door_locked(&mut g, FormId(REF_LETS), initial);
+        g.package_goal_met(npc);
+        reset_ai(&mut g, npc);
+        assert_eq!(locked(&g, REF_LETS), want, "at-start flag applies on ResetAI restart (flag {flag:#x})");
+
+        let mut f_script = fixture();
+        let mut g_script = location_game(&mut f_script, flag, initial);
+        set_door_locked(&mut g_script, FormId(REF_LETS), initial);
+        g_script.package_goal_met(npc);
+        add_script_package(&mut g_script, npc, pack);
+        assert_eq!(locked(&g_script, REF_LETS), want, "at-start flag applies on AddScriptPackage restart (flag {flag:#x})");
+    }
 }
 
 // ---- a scripted load door and a player a script disabled (#2617) -------------------

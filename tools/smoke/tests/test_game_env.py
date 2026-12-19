@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from smoke import cli, runner  # noqa: E402
+from smoke import cli, player, runner  # noqa: E402
 from smoke.plan import plan  # noqa: E402
 from smoke.scenarios import load_text  # noqa: E402
 
@@ -178,6 +178,37 @@ if stored:
             self.assertEqual((self.out / "own-home" / "NVForever.ini").read_text(encoding="utf-8"), "gore-shake=on")
             self.assertEqual(self.run_child(read)["home_files"], ["NVForever.ini"],
                              "a later launch of the run reads what the earlier one stored")
+
+    def test_launch_naming_no_home_gets_a_fresh_one_of_its_own(self):
+        # #4379: a launch whose scenarios set no NVFOREVER_HOME ran in the machine's own home,
+        # so the player's NVForever.ini (a stored borderless full screen) decided the run.
+        # Now it gets a home of its own beside its log (#7903: holding a fresh install's INI,
+        # remade before each launch), and the NVFOREVER_HOME of the runner's own environment
+        # never reaches the game.
+        player_home = self.root / "player home"
+        player_home.mkdir()
+        (player_home / "NVForever.ini").write_text("[Settings]\nborderless=on\n", encoding="utf-8")
+        launch = self.launch({"NVF_SMOKE_SELFTEST_STORE": "borderless=off"})
+        own = (self.out / "game-env.home").absolute()
+        with mock.patch.dict(os.environ, {"NVFOREVER_HOME": str(player_home)}):
+            for _ in range(2):
+                self.env = runner.Env(repo=self.repo, out=self.out, exe=self.exe, data="owned data", fnvtool=None)
+                receipt = self.run_child(launch)
+                self.assertEqual(Path(receipt["home"]), own, "a home of the launch's own")
+                self.assertEqual((own / "NVForever.ini").read_text(encoding="utf-8"),
+                                 "borderless=off", "the game wrote into its own home")
+        self.assertEqual((player_home / "NVForever.ini").read_text(encoding="utf-8"), "[Settings]\nborderless=on\n",
+                         "the player's home is neither read nor written")
+        self.assertEqual(sorted(p.name for p in player_home.iterdir()), ["NVForever.ini"])
+        self.assertIn(f"NVFOREVER_HOME={own}",
+                      (self.out / "game-env.cmd.txt").read_text(encoding="utf-8"), "the command file names it")
+
+    def test_launch_homes_are_not_shared_between_launches(self):
+        suite = load_text("\n".join(
+            f'[[scenario]]\nname = "{n}"\npaths = ["tools/smoke/"]\nargs = ["--play", "--x{i}"]\nrun_seconds = 1'
+            for i, n in enumerate(["one", "two"])))
+        homes = [player.launch_home(x.name, self.out, None) for x in plan(suite, suite.scenarios)]
+        self.assertEqual(homes, [(self.out / "one.home").absolute(), (self.out / "two.home").absolute()])
 
     def test_relative_home_is_emptied_once_per_run(self):
         home = self.out / "own-home"

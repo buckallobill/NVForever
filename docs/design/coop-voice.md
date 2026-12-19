@@ -32,7 +32,7 @@ about audio devices or codecs: a frame is opaque bytes. [design]
      `VOICE_RATE` = 60 frames a second. [design]
 - **Relay:** the session reports a guest's accepted frame as `Event::Voice`; the co-op
   plugin (`nvforever` `coop/voice.rs`) passes it to every other guest (`Link::relay_voice`)
-  and writes it as `VoiceIn` on the host. Each frame goes once. The protocol is version 201. [design]
+  and writes it as `VoiceIn` on the host. Each frame goes once. Legacy wire 201 introduced voice. Negotiated games use optional feature 32 revision 1 (see coop-net-core.md). [design]
 - **Wire:** one message kind, `player: u8`, `seq: u16` little-endian, then the bytes.
   `voice::encode` / `voice::decode` (decode is None on a cut-short or oversize frame).
 

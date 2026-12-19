@@ -529,14 +529,33 @@ const PARALLAX_CONTRAST_GAIN: f32 = 2.0;
     return depth;
 }
 
-// The march's grazing clamp, fade window, and relief search (terrain.rs PARALLAX_GRAZING,
-// PARALLAX_GRAZING_FADE_LO/HI, PARALLAX_RELIEF_STEPS, whose tests read these lines): keeps
-// exact ray-cast parallax at >= 20 deg elevation while capping the divisor at 0.25 and fading
-// smoothly to zero at shallow cliff/horizon angles so silhouettes never stretch [design, #6375].
+// The march's grazing parameter, self-shadow clamp, and relief search (terrain.rs
+// PARALLAX_GRAZING, PARALLAX_GRAZING_K, PARALLAX_RELIEF_STEPS, whose tests read these lines):
+// monotonic offset limiting `denom = sqrt(c^2 + k * (1 - c^2)^2)` stays close to exact ray-cast
+// parallax at walking look-down angles and flattens smoothly to a bounded plateau (2x at k=0.25)
+// without reversing direction across steep cliff silhouettes [design, #3322 round 2, #6375, #8229].
 const PARALLAX_GRAZING: f32 = 0.25;
-const PARALLAX_GRAZING_FADE_LO: f32 = 0.08;
-const PARALLAX_GRAZING_FADE_HI: f32 = 0.34;
+const PARALLAX_GRAZING_K: f32 = 0.25;
 const PARALLAX_RELIEF_STEPS: u32 = 4u;
+
+// Orthonormalize the interpolated MikkTSpace TBN before projecting the view vector for
+// parallax (#8229): prevents |N| and |B| shrinkage on steep terrain ridges and cliffs.
+@if(TERRAIN_PARALLAX) fn parallax_tangent_view(V: vec3<f32>, tbn: mat3x3<f32>) -> vec3<f32> {
+    let n_len2 = dot(tbn[2], tbn[2]);
+    if !(n_len2 > 1e-12 && n_len2 < 1e30) {
+        return vec3(0.0, 0.0, -1.0);
+    }
+    let N = tbn[2] * inverseSqrt(n_len2);
+    let t_proj = tbn[0] - N * dot(tbn[0], N);
+    let t_len2 = dot(t_proj, t_proj);
+    if !(t_len2 > 1e-12 && t_len2 < 1e30) {
+        return vec3(0.0, 0.0, -1.0);
+    }
+    let T = t_proj * inverseSqrt(t_len2);
+    let handed = select(1.0, -1.0, dot(cross(N, T), tbn[1]) < 0.0);
+    let B = handed * cross(N, T);
+    return -vec3(dot(V, T), dot(V, B), dot(V, N));
+}
 
 // How far the texture coordinate `uv` moves: steep parallax (a linear search through
 // layers) with the relief refinement, a binary search between the last two layers
@@ -570,17 +589,17 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
         return vec2(0.0);
     }
     let V = calculate_view(world, view.clip_from_view[3].w == 1.0);
-    // Towards the surface, in the tangent frame.
-    let Vt = -vec3(dot(V, tbn[0]), dot(V, tbn[1]), dot(V, tbn[2]));
-    let steepness = abs(Vt.z);
-    // More layers the shallower the view (the layer count mixes by the unclamped steepness);
-    // the step's divisor stops at the grazing clamp, so a view along the ground neither
-    // throws the samples several texture repeats away nor gives non-finite coordinates (the
-    // full-depth shift stays under 1 / 0.15, about 6.7 x the depth).
+    // Towards the surface, in the orthonormalized tangent frame (#8229).
+    let Vt = parallax_tangent_view(V, tbn);
+    let steepness = clamp(abs(Vt.z), 0.0, 1.0);
+    // More layers the shallower the view; monotonic offset limiting keeps steep views near
+    // exact tan(theta) while smoothly flattening to 1 / sqrt(PARALLAX_GRAZING_K) (2x) at the
+    // horizon without reversing direction across cliffs (#8229).
     let layer_count = mix(values.y, 1.0, steepness);
     let layer_depth = 1.0 / layer_count;
-    let grazing_fade = smoothstep(PARALLAX_GRAZING_FADE_LO, PARALLAX_GRAZING_FADE_HI, steepness);
-    var delta = values.x * fade * grazing_fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(steepness, PARALLAX_GRAZING);
+    let sin2 = max(1.0 - steepness * steepness, 0.0);
+    let denom = sqrt(steepness * steepness + PARALLAX_GRAZING_K * sin2 * sin2);
+    var delta = values.x * fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / denom;
     var shift = vec2(0.0);
     var current = 0.0;
     var depth = parallax_depth_at(instance_index, uv, w, n, scale, footprint);
@@ -642,12 +661,13 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
         return vec2(0.0);
     }
     let V = calculate_view(world, view.clip_from_view[3].w == 1.0);
-    let Vt = -vec3(dot(V, tbn[0]), dot(V, tbn[1]), dot(V, tbn[2]));
-    let steepness = abs(Vt.z);
+    let Vt = parallax_tangent_view(V, tbn);
+    let steepness = clamp(abs(Vt.z), 0.0, 1.0);
     let layer_count = mix(values.y, 1.0, steepness);
     let layer_depth = 1.0 / layer_count;
-    let grazing_fade = smoothstep(PARALLAX_GRAZING_FADE_LO, PARALLAX_GRAZING_FADE_HI, steepness);
-    var delta = values.x * fade * grazing_fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / max(steepness, PARALLAX_GRAZING);
+    let sin2 = max(1.0 - steepness * steepness, 0.0);
+    let denom = sqrt(steepness * steepness + PARALLAX_GRAZING_K * sin2 * sin2);
+    var delta = values.x * fade * layer_depth * Vt.xy * vec2(1.0, -1.0) / denom;
     var shift = vec2(0.0);
     var current = 0.0;
     var depth = parallax_depth_at_taps(instance_index, taps, shift, w, n, scale, footprint);

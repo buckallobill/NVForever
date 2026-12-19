@@ -176,6 +176,11 @@ pub struct Flight {
     pub spot: Option<([f32; 3], FleeBy)>,
     /// When it reached its flee spot.
     pub arrived: Option<f64>,
+    /// When it was last cornered at its spot and its confidence went up for that
+    /// ([`Game::cornered_anew`], #7053): kept when it flees on from the same foe, forgotten
+    /// when that foe leaves the boost radius or the fight loses it (not when it is
+    /// briefly out of sight within the radius, #7930).
+    pub cornered: Option<f64>,
     /// Whether a function started it (`ForceFlee`) rather than the combat AI's own morale
     /// check; only such a flight ends with `RemoveScriptPackage` [documented:
     /// schemas/script/notes.json, RemoveScriptPackage: "it cancels one a function started"].
@@ -343,6 +348,66 @@ pub fn alarm_confidence(threshold: f64, mult: f64) -> f64 {
     (threshold + 0.5) * mult
 }
 
+/// Why a fleeing actor waiting at its flee spot checks again whether to flee
+/// (docs/design/combat-ai.md §12.2) [documented: GECK wiki Confidence, Flee Behavior:
+/// attacked or cornered there its confidence rises; healed there it checks without a
+/// rise, "In this case, Confidence is NOT modified" (as quoted in #5542)].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotCheck {
+    /// Its health fell since it reached the spot (or last checked there).
+    Hurt,
+    /// Its enemy, in sight, came within fCombatFleeBoostConfidenceTargetRadius.
+    Cornered,
+    /// Its health rose since it reached the spot (or last checked there): a stimpak or
+    /// other healing (#5542).
+    Healed,
+    /// It waited fCombatFleeWaitTime there [hypothesis: the wiki lists the setting
+    /// without saying what it does].
+    Waited,
+}
+
+impl SpotCheck {
+    /// Whether this check raises its confidence a level first: hurt or cornered, not
+    /// healed [documented: Confidence, Flee Behavior], nor after the wait [hypothesis].
+    pub fn boosts(self) -> bool {
+        matches!(self, SpotCheck::Hurt | SpotCheck::Cornered)
+    }
+
+    /// Whether a check that still says flee sends it on to a new spot: hurt or cornered.
+    /// Healed or waited, it stays where it hides [design].
+    pub fn flees_on(self) -> bool {
+        self.boosts()
+    }
+
+    /// The words of the log line.
+    pub fn why(self) -> &'static str {
+        match self {
+            SpotCheck::Hurt => "hurt at its flee spot",
+            SpotCheck::Cornered => "cornered",
+            SpotCheck::Healed => "healed at its flee spot",
+            SpotCheck::Waited => "waited at its flee spot",
+        }
+    }
+}
+
+/// Whether a fleeing actor at its flee spot checks again, and why: its `health` against
+/// the health it had there (`fled_health`), whether it is `cornered`, whether it has
+/// `waited` long enough. Half a point either way is noise [design]. Hurt comes before
+/// cornered (both boost), healed before waited (neither does).
+pub fn spot_check(health: f64, fled_health: f64, cornered: bool, waited: bool) -> Option<SpotCheck> {
+    if health < fled_health - 0.5 {
+        Some(SpotCheck::Hurt)
+    } else if cornered {
+        Some(SpotCheck::Cornered)
+    } else if health > fled_health + 0.5 {
+        Some(SpotCheck::Healed)
+    } else if waited {
+        Some(SpotCheck::Waited)
+    } else {
+        None
+    }
+}
+
 /// A flee check's result.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FleeCheck {
@@ -508,10 +573,13 @@ impl Game<'_> {
     }
 
     /// `actor` starts fleeing from `from`, at `at` (again, from its flee spot, when it
-    /// fled already: it looks for a new spot).
+    /// fled already: it looks for a new spot). When it flees on from the same foe it keeps
+    /// when it was last cornered, so staying cornered does not boost it again at once
+    /// ([`Game::cornered_anew`], #7053).
     pub fn start_flight(&mut self, actor: FormId, from: FormId, at: [f32; 3]) {
         let now = self.time;
-        self.awareness.tactics.flights.insert(actor, Flight { from, from_at: at, since: now, spot: None, arrived: None, forced: false });
+        let cornered = self.awareness.tactics.flights.get(&actor).filter(|f| f.from == from).and_then(|f| f.cornered);
+        self.awareness.tactics.flights.insert(actor, Flight { from, from_at: at, since: now, spot: None, arrived: None, cornered, forced: false });
         self.awareness.tactics.posts.remove(&actor);
         // "Flee: played when an actor begins to flee. Timing: always plays" [documented:
         // GECK wiki Combat Tab].
@@ -525,6 +593,54 @@ impl Game<'_> {
         let b = self.awareness.tactics.boosts.entry(actor).or_default();
         *b = b.saturating_add(1);
         *b
+    }
+
+    /// Whether fleeing `actor`, at its flee spot (or cornered where it stands), is cornered
+    /// anew there, so its confidence goes up and it checks again ([`Game::boost_confidence`]).
+    /// `in_radius`: the foe it flees, still tracked (its fight not Lost), is within
+    /// fCombatFleeBoostConfidenceTargetRadius of it; `seen`: it sees that foe now; `hurt`: it
+    /// took a fresh hit there. Being cornered is an event, the foe coming
+    /// near [documented: GECK wiki Confidence, Flee Behavior: "An enemy comes within
+    /// (gamesetting) distance"], not a state checked again every update: an actor that
+    /// stays cornered (no way out, `fnv_ai` `flee_from`) is cornered again only once
+    /// fCombatFleeWaitTime has passed since the last time, after a fresh hit, or after the
+    /// foe left the radius and came back [design, #7053: boosted every update, a coward
+    /// turned to fight within four updates and a child (#2438) searched for a way out every
+    /// update]. A hit while near counts as this cornering (true) and restarts the wait, so
+    /// one hit is one boost. Running to its spot (not arrived) it is not cornered.
+    ///
+    /// Leaving the radius is the foe's distance, not its sight: a foe still within the
+    /// radius that it briefly cannot see (a pillar, a doorway) corners it anew on none of
+    /// those updates, and the last cornering stands, so sight coming back is no new
+    /// cornering [design, #7930: before, one unseen update ended the cornering and the
+    /// next seen one boosted it again at once]. Only the foe out of the radius (or the
+    /// fight gone Lost, [`Game::threat_gone`]) ends it.
+    pub fn cornered_anew(&mut self, actor: FormId, in_radius: bool, seen: bool, hurt: bool) -> bool {
+        let now = self.time;
+        let wait = self.group_settings().flee_wait;
+        let Some(f) = self.awareness.tactics.flights.get_mut(&actor) else { return false };
+        if !in_radius {
+            f.cornered = None;
+            return false;
+        }
+        if !seen || f.arrived.is_none() {
+            return false;
+        }
+        let anew = hurt || f.cornered.is_none_or(|t| now - t >= wait);
+        if anew {
+            f.cornered = Some(now);
+        }
+        anew
+    }
+
+    /// The foe fleeing `actor` flees from has truly gone for now: out of reach of its
+    /// fight (Lost, its detection's memory over, or not in the loaded area), so its last
+    /// cornering ends and the foe coming back corners it anew ([`Game::cornered_anew`],
+    /// #7930) [design].
+    pub fn threat_gone(&mut self, actor: FormId) {
+        if let Some(f) = self.awareness.tactics.flights.get_mut(&actor) {
+            f.cornered = None;
+        }
     }
 
     /// Whether `actor`, in a combat state, flees and has reached its flee spot (or is
@@ -546,6 +662,23 @@ impl Game<'_> {
     /// `actor` stops fleeing and fights again.
     pub fn end_flight(&mut self, actor: FormId) {
         self.awareness.tactics.flights.remove(&actor);
+    }
+
+    /// `actor`, fleeing and at its flee spot, checks again (`why`, [`spot_check`]): its
+    /// confidence rises first when hurt or cornered ([`SpotCheck::boosts`]), not when
+    /// healed or after the wait; then a flee check with this fight's confidence
+    /// `modifier`. If it no longer flees it fights again ([`Game::end_flight`]); fleeing
+    /// on to a new spot is the caller's ([`SpotCheck::flees_on`]), which knows where the
+    /// enemy stands.
+    pub fn recheck_at_flee_spot(&mut self, actor: FormId, why: SpotCheck, modifier: f64) -> FleeCheck {
+        if why.boosts() {
+            self.boost_confidence(actor);
+        }
+        let check = self.flee_check(actor, modifier);
+        if !check.flees {
+            self.end_flight(actor);
+        }
+        check
     }
 
     /// The first of `foe`'s side to start this fight: the member of its combat group that
@@ -921,6 +1054,23 @@ mod tests {
     }
 
     #[test]
+    fn a_flee_spot_check_names_its_cause() {
+        // Nothing changed and the wait is not over: no check.
+        assert_eq!(spot_check(40.0, 40.0, false, false), None);
+        assert_eq!(spot_check(40.3, 40.0, false, false), None, "half a point is noise");
+        // Hurt or cornered: a check with a boost, and it may flee on.
+        assert_eq!(spot_check(30.0, 40.0, true, true), Some(SpotCheck::Hurt));
+        assert_eq!(spot_check(40.0, 40.0, true, true), Some(SpotCheck::Cornered));
+        // Healed (#5542): a check without a boost, before the wait is over.
+        assert_eq!(spot_check(65.0, 40.0, false, false), Some(SpotCheck::Healed));
+        assert_eq!(spot_check(65.0, 40.0, false, true), Some(SpotCheck::Healed));
+        assert_eq!(spot_check(40.0, 40.0, false, true), Some(SpotCheck::Waited));
+        assert!(SpotCheck::Hurt.boosts() && SpotCheck::Cornered.boosts());
+        assert!(!SpotCheck::Healed.boosts() && !SpotCheck::Waited.boosts());
+        assert!(!SpotCheck::Healed.flees_on());
+    }
+
+    #[test]
     fn calm_forgets_the_fight() {
         let mut t = Tactics::default();
         let (a, b) = (FormId(1), FormId(2));
@@ -928,7 +1078,7 @@ mod tests {
         t.boosts.insert(a, 1);
         t.searched.insert((a, b), 1);
         t.posts.insert(a, Post { at: [0.0; 3], kind: PostKind::Cover, run: true });
-        t.flights.insert(a, Flight { from: b, from_at: [0.0; 3], since: 0.0, spot: None, arrived: None, forced: false });
+        t.flights.insert(a, Flight { from: b, from_at: [0.0; 3], since: 0.0, spot: None, arrived: None, cornered: None, forced: false });
         t.calm(a);
         assert!(t.strengths.is_empty() && t.boosts.is_empty() && t.searched.is_empty() && t.posts.is_empty() && t.flights.is_empty());
     }

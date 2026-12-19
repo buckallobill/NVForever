@@ -447,7 +447,7 @@ impl Plugin for MinigamesPlugin {
             .init_resource::<FilletStage>()
             .init_resource::<DartsOpponent>()
             .add_message::<PlayFile>()
-            .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Ui))
+            .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), draw, play_files).chain().in_set(PlaySet::Ui))
             .add_systems(Update, (darts_stand, darts_opponent_walk, darts_pointer).after(PlaySet::Ui))
             .add_systems(PostUpdate, darts_camera.before(bevy::transform::TransformSystems::Propagate))

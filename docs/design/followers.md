@@ -12,7 +12,7 @@ engine's residents (`engine/nvforever/src/residents.rs`, the log) and container 
 (`a_teammate_reacts_as_if_in_the_player_faction`,
 `open_teammate_container_asks_for_the_teammates_inventory`), `crates/fnv-ai/tests/carry.rs`
 (`a_teammate_following_the_player_is_brought_along_to_another_cell`). Smoke scenario
-`follower-boone` (`tools/smoke/scenarios.toml`).
+`follower-boone` (`tools/smoke/scenarios/`).
 
 ## 1. Hiring is the game's own scripts
 

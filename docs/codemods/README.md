@@ -1,17 +1,24 @@
 # Author an NVForever code mod
 
-Choose the [Script Host](script-host.md) to write Lua with a text editor and the
-shipped tools. Use the [Rust SDK](rust-sdk.md) to build a WebAssembly component
-with typed access to API 0.1, including the visual tier.
+Choose the [Script Host](script-host.md) to write Luau/Lua with
+a text editor and the shipped tools. Use the [Rust SDK](rust-sdk.md) to build a
+WebAssembly component with typed access to API `0.1`, `0.2`, `0.3`, or `0.3.1`,
+including the visual tier. API `0.1` is frozen; APIs `0.2`, `0.3` and `0.3.1` are
+unstable until a named release freezes them and may change between releases.
+See the [API 0.3 authoring guide](api-0.3.md) for
+the eight `0.3` pillars (co-op sync, world builder, render FX, mod interop,
+skinned rigs/IK, interactive UI menus, opt-in Code Mod DevTools, and off-screen world
+simulation).
 
-Each code mod has a `codemod.toml` with a unique ID, API version, permissions,
-and function prefix. A package contains either a `.wasm` component or the Luau
-sources listed in the manifest (with `script-permissions` declaring its needed
-capability tokens for load/check admission against `permissions`, plus per-call
-enforcement at runtime). Install it in the NVForever home's
-`codemods/<id>/` folder, or package it for Mod Organizer 2 under
-`NVForever/CodeMods/<id>/` in the mod's Data tree. New mods start disabled.
-Enable the mod in NVForever and review its permission prompt.
+Each code mod has a `codemod.toml` with a unique ID, API version (`"0.1"`,
+`"0.2"`, `"0.3"`, or `"0.3.1"`), permissions, and function prefix. A package contains either
+a `.wasm` component or the Luau sources listed in the manifest (with
+`script-permissions` declaring its needed capability tokens for load/check
+admission against `permissions`, plus per-call enforcement at runtime). Install
+it in the NVForever home's `codemods/<id>/` folder, or package it for Mod
+Organizer 2 under `NVForever/CodeMods/<id>/` in the mod's Data tree. New mods
+start disabled. Enable the mod in NVForever and review its permission prompt
+(toggles while in-game apply live without a save reload).
 
 ## API 0.1
 
@@ -30,4 +37,8 @@ The [design specification](../design/code-mods.md) describes the package, API,
 and execution model. The [WIT schema](../../schemas/codemod/wit/world.wit)
 defines the component interface. The SDK and WIT are MIT OR Apache-2.0.
 The `LICENSE` and `LEGAL.md` linking-exception text awaits owner approval
-under [§17 item 1](../design/code-mods.md#17-owner-decisions-items-1-7-ruled-2026-11-02-item-8-open).
+under [§17 item 1](../design/code-mods.md#17-owner-decisions-items-1-7-ruled-2026-11-02-item-8-ruled-2026-12-10).
+
+The character motion tier (API 0.4: pose and movement claims, physical rigs on living
+actors, motion kernels) is designed in [code-mods-0.4-animation](../design/code-mods-0.4-animation.md);
+its smoke example is [motion-lean](../../examples/codemods/motion-lean/README.md).

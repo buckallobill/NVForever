@@ -3,7 +3,7 @@
 use super::{Cause, EntryRoom, Kept, Rate, Refusal, Waves};
 use crate::accel::{room_charge, Charge};
 use crate::budget::{Budget, Reservation};
-use crate::live::{probe_row, read_batch, Gated, SLOT};
+use crate::live::{probe_row, read_batch, Gated, SLOT, SPARE_CORNER};
 use crate::tables::{MOST_NEAR, NEAR_WORDS, PLACE};
 use crate::{reach_of, scoped, Config, Kernel, Live, PackedLight, Points, Poll, Room, Tables, Target, Until};
 use nvf_rtgi::{directions, Failed, LightState, Moments, Place, ReachedBy, SolvedVolume, V3};
@@ -173,6 +173,14 @@ fn charge_line(triangles: u32, charge: Charge, tables: u64) -> String {
     )
 }
 
+/// The line once the room's structures are built: how long the build's submission took to be done, as the entry's
+/// thread saw it (behind whatever the renderer had on the queue before it), and whether its scratch had waited for the
+/// tables' upload.
+fn built_line(triangles: u32, took: Duration, waited: bool) -> String {
+    let after = if waited { ", its scratch after the tables' upload" } else { "" };
+    format!("rtgi entry: the room's structures built: {triangles} triangles, done {:.1} ms after their submission{after}; the waves follow", took.as_secs_f64() * 1e3)
+}
+
 /// What the entry's preparation holds at the most, beside what was held before it, where the scratch waits for the
 /// upload (`build`): the structures and the tables throughout, then the tables' upload or the build's scratch.
 fn prepare_peak(charge: Charge, tables: u64) -> u64 {
@@ -226,9 +234,10 @@ impl<G, F: Fn() -> G> WgpuWaves<F> {
     /// submitted, its reservation let go by the queue once the build is done.
     ///
     /// The scratch is reserved beside the upload where both fit (no wait: a room that fits both keeps the timing it
-    /// had, and needs no one to poll the device in between). Only where they do not fit together does this thread
-    /// wait for the upload to be done before reserving the scratch, and then for the build to be done too, so that the
-    /// waves' reservations do not meet a scratch the device has already let go. Those waits stop on cancellation and
+    /// had). Only where they do not fit together does this thread wait for the upload to be done before reserving the
+    /// scratch. In every room it then waits for the build to be done before the waves (#7974), so that the waves'
+    /// reservations do not meet a scratch the device has already let go and no trace shares the queue with the
+    /// build. Those waits stop on cancellation and
     /// the deadline like every other check of `prepare`; under [`Poll::External`] they rely on the renderer's poller,
     /// as a readback does. Each reservation is taken before its allocation, so a refusal still comes before anything
     /// that could lose the device; after the tables were made, their bytes go only once the queue is done with them.
@@ -240,8 +249,8 @@ impl<G, F: Fn() -> G> WgpuWaves<F> {
         let primitive = tables.primitives(job.stop).map_err(api)?;
         let light = PackedLight::until(job.light, job.stop).map_err(api)?;
         let dark = PackedLight::until(&LightState::default(), job.stop).map_err(api)?;
-        // An empty texel table still gets the 16-byte binding used by live::held.
-        let bytes = tables.bytes() + if tables.texels().is_empty() { 16 } else { 0 };
+        // An empty texel table still gets the 16-byte binding used by live::held; the corners a spare one.
+        let bytes = tables.bytes() + if tables.texels().is_empty() { 16 } else { 0 } + SPARE_CORNER;
         let charge = {
             let _guard = (self.gate)();
             room_charge(&self.device, &tables)
@@ -326,11 +335,16 @@ impl<G, F: Fn() -> G> WgpuWaves<F> {
                 return Err(why);
             }
         };
-        // A tight room's scratch let go before the waves reserve theirs: the queue would run them after the build anyway.
-        if let Err(why) = if waited { self.settle(until, &submission, &built) } else { Ok(()) } {
+        // The build done before the first wave is submitted, in every room (#7974) [design]: the waves' first traces
+        // never share the queue with the build, its scratch is let go before the waves reserve theirs, and the line
+        // below says the structures were built, so a device lost after it was lost in the waves, one lost before it in
+        // the build. Waited here off the frame; the queue would have run the waves after it anyway.
+        let started = Instant::now();
+        if let Err(why) = self.settle(until, &submission, &built) {
             gated_drop(room);
             return Err(why);
         }
+        tracing::info!("{}", built_line(triangles, started.elapsed(), waited));
         Ok(Packed { room: Arc::new(room), rays: tables.rays(), primitive, light, dark, held })
     }
 
@@ -674,6 +688,13 @@ mod tests {
         assert_eq!(wave(peak - stamps - 1), Err("staging"));
         assert_eq!(wave(held + near - 1), Err("near lists"));
         assert_eq!(wave(held + near).err(), Some("wave buffers"), "the near lists' boundary is exact");
+    }
+
+    /// The line once the structures are built (#7974): the smoke's rtgi-entry-start waits for it before the waves.
+    #[test]
+    fn the_built_line_says_when_the_build_was_done() {
+        assert_eq!(built_line(212_909, Duration::from_micros(12_345), false), "rtgi entry: the room's structures built: 212909 triangles, done 12.3 ms after their submission; the waves follow");
+        assert!(built_line(3, Duration::ZERO, true).contains("done 0.0 ms after their submission, its scratch after the tables' upload;"));
     }
 
     #[test]

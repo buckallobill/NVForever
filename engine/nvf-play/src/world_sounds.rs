@@ -920,6 +920,14 @@ fn objects(
         script_sounds.paths.append(&mut jg9.new_paths);
         script_sounds.fades_in.append(&mut jg9.fades_in);
         script_sounds.fades_out.append(&mut jg9.fades_out);
+        {
+            use crate::audio_probe::{add, most, K};
+            let n = rt.game.sound_requests.len() as u64;
+            add(K::QueueDrains, 1);
+            add(K::QueueDrained, n);
+            add(K::QueueFull, (n as usize >= fnv_game::sound::MAX_PENDING) as u64);
+            most(K::QueueMost, n);
+        }
         ws.held.append(&mut rt.game.sound_requests);
     }
     let in_game = *state.get() == PlayState::Playing;
@@ -1534,7 +1542,7 @@ impl Plugin for WorldSoundsPlugin {
             // Before Activation so combat (weapon_sounds, fire, melee, actor_attacks) sees
             // overrides from console, load, or previous frame; after Scripts before Ui so
             // UI sounds, world pickup/drop, and NPC weapon idles see same-frame script edits.
-            .add_systems(Update, script_weapon_sounds.before(PlaySet::Activation))
+            .add_systems(Update, script_weapon_sounds.after(PlaySet::Physics).before(PlaySet::Activation))
             .add_systems(Update, script_weapon_sounds.after(PlaySet::Scripts).before(PlaySet::Ui))
             .add_systems(Update, (knocks, objects, object_sources, water_sources, script_sound_files).in_set(PlaySet::Sync))
             .add_systems(Last, report);

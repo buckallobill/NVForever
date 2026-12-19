@@ -45,10 +45,15 @@ use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy_egui::render::EguiCameraView;
 use bevy_egui::{EguiContexts, EguiGlobalSettings, EguiManagedTextures, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
 
-/// Whether a tool's panel is open. Tools set `open`; the plugin does the rest.
+/// Whether a tool's panel is open. Tools set `open` (or their dedicated owner flag);
+/// the plugin attaches `PrimaryEguiContext` iff any tool is open and removes it on close.
 #[derive(Resource, Default)]
 pub struct ToolPanel {
     pub open: bool,
+    /// Spike aid (`NVF_PLAY_TEST_TOOL_PANEL`) open flag.
+    spike_open: bool,
+    /// Pillar 7 Code Mod DevTools open flag.
+    devtools_open: bool,
     /// The camera carrying the egui context while open.
     on: Option<Entity>,
     /// egui passes drawn since it opened, not frames: a frame can have two when a pass is
@@ -67,6 +72,27 @@ impl ToolPanel {
     /// The panel is on a camera and its font is in: a tool may lay out text.
     pub fn ready(&self) -> bool {
         self.on.is_some() && self.passes >= 2
+    }
+}
+
+impl ToolPanel {
+    /// True if any tool owner (`open`, spike aid, or Code Mod DevTools) wants the panel open.
+    pub fn any_open(&self) -> bool {
+        self.open || self.spike_open || self.devtools_open
+    }
+
+    /// Open or close the Code Mod DevTools owner without clobbering other tool owners.
+    pub fn set_devtools_open(&mut self, open: bool) {
+        self.devtools_open = open;
+    }
+
+    pub fn is_devtools_open(&self) -> bool {
+        self.devtools_open
+    }
+
+    /// True once a panel is open and pass-1 `"nvf"` font installation has completed.
+    pub fn is_ready(&self) -> bool {
+        self.any_open() && self.passes >= 2
     }
 }
 
@@ -113,8 +139,8 @@ impl Plugin for ToolPanelPlugin {
 fn run_aid(aid: Res<PanelAid>, time: nvf_play::pause::AidTime, mut panel: ResMut<ToolPanel>) {
     let now = time.elapsed_secs();
     let want = now >= aid.open && now < aid.close;
-    if panel.open != want {
-        panel.open = want;
+    if panel.spike_open != want {
+        panel.spike_open = want;
     }
 }
 
@@ -133,7 +159,7 @@ pub(crate) fn attach(
         panel.on = None;
         info!("tool panel: its camera is gone ({freed} egui textures released)");
     }
-    match (panel.open, panel.on) {
+    match (panel.any_open(), panel.on) {
         (true, None) => {
             let Ok((cam, _)) = cams.single() else {
                 if !panel.warned {
@@ -204,7 +230,7 @@ pub(crate) fn draw(mut contexts: EguiContexts, mut panel: ResMut<ToolPanel>, cam
         return Ok(());
     }
     // The placeholder only for the aid's own opening; a tool draws its own window.
-    if aid.is_some() {
+    if aid.is_some() && panel.spike_open {
         nvf_play::tool_kit::ToolWindow::new("nvf-tool-panel-aid", "NVForever tools").show(ctx, |s| {
             s.rows(|r| r.line("bevy_egui spike (#5831)", nvf_play::tool_kit::Tone::Normal));
         });
@@ -247,4 +273,47 @@ mod tests {
         assert_eq!(release_textures(a, &mut textures, &mut images), 0);
     }
 
+    #[test]
+    fn the_panel_font_is_the_bundled_one_only() {
+        use bevy_egui::egui::FontFamily;
+
+        let f = nvf_play::tool_kit::fonts();
+        assert_eq!(f.font_data.len(), 2);
+        assert!(f.font_data.contains_key("nvf-bold"));
+        assert_eq!(f.families[&FontFamily::Proportional], vec!["nvf".to_string()]);
+        assert_eq!(f.families[&FontFamily::Monospace], vec!["nvf".to_string()]);
+    }
+
+    #[test]
+    fn multi_owner_coordination_opens_and_closes_cleanly() {
+        let mut p = ToolPanel::default();
+        assert!(!p.any_open());
+        assert!(!p.is_ready());
+
+        p.set_devtools_open(true);
+        assert!(p.any_open());
+        assert!(!p.open, "devtools owner does not clobber preset-editor open flag");
+        assert!(p.is_devtools_open());
+        p.passes = 1;
+        assert!(!p.is_ready(), "pass 1 only installs fonts");
+        p.passes = 2;
+        assert!(p.is_ready());
+
+        // Visual Preset Editor (panel.open) opens alongside DevTools; closing DevTools keeps panel open.
+        p.open = true;
+        p.set_devtools_open(false);
+        assert!(p.any_open());
+        assert!(p.open);
+        assert!(!p.is_devtools_open());
+
+        // Closing Visual Preset Editor while spike_open is active keeps panel open.
+        p.spike_open = true;
+        p.open = false;
+        assert!(p.any_open());
+
+        // Closing spike owner closes panel completely.
+        p.spike_open = false;
+        assert!(!p.any_open());
+        assert!(!p.is_ready());
+    }
 }

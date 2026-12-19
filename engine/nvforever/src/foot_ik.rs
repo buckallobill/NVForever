@@ -343,12 +343,14 @@ pub(crate) fn place(
     mut states: Query<&mut FootIk>,
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
-    mut land: Local<LandCache>,
-    mut todo: Local<Vec<Todo>>,
+    (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
+    bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
     let cam = camera.iter().next().map(|g| g.translation());
+    // Feet a code mod poses are the mod's to place (codemod_motion.rs).
+    let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
     if let Some(p) = phys.as_deref_mut() {
         p.world.update_queries();
     }
@@ -382,7 +384,7 @@ pub(crate) fn place(
         // Actor space (the root's own frame, z up, skeleton units) to Bevy world.
         let to_world = parent * root_t.compute_affine();
         let near = cam.is_none_or(|c| c.distance(to_world.translation.into()) <= ACTIVE_RADIUS);
-        let active = settings.enabled && stands && near;
+        let active = settings.enabled && stands && near && !modded.contains(&rig.reference);
         if stands && !near {
             stats.out[3] += 1;
         }
@@ -443,7 +445,7 @@ pub(crate) fn place(
                 let ankle = Vec3::from(joints[s][2].translation);
                 let g = space::to_game(to_world.transform_point3(ankle));
                 let ground: Ground = if let Some(p) = phys.as_deref_mut() {
-                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() };
+                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
                     // On a model's drawn floor, not its collision when that lies lower
                     // (`PhysState::drawn_over`, floating-actors.md §7).
                     let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);

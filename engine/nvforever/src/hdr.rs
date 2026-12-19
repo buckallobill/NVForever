@@ -1,8 +1,9 @@
 //! HDR output on an HDR screen (docs/design/hdr-output.md): the Display page's HDR rows (switched
 //! live, with no restart; the calibration rows too), or `NVF_HDR=1` for a run.
 //!
-//! - The window's surface is `Rgba16Float`, which wgpu's `SurfaceColorSpace::Auto` makes
-//!   scRGB (vendored bevy_render `view/window/mod.rs`).
+//! - The window's surface is `Rgba16Float` in scRGB (extended linear sRGB), asked for by name;
+//!   a surface that offers fp16 in no scRGB stays SDR, as one with no fp16 (vendored
+//!   bevy_render `view/window/mod.rs` `nvf_hdr_color_space`, #6256).
 //! - The main view stays fp16 (graphics.rs) and keeps light above 1: the tonemapping pass
 //!   leaves out the SDR clip (lights.rs `GAME_HDR`) and the grade carries that light
 //!   (imagespace.wesl).
@@ -58,7 +59,8 @@ pub fn on() -> bool {
     bevy::render::view::window::NVF_HDR_SURFACE.load(Relaxed) || std::env::var("NVF_HDR").is_ok_and(|v| v.trim() == "1")
 }
 
-/// The tests that set or read `on` (one flag for the process) run one after another.
+/// The tests that set or read `on` or the calibration (peak, paper white: values for the
+/// whole process) run one after another.
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -74,7 +76,7 @@ fn set_wanted(on: bool) {
 
 /// The window system the game window belongs to, as its handle says (#6667).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WindowSystem {
+pub(crate) enum WindowSystem {
     Windows,
     Wayland,
     /// An X11 window: an X11 desktop, or XWayland on a Wayland one.
@@ -83,7 +85,7 @@ enum WindowSystem {
 }
 
 impl WindowSystem {
-    fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
+    pub(crate) fn of(handle: &bevy::window::RawHandleWrapper) -> Self {
         use wgpu::rwh::RawWindowHandle as H;
         match handle.get_window_handle() {
             H::Win32(_) | H::WinRt(_) => Self::Windows,
@@ -472,6 +474,31 @@ fn bytemuck_bytes(v: &[f32; 8]) -> &[u8] {
 mod tests {
     use super::*;
 
+    /// Only scRGB makes an HDR surface (vendored bevy_render `view/window/mod.rs`
+    /// `nvf_hdr_color_space`, #6256): fp16 offered in sRGB only (what `Auto` would fall back
+    /// to, clipping above 1.0), only in PQ or HLG (no PQ encode here), or not at all stays SDR.
+    #[test]
+    fn only_an_scrgb_surface_counts_as_hdr() {
+        use bevy::render::view::window::nvf_hdr_color_space as hdr;
+        use wgpu::{SurfaceColorSpace as S, SurfaceColorSpaces as Set};
+        assert_eq!(hdr(Set::SRGB | Set::EXTENDED_SRGB_LINEAR), Some(S::ExtendedSrgbLinear));
+        assert_eq!(hdr(Set::EXTENDED_SRGB_LINEAR | Set::BT2100_PQ), Some(S::ExtendedSrgbLinear));
+        assert_eq!(hdr(Set::SRGB), None);
+        assert_eq!(hdr(Set::BT2100_PQ), None);
+        assert_eq!(hdr(Set::SRGB | Set::EXTENDED_SRGB | Set::BT2100_HLG), None);
+        assert_eq!(hdr(Set::empty()), None);
+    }
+
+    /// The fp16 surface names scRGB, never `Auto`, so it cannot become sRGB unseen (#6256);
+    /// the SDR formats keep `Auto` (sRGB).
+    #[test]
+    fn the_hdr_surface_asks_for_scrgb_by_name() {
+        use bevy::render::view::window::nvf_color_space;
+        assert_eq!(nvf_color_space(TextureFormat::Rgba16Float), wgpu::SurfaceColorSpace::ExtendedSrgbLinear);
+        assert_eq!(nvf_color_space(TextureFormat::Bgra8UnormSrgb), wgpu::SurfaceColorSpace::Auto);
+        assert_eq!(nvf_color_space(TextureFormat::Rgba8UnormSrgb), wgpu::SurfaceColorSpace::Auto);
+    }
+
     /// CPU mirror of hdr_expand.wesl's highlight expansion and light-source shoulder (no hue
     /// restore), in units of the picture's white: `peak` over paper white, `amount` the
     /// expansion (0 to 1), `gain` the source gain.
@@ -564,6 +591,7 @@ mod tests {
 
     #[test]
     fn peak_auto_then_the_calibration() {
+        let _lock = test_lock();
         set_peak_nits(0);
         AUTO_PEAK.store(0, Relaxed);
         assert_eq!(peak_nits(), FALLBACK_PEAK);
@@ -574,14 +602,17 @@ mod tests {
         set_peak_nits(9000);
         assert_eq!(peak_nits(), PEAK_MAX);
         set_peak_nits(0);
+        AUTO_PEAK.store(0, Relaxed);
     }
 
     #[test]
     fn brightness_moves_paper_white_and_the_hud_together() {
+        let _lock = test_lock();
         set_paper_nits(250);
         assert_eq!((paper_nits(), bevy::core_pipeline::upscaling::NVF_HDR_HUD_NITS.load(Relaxed)), (250, 250));
         set_paper_nits(9000);
         assert_eq!(paper_nits(), PAPER_MAX);
+        set_paper_nits(200);
     }
 
     #[test]

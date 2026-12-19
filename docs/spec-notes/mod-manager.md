@@ -67,6 +67,9 @@ keeps three text files in the home:
   stored relative to it, forward slashes and all; arguments are split where
   whitespace is outside double quotes [design] (code: `crate::tools`,
   `App::run_tool`).
+- `mod-plugins.txt`: each listed mod's plugins, `mod<TAB>plugin` a line, so a mod
+  whose folder is gone keeps its plugins' places [design] (code:
+  `modlist::read_mod_plugins`, `App::refresh_plugin_notes`).
 - `tools-ack.txt`: the programs whose first Run showed the notice that they may
   change files in the game's `Data` folder and then started, one stored path (as
   in `tools.txt`) a line, sorted. A program not listed, or one whose path

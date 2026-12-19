@@ -410,6 +410,19 @@ pub struct Input<'w, 's> {
     taken: Option<Res<'w, super::KeysTaken>>,
 }
 
+/// Keep a cached [`read::Forms`] aligned with the active [`crate::PlayWorld`]'s load
+/// order and schema, rebuilding on replacement and clearing when `PlayWorld` is absent.
+fn sync_forms<'a>(slot: &'a mut Option<read::Forms>, play: Option<&crate::PlayWorld>) -> Option<&'a mut read::Forms> {
+    let Some(play) = play else {
+        *slot = None;
+        return None;
+    };
+    if !slot.as_ref().is_some_and(|f| f.matches(play.lo, play.schema)) {
+        *slot = Some(read::Forms::new(play.lo, play.schema));
+    }
+    slot.as_mut()
+}
+
 /// What [`prepare`] keeps between frames.
 #[derive(Default)]
 pub struct StateMemory {
@@ -547,11 +560,10 @@ pub fn prepare(
         input.wheel.clear();
     }
     // What is shown.
-    let Some(play) = src.play.as_ref() else {
+    let Some(forms) = sync_forms(&mut mem.forms, src.play.as_deref()) else {
         prepared.snap = None;
         return;
     };
-    let forms = mem.forms.get_or_insert_with(|| read::Forms::new(play.lo, play.schema));
     let script = src.script.as_mut().map(|s| s.bypass_change_detection());
     let mut snap = read::snapshot(forms, src.sim.bypass_change_detection(), script);
     if let Some(p2c1) = src.p2c1.as_deref() {
@@ -1254,7 +1266,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
                 let zoom = ICON_ZOOM * c.picture_zoom(icon, 256.0);
                 c.image_cut(p, icon, bx - 32.0, top - 80.0, 256.0 * ICON_ZOOM, 350.0, zoom, c.bright());
             }
-            centred(p, c, st.title, mid, top + 290.0, bw);
+            centred(p, c, &st.title, mid, top + 290.0, bw);
             centred(p, c, &st.name, mid, top + 340.0, bw);
         }
     } else if let Some((karma, word, picture)) = s.karma {
@@ -1342,6 +1354,8 @@ pub fn use_hints(
     mut asks: MessageReader<UseHint>,
     mut sim: ResMut<crate::sim::SimState>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
+    play: Option<Res<crate::PlayWorld>>,
+    mut forms: Local<Option<read::Forms>>,
     mut used: MessageWriter<crate::ItemUsed>,
     mut sounds: MessageWriter<crate::ui_sounds::UiSound>,
     mut active: ResMut<crate::menu::ActiveMenu>,
@@ -1351,8 +1365,9 @@ pub fn use_hints(
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
     let _canvas = crate::interface::original_units();
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
+    let mut active_forms = sync_forms(&mut forms, play.as_deref());
     for &UseHint { hint, limb } in asks.read() {
-        let Some(item) = read::hint_item(&sim, hint) else {
+        let Some(item) = read::hint_item(active_forms.as_deref_mut(), &sim, hint) else {
             warn!("pipboy stats: hint {hint} names no item in the plugins");
             continue;
         };
@@ -1494,6 +1509,10 @@ fn apply_aid(view: &mut StatsView, tab: usize, s: AidStep) {
 #[cfg(test)]
 #[path = "hd_art_tests.rs"]
 mod hd_art_tests;
+
+#[cfg(test)]
+#[path = "dobj_aid_tests.rs"]
+mod dobj_aid_tests;
 
 #[cfg(test)]
 mod tests {

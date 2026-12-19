@@ -77,6 +77,14 @@ other machine is left as it is; `off` turns it off. `--cpu-cache-placement auto|
 wins over it for one run. The rules and measurements: frame-rate-audit.md §6
 (`engine/nvforever/src/cpu_placement.rs`, #1842).
 
+Another is read at start only and never written: `rt-ignore-known-crash`, off when absent, and
+read only by a run that reads the INI (a `--play` run, or a benchmark with stored settings),
+as the GPU row; a value other than a switch word is warned of and off. Set to `1`, it admits
+AMD integrated graphics on Windows to the ray-traced rows, which a known-crash rule otherwise
+refuses (#8069), at the player's own risk: the graphics device may be lost. On any other
+adapter it changes nothing. The rule and the key: docs/design/rtgi-entry.md "The device"
+(`engine/nvforever/src/rtgi_volume/admit.rs`).
+
 The player's keys are kept there too, under `[Controls]` (`nvf_play::bindings`): one line
 per control by the game's control name, the key and mouse button by name
 (`Forward=W`, `Block=Left Alt, Right Mouse`, `Auto Move=None`), plus `Always Run By
@@ -94,7 +102,10 @@ horizontal, two decimals, 1.00 as the game has it, on the same steps and floor [
 #2201]; an INI without them reads 1.00 and gets the lines written. `Mouse Aim Sensitivity` in
 `[Controls]` and `Stick Aim Sensitivity` in `[Controller]` is each device's look while
 aiming down the sights or through a scope as a multiple of its unzoomed look, kept and read
-the same way (1.00 leaves the look as unzoomed) [design: owner 2026-11-15].
+the same way (1.00 leaves the look as unzoomed) [design: owner 2026-11-15]. `Mouse Aim Pixel
+Velocity Match` (`[Controls]`) and `Stick Aim Pixel Velocity Match` (`[Controller]`) toggle
+Monitor Distance 0% dead-center pixel velocity scaling while aiming (`0` by default; `1`
+overrides and disables the device's Aim Sensitivity slider).
 
 [design, #2200; `nvf_play::bindings`] `[Controls]` also keeps `Input Device` as
 `Keyboard and Mouse` or `Controller` and `Automatic Input Switching` as `1` (default)

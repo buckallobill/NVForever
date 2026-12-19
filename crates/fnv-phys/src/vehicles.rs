@@ -997,7 +997,7 @@ impl PhysWorld {
             // Filter out self and any mounted occupant actors/characters from raycasts.
             let mut filter = Filter {
                 exclude: vec![Key::Ref(vid)],
-                exclude_layers: layers::character_ignores(),
+                exclude_layers: layers::object_ignores(),
                 no_actors: true,
                 ..Filter::default()
             };

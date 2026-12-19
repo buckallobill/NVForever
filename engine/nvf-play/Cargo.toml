@@ -28,6 +28,7 @@ fnv-collide.workspace = true
 fnv-script.workspace = true
 fnv-game.workspace = true
 fnv-codemod = { path = "../../crates/fnv-codemod" }
+nvf-coop = { path = "../nvf-coop" }
 semver = "1"
 fnv-ui.workspace = true
 fnv-save.workspace = true
@@ -36,6 +37,7 @@ fnv-install.workspace = true
 fnv-util.workspace = true
 # The settings page's tabs, categories and row order, shared with the launcher (settings_layout.rs).
 nvf-settings-layout.workspace = true
+nvf-build.workspace = true
 fnv-combat.workspace = true
 fnv-actor.workspace = true
 fnv-voice.workspace = true
@@ -46,6 +48,8 @@ swash = "0.2.10"
 fnv-dds.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# A save body field that fails to read is named by its path (save/null_floats.rs, #7649).
+serde_path_to_error = "0.1"
 # Photo Mode's camera path files (photo_path.rs); the version nvforever reads TOML with.
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 # A new hacking game on every visit to a terminal (terminal.rs); the generator
@@ -102,12 +106,15 @@ report-test-support = []
 test-fixtures = []
 default = ["intro-video"]
 # [design, #2652] Synthetic runtime fixtures for downstream engine tests.
-test-support = []
+test-support = ["fnv-codemod/test-support"]
 # The intro film before a new game (src/intro.rs); its Bink decoder is GPL-3.0-or-later,
 # as NVForever is (owner decision 2026-10-15).
 intro-video = ["dep:infinitier_bik_decoder"]
 
 [dev-dependencies]
+# [#8394] The audio-decide time limit's lift for the voice and audio-live tests
+# (`Host::lift_audio_time_limit`), whatever features the test run turns on.
+fnv-codemod = { path = "../../crates/fnv-codemod", features = ["test-support"] }
 wat = "=1.263.0"
 tracing-subscriber = "0.3"
 # Arbitrary bytes against the co-op blob decoders (coop_social::wire, world_marks; #4948).

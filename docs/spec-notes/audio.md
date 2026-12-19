@@ -338,6 +338,11 @@ were not read.
   route, which has no script playback ID. `GetSoundPlayers` and `StopSoundLooping` ignore
   these animation-key entries, preserving stock script behavior and avoiding a false
   report that an engine one-shot was stopped.
+- `SoundPath:` keys (kNVSE, [ext-knvse.md §8](ext-knvse.md#8-kf-soundpath-text-keys-7948),
+  #7948) play a `.wav`/`.ogg` file or a random file from a folder relative to
+  `Data\Sound\` through `nvf_play::sfx::PlaySoundPath`: 2D at the listener in player first
+  person, 3D at the actor's position in player third person and for NPCs within
+  `ACTOR_RANGE`.
 - `Enum: Left`/`Right`: a ray down from the feet; on the landscape, the texture showing
   most there (the default texture where none shows on more than half) gives the
   material, on a placed object the triangle's code; the family by
@@ -655,6 +660,20 @@ Added for the owner's list 5 (items 39, 41, 42, 47; their sources in each menu's
 | terminal | cursor or selection moved; entered; password right; wrong | `UIHackingCharScroll`; `UIHackingCharEnter`; `UIHackingPassGood`; `UIHackingPassBad` | [hypothesis] by the records' names (hacking.md) |
 | container | Take All | `UIItemTakeAll`, and the menu closes (owner, list 5 item 60) | |
 
+**Hover sounds keep a gap** [design, #8383]: the selection's sound (`UiEvent::Focus`, in
+every menu: `UIMenuFocus`, the inventory's `UIPipBoyScroll`, the terminal's, the Vigor
+Tester's, Caravan's) and the Pip-Boy's own list scroll and tab hover (`pipboy/sounds.rs`)
+start at most once every 70 ms of real time (`nvf_play::ui_sounds::HOVER_SOUND_GAP`, the
+same constant as the hacking screen's, hacking.md), counted from the last one that started,
+whatever the frame rate; real time because the menus stop the game clock. A single move
+sounds at once; the selection moves at once; a sound asked for within the gap is dropped,
+not played later. Why: a pointer swept over the settings page's rows asked for one each
+frame, and copies asked for within one output block start on the same sample and add up,
+two to five at once, up to +13.7 dB over one copy [observed: issue #8383, measured from a
+player's recording; hypothesis: the block is the output device's buffer, a 46.44 ms
+grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. What the original
+does on a fast sweep is not known (observer check 8383-menu-hover-sound-sweep).
+
 All at the listener. The caps (MISC 0x0000000F `Caps001`) name no sound [observed in the
 run: a trade's caps fall back to `UIItemGenericUp` / `…Down`, §11.3]; `ITMBottlecapsUp`
 and `…Down` exist but nothing links them [observed].
@@ -663,7 +682,8 @@ and `…Down` exist but nothing links them [observed].
 
 Log: `ui sounds: <menu> <event>: <sound>` (moves of the selection at debug), at the end
 `ui sounds summary: …` (sounds played by Editor ID, events by menu, events without a
-sound and why, sounds not found, items held back for Take All). Smoke test in CLAUDE.md
+sound and why, sounds not found, items held back for Take All, hover sounds dropped
+within the gap). Smoke test in CLAUDE.md
 (Chet's barter, the cash register, the inventory, a stimpak, the Wait menu, the pause
 menu's settings) [observed 2026-10-11]: 24 played, 0 not found.
 
@@ -1357,7 +1377,15 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
   two with it are radios (`TopsBruceIsaacRadio`, `TopsLonesomeDrifterRadio`); Dead
   Money, Honest Hearts and Old World Blues set it on none of their 45 [observed]. The
   filter's sound is NVForever's [hypothesis]: a 350–3,200 Hz band, a mild saturation
-  and a 3.5 ms ring, at about the same level (`voice_filter.rs`).
+  and a 3.5 ms ring, at about the same level (`voice_filter.rs`). The flag is one bit
+  and the record holds no strength, so a cloth surgical mask is filtered as a power
+  armour helmet is: Fallout 3's `CG00Dad` (Tale of Two Wastelands) wears ARMO 0x0007CFF0
+  `CG00SurgicalMask`, flagged in FalloutNV.esm and TaleOfTwoWastelands.esm, so all 7 of
+  his birth-scene lines are filtered, as the data asks [observed: #6148, the player
+  report's log]. Whether the original filters a mask more lightly than a helmet (by
+  something outside the record) is open [hypothesis: no evidence either way];
+  observer check `docs/handoff/observer-checks/6148-birth-scene-idle-fade-mask.md`,
+  question 4.
 - **Talking activators are not filtered** (issue #992, observer batch o28, 2026-11-06)
   [observed]:
   - *The files are processed.* The lines said only through an activator (condition

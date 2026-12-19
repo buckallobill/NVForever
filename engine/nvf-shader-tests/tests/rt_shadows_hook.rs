@@ -173,6 +173,7 @@ fn indoor_contact_ao_modes_use_the_supported_estimate() {
         ("1,0,0", 0.75, 0.0, 0.0, 1.0, [0.75; 3]),
         ("0,1,0", 0.75, 0.5, 1.0, 0.0, [0.75; 3]),
         ("0,0,0", 0.75, 0.5, 1.0, 0.0, [0.75; 3]),
+        ("1e16,0,0", 0.75, 0.5, 1.0, 0.0, [0.75; 3]),
         // Three quarters of the way through the Hermite fade: strength = 5/32.
         ("sqrt(1.0 - 0.7875 * 0.7875),0.7875,0", 0.5, 0.0, 1.0, 0.15625, [0.578125, 0.5, 0.5]),
     ] {
@@ -199,6 +200,16 @@ fn indoor_contact_ao_modes_use_the_supported_estimate() {
 }
 
 #[test]
+fn contact_and_rtgi_side_guard_non_finite_normals_and_rays() {
+    assert!(RT_SHADER.contains("if !(dir2 > 1e-12 && dir2 < 1e30 && reach > 0.15 && reach < 1e6 && all(abs(origin) < vec3<f32>(1e15)))"));
+    assert!(RT_SHADER.contains("if !(dot(n, n) >= 1e-8 && dot(n, n) < 1e30) { return 0.0; }"));
+    assert!(RT_SHADER.contains("if !(strength > 0.0) { return 1.0; }"));
+    assert!(RT_SHADER.contains("if !(strength > 0.0 && nvf_half_coverage > 0.0) { return screen; }"));
+    let rtgi = include_str!("../../nvforever/src/rtgi_volume.wesl");
+    assert!(rtgi.contains("face2 > 1e-30 && face2 < 1e30"));
+}
+
+#[test]
 fn faithful_keeps_its_composed_text() {
     let mut compiler = Compiler::with_rt_shadows_hook();
     // FNV-1a of sorted items from Compiler::with_rt_shadows_hook at the stack base (the contact
@@ -208,13 +219,20 @@ fn faithful_keeps_its_composed_text() {
     // merged in, then the outdoor branch at 2cf9ae9e4a once upstream main with #4980 and #4985 was merged in
     // and its outdoor row made opt-in, then upstream main 2d9719e714 once the outdoor branch had merged there (#4992)
     // and main's own shader sources had moved on: the base's four values taken there with this test;
-    // pinned again for #7061, whose `is_spot` flag on the shadow samplers changes the composed text), with the four sets of definitions
+    // pinned again for #7061, whose `is_spot` flag on the shadow samplers changes the composed text, and
+    // for #5647, whose display-patched pbr_lighting (the flashlight's near ramp) the harness now composes and whose display sum carries its own copy of the ramp,
+    // and for #8229, whose monotonic grazing denominator and smooth-normal UV Jacobian update vendored `parallax_mapping.wesl` and `pbr_fragment.wesl`,
+    // and for #8261, whose only change to the composed text is the parallax Jacobian's camera-relative position rebuild in vendored
+    // `pbr_fragment.wesl` (`parallax_camera_relative_position`, the derivatives no longer taken of `in.world_position`),
+    // and for #8340, whose finite upper bound on `face2` in `rtgi_volume.wesl` `nvf_rtgi_side` guards against overflowed derivative cross products,
+    // and for #8437, where a shader with the ray-traced lighting compiled in (every set here has NVF_RTGI_VOLUME) no longer calls #8261's rebuild:
+    // its Jacobian takes the derivatives of `in.world_position` again), with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x659d_5903_eea6_1e1cu64), (true, false, 0x1ae9_b51d_4080_607a),
-        (false, true, 0x9318_76f9_6106_2156), (true, true, 0x3a17_f530_4864_46a4),
+        (false, false, 0x58e7_bb07_04d8_92feu64), (true, false, 0x114c_4f14_e7e6_c6ea),
+        (false, true, 0xeeee_06e7_93bc_3748), (true, true, 0xce18_08d2_6be5_f5ac),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

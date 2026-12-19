@@ -131,7 +131,7 @@ The summary's fields:
 | Field | What | Why |
 |---|---|---|
 | `install_id`, `session_id` | random UUIDs | group sessions of one install; nothing else |
-| `build` | version, git commit, profile (release/dev), dirty flag | which build has the bug |
+| `build` | version, git commit, profile (release/dev), dirty flag; a nightly also `channel: "nightly"` and `build_id` (`20261210.1`), a stable build neither (docs/design/nightly-channel.md §8) | which build has the bug |
 | `start_utc`, `duration_s` | wall clock, rounded to the minute | |
 | `end` | `clean` / `panic` / `native` (no clean exit, no crash report) / `killed_by_user` (?) / `unknown` | crash rate per build; `native` is the run-log check `crash.rs` already does |
 | `system` | OS name and build, CPU model and core count, RAM (GiB, rounded), GPU name, vendor, driver version, VRAM, graphics API/backend | hardware-specific bugs (e.g. #1425) |
@@ -145,7 +145,7 @@ The summary's fields:
 | `script_stubs` | names of unimplemented script functions/commands called, with counts | what mods and quests still need |
 
 | `events` | the flight recorder's anomaly events of the session (§4.4), up to 500, each with time, cell, position and its context snapshot | soft bugs that never crash: stuck actors, falls through the world, stalled quests |
-| `log` | the whole run log, redacted, zstd-compressed, as a separate part (cap 2 MiB compressed; over that, the first 500 and last 5,000 lines) | the owner wants as much as helps (2026-11-10); the log is the richest source we have |
+| `log` | the whole run log, redacted, zstd-compressed, as a separate part (cap 2 MiB compressed; when its gzip is over that, the first 500 and last 5,000 lines, each cut to 4 KiB, then fewer last lines until the gzip fits, #8617) | the owner wants as much as helps (2026-11-10); the log is the richest source we have |
 
 Not in it: save names, character name, screenshots, typed console text (console
 *commands* are recorded by name and arguments' form IDs, not free text).
@@ -296,6 +296,22 @@ tells them apart is the process's exit code, which only another process can read
   signature, is the loss's whatever panic followed. With no panic the handler Bevy asks
   writes the same report. The player gets a message saying the graphics driver stopped
   responding and what to try (not in unattended runs), as for GPU memory running out.
+- The run then ends within a few seconds (#4926, `engine/nvforever/src/lost_exit.rs`).
+  [observed: #4926, 2026-11-28, Windows 11, RTX 5070 Ti] After a loss with no panic the
+  report was written and `AppExit` posted, yet the process stayed up until killed (288 s
+  in one run); which wait held it is not known [hypothesis: #4926 ranks a parked later
+  panic, render-world teardown and a Vulkan wait on the lost device]. [design] So the
+  order is: the crash report, then a watchdog thread (`nvf-lost-exit`), then the message
+  box, then `AppExit`. The normal shutdown usually ends the run first; if it has not 5 s
+  after the report, the watchdog writes one line (`render: the game had not closed … s
+  after the lost device's crash report; the process is ended now (exit code 1)`) and ends
+  the process with code 1, taking no engine lock beyond the run log's (200 ms at most)
+  and making no GPU call: `TerminateProcess` on itself on Windows (no DLL detach code
+  runs), `_exit` on Linux. A message box the player is reading holds the end: the 5 s
+  start when it is closed, and one left unanswered holds it 120 s at most. The exit
+  watcher records code 1 either way. Should the watchdog thread not start, the process
+  ends as soon as the player has been told. The panic hook's route to the same end arms
+  the watchdog too, before its message box.
 - [design, not built] The summary carries no `exit_code` field yet: the server's schema
   check would have to know it first. Until then the dashboard can split `native` ends by
   the log's line.
@@ -479,7 +495,11 @@ anomaly, a hand report). Breadcrumbs, recorded cheaply each time they happen:
 
 On a panic, an anomaly or a hand report, a JSON snapshot (cap 256 KiB) of the state most
 bugs need: the player (position, cell, health, AP, limb states, active effects,
-equipped items, level, SPECIAL, karma, faction reputations), quests (running quests with
+equipped items, level, SPECIAL, the 14 skills by name, the perks and traits held (form ID,
+name, rank, trait and hidden flags), the DT the Pip-Boy shows, carry and
+inventory weight, rad and poison resistance, critical chance, rads, whether Hardcore is on
+and its dehydration, hunger and sleep deprivation, karma, faction reputations;
+#7995), quests (running quests with
 stage and objectives), global variables changed from their default, the 30 nearest
 actors (form ID, base, editor ID, position, AI package and procedure, combat target,
 health, dead/unconscious, current animation), the active script count and the 20 most
@@ -616,6 +636,9 @@ GET  /v1/config       → {min_build, sampling, kill: bool, consent_version, ben
 - Validation: JSON schema check, size caps per part (summary 64 KiB, log 2 MiB, dump
   4 MiB, screenshot 2 MiB, save 20 MiB, whole request 25 MiB), content types, gzip only.
   Anything else → 400 and the client deletes the pending file (no retry loop).
+  A `413` (a part over its cap) is sent once more at once with the summary alone, and
+  that answer decides (#8617); the run log and the recorder are cut against their
+  compressed caps before they are written to `pending`.
 - Abuse: Workers rate limiting per install ID and per IP (IP used only for the limit,
   never stored): 20 sessions / 5 hand reports / 5 crashes per install per day. No API
   keys in the client (they would be public anyway); a build header lets bad builds be

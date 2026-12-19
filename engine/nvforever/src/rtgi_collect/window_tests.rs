@@ -3,7 +3,7 @@
 //! here for the tests: no game data.
 
 use super::assemble::{sample_sources, Files, MeshSeen, Observed, PartSeen, SamplerBudget, Seen, Stop};
-use super::capture::{Bounds, Capture, CaptureLimits, Census, Judged, WindowScope};
+use super::capture::{Bounds, Capture, CaptureLimits, Census, Judged, WindowScope, MAX_WATCHED_BLENDS};
 use super::land::{self, LandHeights};
 use crate::rtgi_window::collect::{build, Taken, WindowLimits, WindowShape, UNTEXTURED};
 use bevy::camera::primitives::Aabb;
@@ -493,6 +493,48 @@ fn a_small_dark_translucent_shape_is_watched_until_it_lights() {
     w.entity_mut(entity).insert(InheritedVisibility::HIDDEN);
     let hidden = inspect(&mut w, Some(vec![entity]));
     assert!(!hidden[0].active);
+}
+
+#[test]
+fn translucent_watch_retains_active_blends_ahead_of_inactive_blends() {
+    let mut w = world();
+    let cell = w.spawn(crate::world::CellEntity).id();
+    let inactive_mat = w.resource_mut::<Assets<NifMaterial>>().add(NifMaterial {
+        base: StandardMaterial { alpha_mode: AlphaMode::Blend, ..default() },
+        extension: default(),
+    });
+    let active_mat = w.resource_mut::<Assets<NifMaterial>>().add(NifMaterial {
+        base: StandardMaterial { alpha_mode: AlphaMode::Blend, emissive: LinearRgba::rgb(1.0, 0.5, 0.25), ..default() },
+        extension: default(),
+    });
+    let tiny = mesh(&mut w, 10.0, true);
+    for i in 0..(MAX_WATCHED_BLENDS + 16) {
+        shape(&mut w, Some(cell), 0x1000 + i as u32, &tiny, &inactive_mat, 350.0);
+    }
+    let mut active_ids = HashSet::new();
+    for i in 0..8 {
+        active_ids.insert(shape(&mut w, Some(cell), 0x5000 + i as u32, &tiny, &active_mat, 350.0));
+    }
+
+    let area = scope(HashSet::from([cell]));
+    let rows = w
+        .run_system_once(move |capture: Capture| capture.translucent_watch(&area, None, MAX_WATCHED_BLENDS + 64))
+        .unwrap()
+        .unwrap();
+    assert_eq!(rows.len(), MAX_WATCHED_BLENDS);
+    assert!(rows[..8].iter().all(|row| row.active && active_ids.contains(&row.entity)), "active blends must not be evicted by inactive blends");
+    assert!(rows[8..].iter().all(|row| !row.active));
+
+    for i in 0..MAX_WATCHED_BLENDS {
+        shape(&mut w, Some(cell), 0x6000 + i as u32, &tiny, &active_mat, 350.0);
+    }
+    let area = scope(HashSet::from([cell]));
+    let overflow = w
+        .run_system_once(move |capture: Capture| capture.translucent_watch(&area, None, 3 * MAX_WATCHED_BLENDS))
+        .unwrap()
+        .unwrap();
+    assert_eq!(overflow.len(), MAX_WATCHED_BLENDS + 8);
+    assert!(overflow.iter().all(|row| row.active), "inactive blends must never displace active blends");
 }
 
 #[test]

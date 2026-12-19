@@ -109,6 +109,63 @@ too [observed: smoke runs, 2026-12-12].
 The smoke scenario `nipton-captives-death-stops-vnipton` kills both captives and checks
 VNipton is stopped at stage 35 and that Vulpes then has nothing to say;
 `nipton-crucified-death-keeps-vnipton` kills two crucified men and checks VNipton runs on
-and Vulpes greets. Whether the original's Vulpes is silent in the same case is observer
-check 7356-nipton-captives-stop-vnipton; until then it is [hypothesis], read from the data
-and the StopQuest page.
+and Vulpes greets.
+
+The original does the same [observed: observer campaigns `o42b_nipton_killed` and
+`o42b_nipton_control`, 2026-12-13, save `nvftest`, #7739]. With a script `Kill` on both
+captives at the camp, VNipton went from running to stopped, stage 35, within a second.
+Then, from the south road trigger (0x0016B0AC) to the marker 0x0016B095, both runs went
+alike up to the meeting: Vulpes (vLegionaryVulpesIncultaREF 0x0013BF5B) was enabled and
+walked out on vNiptonVulpesTravel (0x0013BF76), VNipton stopped or not. With the captives
+alive, a conversation opened (MenuMode 1009) with Vulpes talking, and stayed open until
+the run closed it 180 samples later. With them dead, a conversation opened and closed
+by itself within about 15 game loops, Vulpes never talking, and he went on to
+vNiptonVulpesTravelCC (0x0016B47B, travel near 0x00132F44 while the code box's variable 12
+is 1). So the original's Vulpes is silent too: he comes up, the conversation has no line,
+and he leaves. Talk on him afterwards was not tried.
+
+## 4. Vulpes killed on the Strip, then Nipton (#6064)
+
+Issue #6064 (player report): Vulpes Inculta was killed on the Strip, after Benny, before the
+player had been to Nipton; at Nipton Vulpes came out all the same, where the player
+expected a legionary named Gabban in his place [reported: the player's issue, not
+captured].
+
+What the data is known to hold:
+
+- The Strip's Vulpes is a reference of his own, VVulpesIncultaStripRef (base
+  VVulpesIncultaStrip), which the Strip's street event script (VStreetEventStarterScript)
+  enables and moves to the player [observed: decompiled scripts, as the headless
+  walkthroughs `legion` and `fail-benny-fled` note]. Nipton's Vulpes is another,
+  vLegionaryVulpesIncultaREF (0x0013BF5B), and the Fort's a third, FortVulpesIncultaRef.
+  Killing one does not kill the others: GetDead is the reference's own.
+- Nipton's code box enables 0x0013BF5B, or 0x001547C2 in his place when global
+  0x001599CC is 2 or 3 (§2, step 2) [documented: SCPT 0x0016B08D].
+- Each of Vulpes's three scripts (SCPT 0x00137A14, 0x00162CAC, 0x00165AF1) has an OnDeath
+  block that sets vMojaveGhost stage 20 (§1) [documented].
+
+Not yet read from the data: what sets global 0x001599CC to 2 or 3, and whose reference
+0x001547C2 is. That the Strip Vulpes's OnDeath sets it, and that 0x001547C2 is Gabban, is
+[hypothesis], from the player's expectation and the code box's choice. A session with the
+game data settles it with `fnvtool script decompile` on the three Vulpes scripts and on
+whatever else names 0x001599CC, and `fnvtool esm decode` on 0x001547C2; the original's
+behaviour is observer check 6064-vulpes-killed-on-the-strip.
+
+What NVForever does with that choice, each part tested on a synthetic plugin
+(`crates/fnv-game/tests/stand_in_on_death.rs`):
+
+- An OnDeath that sets a global runs after fDyingTimer although the player left the cell
+  at once, and a code box in another cell that reads the global enables the stand-in and
+  leaves the double disabled.
+- A dead persistent actor without Respawn, moved out of its authored cell and killed, stays
+  dead, enabled and where it died when its authored cell loads again, three days later
+  too: nothing re-places or brings it back (dead-on-spawn.md §4).
+- A reference whose enable parent is the double, "opposite", is enabled exactly while the
+  double is disabled; a death is not a Disable, so a dead parent still counts as enabled
+  [hypothesis: GECK wiki Enable Parent names the parent's enabled state only].
+
+So if the Strip Vulpes's OnDeath sets the global, NVForever swaps in the stand-in as the
+original would. If the player still met Vulpes at Nipton, the global was not 2 or 3 when
+the code box chose: either nothing the Strip death runs sets it (and the original shows
+Vulpes too), or it is set by a path this note has not found. Both wait for the data read
+and the observer check above.

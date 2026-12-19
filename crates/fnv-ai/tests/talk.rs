@@ -67,6 +67,17 @@ fn talk_pack(id: u32, edid: &str, general: u32, wait: Option<Triple>, trigger: O
     talk_pack_flags(id, edid, general, wait, trigger, target, topic, say_to, 0)
 }
 
+/// A package record with an end section (POEA) appended: an empty result script and
+/// `topic`, said when the package is done.
+fn with_end_topic(pack: Vec<u8>, topic: u32) -> Vec<u8> {
+    let end = write_subrecords(&[sub(b"POEA", vec![]), sub(b"SCHR", vec![0; 20]), sub(b"TNAM", u32b(topic))]);
+    let mut pack = pack;
+    let size = u32::from_le_bytes(pack[4..8].try_into().unwrap()) + end.len() as u32;
+    pack[4..8].copy_from_slice(&size.to_le_bytes());
+    pack.extend(end);
+    pack
+}
+
 /// PKDD flag "Don't Control Target Movement" (schemas/fnv/ai.json).
 const DONT_CONTROL_TARGET: u32 = 0x100;
 
@@ -166,6 +177,7 @@ const P_SEATED: u32 = 0x837;
 const P_STAND: u32 = 0x838;
 const P_FIND_PLAYER: u32 = 0x839;
 const P_HOLD: u32 = 0x83A;
+const P_SAY_END: u32 = 0x83B;
 // Bases.
 const N_GREET: u32 = 0x840;
 const N_COME: u32 = 0x841;
@@ -178,6 +190,7 @@ const N_SEATED: u32 = 0x847;
 const N_STAND: u32 = 0x848;
 const N_FINDER: u32 = 0x849;
 const N_HOLD: u32 = 0x84A;
+const N_SAY_END: u32 = 0x84B;
 // The cell and its references.
 const CELL: u32 = 0x860;
 const TRIGGER: u32 = 0x870;
@@ -195,6 +208,7 @@ const R_SEATED: u32 = 0x887;
 const R_STAND: u32 = 0x888;
 const R_FINDER: u32 = 0x889;
 const R_HOLD: u32 = 0x88A;
+const R_SAY_END: u32 = 0x88B;
 
 const PLAYER: u32 = 0x14;
 const GOODBYE: u16 = 0x0001;
@@ -230,6 +244,9 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         // A wait location with a radius and a trigger location with one.
         talk_pack(P_WAIT, "WaitThenTalk", 0, Some((0, MARK_WAIT, 100)), Some((0, MARK_TRIGGER, 200)), (0, PLAYER, 200), 0, false),
         talk_pack(P_SAY, "SayALine", 0, None, None, (0, PLAYER, 200), T_SAY, true),
+        // The same, Must Complete, its end (POEA) saying the chatter topic: Sarah
+        // Weintraub's VVault21SarahStartTour shape (issue #7416).
+        with_end_topic(talk_pack(P_SAY_END, "SayALineThenEnd", flags::MUST_COMPLETE, None, None, (0, PLAYER, 200), T_SAY, true), T_CHATTER),
         talk_pack(P_TO_NPC, "TalkToAnActor", 0, None, None, (0, R_GREET, 200), T_TALK, false),
         talk_pack(P_MUTE, "NothingToSay", flags::MUST_COMPLETE, None, None, (0, PLAYER, 200), T_EMPTY, false),
         // Benny's shape in the Tops' suite: wait at a stool (radius 128), no trigger
@@ -258,6 +275,7 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         npc(N_STAND, "Stander", &[P_STAND]),
         npc(N_FINDER, "Finder", &[P_FIND_PLAYER]),
         npc(N_HOLD, "Holder", &[P_HOLD]),
+        npc(N_SAY_END, "SayerToo", &[P_SAY_END]),
     ]
     .concat();
     let quest = record(b"QUST", QUEST, &[sub(b"EDID", z("TalkQuest")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
@@ -285,6 +303,7 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         placed(b"ACHR", R_STAND, "StanderRef", N_STAND, CORNER, None),
         placed(b"ACHR", R_FINDER, "FinderRef", N_FINDER, CORNER, None),
         placed(b"ACHR", R_HOLD, "HolderRef", N_HOLD, GREETER, None),
+        placed(b"ACHR", R_SAY_END, "SayerTooRef", N_SAY_END, CORNER, None),
     ]
     .concat();
     let cell = [record(b"CELL", CELL, &[sub(b"EDID", z("Room"))]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
@@ -483,6 +502,58 @@ fn an_actor_walks_up_to_a_player_who_enters_its_trigger_box_and_greets() {
     assert_eq!(s.events().len(), 4, "{:?}", s.events());
 }
 
+/// A player who walks out of the actor's interior (a load door) while it is still on
+/// its way up to them is not followed: it goes back to its spot and waits for the
+/// trigger box again, and greets once the player is back in it. Sunny Smiles followed
+/// the player out of the Prospector Saloon into Goodsprings with seamless doors on
+/// (owner report 2026-12-15); the original's stood on her spot while the player was out.
+#[test]
+fn an_actor_walking_up_does_not_follow_a_player_who_leaves_its_interior() {
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, [600.0, 200.0, 0.0]);
+    s.run(5.0);
+    s.player_to([600.0, 300.0, 0.0]);
+    s.run(2.5);
+    assert!(matches!(s.agent(R_GREET).talk, Some(Talking::Approaching { .. })), "{:?}", s.events());
+    let set_off = s.agent(R_GREET).walker.feet;
+    assert!(flat(set_off, GREETER) > 20.0, "it has walked: {set_off:?}");
+    // Out by the door, into another cell.
+    s.game.set_actor_place(FormId(PLAYER), Some(FormId(0x9999)), [0.0, 0.0, 0.0], 0.0).unwrap();
+    s.run(0.25);
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::TalkTargetLeft { package, target } if package.0 == P_GREET && target.0 == PLAYER)), "{:?}", s.events());
+    s.run(10.0);
+    assert_eq!(s.agent(R_GREET).talk, Some(Talking::Waiting), "{:?}", s.events());
+    assert_eq!(s.agent(R_GREET).walker.space, ROOM);
+    assert!(flat(s.agent(R_GREET).walker.feet, GREETER) < 20.0, "back on its spot: {:?}", s.agent(R_GREET).walker.feet);
+    assert_eq!(s.talks(), 0);
+    assert!(s.game.dialogue.is_none());
+    // Back in, in the box: it comes up and greets.
+    s.player_to([600.0, 300.0, 0.0]);
+    s.run(8.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
+/// A co-op host with Party mode on: the package's force greet waits at the activate
+/// distance while another player is far, and starts once they are near (`fnv_game`'s
+/// `Game::story_gate_npc`) [design, 2026-12-11; Vulpes's Nipton greet, PACK
+/// vNiptonVulpesDialogueForce, started with the guest far away].
+#[test]
+fn a_hosts_greeter_waits_for_a_far_player_in_party_mode() {
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, [600.0, 300.0, 0.0]);
+    let other = s.game.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [5000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    s.game.coop_actors.insert(other, "P2".into());
+    s.game.party.on = true;
+    s.run(10.0);
+    assert_eq!(s.talks(), 0, "{:?}", s.events());
+    assert!(s.game.dialogue.is_none());
+    assert!(s.game.coop_story_wait.as_ref().is_some_and(|w| w.actor == FormId(R_GREET)));
+    // The other player comes near: the greet goes on.
+    s.game.world.get(other).unwrap().pos = [500.0, 300.0, 0.0];
+    s.run(2.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
 /// A pistol (WEAP animation type 3, Pistol - Ballistic [documented: xEdit
 /// wbWeaponAnimTypeEnum]) for the drawn walk (#2124, `fnv_ai::carry::drawn_walk_share`).
 const PISTOL: u32 = 0xA00;
@@ -493,6 +564,7 @@ fn with_pistol(mut f: Fixture) -> Fixture {
         kind: ItemKind::Weapon,
         value: Some(1),
         money: None,
+        auto_worth: None,
         weight: Some(1.0),
         slots: None,
         projectile: None,
@@ -727,6 +799,34 @@ fn without_a_trigger_location_the_actor_comes_to_the_player_at_once() {
     assert_eq!(s.talks(), 1);
 }
 
+/// An actor going up to the player while the player stands off the navmesh, farther
+/// than a way can end (`fnv_nav::path::SNAP_RADIUS`), keeps its Dialogue package: it
+/// waits where it stands and looks for a way again only every few seconds; once the
+/// player is back on the navmesh it comes and talks (#7047, as a Follow's). Before, one
+/// failed way set the package aside for a game hour.
+#[test]
+fn an_actor_going_up_to_a_player_off_the_navmesh_keeps_its_dialogue_package() {
+    let f = fixture();
+    // 1,800 units past the room's navmesh (x 1,200).
+    let mut s = sim(&f, R_COME, [3000.0, 600.0, 0.0]);
+    s.run(7.0);
+    let ev = s.events();
+    // Tried at once, 2 s later and 4 s after that.
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if target.0 == PLAYER)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&FormId(R_COME)].package_blocked.is_empty(), "{:?}", s.game.extra[&FormId(R_COME)].package_blocked);
+    assert_eq!(s.game.extra[&FormId(R_COME)].current_package, Some(FormId(P_COME)));
+    assert_eq!(s.agent(R_COME).talk, Some(Talking::Waiting));
+    assert_eq!(s.agent(R_COME).activity, Activity::There);
+    // Back on the navmesh: within the next wait it sets off and talks.
+    s.player_to([1000.0, 200.0, 0.0]);
+    s.run(25.0);
+    let ev = s.events();
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Approach { target, .. } if target.0 == PLAYER)), "{ev:?}");
+    assert_eq!(s.talks(), 1, "{ev:?}");
+}
+
 /// The documented case 1: the actor goes to its wait location and stays there until the
 /// target is in the trigger location, however near the target comes meanwhile.
 #[test]
@@ -762,8 +862,60 @@ fn a_say_to_package_says_its_line_without_a_conversation() {
     assert!(matches!(ev[1], AiEvent::Talk { line, say_to: true, .. } if line.0 == I_SAY), "{ev:?}");
     assert!(s.game.dialogue.is_none());
     assert!(s.game.is_talking(FormId(R_SAY)));
+    // Still saying it: the package lasts as long as the line (issue #7416).
+    assert_eq!(s.agent(R_SAY).talk, Some(Talking::Speaking));
+    assert!(!s.game.extra[&FormId(R_SAY)].package_goal_met);
+    s.run(20.0);
+    assert_eq!(s.talks(), 1);
+    assert!(!s.game.is_talking(FormId(R_SAY)));
     assert_eq!(s.agent(R_SAY).talk, Some(Talking::Done));
     assert!(s.game.extra[&FormId(R_SAY)].package_goal_met);
+}
+
+/// A Must Complete Say To package stays the actor's package, held, while its line is
+/// said (a line with no voice file: its timed length), and meets its goal, lets go and
+/// runs its end (POEA) on the update the line ends, not when it starts [observed: issue
+/// #7416, the original: Sarah Weintraub's VVault21SarahStartTour stayed her package for
+/// the whole line, IsTalking 1, and its POEA ran on the sample IsTalking fell to 0].
+#[test]
+fn a_say_to_package_is_done_when_its_line_ends() {
+    let f = fixture();
+    let actor = FormId(R_SAY_END);
+    let mut s = sim(&f, R_SAY_END, [300.0, 100.0, 0.0]);
+    let ends = |s: &Sim| s.game.speech.iter().any(|l| l.speaker == actor && l.topic == FormId(T_CHATTER));
+    // Up to the update the line starts on.
+    let mut frames = 0;
+    while s.talks() == 0 {
+        s.run(0.25);
+        frames += 1;
+        assert!(frames < 20, "{:?}", s.events());
+    }
+    let line = s.game.speech.iter().find(|l| l.speaker == actor && l.say_to).expect("the Say To line");
+    assert_eq!(line.info, FormId(I_SAY));
+    let length = line.remaining;
+    // "Mind the step.": no voice file, so its timed length (`Game::line_seconds`).
+    assert!(length > 1.0, "{length}");
+    let started = s.game.time;
+    assert_eq!(s.agent(R_SAY_END).talk, Some(Talking::Speaking));
+    // While it is said: not done, still held by Must Complete, no end.
+    let says_it = |s: &Sim| s.game.speech.iter().any(|l| l.speaker == actor && l.say_to && l.info == FormId(I_SAY));
+    while says_it(&s) {
+        assert!(s.game.is_talking(actor));
+        assert!(!s.game.extra[&actor].package_goal_met, "at {}", s.game.time - started);
+        assert_eq!(s.game.package_held(actor), Some("must complete"));
+        assert_eq!(s.game.extra[&actor].current_package, Some(FormId(P_SAY_END)));
+        assert!(!ends(&s));
+        s.run(0.25);
+        assert!(s.game.time - started < length + 1.0, "the line outlasts its length");
+    }
+    // The update the line ended on: the goal is met, Must Complete lets go, and the
+    // end said its topic.
+    assert!(s.game.time - started >= length - 0.25, "done after {} of {length} s", s.game.time - started);
+    assert_eq!(s.agent(R_SAY_END).talk, Some(Talking::Done));
+    assert!(s.game.extra[&actor].package_goal_met);
+    assert_eq!(s.game.package_held(actor), None);
+    assert!(ends(&s), "the end (POEA) ran when the line ended");
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::TalkOver { package } if package.0 == P_SAY_END)), "{:?}", s.events());
     s.run(20.0);
     assert_eq!(s.talks(), 1);
 }
@@ -1027,7 +1179,8 @@ fn a_speaker_does_not_turn_to_a_listener_in_another_space() {
     const OTHER_ROOM: u32 = 0x861;
     let f = fixture();
     let mut s = sim(&f, R_SAY, [300.0, 100.0, 0.0]);
-    s.run(1.0);
+    // Its line (about 2 s, `fnv_game::game::fitted_seconds`) is said through the test.
+    s.run(0.5);
     assert!(s.game.is_talking(FormId(R_SAY)));
     assert!(s.game.facings().iter().any(|x| x.who == FormId(R_SAY) && x.to == FormId(PLAYER) && x.body));
     let before = s.agent(R_SAY).walker.heading;
@@ -1036,16 +1189,16 @@ fn a_speaker_does_not_turn_to_a_listener_in_another_space() {
     let back = fnv_nav::follow::dir_of(before);
     let behind = [feet[0] - 300.0 * back[0], feet[1] - 300.0 * back[1], feet[2]];
     s.game.set_actor_place(FormId(PLAYER), Some(FormId(OTHER_ROOM)), behind, 0.0).unwrap();
-    for _ in 0..8 {
-        s.ai.social(&mut s.game, &s.nav, 0.25);
-    }
+    // Its Say To package turns it while it says the line (`talk_step`, issue #7416), so
+    // the package update runs with the social one.
+    s.run_social(0.5);
+    assert_eq!(s.agent(R_SAY).talk, Some(Talking::Speaking));
     assert_eq!(s.agent(R_SAY).walker.heading, before, "not turned to another space's coordinates");
 
-    // The same coordinates in its own room: it turns to them.
+    // The same coordinates in its own room: it turns to them, still saying the line.
     s.player_to(behind);
-    for _ in 0..8 {
-        s.ai.social(&mut s.game, &s.nav, 0.25);
-    }
+    s.run_social(0.5);
+    assert_eq!(s.agent(R_SAY).talk, Some(Talking::Speaking), "the turn is the Say To package's");
     let heading = s.agent(R_SAY).walker.heading;
     assert!(fnv_nav::follow::heading_delta(before, heading).abs() > 0.1, "{heading} against {before}");
 }
@@ -1444,11 +1597,30 @@ fn a_spectator_runs_from_a_fight_that_comes_too_close() {
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::FleeArrived { .. })), "{:?}", s.events());
     let fled = s.agent(R_IDLE).walker.feet;
     assert!(dist(fled, close) > before + 200.0, "{fled:?} from {close:?}");
+    // Watching from its spot, a script reads procedure 9 OBSERVE_COMBAT and IsInCombat 0
+    // (#7376; npc-behaviour-compare.md, `hv_knights`, `geckos`).
+    assert_eq!(s.game.extra[&FormId(R_IDLE)].ai_phase, Some(fnv_game::ai::AiPhase::ObservingCombat));
+    let package_before = script_reads(&mut s, "IdlerRef", "GetCurrentAIPackage");
+    assert_eq!(script_reads(&mut s, "IdlerRef", "GetCurrentAIProcedure"), 9.0);
+    assert_eq!(script_reads(&mut s, "IdlerRef", "IsInCombat"), 0.0);
     // The fight over: back to its package.
     s.game.awareness.actors.remove(&foe);
     s.run_social(1.0);
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::SearchOver { why } if why.contains("fight"))), "{:?}", s.events());
     assert!(s.agent(R_IDLE).search.is_none());
+    assert_ne!(s.game.extra[&FormId(R_IDLE)].ai_phase, Some(fnv_game::ai::AiPhase::ObservingCombat));
+    assert_ne!(script_reads(&mut s, "IdlerRef", "GetCurrentAIProcedure"), 9.0);
+    // Its package reads the same throughout (9 SPECTATOR is not settled: observer check
+    // 7376-observe-combat-onlookers).
+    assert_eq!(script_reads(&mut s, "IdlerRef", "GetCurrentAIPackage"), package_before);
+}
+
+/// What a script reads of `editor_id` with the function `f` (no arguments).
+fn script_reads(s: &mut Sim, editor_id: &str, f: &str) -> f64 {
+    match s.game.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({editor_id}.{f})\nEnd\n"), Default::default()) {
+        Ok(fnv_script::vm::XVal::Num(x)) => x,
+        other => panic!("{editor_id}.{f}: {other:?}"),
+    }
 }
 
 /// Who does not run from a fight (review of #1216): nobody while its foe only searches
@@ -1584,4 +1756,127 @@ fn a_find_package_for_the_player_goes_to_them_anywhere_and_greets() {
     // which ends Cachino's package.
     assert!(s.game.extra.get(&FormId(R_FINDER)).is_some_and(|e| e.talked_to_pc), "it talked to the player");
     assert!(flat(s.agent(R_FINDER).walker.feet, far) < 120.0, "it went up to the player");
+}
+
+/// A Find package going after the player whom it found while a conversation held its
+/// greeting, the player then off the navmesh, farther than a way can end: it keeps the
+/// package and looks for a way again only every few seconds; once the player is back on
+/// the navmesh it goes up to them and greets (#7047, as a Follow's). Before, one failed
+/// way set the package aside for a game hour.
+#[test]
+fn a_find_package_after_a_player_off_the_navmesh_keeps_its_package() {
+    let f = fixture();
+    let actor = FormId(R_FINDER);
+    let mut s = sim(&f, R_FINDER, CORNER);
+    // Found at once, the greeting held by a conversation (as `find_force_greet`).
+    s.game.tick();
+    assert_eq!(s.game.evaluate_package(actor), Some(FormId(P_FIND_PLAYER)));
+    s.game.start_dialogue(actor, None).unwrap();
+    s.run(0.25);
+    assert!(matches!(s.agent(R_FINDER).errand, Some(fnv_ai::errand::Errand::Find { at: Some(FormId::PLAYER_REF), .. })));
+    // The player steps 1,800 units past the room's navmesh (x 1,200), the talk over.
+    s.player_to([3000.0, 600.0, 0.0]);
+    assert!(s.game.end_dialogue());
+    s.run(7.0);
+    let ev = s.events();
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if *target == FormId::PLAYER_REF)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&actor].package_blocked.is_empty(), "{:?}", s.game.extra[&actor].package_blocked);
+    assert_eq!(s.game.extra[&actor].current_package, Some(FormId(P_FIND_PLAYER)));
+    assert_eq!(s.agent(R_FINDER).activity, Activity::There);
+    // Back on the navmesh: within the next wait it goes up to them and greets.
+    let back = [600.0, 600.0, 0.0];
+    s.player_to(back);
+    s.run(25.0);
+    let ev = s.events();
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Found { object, act: Act::Greets, .. } if *object == FormId::PLAYER_REF)), "{ev:?}");
+    assert!(flat(s.agent(R_FINDER).walker.feet, back) < 200.0, "it went up to the player");
+}
+
+/// A Dialogue package with a trigger box and `OnTrigger DisablePlayerControls`
+/// (Angela Williams's `V22WilliamsTalkToPlayerPackage` + `V22AngelaWilliamsTalkTriggerREF`
+/// shape): `script_trigger` fires when the player's 22-unit capsule enters the box's
+/// outer shell (18 units outside its face), so `Trigger::holds_actor` must agree and start
+/// the force greet instead of waiting with controls locked forever. Also verifies
+/// `holds_actor` vs `holds` at the box boundary, `SetScale`, and `SetPrimitiveBound`.
+#[test]
+fn a_dialogue_trigger_box_greets_when_player_capsule_grazes_outer_edge() {
+    use fnv_ai::goal::Trigger;
+    use fnv_nav::Place;
+
+    let f = fixture();
+    // TriggerBox covers y in [250, 950]. At y = 227 (23 units outside), even the 22-unit
+    // capsule does not touch it: HolderRef (at y = 900, within 1200 activate distance) waits.
+    let mut s = sim(&f, R_HOLD, [600.0, 227.0, 0.0]);
+    let trigger = Trigger::NearReference { reference: FormId(TRIGGER), radius: 0.0 };
+    let actor_place = Place { space: ROOM, pos: GREETER };
+    let at = |pos| Place { space: ROOM, pos };
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 227.0, 0.0])));
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    assert!(!trigger.holds(&s.game, actor_place, at([600.0, 232.0, 0.0])));
+
+    // Without live physics capsule, SetScale 0.5 scales the player fallback capsule to 11.0
+    // (excluding y = 232, 18u away), while SetPrimitiveBound Y 360 expands the box edge to
+    // y = 240 so 232 is within 11u. With live physics capsule supplied (`[22.0, 128.9]`),
+    // SetScale on the player does not shrink its collider (matching script_trigger).
+    s.game.extra.entry(FormId(PLAYER)).or_default().scale = Some(0.5);
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    s.game.player.live_capsule = Some([22.0, 128.9]);
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    // Crouching shrinks live capsule height (128.9 * 0.62 = 79.918): below TriggerBox's
+    // bottom z = -10 at feet z = -100, standing (-100 + 128.9 = 28.9) overlaps while crouched
+    // (-100 + 79.918 = -20.082) stays clear beneath it.
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 600.0, -100.0])));
+    s.game.player.live_capsule = Some([22.0, 128.9 * 0.62]);
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 600.0, -100.0])));
+    s.game.player.live_capsule = None;
+
+    // Ordinary NPCs keep SetScale scaling (`0.5` halves radius to 11.0).
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(R_COME), at([600.0, 232.0, 0.0])));
+    s.game.extra.entry(FormId(R_COME)).or_default().scale = Some(0.5);
+    assert!(!trigger.holds_actor(&s.game, actor_place, FormId(R_COME), at([600.0, 232.0, 0.0])));
+    s.game.extra.get_mut(&FormId(R_COME)).unwrap().scale = None;
+
+    s.game.run_source("TriggerBox.SetPrimitiveBound Y 360", Default::default()).unwrap();
+    assert!(trigger.holds_actor(&s.game, actor_place, FormId(PLAYER), at([600.0, 232.0, 0.0])));
+    s.game.other.jip14.primitives.remove(&FormId(TRIGGER));
+    s.game.extra.get_mut(&FormId(PLAYER)).unwrap().scale = None;
+
+    // Shape 3 (collision plane) in JIP14 primitives must not act as a trigger box.
+    let marker_trig = Trigger::NearReference { reference: FormId(MARK_WAIT), radius: 0.0 };
+    assert!(!marker_trig.has_room(&s.game));
+    s.game.other.jip14.primitives.insert(FormId(MARK_WAIT), fnv_game::nvse_jip14::ScriptPrimitive { shape: 3, bounds: [500.0, 500.0, 500.0] });
+    assert!(!marker_trig.has_room(&s.game));
+    assert!(!marker_trig.holds_actor(&s.game, actor_place, FormId(PLAYER), at([200.0, 1000.0, 0.0])));
+    s.game.other.jip14.primitives.remove(&FormId(MARK_WAIT));
+
+    s.run(2.0);
+    assert_eq!(s.talks(), 0, "{:?}", s.events());
+    assert_eq!(s.agent(R_HOLD).talk, Some(Talking::Waiting));
+
+    // Stepping to y = 232 (18 units outside y = 250) overlaps the 22-unit capsule: mimic
+    // V22AngelaWilliamsTalkTriggerREF's OnTrigger DisablePlayerControls firing there.
+    s.player_to([600.0, 232.0, 0.0]);
+    s.game.player.controls_disabled = [true, true, true, false, false, false, false];
+    s.run(7.0);
+    assert_eq!(s.talks(), 1, "capsule grazed box, must greet: {:?}", s.events());
+    assert_eq!(s.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_HOLD)));
+    assert!(s.game.end_dialogue());
+    s.run(0.5);
+    assert_eq!(s.agent(R_HOLD).talk, Some(Talking::Done));
+
+    // Near-target case matching CampMCTermInt02 (4923, 136, 18241): HolderRef is already
+    // within activate distance (68 <= 256) at y = 900, and the player stands at y = 968
+    // (18 units outside the box's y = 950 face) with controls locked: must greet at once
+    // without logging AwaitsTrigger.
+    let mut near = sim(&f, R_HOLD, [600.0, 973.0, 0.0]);
+    near.run(1.0);
+    assert_eq!(near.talks(), 0);
+    assert!(near.events().iter().any(|e| matches!(e, AiEvent::AwaitsTrigger { .. })), "{:?}", near.events());
+    near.player_to([600.0, 968.0, 0.0]);
+    near.game.player.controls_disabled = [true, true, true, false, false, false, false];
+    near.run(1.0);
+    assert_eq!(near.talks(), 1, "near target grazing outer edge must greet immediately: {:?}", near.events());
+    assert_eq!(near.game.dialogue.as_ref().map(|c| c.actor), Some(FormId(R_HOLD)));
 }

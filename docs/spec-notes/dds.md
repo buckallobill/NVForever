@@ -83,6 +83,11 @@ which the original draws textured; refused, they drew white (#4488)].
   rows (only levels whose row is not already a multiple of four bytes differ) would hold
   more bytes than the layout needs; they are taken as trailing data (below) and the rows
   of such levels read skewed [hypothesis: no such file seen].
+- DXT3/DXT5 place eight alpha bytes before eight RGB bytes. Their RGB palette always
+  has four entries; DXT1 needs descending packed RGB565 endpoints for that palette
+  [documented: Microsoft Direct3D 9, "Opaque and 1-Bit Alpha Textures" and "Textures
+  with Alpha Channels"]. Swapping the endpoints swaps indices 0 with 1 and 2 with 3.
+  With equal endpoints all source RGB entries can be represented by DXT1 entry 0.
 - Cube maps (capabilities-2 value 0xFE00: cube map with all six faces [documented: MS
   DDS]) store six faces one after another, each a full mip chain. Six files are cube maps.
 - A volume texture is marked by capabilities-2 bit 0x200000 (`DDSCAPS2_VOLUME` [documented:

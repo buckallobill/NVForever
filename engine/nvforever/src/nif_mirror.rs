@@ -35,6 +35,7 @@ impl Plugin for NifMirrorPlugin {
         crate::nif_attachments::install(app);
         nvf_play::visual_root_cache::install(app);
         app.configure_sets(PostUpdate, MirrorSystems.before(BoneOverrideSystems::Record));
+        app.add_systems(Startup, enable_separate_player_models);
         app.add_systems(
             PostUpdate,
             (
@@ -47,6 +48,13 @@ impl Plugin for NifMirrorPlugin {
                 .in_set(MirrorSystems)
                 .before(TransformSystems::Propagate),
         );
+    }
+}
+
+/// Record the host setting before the first Update initializes or restores the runtime.
+fn enable_separate_player_models(script: Option<ResMut<ScriptState>>) {
+    if let Some(mut script) = script {
+        script.set_separate_player_models();
     }
 }
 
@@ -133,7 +141,7 @@ struct WatchedDrawn {
     stamp: Option<u64>,
     /// The watched references.
     seen: HashSet<u32>,
-    /// VisualRootCache::refs_revision when isual was taken.
+    /// VisualRootCache::refs_revision when visual was taken.
     cache_revision: Option<u64>,
     /// The watched references with a marked entity.
     visual: Vec<u32>,
@@ -1728,6 +1736,11 @@ fn mirror_game_impl(
                 }
                 published_models.remove(&(r.0, view));
                 game.scene.forget_model(r, view);
+                // No first-person rig will come (the body failed or has none, or this run
+                // draws no player body): what waits for it stops waiting (#7900).
+                if r == FormId::PLAYER_REF && view == ModelView::FirstPerson && rigs.1.as_deref().is_none_or(|p| p.first_person_built() == Some(false)) {
+                    game.scene.set_model_missing(r, view);
+                }
                 continue;
             };
             // A rig resource can outlive the root's drawable Transform query.
@@ -2684,5 +2697,21 @@ mod tests {
                 assert_eq!(index.root_of(0x4200_0000 + i, ModelView::Reference), None);
             }
         }).unwrap();
+    }
+
+    #[test]
+    fn enable_separate_player_models_system_sets_host_flag_before_runtime_init() {
+        let mut state = ScriptState::over_plugins(&[]);
+        state.rt = None;
+        assert!(!state.separate_player_models_enabled());
+
+        let mut app = App::new();
+        app.insert_resource(state).add_plugins(NifMirrorPlugin);
+        app.world_mut().run_schedule(Startup);
+
+        assert!(
+            app.world().resource::<ScriptState>().separate_player_models_enabled(),
+            "NifMirrorPlugin::enable_separate_player_models must record separate player models even while ScriptState::rt is None"
+        );
     }
 }

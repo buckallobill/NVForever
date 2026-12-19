@@ -57,10 +57,16 @@ pub use warnings::layer as warnings_layer;
 pub const CONSENT_VERSION: u32 = 1;
 /// How often the running session's summary is rewritten.
 pub const WRITE_EVERY: Duration = Duration::from_secs(60);
-/// A run log larger than this is cut to its first and last lines before it is sent (§3.1).
-const LOG_CAP_BYTES: usize = 2 * 1024 * 1024;
+/// A run log whose gzip is over the server's cap ([`upload::LOG_GZ_CAP`]) is cut to its
+/// first and last lines before it is sent (§3.1, #8617).
 const LOG_HEAD_LINES: usize = 500;
 const LOG_TAIL_LINES: usize = 5000;
+/// A line of a cut log longer than this is cut too [design: room for any line the engine
+/// writes; one runaway line cannot fill the part].
+const LOG_LINE_MAX: usize = 4096;
+/// A run log longer than this many times the cap is cut without first gzipping it whole
+/// [design: no log is expected to compress that far; it bounds the work on a huge log].
+const LOG_WHOLE_TRY_RATIO: usize = 16;
 
 /// Reports are on for this run: who to send as and where.
 #[derive(Debug, Clone, Resource)]
@@ -349,7 +355,8 @@ pub(crate) fn hand_destination(endpoint_env: Option<&str>, forced_off: Option<&s
 }
 
 /// Made by the release workflow (`.github/workflows/release.yml` sets it at build time).
-pub const OFFICIAL_BUILD: bool = option_env!("NVF_OFFICIAL_BUILD").is_some();
+/// The one check, shared with the overlays' build tag: `nvf_build::OFFICIAL` (#5092).
+pub const OFFICIAL_BUILD: bool = nvf_build::OFFICIAL;
 
 /// `NVF_REPORTS_PRODUCTION=1`: a local build may send to the project's server.
 fn production_allowed() -> bool {
@@ -605,13 +612,25 @@ fn base_summary(active: &Active, plugins: &[String], data: &Path, mo2: bool, now
         .and_then(|h| std::fs::read_to_string(h.config_file()).ok())
         .map(|t| settings_rows(&t))
         .unwrap_or_default();
+    #[cfg(not(target_os = "ios"))]
+    let cores = Some(sys.cpus().len()).filter(|&n| n > 0);
+    #[cfg(not(target_os = "ios"))]
+    let ram_gib = Some((sys.total_memory() as f64 / (1u64 << 30) as f64).round() as u64).filter(|&g| g > 0);
+    #[cfg(target_os = "android")]
+    let (cores, ram_gib) = android_summary_hardware(
+        cores,
+        ram_gib,
+        || std::thread::available_parallelism().ok().map(usize::from),
+        crate::memory_budget::read_total_ram_mb,
+    );
     Summary {
         install_id: active.install_id.clone(),
         session_id: new_uuid(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        commit: option_env!("NVF_GIT_COMMIT").map(str::to_string),
+        commit: nvf_build::commit().map(str::to_string),
         profile: if cfg!(debug_assertions) { "dev" } else { "release" },
         dirty: None,
+        nightly: (nvf_build::channel() == nvf_build::Channel::Nightly).then(|| nvf_build::build_id().unwrap_or_default().to_string()),
         start_utc: iso_minute(now),
         #[cfg(not(target_os = "ios"))]
         os: System::name(),
@@ -620,14 +639,33 @@ fn base_summary(active: &Active, plugins: &[String], data: &Path, mo2: bool, now
         #[cfg(not(target_os = "ios"))]
         cpu: sys.cpus().first().map(|c| c.brand().trim().to_string()).filter(|s| !s.is_empty()),
         #[cfg(not(target_os = "ios"))]
-        cores: Some(sys.cpus().len()).filter(|&n| n > 0),
+        cores,
         #[cfg(not(target_os = "ios"))]
-        ram_gib: Some((sys.total_memory() as f64 / (1u64 << 30) as f64).round() as u64).filter(|&g| g > 0),
+        ram_gib,
         settings,
         plugins: plugins.iter().map(|p| (p.clone(), fnv_install::child_ci(data, p).and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len()), None)).collect(),
         mo2,
         ..Default::default()
     }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn android_summary_hardware(
+    cores: Option<usize>,
+    ram_gib: Option<u64>,
+    parallelism: impl FnOnce() -> Option<usize>,
+    total_ram_mb: impl FnOnce() -> Option<u64>,
+) -> (Option<usize>, Option<u64>) {
+    let ram_gib = ram_gib.or_else(|| total_ram_mb().map(|mb| ((mb as f64 / 1024.0).round() as u64).max(1)));
+    (cores.or_else(parallelism), ram_gib)
+}
+
+#[cfg(test)]
+#[test]
+fn android_summary_fills_only_missing_hardware_fields() {
+    assert_eq!(android_summary_hardware(None, None, || Some(8), || Some(7550)), (Some(8), Some(7)));
+    assert_eq!(android_summary_hardware(Some(8), Some(7), || panic!("cores already read"), || panic!("RAM already read")), (Some(8), Some(7)));
+    assert_eq!(android_summary_hardware(None, None, || None, || None), (None, None));
 }
 
 /// The plugins' CRC32s (§3.1 `load_order`), in load order, once [`spawn_plugin_crcs`] has
@@ -856,6 +894,7 @@ fn refresh_snapshot(
     sim: Option<ResMut<nvf_play::sim::SimState>>,
     streamer: Option<Res<crate::world::Streamer>>,
     memory: Option<Res<crate::memory_budget::MemoryBudget>>,
+    combat: Option<Res<nvf_play::combat::Combat>>,
 ) {
     let now = real.elapsed_secs_f64();
     if now - *last < snapshot::EVERY_SECS && !form::snapshot_now() {
@@ -873,8 +912,10 @@ fn refresh_snapshot(
         "vram_use_mb": memory.as_ref().and_then(|m| m.vram_use_mb),
         "ram_share": memory.as_ref().and_then(|m| m.ram_share),
     });
+    // The DT the Pip-Boy shows (#7995), worked out before the world is lent to the snapshot.
+    let dt = combat.as_deref().map(|c| nvf_play::combat::shown_dt(c, Some(&mut *script), &mut sim, fnv_sim::FormId::PLAYER_REF));
     let Some(rt) = script.rt.as_mut() else { return };
-    let v = nvf_play::script::with_world(rt, &mut sim, |rt| snapshot::build(&mut rt.game, &defaults, cells, memory));
+    let v = nvf_play::script::with_world(rt, &mut sim, |rt| snapshot::build(&mut rt.game, &defaults, dt, cells, memory));
     snapshot::keep(v);
 }
 
@@ -1151,13 +1192,13 @@ pub fn finish_earlier(summary: &Path, logs: &Path) -> Option<upload::Pending> {
     let rec_part = dir.join(format!("{stem}.recorder.jsonl.gz"));
     if !rec_part.exists() {
         if let Some(text) = find("recorder-", ".jsonl").and_then(|r| std::fs::read_to_string(r).ok()) {
-            let _ = std::fs::write(&rec_part, upload::gzip(text.as_bytes()));
+            let _ = std::fs::write(&rec_part, upload::gzip_tail_within(&text, upload::RECORDER_GZ_CAP));
         }
     }
     let log_part = dir.join(format!("{stem}.log.gz"));
     if !log_part.exists() {
         if let Some(text) = find("nvforever-", ".log").and_then(|l| std::fs::read_to_string(l).ok()) {
-            let _ = std::fs::write(&log_part, upload::gzip(cut_log(&redact(&text)).as_bytes()));
+            let _ = std::fs::write(&log_part, log_part_gz(&redact(&text), upload::LOG_GZ_CAP));
         }
     }
     let names: Vec<String> = std::fs::read_dir(dir).map(|r| r.flatten().filter_map(|e| e.file_name().into_string().ok()).collect()).unwrap_or_default();
@@ -1237,16 +1278,58 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-/// A run log within the cap (§3.1): whole when small, else its first and last lines.
-fn cut_log(text: &str) -> std::borrow::Cow<'_, str> {
-    // Logs compress about 10:1; the cap is on the compressed size.
-    if text.len() <= LOG_CAP_BYTES * 8 {
-        return std::borrow::Cow::Borrowed(text);
+/// A run log's part, gzipped within `cap` (§3.1, #8617): whole when its gzip fits, else its
+/// first [`LOG_HEAD_LINES`] and last [`LOG_TAIL_LINES`] lines, each at most [`LOG_LINE_MAX`]
+/// bytes, with fewer last lines (then fewer first ones) until the gzip fits. The cap is on the
+/// compressed size, so that is what is checked: how far a log compresses depends on it.
+fn log_part_gz(text: &str, cap: usize) -> Vec<u8> {
+    if text.len() <= cap.saturating_mul(LOG_WHOLE_TRY_RATIO) {
+        let whole = upload::gzip(text.as_bytes());
+        if whole.len() <= cap {
+            return whole;
+        }
     }
+    let (mut head, mut tail) = (LOG_HEAD_LINES, LOG_TAIL_LINES);
+    loop {
+        let gz = upload::gzip(cut_log(text, head, tail).as_bytes());
+        if gz.len() <= cap || (head == 0 && tail == 0) {
+            return gz;
+        }
+        if tail > 0 {
+            tail /= 2;
+        } else {
+            head /= 2;
+        }
+    }
+}
+
+/// `text`'s first `head` and last `tail` lines, each cut to [`LOG_LINE_MAX`] bytes, with a
+/// line saying how many were left out between them.
+fn cut_log(text: &str, head: usize, tail: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let head = &lines[..LOG_HEAD_LINES.min(lines.len())];
-    let tail = &lines[lines.len().saturating_sub(LOG_TAIL_LINES).max(head.len())..];
-    std::borrow::Cow::Owned(format!("{}\n[nvforever: {} lines left out]\n{}\n", head.join("\n"), lines.len() - head.len() - tail.len(), tail.join("\n")))
+    let head = &lines[..head.min(lines.len())];
+    let tail = &lines[lines.len().saturating_sub(tail).max(head.len())..];
+    let short = |l: &&str| -> String {
+        if l.len() <= LOG_LINE_MAX {
+            return l.to_string();
+        }
+        let mut end = LOG_LINE_MAX;
+        while !l.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{} [nvforever: {} bytes left out]", &l[..end], l.len() - end)
+    };
+    let mut out = String::new();
+    for l in head {
+        out += &short(l);
+        out.push('\n');
+    }
+    out += &format!("[nvforever: {} lines left out]\n", lines.len() - head.len() - tail.len());
+    for l in tail {
+        out += &short(l);
+        out.push('\n');
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1356,12 +1439,64 @@ Path=x
         assert_eq!(gpu_vendor(0x1234), "other");
     }
 
+    fn gunzip(gz: &[u8]) -> String {
+        use std::io::Read;
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(gz).read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// Made-up text that compresses poorly: hex of a simple generator's numbers.
+    fn noise(lines: usize, width: usize, seed: u64) -> String {
+        let mut x = seed;
+        let mut out = String::new();
+        for i in 0..lines {
+            out += &format!("line {i} ");
+            while !out.len().is_multiple_of(width) {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out += &format!("{:x}", x & 0xf);
+            }
+            out.push('\n');
+        }
+        out
+    }
+
     #[test]
     fn a_long_log_keeps_its_head_and_tail() {
         let text: String = (0..200_000).map(|i| format!("line {i} {}\n", "x".repeat(100))).collect();
-        let cut = cut_log(&text);
-        assert!(cut.starts_with("line 0 ") && cut.contains("line 199999 ") && cut.contains("lines left out"));
-        assert_eq!(cut_log("short\n"), "short\n");
+        let cut = cut_log(&text, LOG_HEAD_LINES, LOG_TAIL_LINES);
+        assert!(cut.starts_with("line 0 ") && cut.contains("line 199999 ") && cut.contains("194500 lines left out"));
+        // A small log goes whole.
+        assert_eq!(gunzip(&log_part_gz("short\n", crate::reports::upload::LOG_GZ_CAP)), "short\n");
+    }
+
+    #[test]
+    fn a_poorly_compressing_log_is_cut_under_the_compressed_cap() {
+        use crate::reports::upload::LOG_GZ_CAP;
+        // About 12 MiB of hex: under the old raw bound (16 MiB) and far over 2 MiB gzipped.
+        let text = noise(100_000, 128, 0x9e37_79b9_7f4a_7c15);
+        assert!(crate::reports::upload::gzip(text.as_bytes()).len() > LOG_GZ_CAP);
+        let gz = log_part_gz(&text, LOG_GZ_CAP);
+        assert!(gz.len() <= LOG_GZ_CAP, "{}", gz.len());
+        let cut = gunzip(&gz);
+        assert!(cut.starts_with("line 0 ") && cut.contains("lines left out") && cut.trim_end().lines().last().unwrap().starts_with("line 99999 "));
+    }
+
+    #[test]
+    fn long_lines_and_a_small_cap_still_fit() {
+        // Lines far longer than LOG_LINE_MAX, a cap even the cut head and tail are over.
+        let text = noise(300, 64 * 1024, 7);
+        let cap = 64 * 1024;
+        let gz = log_part_gz(&text, cap);
+        assert!(gz.len() <= cap, "{}", gz.len());
+        let cut = gunzip(&gz);
+        assert!(cut.contains("bytes left out") && cut.contains("lines left out"));
+        assert!(cut.lines().all(|l| l.len() <= LOG_LINE_MAX + 64), "a line over the line cap");
+        // A line cut inside a multi-byte character stays valid text.
+        let wide = "é".repeat(LOG_LINE_MAX);
+        assert!(cut_log(&wide, 1, 0).starts_with("éé"));
     }
 
     #[test]

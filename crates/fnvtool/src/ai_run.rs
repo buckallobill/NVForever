@@ -38,7 +38,7 @@ pub struct RunArgs {
 /// The facts for [`RunArgs::furniture_facts`], from the archives of the load order and
 /// the NIF schema beside `--schema`: the same as the game builds.
 pub fn furniture_facts(lo: &LoadOrder, schema: &Schema, w: &crate::WorldArgs) -> Option<Arc<fnv_actor::furniture_facts::AssetFacts>> {
-    let vfs = fnv_vfs::Vfs::open_for_plugins(&w.lo.data_dir, &w.lo.plugins).ok()?;
+    let vfs = fnv_vfs::Vfs::open_for_plugins(&w.lo.data_dir, &w.lo.resolved().ok()?).ok()?;
     let nif = fnv_nif::Schema::load_dir(&w.schema.parent()?.join("nif")).ok()?;
     let mut issues = fnv_sim::extract::Issues::default();
     let bases = fnv_actor::furniture::furniture(lo, schema, &mut issues);
@@ -505,7 +505,7 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
             let Some(def) = data.package_defs.get(&p).filter(|_| seen.insert(p)) else { continue };
             pairs += 1;
             let ty = def.ty.name().to_string();
-            if def.uses_linked_ref() && placed.linked.is_none() {
+            if def.needs_linked_ref() && placed.linked.is_none() {
                 // Not a failure: the choice never takes such a package (packages.md §4).
                 *verdicts.entry("never chosen: needs a linked reference the actor lacks".into()).or_default() += 1;
                 *by_type.entry(ty).or_default().entry("never chosen (no linked reference)".into()).or_default() += 1;

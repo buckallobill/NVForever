@@ -81,7 +81,10 @@ struct Slot {
 /// Find the drawn shapes named `name` (lower case) below `root`.
 fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&ShapeName>, out: &mut Vec<Entity>) {
     let mut stack = vec![root];
+    let mut visited = 0u64;
+    let before = out.len();
     while let Some(e) = stack.pop() {
+        visited += 1;
         if names.get(e).is_ok_and(|n| n.0 == name) {
             out.push(e);
         }
@@ -89,6 +92,10 @@ fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&Sh
             stack.extend(c.iter());
         }
     }
+    use crate::anim_probe::{add, K};
+    add(K::MatSearches, 1);
+    add(K::MatVisited, visited);
+    add(K::MatMisses, (out.len() == before) as u64);
 }
 
 /// A driven shape: what it wears, what its model stores, and whether it is drawn
@@ -130,6 +137,13 @@ impl Posing<'_, '_> {
     /// that `am` tracks, finding newly named ones (every frame for names not found yet,
     /// now and then for all: a weapon drawn or put on since).
     fn pose(&mut self, actor: Entity, am: &mut ActorMaterials, values: &[(&str, MaterialTarget, [f32; 3], f32)], look_again: bool) {
+        {
+            use crate::anim_probe::{add, K};
+            add(K::MatPoses, 1);
+            add(K::MatLookAgain, look_again as u64);
+            add(K::MatNames, values.len() as u64);
+            add(K::MatNameBytes, values.iter().map(|(s, ..)| s.len() as u64).sum());
+        }
         for (shape, ..) in values {
             let shape = shape.to_ascii_lowercase();
             if !am.searched.contains(&shape) {

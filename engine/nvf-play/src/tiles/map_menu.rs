@@ -816,7 +816,7 @@ fn map_picture_piece(ui: &Ui, clip: &str, picture: &str) -> Option<Piece> {
         Some(atlas) => Source::Index(atlas),
         None => Source::Own,
     };
-    Some(Piece { tile: parent, look: Look::Picture { name, source, fit: Fit::Stretch }, rect, clip: Some(cut), colour: [r, g, bl, alpha], depth, tex: None, turn: None, crop: None })
+    Some(Piece { tile: parent, look: Look::Picture { name, source, fit: Fit::Stretch }, rect, clip: Some(cut), colour: [r, g, bl, alpha], depth, tex: None, turn: None, crop: None, head: false })
 }
 
 /// Whether `tile` is one of the maps' location icons (a [`MARKER_ROW`] row, World Map and Local
@@ -977,6 +977,7 @@ fn map_companion_pieces(ui: &Ui, s: &WorldShown) -> Vec<Piece> {
                 tex: None,
                 turn: None,
                 crop: None,
+                head: false,
             }
         })
         .collect()
@@ -1536,7 +1537,10 @@ pub fn usable(ui: &Ui, menu: TileId, w: &Written, tab: usize, pieces: &[Piece]) 
         _ => None,
     };
     let map = match world {
-        Some(s) => Some((world_shows(ui, s, pieces)?, hint_boxes(ui))),
+        Some(s) => {
+            let window = world_shows(ui, s, pieces)?;
+            Some((window, hint_boxes(ui, window, &w.tabs)))
+        }
         None => None,
     };
     Ok(Checked { rows: rows.len(), rows_in_clip, hit_tests: wanted.len() + optional.len(), pane, missed, wave, map })
@@ -1579,15 +1583,47 @@ fn shown_box(ui: &Ui, t: TileId) -> Option<Rect> {
     items.iter().filter(|i| i.visible && i.rect.width > 0.0 && i.rect.height > 0.0).map(|i| rect(&i.rect)).reduce(|a, b| a.union(b))
 }
 
-/// The hints that show and take the pointer, by their boxes as laid out (canvas units): the
-/// pointer over one is the hint's, never the map's (`data::on_button`).
-fn hint_boxes(ui: &Ui) -> Vec<Rect> {
-    BUTTONS
+/// A tile's full clickable footprint (canvas units): its own `(origin, width, height)` when
+/// positive (covering a `hotrect`'s clickable padding even when its hover box is hidden),
+/// unioned with [`shown_box`] so protruding children (such as button labels) are included too.
+fn control_box(ui: &Ui, t: TileId) -> Option<Rect> {
+    let own = {
+        let (w, h) = (num(ui, t, "width"), num(ui, t, "height"));
+        if w > 0.0 && h > 0.0 {
+            let (x, y) = origin(ui, t);
+            Some(Rect::new(x as f32, y as f32, (x + w) as f32, (y + h) as f32))
+        } else {
+            None
+        }
+    };
+    let children = shown_box(ui, t);
+    match (own, children) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The hints (and any interactive tab buttons overlapping `window`) that show and take the
+/// pointer, by their boxes as laid out (canvas units): the pointer over one belongs to that
+/// control, never to the map behind it (`data::on_button`) [design]. Existing `BUTTONS` hints
+/// keep their exact `visible` + `target` filtering and `shown_box` bounds unchanged. On stock
+/// XML `MM_Tabline` sits below the map clip window, so only `BUTTONS` are published; mods such as
+/// Vanilla UI Plus extend the map clip window behind `MM_Tabline`, so visible interactive
+/// (`target`) tab controls intersecting `window` are appended to stop tab clicks leaking through
+/// to marker placement.
+fn hint_boxes(ui: &Ui, window: Rect, tabs: &[RowTile<usize>]) -> Vec<Rect> {
+    let buttons = BUTTONS
         .iter()
         .filter_map(|(name, _)| resolve_tile(ui, &button_path(name)))
         .filter(|&b| ui.tile(b).get("visible").is_some_and(Value::truthy) && ui.tile(b).get("target").is_some_and(Value::truthy))
-        .filter_map(|b| shown_box(ui, b))
-        .collect()
+        .filter_map(|b| shown_box(ui, b));
+    let tab_rects = tabs
+        .iter()
+        .map(|row| row.tile)
+        .filter(|&t| shown_up(ui, t) && ui.tile(t).get("target").is_some_and(Value::truthy))
+        .filter_map(|t| control_box(ui, t))
+        .filter(|r| !r.intersect(window).is_empty());
+    buttons.chain(tab_rects).collect()
 }
 
 /// Whether the World Map shows what it stands for, and its window (canvas units): the window laid
@@ -2589,9 +2625,15 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
                 data.push_act(act);
             }
             DataTile::Tab(i) => {
+                if by_pointer {
+                    data.cancel_map_click();
+                }
                 out.tabs.write(PipBoyInput::Tab(i));
             }
             DataTile::Button(slot) => {
+                if by_pointer {
+                    data.cancel_map_click();
+                }
                 if let Some((_, kind)) = hints.iter().find(|(s, _)| *s == slot) {
                     data.push_act(Act::Button(*kind));
                 }
@@ -2895,7 +2937,7 @@ mod tests {
     }
 
     fn x_hint() -> HintShown {
-        HintShown { slot: Slot::X, kind: ButtonKind::ShowLocation, word: "Look There".into(), key: "[X]".into(), dim: false }
+        HintShown { slot: Slot::X, kind: ButtonKind::ShowLocation, word: "Look There".into(), key: "X)".into(), dim: false }
     }
 
     /// Quests `n` of them, the first active and the last done, `sel` selected and boxed, with `objectives`
@@ -2976,12 +3018,12 @@ mod tests {
         assert_eq!((at(&ui, &button_path("MM_ButtonA"), "visible"), at(&ui, &button_path("MM_ButtonY"), "visible")), (0.0, 0.0));
         let x = button_path("MM_ButtonX");
         assert_eq!((at(&ui, &x, "visible"), at(&ui, &x, "target")), (1.0, 1.0));
-        assert_eq!((words(&ui, &x, "string"), words(&ui, &x, "_PCButtonText")), ("Look There".to_string(), "[X]".to_string()));
+        assert_eq!((words(&ui, &x, "string"), words(&ui, &x, "_PCButtonText")), ("Look There".to_string(), "X)".to_string()));
         // Measured and checked: three rows whole, the objectives' window from what clips them.
         assert_eq!((t.written.counted.rows, t.written.counted.rows_in_clip), (3, 3));
         let pane = t.written.counted.pane.expect("the objectives' window");
         assert_eq!((pane.min.x, pane.min.y, pane.width(), pane.height()), (490.0, 240.0, 380.0, 200.0));
-        assert!(describe(&t.written).contains("tab quests, 3 rows, \"Quest 1\" selected, 2 objectives, hints: X Look There [X]"), "{}", describe(&t.written));
+        assert!(describe(&t.written).contains("tab quests, 3 rows, \"Quest 1\" selected, 2 objectives, hints: X Look There X)"), "{}", describe(&t.written));
     }
 
     #[test]
@@ -3041,7 +3083,7 @@ mod tests {
         // A controller's set: A then X, whatever their order; a dim hint is no target.
         let (mut ui, mut t) = (tree(), MapTiles::default());
         let mut s = shown(2, 1, 0);
-        s.hints = vec![x_hint(), HintShown { slot: Slot::A, kind: ButtonKind::MakeActive, word: "Pick".into(), key: "[A]".into(), dim: true }];
+        s.hints = vec![x_hint(), HintShown { slot: Slot::A, kind: ButtonKind::MakeActive, word: "Pick".into(), key: "A)".into(), dim: true }];
         run(&mut ui, Some(s), &mut t).unwrap();
         let a = button_path("MM_ButtonA");
         assert_eq!((at(&ui, &a, "visible"), at(&ui, &a, "target"), words(&ui, &a, "string")), (1.0, 0.0, "Pick".to_string()));
@@ -3129,7 +3171,7 @@ mod tests {
             rows: (0..n).map(|i| RowShown { key: 500 + i as u32, text: format!("Item {i}"), filled: false, done: list == ListKind::Challenges && i == 1 }).collect(),
             selected: (n > 0).then_some(sel),
             pane,
-            hints: vec![hint(Slot::X, ButtonKind::NotesFilter, "Fewer", "[X]"), hint(Slot::Y, ButtonKind::Challenges, "Feats", "[R]")],
+            hints: vec![hint(Slot::X, ButtonKind::NotesFilter, "Fewer", "X)"), hint(Slot::Y, ButtonKind::Challenges, "Feats", "R)")],
             ..shown(0, 0, 0)
         }
     }
@@ -3168,8 +3210,8 @@ mod tests {
         assert_eq!((pane.min.x, pane.min.y, pane.width(), pane.height()), (500.0, 245.0, 360.0, 150.0));
         // The hints: the filter on X, the challenges toggle on Y.
         assert_eq!((words(&ui, &button_path("MM_ButtonX"), "string"), words(&ui, &button_path("MM_ButtonY"), "string")), ("Fewer".to_string(), "Feats".to_string()));
-        assert_eq!(words(&ui, &button_path("MM_ButtonY"), "_PCButtonText"), "[R]");
-        assert!(describe(&t.written).contains("tab misc notes, 3 rows, \"Item 1\" selected, text, hints: X Fewer [X], Y Feats [R]"), "{}", describe(&t.written));
+        assert_eq!(words(&ui, &button_path("MM_ButtonY"), "_PCButtonText"), "R)");
+        assert!(describe(&t.written).contains("tab misc notes, 3 rows, \"Item 1\" selected, text, hints: X Fewer X), Y Feats R)"), "{}", describe(&t.written));
         // Further than it can go: held at its end; a page and the wheel are the pane's (data).
         s.pane_first = 500.0;
         run(&mut ui, Some(s), &mut t).unwrap();
@@ -4230,7 +4272,7 @@ mod tests {
 
     #[test]
     fn the_prepared_page_is_read_as_the_tile_page_writes_it() {
-        let hint = |kind, word: &'static str, dim| data::Button { hint: Hint::new(word, "[K]".into(), dim), kind };
+        let hint = |kind, word: &'static str, dim| data::Button { hint: Hint::new(word, "K)".into(), dim), kind };
         let row = |text: &str, mark, done| data::Row { text: text.into(), mark, done };
         let view = data::View {
             tab: data::QUESTS,
@@ -4667,5 +4709,101 @@ mod tests {
         check(50.0, 570.0, true, None, bottom);
         check(20.0, 600.0, true, Some(HEADLINE_RECT), bottom);
         check(20.0, 600.0, true, Some(TABLINE), top);
+    }
+
+    #[test]
+    fn map_tab_buttons_are_excluded_from_overlapping_map_clicks() {
+        let mut ui = tree_changed(with_world);
+        // Extend the World Map clip window behind MM_Tabline (as UI mods like Vanilla UI Plus do).
+        let world_clip = ui.find_tile(WORLD_CLIP).unwrap();
+        let tabline = resolve_tile(&ui, TABLINE).unwrap();
+        let clip_origin = origin(&ui, world_clip);
+        let tab_origin = origin(&ui, tabline);
+        let tab_height = num(&ui, tabline, "height").max(60.0);
+        let extended_height = (tab_origin.1 - clip_origin.1) + tab_height;
+        ui.write_changed(world_clip, "height", Value::Num(extended_height));
+        ui.update();
+
+        let mut t = MapTiles::default();
+        run(&mut ui, Some(world(1.0, [0.5, 0.5], Vec::new())), &mut t).unwrap();
+
+        let (window, rects) = t.written.counted.map.clone().expect("world map layout published");
+        let world_tab_tile = t.written.tabs[data::WORLD].tile;
+        let world_tab_box = control_box(&ui, world_tab_tile).expect("world tab box");
+        let tab_center = world_tab_box.center();
+
+        assert!(window.contains(tab_center), "extended map clip window overlaps MM_Tabline");
+        assert!(
+            rects.iter().any(|r| r.contains(tab_center)),
+            "published control rects must cover visible interactive World Map tab button"
+        );
+        // Open map canvas well above the tab line remains clickable and draggable.
+        let canvas_spot = Vec2::new(window.center().x, window.min.y + 40.0);
+        assert!(window.contains(canvas_spot));
+        assert!(
+            !rects.iter().any(|r| r.contains(canvas_spot)),
+            "open map canvas must not be blocked by tab or button rects"
+        );
+    }
+
+    #[test]
+    fn hint_buttons_preserve_original_shown_box_bounds() {
+        let mut ui = tree_changed(|x| {
+            // Make MM_ButtonX a hotrect with wider own dimensions than its rendered child text
+            // so control_box exceeds shown_box; BUTTONS must keep exact shown_box bounds.
+            with_world(x).replace(
+                r#"<image name="MM_ButtonX"><y>40</y><width>150</width><height>30</height><target>&true;</target><text name="button_text"><string><copy src="parent()" trait="string"/></string></text></image>"#,
+                r#"<hotrect name="MM_ButtonX"><y>40</y><width>400</width><height>200</height><target>&true;</target><text name="button_text"><width>80</width><height>20</height><string><copy src="parent()" trait="string"/></string></text></hotrect>"#,
+            )
+        });
+        let mut t = MapTiles::default();
+        run(&mut ui, Some(world(1.0, [0.5, 0.5], Vec::new())), &mut t).unwrap();
+
+        let button_x = resolve_tile(&ui, &button_path("MM_ButtonX")).unwrap();
+        let expected_shown = shown_box(&ui, button_x).expect("MM_ButtonX shown_box");
+        let expanded_control = control_box(&ui, button_x).expect("MM_ButtonX control_box");
+        assert!(
+            expanded_control.width() > expected_shown.width(),
+            "test fixture requires control_box to exceed shown_box"
+        );
+
+        let (_, rects) = t.written.counted.map.clone().expect("world map layout published");
+        assert_eq!(rects, vec![expected_shown], "BUTTONS hints must preserve exact shown_box bounds");
+    }
+
+    #[test]
+    fn non_interactive_overlapping_tab_does_not_suppress_map_input() {
+        let mut ui = tree_changed(with_world);
+        let world_clip = ui.find_tile(WORLD_CLIP).unwrap();
+        let tabline = resolve_tile(&ui, TABLINE).unwrap();
+        let clip_origin = origin(&ui, world_clip);
+        let tab_origin = origin(&ui, tabline);
+        let tab_height = num(&ui, tabline, "height").max(60.0);
+        ui.write_changed(world_clip, "height", Value::Num((tab_origin.1 - clip_origin.1) + tab_height));
+        ui.update();
+
+        let mut t = MapTiles::default();
+        run(&mut ui, Some(world(1.0, [0.5, 0.5], Vec::new())), &mut t).unwrap();
+
+        let world_tab_tile = t.written.tabs[data::WORLD].tile;
+        // Make the World Map tab visible but non-interactive (`target = false`).
+        ui.write_changed(world_tab_tile, "target", Value::Num(0.0));
+        ui.update();
+
+        let (window, _) = t.written.counted.map.clone().expect("world map layout published");
+        let rects = hint_boxes(&ui, window, &t.written.tabs);
+        let world_tab_box = control_box(&ui, world_tab_tile).expect("world tab box");
+        let tab_center = world_tab_box.center();
+        assert!(window.contains(tab_center), "tab still intersects the active map clip window");
+        assert!(
+            !rects.iter().any(|r| r.contains(tab_center)),
+            "visible non-interactive tab (target=false) must not suppress map input"
+        );
+        // Other visible interactive tabs intersecting window remain excluded.
+        let local_tab_box = control_box(&ui, t.written.tabs[data::LOCAL].tile).expect("local tab box");
+        assert!(
+            rects.iter().any(|r| r.contains(local_tab_box.center())),
+            "interactive sibling tab intersecting window must remain excluded"
+        );
     }
 }

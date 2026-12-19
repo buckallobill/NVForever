@@ -26,7 +26,13 @@ pub fn var(name: &str) -> Option<String> {
 
 /// A finite tuning value within the aid's range. Invalid inputs keep its default.
 pub(crate) fn bounded(name: &str, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
-    let Some(text) = var(name) else { return default };
+    bounded_text(name, var(name).as_deref(), default, range)
+}
+
+/// [`bounded`] of the aid's text as given (none: unset), for a caller that reads its variables
+/// through a function of its own (the tests give theirs).
+pub(crate) fn bounded_text(name: &str, text: Option<&str>, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
+    let Some(text) = text else { return default };
     if let Some(value) = text.trim().parse::<f32>().ok().filter(|n| range.contains(n)) {
         return value;
     }
@@ -49,12 +55,16 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
 
 #[cfg(test)]
 mod tests {
-    /// The volumetric medium's and its sources' aids, and the bounce light's (the made volume, the
-    /// collected room), come through this module alone.
+    /// The volumetric medium's and its sources' aids, the bounce light's (the made volume, the
+    /// collected room) and the archetype clouds' (`NVF_CLOUD_LAB`, `NVF_PLAY_DEBUG_CLOUD_DAY`,
+    /// `NVF_PLAY_DEBUG_CLOUD_HEIGHT`), come through this module alone.
     #[test]
     fn the_volumetric_aids_read_the_environment_here_only() {
         let read = ["env", "::var"].concat();
         for (name, text) in [
+            ("cloud_archetypes.rs", include_str!("cloud_archetypes.rs")),
+            ("cloud_ground_carve.rs", include_str!("cloud_ground_carve.rs")),
+            ("cloud_height.rs", include_str!("cloud_height.rs")),
             ("medium.rs", include_str!("medium.rs")),
             ("medium_air.rs", include_str!("medium_air.rs")),
             ("medium_air_compose.rs", include_str!("medium_air_compose.rs")),
@@ -74,6 +84,9 @@ mod tests {
             ("rt_settings.rs", include_str!("rt_settings.rs")),
             ("rt_shadows.rs", include_str!("rt_shadows.rs")),
             ("solid_cores.rs", include_str!("solid_cores.rs")),
+            ("surface_buffer.rs", include_str!("surface_buffer.rs")),
+            ("surface_buffer/reflect.rs", include_str!("surface_buffer/reflect.rs")),
+            ("surface_buffer/view.rs", include_str!("surface_buffer/view.rs")),
             ("volumetric_clouds.rs", include_str!("volumetric_clouds.rs")),
             ("volumetric_clouds_light.rs", include_str!("volumetric_clouds_light.rs")),
             ("volumetric_clouds_lightvol.rs", include_str!("volumetric_clouds_lightvol.rs")),
@@ -84,5 +97,18 @@ mod tests {
         }
         assert!(!include_str!("sky.rs").contains(&[&read, "(\"NVF_PLAY_DEBUG_FAIR_SUN"].concat()));
         assert!(!include_str!("cloud_shadows.rs").contains(&[&read, "(\"NVF_PLAY_DEBUG_CLOUD_SHADOWS_SOURCE"].concat()));
+        // The Physical sky's dawn and dusk steps (#8403, `NVF_PLAY_DEBUG_SKY_STEPS`, read once in
+        // sky.rs `SkyStepsAid::get`): neither the file that reads it nor the files whose terms it
+        // switches look at the environment themselves (cloud_archetypes.rs reads its preview
+        // export folder directly, so only the aid's own name is checked there).
+        for (name, text) in [
+            ("sky.rs", include_str!("sky.rs")),
+            ("atmo_luts.rs", include_str!("atmo_luts.rs")),
+            ("physical_aerial.rs", include_str!("physical_aerial.rs")),
+        ] {
+            assert!(!text.contains(&read), "{name}: use crate::dev_aids::var");
+        }
+        assert!(!include_str!("cloud_archetypes.rs").contains(&[&read, "(\"NVF_PLAY_DEBUG_SKY_STEPS"].concat()));
+        assert!(include_str!("sky.rs").contains("crate::dev_aids::var(SKY_STEPS_AID)"), "the aid comes through this module");
     }
 }

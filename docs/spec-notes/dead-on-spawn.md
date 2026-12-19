@@ -66,6 +66,26 @@ dead actor searches it (`nvf_play::activate`).
   and then it starts awake (physics.md §4.3, #2753).
 - Corpses whose base respawns come back alive after three days away (§4).
 
+### 3.1 Plugins added to a game under way [2026-12-13, issue #7984]
+
+- [observed: player report R-HDT5NY6W, 0.9.2] Lonesome Road's General Martin Retslaf
+  (ACHR 0x0100D1A5, NPC_ `NVDLC04DeadGeneral`, Base Health 0 [documented:
+  LonesomeRoad.esm]) stood alive and greeted the player; laid out only at New Game, he
+  stays alive in a game the add-on joined later [hypothesis: the report's log does not
+  show the load].
+- [hypothesis] The original spawns a Base-Health-0 actor as a corpse whenever it is first
+  built (§1), so an add-on's corpses lie dead in a game it was added to later.
+- In NVForever [design]: a load lays out, as `Game::new_game` does, every placed corpse
+  the save does not know: not in the save's record of laid-out corpses
+  (`GameSnapshot::corpses_laid_out`) and without run-time state of its own (`RefExtra`;
+  a save from before the record keeps its new game's corpses only there). Dead, no
+  killer, no OnDeath, no count in GetDeadCount, its death item owed. Every placed corpse
+  is in the record afterwards, so none is laid out twice: one a cell reset brought back
+  alive (§4) stays alive across loads. In a save from before the record, such a
+  respawned corpse has no state left and is laid out dead once more on its first load
+  [design: the save cannot tell it from an added one]. The load logs
+  `load: laid out N placed corpses the save did not know`.
+
 ## 4. Cell resets: Respawn [2026-10-12]
 
 Code: `crates/fnv-game/src/respawn.rs` (from `Game::set_loaded`),
@@ -187,8 +207,11 @@ What the records hold [observed: `fnvtool esm decode`, FalloutNV.esm]:
   same).
 - #3139's attached log does not show a placeholder at work: its Caution came from two
   ravens (`VCrTier0Raven` 0x0016177A and 0x0016177D, in the same faction, Unaggressive)
-  in a combat state carried over in the save ("Lost → Combat"), a separate cause not
-  fixed here [observed: the issue's log]. The placeholder OnLoads in it ran on
+  in a combat state carried over in the save ("Lost → Combat") [observed: the issue's
+  log]. Since #3139 the sneak word and the level-up gate count a searcher only while it
+  would attack the player, is enabled and has its AI running (hud.md §9); the ravens'
+  carried-over search counts while their rule makes them hostile to the player (a
+  grudge, an order) and no longer once it does not [design]. The placeholder OnLoads in it ran on
   references already dead. The name the player gives ("vControlOblivionChanceSpawns") is
   most likely the placeholder's Editor ID [hypothesis].
 - What a ghost does is unchanged: nobody attacks or detects it as an enemy, and it may

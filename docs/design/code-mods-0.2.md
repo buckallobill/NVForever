@@ -74,9 +74,13 @@ import checks, and per-store guards.
   token because every call can affect only layers or handles already owned by the caller's
   store. Both reject execution inside a hook (`ErrorCode::WrongStage`).
 - **Catalog rollout.** Local folders, ZIP packages, and `fnvtool codemod check/package`
-  support `0.2` immediately. Launcher catalog publication (`crates/nvf-launcher` and
-  `schemas/codemod/codemods-index.schema.json`) updates together once live `0.2` slices
-  are ready for distribution.
+  support every API version the game takes. So do catalogs, for compiled and script mods: the schema
+  (`schemas/codemod/codemods-index.schema.json`), the launcher (`crates/nvf-launcher`) and
+  the source template (`templates/codemods-repo`) list the same versions and permissions
+  as the game, and tests hold them together. Script mods support API 0.4. Motion-tier permissions
+  require a compiled component [documented: crates/fnv-codemod/src/manifest.rs].
+  A release with one the launcher doesn't know can't be installed; the rest of its source can. The same holds for an entry with a field
+  the launcher doesn't know: it is shown greyed, and none of its releases can be installed.
 
 ---
 
@@ -210,11 +214,17 @@ and Luau (`weather`, `vfx`, `audio`) strictly when `api = "0.2"`:
 - **`weather-sky` (`weather.write`):**
   - `set-weather-layer(spec, patch)`, `clear-weather-layer(name)`, `get-weather-state()`,
     `trigger-lightning(pos, intensity, color)`.
-  - Layers fold deterministically onto `SkyState` after `weather_region` +
-    `script_weather -> sky_follows_game -> sync_weather_visuals` and before `update_sky`,
+  - Layers fold deterministically onto `SkyState` after `weather_region` + the play sky chain
+    (main.rs `add_play_sky_chain`: `fade_cadence -> sync_weather_fog -> sync_weather_visuals ->
+    script_weather -> script_sky -> sky_follows_game`) and before `update_sky`,
     `update_clouds`, `FogWriters`, and `reflection_sky` (`rtgi_tint` and
     `rtgi_bounce_multiplier` are folded onto `SkyState::codemod_override` for RTGI
     consumers).
+  - `get-weather-state()` and the layers' fold base read the game's weather fade (sky.rs
+    `SkyState::prev`, `fade`), the record's length, never the drawn one, which the volumetric
+    clouds lengthen by 90 s: a mod sees the same transition, outgoing weather, fog and wind with
+    every graphics setting [design, #5492: a graphics setting does not change what scripts see,
+    the maintainer's decision of 15 Dec 2026].
   - Empty-layer fast path leaves vanilla sky, fog, clouds, wind, precipitation, and weather
     RNG untouched. Interior and underwater fog ownership are preserved.
   - `trigger-lightning` injects a bounded flash + optional dynamic light without perturbing
@@ -308,6 +318,23 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     identity tracking so vanilla `ActivateAnim` layers are preserved.
   - Owned bone-attached props (`attach-prop-to-bone`) with rig-swap rebinding and owner
     auto-despawn.
+  - **Bone-attached prop meshes come from the mod's own package, never the game's
+    archives** (#7980). The guest accepts only `assets/....nif` (or a `procedural:` shape;
+    `fnv-codemod` `phase2b.rs`, `validate_asset_path`), and the engine
+    (`engine/nvforever/src/codemod_anim.rs`, `prop_model`) reads that path from the
+    mod's registered package root through `Phase2aBridge::read_mod_asset`, the same
+    confinement as `audio-3d` sounds and `.glb` content: the `.nif` extension only, at
+    most `MAX_MOD_ASSET_BYTES` (16 MiB), no `..` or other way out of the folder
+    (`AnchoredDir`). The bytes are parsed and prepared as a model of the game's archives
+    is (`ModelCtx::model_from_bytes`); the textures the mesh names are still looked up in
+    the game's data, as a loose mod mesh's are. A model with an animated rig plays its
+    idle clip; a static one is spawned as its node tree. Game-archive meshes stay
+    refused: a prop is the mod's content, and letting `attach-prop-to-bone` name any game
+    mesh would open a second, unconfined read path a mod does not need (a mod can ship
+    the mesh it wants). Each (owner, path) is read and prepared once: a missing or broken
+    file is warned about once and drawn as a bare node that still follows the bone, and
+    is not read again until the mod reloads (a new owner); retiring the owner drops its
+    cached meshes.
 - **`spatial-query` (`game.read`):**
   - Deterministic batch queries (`actors-in-radius`, `refs-in-radius` up to `256` results
     sorted by `(distance, FormId)`), `find-navmesh-path` (`NavGraph::find_path`),
@@ -356,6 +383,11 @@ and `nvf.hud_overlay`/`nvf.combat`):
     ray sweeps with gravity, bounce reflection (`max-bounces <= 16`), homing steering, impact
     damage + radial splash (honoring `on-pre-damage`), brief impact VFX flash, and handle
     reclamation on hit, expiry, or unload.
+    A `form(id)` visual is drawn with that `PROJ`'s own model (`MODL`), its +y along the
+    flight; a form that is no loaded `PROJ`, a `PROJ` without a model or a model that does
+    not load is drawn as the tinted default orb, as is an asset that is neither
+    `procedural:*` nor a loadable glTF (`engine/nvforever/src/codemod_projectiles.rs`
+    `select_visual`, #7551) [design].
 
 ---
 

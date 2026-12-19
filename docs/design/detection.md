@@ -36,12 +36,20 @@ leaves open:
   page gives 0.21 for running, §9].
 - The distance falloff is 0 at and beyond the reach, so only the base and the target's
   skill remain there: a target out of reach is hidden (−35 or lower).
-- The target's Sneak (TargetSkill) counts only against a detector that sees the target
-  or hears it (Sound above 0): an unseen, silent target reads the same sneaking or
-  standing, by distance alone [observed: jip_detection, observer-jip-audit-2026-10-25.md
-  §3.2: −12 to −14 within 500 units, −32 to −33 at 3,000–4,000, −34 to −35 beyond, day
-  or night, standing or sneaking; #969]. Kept when the target is heard [hypothesis: no
-  unseen, noisy case was captured].
+- The target's Sneak (TargetSkill) counts whenever it sneaks, seen or not, heard or not,
+  as the formula reads [documented: GECK wiki Category:Detection]. Behind a solid interior
+  wall the original reads standing −27, sneaking at Sneak 15 −62 and at Sneak 100 −97;
+  outside the field of view (95° to 180°) standing −14, sneaking at Sneak 50 −67; beyond
+  the exterior reach standing −35, sneaking at Sneak 50 −87; and behind a hostile NPC's
+  back at 500 units at Sneak 80 a Silent detection event leaves it undetected (−74)
+  [observed: probes w7_s1_03_fov_cone_and_wall_los, w7_s1_04_exterior_day_night_pipboy,
+  w7_s2_02_sound_levels_and_unseen_sneak, 1.4.0.525; #7031].
+  History: until #7031 the engine left TargetSkill out for an unseen, silent target, from
+  a capture that read the same sneaking or standing [observed then: jip_detection,
+  observer-jip-audit-2026-10-25.md §3.2: −12 to −14 within 500 units, −32 to −33 at
+  3,000–4,000, −34 to −35 beyond, day or night, standing or sneaking; #969]. The later,
+  controlled probes above contradict it; why that capture showed no difference is not
+  known [hypothesis: the probe's sneak state or Sneak value did not take].
 
 ## 3. What the engine measures
 
@@ -104,7 +112,13 @@ colours mixed on their bytes: the brightest channel of the mix of (255, 173, 83)
 directional (101, 99, 58)) and the two Goodsprings rooms of o11 read 99–100, so their lamps
 must make up the rest [hypothesis: the point lights are added]. NVForever measures it so
 since 2026-11-06 (engine/nvforever/src/detection.rs `light_at`): no daylight factor, and
-the lights' brightest channel instead of their luminance.
+the lights' brightest channel instead of their luminance. That channel is the colour byte
+÷ 255 as the light stores it; until #7045 a second sRGB curve raised every channel below
+255 (a lamp of 38/255 counted as 108/255) and lights at intensity 0 (a grass fire's or a
+muzzle flash's before it lights) counted in full. The RedLight below, brightest channel
+255, reads the same either way. Only the game's lights count (the placed ones and the
+world's muzzle flashes, explosions, grass fires and attached lights); the lamps of our own
+scenes (the minigames, the creator view, photo mode) do not [design, #7045].
 
 A lamp's share [observed: job o29_light, 2026-11-08, `nvfairport`]: in SLGoodspringsCave
 INT (ambient alone 36.08), the player moved by `MoveTo` to set offsets in x and y from one
@@ -185,7 +199,7 @@ The light level decides most of the visual term, and its measure is a hypothesis
   observer check 200]. Still open here: GetDetected at night with the Pip-Boy light
   on and off.
 
-  [design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak` uses
+  [design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak` uses
   the cleared Searchlight Airport runway at hour 12 with god mode. The player sneaks
   from 2 s and stands still. Fighter GoodspringsSettler01Ref (00104F03) and watcher
   GoodspringsSettler03Ref (00104F0A) have Perception 5 and Assistance 0; the watcher

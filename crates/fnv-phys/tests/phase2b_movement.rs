@@ -702,3 +702,37 @@ fn sweep_capsule_and_find_ledge_reject_unbounded_inputs() {
     assert!(w.queries().sweep_capsule([0.0, 0.0, 10.0], [100.0, 0.0, 10.0], 600.0, 1500.0, &Filter::default()).is_none());
     assert!(w.queries().sweep_capsule([0.0, 0.0, 10.0], [200_000.0, 0.0, 10.0], 20.0, 100.0, &Filter::default()).is_none());
 }
+
+/// A character launched up by a mod's velocity falls back along its arc: the controller
+/// does not take the launch for walking off a ledge and pull it down onto the ground it
+/// left once it falls within a step's height of it (a skateboard's ollie lost the last
+/// third of its fall in one step, #8100).
+#[test]
+fn a_mod_launch_falls_its_whole_arc_without_a_step_down_snap() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    w.add_ref(&pose(10, [0.0, 0.0, -50.0]), &[static_box([5000.0, 5000.0, 50.0], Some(1))]);
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 1.0]);
+    for _ in 0..10 {
+        w.move_character(&mut c, CharacterInput::default());
+    }
+    assert!(c.grounded);
+    let ground = c.feet[2];
+    assert!(c.set_velocity([200.0, 0.0, 220.0]));
+    let mut last = c.feet[2];
+    let mut top = last;
+    let mut worst_drop = 0.0f32;
+    for _ in 0..120 {
+        let step = w.move_character(&mut c, CharacterInput::default());
+        let z = step.feet[2];
+        top = top.max(z);
+        worst_drop = worst_drop.max(last - z);
+        last = z;
+        if step.grounded && z <= ground + 0.5 && top > ground + 10.0 {
+            break;
+        }
+    }
+    assert!(top > ground + 20.0, "the launch rose: top {top}, ground {ground}");
+    assert!((last - ground).abs() < 1.0, "landed back on the ground: {last} vs {ground}");
+    // Falling from ~25 units the speed is under 250 units/s: under 5 units a step.
+    assert!(worst_drop < 6.0, "no snap down in one step: worst drop {worst_drop}");
+}

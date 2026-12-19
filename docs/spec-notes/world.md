@@ -631,10 +631,9 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
     0 the Mojave's weather never changes by itself, as the unmodded game's is known not
     to]. The roll's random numbers come from a splitmix64 stream seeded by
     `--weather-seed` (a fixed default, so every run rolls alike) and kept in saves.
-  - The change fades over `WEATHER_FADE_HOURS` (0.5 game hours, a placeholder: WTHR DATA
-    "trans delta", whose unit is not known; SetWeather's wiki page says the vanilla
-    transition is at most 30 s) while the game clock runs, and is at once at the start, on
-    a worldspace change and without a clock.
+  - The change fades over the incoming weather's transition (0.01 + 0.24 × Trans Delta ÷
+    255 game hours; "Weather transitions and glare" below) while the game clock runs, and
+    is at once at the start, on a worldspace change and without a clock.
   - A script's weather (SetWeather, ForceWeather) shows until the next roll; with the
     override flag until ReleaseWeatherOverride [documented: GECK wiki
     SetWeather/ForceWeather "the weather will change back in the normal fashion
@@ -1307,6 +1306,22 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   original's `dm_lamp_front` 61.4). Frames of the Strip at night must be taken
   after its light show (script 0x00127E9E: the three street light groups switch on 0,
   about 30 and 60 s after arriving, so a frame at 12 s has two groups dark).
+  Across a door into another worldspace (2026-12-14, #6178): the game's clock stands
+  still behind the loading screen (and the Seamless doors' black), so the adaptation,
+  which runs on that clock, kept the old worldspace's exposure until the screen came
+  down and only then chased the new view; leaving Freeside by its east gate the Mojave
+  was drawn washed out (mean level 248, 85 % of pixels clipped) for at least 10 s
+  [observed: smoke runs pt-gate-east and pt-gate-east-off, 2026-12-06]. As built
+  [hypothesis: the original's adapted lum does not carry across its loading screen,
+  observer check 6178-adaptation-across-a-loading-screen]: after a worldspace change
+  the view adapts at once (as Eye Adapt Speed 0, "the adapted lum always equals the
+  actual lum" [documented: GECK wiki ImageSpace, HDR tab]) for 0.5 s of play after the
+  screen comes down, then at the destination image space's Eye Adapt Speed
+  (`eye_adapt.rs` `Resettle`, logged `eye adaptation: worldspace …: adapts at once …`
+  and `eye adaptation: settled in worldspace …`). Doors into and out of interiors are
+  left as they were: there an image space modifier (NVCaveEnteringISFX) slows the
+  adaptation on purpose. Whether the carried exposure was the whole of the 10 s is not
+  measured: the fix has not been run with game data yet.
 - **Emissive mult** (2026-10-23). "Emissive Mult: (non-imagespace) Multiplier applied to
   the emittance of an object" [documented: GECK wiki ImageSpace, HDR tab]. Values
   [observed]: NVDefaultExterior 1.5 (the Mojave's adapters leave it), interiors 1.0-1.3;
@@ -1613,11 +1628,48 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
 - **Trans Delta** (WTHR DATA byte 3) [documented: GECK wiki SetWeather, "the transition
   time is effected by the Trans Delta setting of the weather"; SetWeatherTransitionTimeOverride,
   the Trans Delta "effectively limits the transition time to 30 seconds max", real-time
-  seconds]. Values [observed]: every New Vegas weather 255; Fallout 3 leftovers 0 (19),
-  87, 122. As built [hypothesis: the time grows with the byte]: a change to a weather
-  fades over 30 × delta ÷ 255 real seconds (255: the documented 30 s; 0: at once), as
-  game hours at the default TimeScale 30 [documented: GECK wiki TimeScale]. It replaces
-  the placeholder half game hour.
+  seconds]. Values [observed: `fnvtool esm fields` over FalloutNV.esm and the DLCs, #5491]:
+  the vanilla New Vegas load order has 255 ×58, 0 ×29, 15 ×6, 120 ×3, 122 and 87 (not
+  every weather 255, as this note said before); Fallout 3 and its DLCs 255 ×22, 0 ×17,
+  176 ×2, 87 ×2, 122 and 178. 0 is all eight Dead Money weathers, HVDustStorm, The Pitt's,
+  Old World Blues' crystal weather, Lonesome Road's nuke weather and the Fallout 3 / TTW
+  ones; 15 is Lonesome Road's Divide weathers.
+- **Fade length, measured** [observed: capture 2026-12-03, #5491; FalloutNV.exe with xNVSE
+  and JIP LN, Goodsprings, GameHour 12; ForceWeather the start weather, SetWeather the
+  target, both with the override, `GetCurrentWeatherPercent` and `GetCurrentTime` read
+  every 6 frames; real seconds = game hours × 3600 ÷ timescale]:
+
+  | Target (Trans Delta) | Timescale | 0 → 1 | Game hours |
+  |---|---|---|---|
+  | NVUrbanClear (255) | 30 | 30.00 s | 0.2500 |
+  | NVWastelandClear (255) | 120 | 7.50 s | 0.2501 |
+  | NVUrbanClear (255) | 10 | 90.00 s | 0.2500 |
+  | HVDustStorm (0) | 30 | 1.20 s | 0.0100 |
+  | NVDLC01VillaWeather (0) | 30 | 1.20 s | 0.0100 |
+  | NVWastelandClear (255), from HVDustStorm (0) | 30 | 30.00 s | 0.2500 |
+  | NVDLC04DivideWeather (15) | 30 | 2.90 s | 0.0242 |
+  | NVDLC04HRWeatherClear (120) | 30 | 14.75 s | 0.1229 |
+
+  The percent rises linearly from the frame after SetWeather (largest deviation from a
+  straight line 0.003); the fade follows game time (0.25 game hours for 255 at timescale
+  10, 30 and 120); the target weather's Trans Delta sets the length, not the outgoing
+  one's. The walking region change of run15b_w (above, 0.033/s, about 30 s for a 255
+  weather) is the same fade.
+- **As built** (`fnv_world::sky::Weather::transition_hours`, the engine's `advance_fade`):
+  a change to a weather fades over 0.01 + 0.24 × Trans Delta ÷ 255 game hours (0: 0.01,
+  1.2 s at timescale 30; 15: 0.0241; 120: 0.1229; 255: 0.25, 30 s) [observed: the four
+  measured Trans Delta values, each within 0.0001 game hours; hypothesis: a straight line
+  between them, untested at 87, 122, 176 and 178]. `transition_seconds` is the same at
+  timescale 30. SetWeatherTransitionTimeOverride gives real seconds and is turned into game
+  hours at timescale 30, as before. That is the length of the game's fade, the one scripts and
+  Code Mods see, whatever the graphics settings. While NVForever's volumetric clouds are drawn
+  the picture's fade takes 90 real seconds more (the 90 s turned into game hours at the
+  timescale in force; skipped time moves it at the record's rate), a script's override
+  excepted; the drawn rain begins at the precipitation's begin-fade-in share of that longer
+  fade, while IsRaining keeps the game fade's end [design, decided from stills 13 Dec 2026,
+  #5492; a graphics setting does not change what scripts see, the maintainer's decision of
+  15 Dec 2026; docs/design/graphics-enhanced.md §3.23, "The length of a weather fade with the
+  volume drawn"].
 - **Sun Glare** (byte 4): every New Vegas weather 54; others 0, 127, 176, 255
   [observed]. The glare's strength was fitted on New Vegas skies, so it is scaled by
   Sun Glare ÷ 54 [hypothesis], blended across a weather fade.
@@ -1676,6 +1728,55 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   - Not checked: the fog clip distance's interplay, Honest Hearts' and the other add-ons'
     worldspaces (Honest Hearts' archive is a lab holdout), the underwater fog (still
     linear, water.md).
+- **Interior fog power** (#5330, 2026-12-14; contested rule `interior-fog-power`). The
+  frames above that fitted the power curve are exteriors; the two interiors (the saloon,
+  Doc Mitchell's bedroom) were scored only on whether they got worse, and no interior with
+  a stored power other than 1 was compared with the original. Calvert Mansion
+  (`DLC04Mansion01`, Point Lookout through Tale of Two Wastelands) stores fog near 0, far
+  3,000, power 0.5, colour (71, 60, 35), clip 0, no lighting template (LTMP 0; LNAM's
+  inherit bits are those of about 58,000 cells without one, and are not read without a
+  template) [observed: #5330, the load order's record]. Through the power curve a wall 300
+  units away took 0.1^0.5 = 32 % of the fog colour and one 1,000 units away 58 %; in
+  NVForever the stairs and walls a few metres off became one brown tone, which a tester
+  says the original does not do [observed: NVForever, #5330's screenshots; the original by
+  the tester's account, not captured]. The cell's values are read as stored (no inherited
+  field, no image space in play), so the difference is the curve: a power under 1 makes
+  the curve's share near the camera rise fastest (its slope at near is unbounded), and
+  over a 3,000-unit room that fogs most of what is in view.
+  As built since #5330 [hypothesis]: indoors the fog's share at a distance d is the
+  straight line
+  `share = clamp((d − near) / (far − near), 0, 1)` (near clamped to 0, far at least
+  near + 1; `fog.rs::interior_power` gives the shader power 1 whatever the cell stores),
+  blended in linear light as before; Calvert Mansion's wall at 300 units takes 10 %, at
+  1,500 units 50 %. Interiors that store power 1 (189 of 388 in `FalloutNV.esm`) draw
+  exactly as before; those storing a power above 1 (up to 2.0) now fog near things more
+  than they did. The stored power is still what GetInteriorLightingTraitNumeric trait 14
+  and the lighting-template traits read and set, and what the log prints; the interior
+  reflection probe's fog (`reflection_sky.rs`) takes the same straight line. Outdoors the
+  power curve stays. What would settle it: observer check `5330-interior-fog-power` (the
+  shares at 300 and 1,500 units in Calvert Mansion and in an interior of power 1).
+
+### Lamps above the water on the bed seen through it (#4829, 2026-12-13)
+
+Code: `engine/nvforever/src/water.wesl` (`lamps_through_water`, `water_transmission`), CPU
+mirror in `water.rs` (`lamp_transmission`, `lamps_kept`).
+
+- **What was seen** [observed: issue #4829, Boulder Beach, `--graphics vanilla`]: a shot
+  fired from the bank into the shallows brightened the lakebed seen through the water for
+  the muzzle flash's time; with `DisableMuzzleFlashLights 2` it did not.
+- **Why**: the bed behind the surface is the opaque pass's picture, lit there by every
+  lamp as if no water lay between them; the water's body takes the same lamp only at the
+  surface. A close lamp therefore lit the bed more than the water over it.
+- **Now** [design]: in the display-value lighting sum the light a lamp above the surface
+  gives a submerged receiver loses, on its straight path under the surface, what the view
+  ray loses over the same length (the above fog's opacity ramp and, for cell water, the
+  shallow tint). The receiver's colour is scaled by the share of its sum that is left
+  (the bed taken as facing up; no shadows in the estimate). The water's opacity, the
+  fog's transmission of the view ray, the sun and the ambient light are unchanged. The
+  Physical lighting row is left as it was (its ambient is image-based; not estimated).
+- **Not known** [hypothesis]: how strongly the original lights submerged terrain with a
+  lamp above the water. A same-shot comparison in the original (the issue's steps)
+  would settle the strength.
 
 ### Under-water colour (#2916, 2026-11-18)
 
@@ -1781,6 +1882,18 @@ Code: `engine/nvforever/src/sky.rs` `dawn_glow_share`, `SkyState::twilight_colou
   take the same colours, they follow. Ours after, the same views: 05:50 45° up (39, 33, 35),
   over the eastern hills (69, 56, 50), what is left the scattering integral's own light
   with the sun 3° down; 06:02, 06:32 and 20:02 as before.
+- **Since #8403** [design]: after sunrise begin the glow comes in with the sun's height (a
+  smoothstep over an elevation sine of 0.06, 06:00 to about 06:16 in the Mojave), not over
+  three minutes of the clock, which put the whole glow in while its gate was already open
+  and measured as a step in the dawn sky starting at 06:00; the hold before sunrise begin is
+  unchanged in effect (it now runs from the sun path's lowest point, 01:00 in the Mojave,
+  where the gate is 0). The peak is weaker than before (0.647 of the full glow against 1.0,
+  41 % less over the dawn), the price of no step. In the evening the glow's gate now ends at
+  an elevation sine of −0.15 (about 20:29) instead of −0.11 (20:21); in the morning it keeps
+  −0.11, so the gate of the air's lean before sunrise is as it was before #8403 (the colour
+  the air leans toward takes the horizon colour's night floor blend over 05:44-05:54 and,
+  from 06:00, the dawn hold's glow). docs/design/graphics-enhanced.md ("The glow's timing at
+  dawn and dusk") has the measurements and the developer aid that puts the old terms back.
 
 ### Sunlight Dimmer (Old World Blues comparison F1, 2026-10-23)
 

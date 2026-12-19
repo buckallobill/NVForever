@@ -53,6 +53,30 @@ const SAY_AGAIN: Duration = Duration::from_secs(10);
 const LAMP_SCAN: Duration = Duration::from_millis(500);
 /// Limit the entities visited by a periodic scan as well as the fixtures it keeps.
 const LAMP_CANDIDATES: usize = 16_384;
+/// Perceptual thresholds for fixture display colour drift before repacking the lamp grid.
+const LAMP_DISPLAY_ABS_STEP: f32 = 0.01;
+const LAMP_DISPLAY_REL_STEP: f32 = 0.02;
+
+fn lamp_component_equivalent(a: f32, b: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return a.to_bits() == b.to_bits();
+    }
+    if (a > 0.0) != (b > 0.0) {
+        return false;
+    }
+    (a - b).abs() <= LAMP_DISPLAY_ABS_STEP.max(LAMP_DISPLAY_REL_STEP * a.abs().max(b.abs()))
+}
+
+fn lamps_equivalent(a: &[LampSeen], b: &[LampSeen]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            let LampSeen { position, display, range, cone } = x;
+            *position == y.position
+                && *range == y.range
+                && *cone == y.cone
+                && display.iter().zip(y.display).all(|(&c, d)| lamp_component_equivalent(c, d))
+        })
+}
 
 /// Main world: the visit and its window.
 #[derive(Resource)]
@@ -126,7 +150,7 @@ impl LampScan {
     }
 
     fn changed(&mut self, rows: Vec<LampSeen>, mut light: LightState, origin: Vec3) -> bool {
-        if rows == self.rows {
+        if lamps_equivalent(&self.rows, &rows) {
             return false;
         }
         self.rows = rows;
@@ -306,20 +330,13 @@ pub(super) fn drive(mut commands: Commands, mut driver: ResMut<Driver>, frame: F
         hand_lamps(d, here, &capture, streamer, shared_gen);
     }
     let Some(camera) = camera else { return };
-    // The window: around the camera, moved in steps once it strays.
     let shape = d.aids.shape;
-    let below = (shape.below / shape.spacing).round() as i32;
-    let want = match d.want {
-        None => schedule::point_of(shape.low_point(camera), shape.spacing),
-        Some(low) => schedule::recentre(low, shape.points, below, schedule::point_of(camera, shape.spacing)).unwrap_or(low),
-    };
-    d.want = Some(want);
+    let want = d.update_want(camera);
     // Points of a refused texture tried again; else those of the wanted window in the current scene.
     if let Some(p) = d.pending.take() {
         publish(d, here, p, &mut commands);
     }
-    let current = d.scene.as_ref().map(|s| s.gen).filter(|g| *g >= retire_below);
-    if let Some(gen) = current.filter(|g| d.handed != Some((*g, want)) && d.pending.is_none() && !d.points.busy()) {
+    if let Some(gen) = d.wants_points(retire_below, want) {
         let s = d.scene.as_ref().expect("there is one");
         let (scene, origin, tables, shape) = (s.scene.clone(), s.origin, s.tables.clone(), d.aids.shape);
         if let Err(why) = d.points.start(here, move |cancel| jobs::window_points(&scene, origin, &tables, &shape, gen, want, cancel)) {
@@ -335,7 +352,7 @@ pub(super) fn drive(mut commands: Commands, mut driver: ResMut<Driver>, frame: F
     let mut changed = None;
     if let Some((watch, bounds)) = d.scene.as_mut().filter(|_| !replace).and_then(|s| Some((s.sources.as_mut()?, s.gathered))) {
         if watch.due(now) {
-            match watch.poll(now, &capture, &collect::scope(streamer, bounds)) {
+            match watch.poll(now, &capture, &collect::scope(streamer, bounds), &d.source_budget) {
                 Ok(()) => {
                     changed = watch.decision(now, &d.source_budget);
                     if changed == Some(Refresh::Relight) {
@@ -685,37 +702,31 @@ fn poll(d: &mut Driver, here: Place, commands: &mut Commands) {
 /// window) and hand the points on; refused, the points wait and the window pauses for [`RETRY`].
 fn publish(d: &mut Driver, here: Place, p: PointsDone, commands: &mut Commands) {
     let points = match p.points {
-        Ok(points) if Some(p.low) == d.want && d.scene.as_ref().is_some_and(|s| s.gen == p.gen) => points,
-        Ok(_) => return,
+        Ok(points) => points,
         Err(why) => {
             d.handed = Some((p.gen, p.low));
             d.say("points", format!("rtgi window: {:08X} visit {}: the points of the window from {:?} refused, {why}", here.cell, here.travels, p.low));
             return;
         }
     };
-    // The scene's room let go meanwhile (another is being built): its points wait for it.
-    let Some(scene) = d.link.lock().scene.clone().filter(|s| s.gen == p.gen) else {
-        d.handed = Some((p.gen, p.low));
-        return;
-    };
-    d.handed = Some((p.gen, p.low));
-    if d.published == Some(p.low) {
-        let old = d.link.lock().install.replace(Install { place: here, revision: d.revision, low: p.low, points, scene });
-        drop(old);
-        return;
-    }
-    let start = Instant::now();
-    let shape = d.aids.shape;
-    // Reserved first; the volume is its frame alone (no bytes: its texture is made zeroed, gpu.rs).
-    let charge = match d.budget.reserve("window atlas", atlas_bytes(&shape)) {
-        Ok(c) => c,
-        Err(why) => {
-            d.handed = None;
-            d.say("atlas", format!("rtgi window: {:08X} visit {}: the texture refused ({why}); tried again", here.cell, here.travels));
+    let scene = d.link.lock().scene.clone().filter(|s| s.gen == p.gen);
+    let charge = match d.admit_points(here, p.gen, p.low, scene.is_some()) {
+        WindowPublish::Drop | WindowPublish::WaitRoom => return,
+        WindowPublish::Reuse { revision } => {
+            let scene = scene.expect("has_room was true");
+            let old = d.link.lock().install.replace(Install { place: here, revision, low: p.low, points, scene });
+            drop(old);
+            return;
+        }
+        WindowPublish::AtlasRefused => {
             d.pending = Some(PointsDone { points: Ok(points), ..p });
             return;
         }
+        WindowPublish::Ask { charge } => charge,
     };
+    let scene = scene.expect("has_room was true");
+    let start = Instant::now();
+    let shape = d.aids.shape;
     let revision = (d.asked + 1).max(FIRST);
     d.asked = revision;
     let request = match RtgiRequest::window_cleared(here, revision, Arc::new(cleared(p.low, &shape)), sky_strength(), 1.0) {
@@ -743,7 +754,107 @@ fn publish(d: &mut Driver, here: Place, p: PointsDone, commands: &mut Commands) 
     });
 }
 
+pub(super) enum WindowPublish {
+    Drop,
+    WaitRoom,
+    Reuse { revision: u64 },
+    Ask { charge: nvf_rtgi_live::Reservation },
+    AtlasRefused,
+}
+
+#[cfg(test)]
+pub(super) struct PublishedTestSeed {
+    pub(super) here: Place,
+    pub(super) gen: u64,
+    pub(super) low: Point,
+    pub(super) revision: u64,
+    pub(super) budget: Budget,
+    pub(super) scene: Arc<PreparedScene>,
+    pub(super) tables: Arc<Tables>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DriverTestState {
+    pub(super) handed: Option<(u64, Point)>,
+    pub(super) published: Option<Point>,
+    pub(super) revision: u64,
+    pub(super) want: Option<Point>,
+}
+
 impl Driver {
+    #[cfg(test)]
+    pub(super) fn seed_published_for_test(&mut self, seed: PublishedTestSeed) {
+        self.budget = seed.budget;
+        self.place = Some(seed.here);
+        self.gen = seed.gen;
+        self.revision = seed.revision;
+        self.asked = seed.revision;
+        self.published = Some(seed.low);
+        self.want = Some(seed.low);
+        self.handed = Some((seed.gen, seed.low));
+        let bounds = crate::rtgi_collect::capture::Bounds { min: Vec3::ZERO, max: Vec3::ZERO };
+        self.scene = Some(SceneCpu {
+            gen: seed.gen,
+            centre: Vec3::ZERO,
+            scene: seed.scene,
+            origin: seed.low,
+            tables: seed.tables,
+            gathered: bounds,
+            lamps: LampScan::new(Vec::new()),
+            sources: None,
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_state(&self) -> DriverTestState {
+        DriverTestState {
+            handed: self.handed,
+            published: self.published,
+            revision: self.revision,
+            want: self.want,
+        }
+    }
+
+    pub(super) fn update_want(&mut self, camera: Vec3) -> Point {
+        let shape = self.aids.shape;
+        let below = (shape.below / shape.spacing).round() as i32;
+        let want = match self.want {
+            None => schedule::point_of(shape.low_point(camera), shape.spacing),
+            Some(low) => schedule::recentre(low, shape.points, below, schedule::point_of(camera, shape.spacing)).unwrap_or(low),
+        };
+        self.want = Some(want);
+        want
+    }
+
+    pub(super) fn wants_points(&self, retire_below: u64, want: Point) -> Option<u64> {
+        self.scene
+            .as_ref()
+            .map(|s| s.gen)
+            .filter(|g| *g >= retire_below && self.handed != Some((*g, want)) && self.pending.is_none() && !self.points.busy())
+    }
+
+    pub(super) fn admit_points(&mut self, here: Place, gen: u64, low: Point, has_room: bool) -> WindowPublish {
+        if Some(low) != self.want || !self.scene.as_ref().is_some_and(|s| s.gen == gen) {
+            return WindowPublish::Drop;
+        }
+        self.handed = Some((gen, low));
+        if !has_room {
+            return WindowPublish::WaitRoom;
+        }
+        if self.published == Some(low) {
+            return WindowPublish::Reuse { revision: self.revision };
+        }
+        match self.budget.reserve("window atlas", atlas_bytes(&self.aids.shape)) {
+            Ok(charge) => WindowPublish::Ask { charge },
+            Err(why) => {
+                self.handed = None;
+                self.say("atlas", format!("rtgi window: {:08X} visit {}: the texture refused ({why}); tried again", here.cell, here.travels));
+                WindowPublish::AtlasRefused
+            }
+        }
+    }
+
     /// What the command that wrote (or did not write) the request of `revision` for the window from
     /// `low` does to the driver's own count of it: written (`refused` none), the request is its
     /// (its revision and window; its line said) and its points are handed on (`Some(true)`);

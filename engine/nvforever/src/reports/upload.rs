@@ -8,10 +8,13 @@
 //!
 //! What the server says decides what happens to a file (the server's wire format,
 //! LootJunkieAzza/NVForever-Data `docs/wire-format.md`): accepted (`202`) moves it to
-//! `sent`; refused as malformed or too large (`400`, `413`) or from a deleted install or a
+//! `sent`; refused as too large (`413`) it is sent once more at once with its summary alone
+//! (#8617: only a part beside the summary can be over its cap), and that answer decides;
+//! refused as malformed (`400`) or from a deleted install or a
 //! turned-away build (`403`, `410`) deletes it (no retry loop, §5.1); a rate limit or a
 //! server error (`429`, `5xx`) or no answer keeps it for the next start; the kill switch
-//! (`503`, or `kill` in `/v1/config`) stops sending for this run.
+//! (`503`, or `kill` in `/v1/config`, or this build's channel in its `kill_channels`) stops
+//! sending for this run.
 //!
 //! A benchmark result an upload by hand could not send (bench_upload.rs: no answer, `429`,
 //! `5xx`, the server not taking results) waits in `pending` as `benchmark-<time>-<pid>.json`
@@ -146,6 +149,42 @@ pub fn gzip(bytes: &[u8]) -> Vec<u8> {
     e.finish().unwrap_or_default()
 }
 
+/// The server's cap on a session's `log` part, compressed (#8617) [documented:
+/// LootJunkieAzza/NVForever-Data `docs/wire-format.md`, status table, as quoted in #8617;
+/// player-reports.md §5.1].
+pub const LOG_GZ_CAP: usize = 2 * 1024 * 1024;
+/// The server's cap on the `recorder` part, compressed [documented: the same table, as quoted
+/// in #8617].
+pub const RECORDER_GZ_CAP: usize = 1024 * 1024;
+
+/// gzip of `text`'s last lines, as many as keep it within `cap` compressed bytes: whole when
+/// it fits, else the last lines whole, halved until it fits (the flight recorder, whose
+/// newest lines matter most and whose lines are JSON, so none is cut inside). Empty when not
+/// even the last line fits.
+pub fn gzip_tail_within(text: &str, cap: usize) -> Vec<u8> {
+    let whole = gzip(text.as_bytes());
+    if whole.len() <= cap {
+        return whole;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut keep = lines.len() / 2;
+    while keep > 0 {
+        let gz = gzip((lines[lines.len() - keep..].join("\n") + "\n").as_bytes());
+        if gz.len() <= cap {
+            return gz;
+        }
+        keep /= 2;
+    }
+    Vec::new()
+}
+
+/// Whether a refused post is worth sending once more with the summary alone (#8617): a `413`
+/// is "over a size cap" [documented: wire-format.md], which only the parts beside the summary
+/// (kept within its cap by summary.rs) can be; a malformed or turned-away post is not.
+pub fn retry_summary_only(status: Option<u16>, parts: usize) -> bool {
+    status == Some(413) && parts > 1
+}
+
 /// Files in `names` (in `dir`) to delete so the last `keep` sent summaries (and their
 /// parts) remain.
 pub fn old_sent(dir: &Path, names: &[String], keep: usize) -> Vec<PathBuf> {
@@ -157,6 +196,9 @@ pub fn old_sent(dir: &Path, names: &[String], keep: usize) -> Vec<PathBuf> {
 /// The server's `/v1/config` answer, the parts sending needs.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ServerConfig {
+    /// The server takes nothing from this build: `kill`, or this build's channel listed in
+    /// `kill_channels` (a bad nightly silenced without touching Stable,
+    /// docs/design/nightly-channel.md §8, #7822).
     pub kill: bool,
     pub sampling: f64,
     /// `/v1/benchmark` takes results (#5219); a server that does not say takes none.
@@ -164,9 +206,15 @@ pub struct ServerConfig {
 }
 
 pub fn parse_config(body: &[u8]) -> Option<ServerConfig> {
+    parse_config_for(body, nvf_build::channel())
+}
+
+/// [`parse_config`] for a build of `channel`.
+pub fn parse_config_for(body: &[u8], channel: nvf_build::Channel) -> Option<ServerConfig> {
     let v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let channel_killed = v["kill_channels"].as_array().is_some_and(|l| l.iter().any(|c| c.as_str() == Some(channel.as_str())));
     Some(ServerConfig {
-        kill: v["kill"].as_bool().unwrap_or(false),
+        kill: v["kill"].as_bool().unwrap_or(false) || channel_killed,
         sampling: v["sampling"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0),
         benchmark: v["benchmark"].as_bool().unwrap_or(false),
     })
@@ -336,9 +384,16 @@ fn send_all(active: &super::Active, pending: &Path, sent: &Path, pid: u32) {
         let (body, ctype) = multipart(&parts);
         let path = if is_crash(&end) { "/v1/crash" } else { "/v1/session" };
         let (_, token) = super::identity(active);
-        let status = http::post(&format!("{}{path}", active.endpoint), &body, &ctype, &token);
+        let url = format!("{}{path}", active.endpoint);
+        let mut status = http::post(&url, &body, &ctype, &token);
         session_posts += 1;
         let name = p.summary.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        // A part over its cap: the summary alone still says how the session went (#8617).
+        if retry_summary_only(status, parts.len()) {
+            bevy::log::warn!("reports: the server found {name} too large (413); sending its summary alone");
+            let (body, ctype) = multipart(&parts[..1]);
+            status = http::post(&url, &body, &ctype, &token);
+        }
         match outcome(status) {
             Outcome::Sent => {
                 for f in p.files() {
@@ -398,6 +453,12 @@ pub fn results_go(config: &ServerConfig, sessions_stopped: bool) -> bool {
 pub(crate) mod http {
     use super::TIMEOUT;
 
+    /// Every request says the build's channel (`stable` / `nightly`), so the server can refuse
+    /// a switched-off channel before reading the body (NVForever-Data `docs/wire-format.md`).
+    fn channel() -> &'static str {
+        nvf_build::channel().as_str()
+    }
+
     fn agent() -> ureq::Agent {
         let tls = ureq::tls::TlsConfig::builder().provider(ureq::tls::TlsProvider::NativeTls).root_certs(ureq::tls::RootCerts::PlatformVerifier).build();
         ureq::Agent::config_builder().tls_config(tls).timeout_global(Some(TIMEOUT)).http_status_as_error(false).user_agent(concat!("NVForever/", env!("CARGO_PKG_VERSION"))).build().into()
@@ -405,20 +466,20 @@ pub(crate) mod http {
 
     /// (status, body), or `None` without an answer.
     pub fn get(url: &str) -> Option<(u16, Vec<u8>)> {
-        let mut r = agent().get(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).call().ok()?;
+        let mut r = agent().get(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Channel", channel()).call().ok()?;
         let status = r.status().as_u16();
         Some((status, r.body_mut().with_config().limit(64 * 1024).read_to_vec().unwrap_or_default()))
     }
 
     /// `DELETE` with the install's token (§5.1); the status, or `None` without an answer.
     pub fn delete(url: &str, delete_token: &str) -> Option<u16> {
-        agent().delete(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Delete-Token", delete_token).call().ok().map(|r| r.status().as_u16())
+        agent().delete(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Channel", channel()).header("X-NVF-Delete-Token", delete_token).call().ok().map(|r| r.status().as_u16())
     }
 
     /// `POST` returning the answer's body too (a hand report's reference, form.rs); the
     /// delete token only with an install ID.
     pub fn post_for(url: &str, body: &[u8], content_type: &str, delete_token: Option<&str>) -> Option<(u16, Vec<u8>)> {
-        let mut req = agent().post(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION"));
+        let mut req = agent().post(url).header("X-NVF-Build", env!("CARGO_PKG_VERSION")).header("X-NVF-Channel", channel());
         if let Some(t) = delete_token {
             req = req.header("X-NVF-Delete-Token", t);
         }
@@ -431,6 +492,7 @@ pub(crate) mod http {
         agent()
             .post(url)
             .header("X-NVF-Build", env!("CARGO_PKG_VERSION"))
+            .header("X-NVF-Channel", channel())
             .header("X-NVF-Delete-Token", delete_token)
             .content_type(content_type)
             .send(body)
@@ -540,6 +602,8 @@ mod tests {
         assert_eq!(http::delete(&format!("{url}/v1/install/abc"), "tok-2"), Some(202));
         let got: Vec<String> = served.join().unwrap().into_iter().map(|r| r.to_ascii_lowercase()).collect();
         assert!(got[0].starts_with("get /v1/config ") && got[0].contains("x-nvf-build:"), "{}", got[0]);
+        let says_channel = format!("x-nvf-channel: {}", nvf_build::channel().as_str());
+        assert!(got.iter().all(|r| r.contains(&says_channel)), "#7822: every request says its channel: {got:?}");
         assert!(got[1].starts_with("post /v1/session ") && got[1].contains("x-nvf-delete-token: tok-1") && got[1].ends_with("the body"), "{}", got[1]);
         assert!(got[2].starts_with("post /v1/report ") && !got[2].contains("x-nvf-delete-token") && got[2].ends_with("by hand"), "{}", got[2]);
         assert!(got[3].starts_with("delete /v1/install/abc ") && got[3].contains("x-nvf-delete-token: tok-2"), "{}", got[3]);
@@ -553,6 +617,21 @@ mod tests {
         assert_eq!(parse_config(br#"{"kill":true,"sampling":0.5}"#), Some(ServerConfig { kill: true, sampling: 0.5, benchmark: false }));
         assert_eq!(parse_config(br#"{}"#), Some(ServerConfig { kill: false, sampling: 1.0, benchmark: false }));
         assert!(parse_config(br#"{"benchmark":true}"#).is_some_and(|c| c.benchmark), "#5219: the route's switch");
+    }
+
+    /// #7822: `kill_channels` silences one channel; plain `kill` still silences every build,
+    /// and a server that predates the field leaves both sending.
+    #[test]
+    fn a_channel_kill_silences_only_that_channel() {
+        use nvf_build::Channel::{Nightly, Stable};
+        let killed = |body: &[u8], ch| parse_config_for(body, ch).map(|c| c.kill);
+        let nightly_off = br#"{"kill":false,"kill_channels":["nightly"]}"#;
+        assert_eq!((killed(nightly_off, Nightly), killed(nightly_off, Stable)), (Some(true), Some(false)));
+        let stable_off = br#"{"kill_channels":["stable"]}"#;
+        assert_eq!((killed(stable_off, Nightly), killed(stable_off, Stable)), (Some(false), Some(true)));
+        let all = br#"{"kill":true,"kill_channels":[]}"#;
+        assert_eq!((killed(all, Nightly), killed(all, Stable)), (Some(true), Some(true)));
+        assert_eq!((killed(br#"{"kill":false}"#, Nightly), killed(br#"{"kill_channels":"nightly"}"#, Nightly)), (Some(false), Some(false)), "no list, or not a list");
         let s = br#"{"session_id":"9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d"}"#;
         assert!(sampled_in(s, 1.0));
         assert!(!sampled_in(s, 0.0));
@@ -626,6 +705,45 @@ mod tests {
         assert_ne!(boundary, "nvf-reports-boundary-7d1c4f0e9a2b", "a part held the first boundary");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("name=\"summary\"") && text.contains("name=\"log\"") && text.ends_with(&format!("--{boundary}--\r\n")));
+    }
+
+    #[test]
+    fn a_recorder_over_its_cap_keeps_its_newest_whole_lines() {
+        use std::io::Read;
+        // Made-up JSONL that compresses poorly.
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        let text: String = (0..20_000)
+            .map(|i| {
+                let hex: String = (0..120)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        char::from_digit((x & 0xf) as u32, 16).unwrap()
+                    })
+                    .collect();
+                format!("{{\"n\":{i},\"h\":\"{hex}\"}}\n")
+            })
+            .collect();
+        assert!(gzip(text.as_bytes()).len() > RECORDER_GZ_CAP);
+        let gz = gzip_tail_within(&text, RECORDER_GZ_CAP);
+        assert!(gz.len() <= RECORDER_GZ_CAP && !gz.is_empty(), "{}", gz.len());
+        let mut out = String::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_string(&mut out).unwrap();
+        assert!(out.lines().all(|l| serde_json::from_str::<serde_json::Value>(l).is_ok()));
+        assert!(out.contains("{\"n\":19999,") && !out.contains("{\"n\":0,"));
+        // Small: whole; nothing fits: empty.
+        assert_eq!(gzip_tail_within("a\n", RECORDER_GZ_CAP), gzip(b"a\n"));
+        assert!(gzip_tail_within(&text, 4).is_empty());
+    }
+
+    #[test]
+    fn only_a_413_with_parts_beside_the_summary_is_sent_again() {
+        assert!(retry_summary_only(Some(413), 2));
+        assert!(!retry_summary_only(Some(413), 1));
+        for s in [Some(400), Some(403), Some(410), Some(429), Some(503), Some(202), None] {
+            assert!(!retry_summary_only(s, 3), "{s:?}");
+        }
     }
 
     #[test]

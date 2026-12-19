@@ -254,7 +254,10 @@ fn start(
         m.dark = false;
     }
     let clip_start = clip.start;
-    commands.entity(root).insert(p);
+    // `try_insert`: a travel's dropped cell (or a despawned script rig) can take the root
+    // in the same frame; the clip then has nothing to play on (#6178: leaving Freeside by
+    // its east gate logged a stray `anim_play::Playing` insert) [design].
+    commands.entity(root).try_insert(p);
     rig.freq_overridden = overridden;
     rig.current = Some((group, i));
     rig.selected = Some(i);
@@ -549,10 +552,20 @@ type PosedRig = (&'static Playing, AnyOf<(&'static nvf_play::RefVisual, &'static
 pub fn publish_poses(poses: Option<ResMut<nvf_play::phys::ObjectPoses>>, rigs: Query<PosedRig, Without<nvf_play::DrawOnly>>) {
     let Some(mut poses) = poses else { return };
     let poses = &mut poses.playing;
+    let started = crate::anim_probe::on().then(std::time::Instant::now);
     poses.clear();
+    let mut bytes = 0u64;
     for (p, (visual, group)) in &rigs {
         let Some(r) = group.map(|g| g.form_id).or(visual.map(|v| v.0)) else { continue };
+        bytes += p.name.len() as u64;
         poses.insert(r, (p.name.clone(), p.sequence_time() - p.start));
+    }
+    if let Some(t) = started {
+        use crate::anim_probe::{add, K};
+        add(K::PoseNs, t.elapsed().as_nanos() as u64);
+        add(K::PosePublishes, 1);
+        add(K::PoseRigs, poses.len() as u64);
+        add(K::PoseNameBytes, bytes);
     }
 }
 

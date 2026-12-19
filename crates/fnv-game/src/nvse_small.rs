@@ -1,8 +1,8 @@
 //! The small extender plugins (#1020), CacheUI's last eight (#1013), Anh's last two on
 //! the game (#1015) and NX_GetQVEVFL (#1017): BookMenu, ButcherPete, ClimateControl,
 //! Command Extender, HotReload, Overcharge, PostalOut, TTW, Stewie's Tweaks, hNVSE and
-//! yUI [documented: each page in the wiki export; docs/spec-notes/ext-small.md]. None of
-//! these plugins is installed in the probe game, so nothing here is observed. What the
+//! yUI [documented: each page in the wiki export; docs/spec-notes/ext-small.md]. Project
+//! Nevada observations come from wave_pn_nvse_probes.json (2026-12-13). What the
 //! game does not model (a plugin's own configuration, the GECK, hot reload, a file
 //! written beside the game) returns the page's "nothing" value [decision, tagged at each
 //! arm]. Changes last for the session.
@@ -1017,6 +1017,43 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             g.small.smooth_ironsights_values.insert(idx, val);
             yes(true)
         }
+        // ---- Project Nevada (`pn_nvse`) clean-room shims ----
+        // [observed] wpn_02 through wpn_05, docs/spec-notes/ext-small.md.
+        // Pass forms explicitly. Base-object dot calls failed in the live console.
+        "pn_getprojectileexplosion" => {
+            let proj = resolve_base_of_sig(g, form(args, 0), b"PROJ");
+            XVal::Ref(proj.and_then(|p| g.projectile_traits(p)).and_then(|t| t.explosion).map_or(0, |e| e.0))
+        }
+        "pn_getexplosiondamage" => {
+            let expl = resolve_base_of_sig(g, form(args, 0), b"EXPL");
+            XVal::Num(expl.and_then(|e| g.explosion_traits(e)).map_or(0.0, |t| f64::from(t.damage)))
+        }
+        "pn_getexplosionforce" => {
+            let expl = resolve_base_of_sig(g, form(args, 0), b"EXPL");
+            XVal::Num(expl.and_then(|e| g.explosion_traits(e)).map_or(0.0, |t| f64::from(t.force)))
+        }
+        "pn_setexplosionforce" => {
+            let expl = resolve_base_of_sig(g, form(args, 1), b"EXPL");
+            let val = args.first().and_then(|v| v.num().ok()).map(|x| x as f32).filter(|x| x.is_finite());
+            if let (Some(e), Some(x)) = (expl, val) {
+                g.field_overrides.insert((e, "DATA/force".into()), XVal::Num(f64::from(x)));
+            }
+            zero
+        }
+        "pn_listclear" => {
+            // [design] Guard non-FLST inputs. Caps crashed the original game in an earlier isolated run.
+            if let Some(l) = resolve_base_of_sig(g, form(args, 0), b"FLST") {
+                g.edited_list(l).clear();
+            }
+            zero
+        }
+        "pn_setconditiondamagepenalty" => {
+            if let Some(m) = args.first().and_then(|v| v.num().ok()).filter(|m| (0.0..=1.0).contains(m)) {
+                // [design] Apply the PN slope to gameplay while preserving JIP readback.
+                g.other.jip11.pn_condition_penalty = Some(m as f32);
+            }
+            zero
+        }
         // ---- New Vegas Reloaded settings shims ----
         // `NVRGetSetting`, `NVRSetSetting`, and `NVRSetSettingS` names and their
         // `section key [value]` arguments are [observed: read from `SCTX` (script
@@ -1072,6 +1109,17 @@ fn smooth_ironsights_index(args: &[XVal]) -> Option<i32> {
         return None;
     }
     Some(x as i32)
+}
+
+/// Resolve a form or placed/spawned reference to a base form (or `TempCloneForm` clone)
+/// whose record signature matches `sig`.
+fn resolve_base_of_sig(g: &Game, raw: Option<FormId>, sig: &[u8; 4]) -> Option<FormId> {
+    let f = raw?;
+    if g.data.sig(g.unclone(f)) == Some(*sig) {
+        return Some(f);
+    }
+    let base = crate::functions::base_of(g, f)?;
+    (g.data.sig(g.unclone(base)) == Some(*sig)).then_some(base)
 }
 
 /// A form in a decoded field: a number or a "0x…" string.

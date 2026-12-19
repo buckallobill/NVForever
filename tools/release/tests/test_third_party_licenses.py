@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -161,13 +162,32 @@ class ScriptHostBundle(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.pkgs = [package(Path(self.tmp.name) / "alpha", "alpha", "MIT", "MIT text of alpha")]
 
+    def assert_local_links(self, index: Path):
+        local = []
+        for link in re.findall(r"\]\(([^)]+)\)", index.read_text(encoding="utf-8")):
+            url = urlsplit(link)
+            if url.scheme in ("http", "https") and url.hostname:
+                continue
+            local.append(link)
+        self.assertTrue(local, "no local licence links")
+        for link in local:
+            self.assertTrue((index.parent / link).resolve().exists(), link)
+
     def test_every_relative_link_in_the_index_resolves(self):
-        index = tpl.SCRIPT_HOST_ASSETS / "SCRIPT-HOST-NOTICES.md"
-        links = re.findall(r"\]\(([^)]+)\)", index.read_text(encoding="utf-8"))
-        self.assertTrue(links)
-        for link in links:
-            with self.subTest(link=link):
-                self.assertTrue((index.parent / link).resolve().exists(), link)
+        self.assert_local_links(tpl.SCRIPT_HOST_ASSETS / "SCRIPT-HOST-NOTICES.md")
+
+    def test_provenance_links_do_not_replace_local_licences(self):
+        index = Path(self.tmp.name) / "index.md"
+        remote = "[build](https://example.org/run/1) [mirror](http://example.org/run/2)"
+        index.write_text(remote, encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "no local licence links"):
+            self.assert_local_links(index)
+
+        index.write_text(remote + " [text](LICENSE)", encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "LICENSE"):
+            self.assert_local_links(index)
+        (index.parent / "LICENSE").write_text("MIT", encoding="utf-8")
+        self.assert_local_links(index)
 
     def test_the_rendered_release_notices_hold_the_guest_texts(self):
         out, missing = tpl.render(self.pkgs, "rustc 1.0.0 (test)")

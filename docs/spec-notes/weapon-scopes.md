@@ -126,7 +126,9 @@ without introducing more scope models [hypothesis].
     `Scope:0`, `DLCAnchGaussScope01:0`), alpha-tested/alpha-blended reticles and rings
     (`keepAdditive03:0`, `Plane01:0`, `MaskRing*:4`), plus opaque black side bars placed at
     the model's horizontal mask extent (±740 for base scopes, ±674.5 for Red Glare / OWB,
-    ±779 for Gauss Rifle) so wider screens stay black without gaps [design].
+    ±779 for Gauss Rifle) and top and bottom bars overlapping the mask's top and bottom
+    edges by 1 unit, so wider screens stay black without gaps and the 920-unit mask's
+    screen-edge rows leave no uncovered pixels (#8653) [design].
   - `SCOPE_MULTIPLY_LAYER` (`multiply`, cleared to opaque white, spawned only when the
     model contains `AlphaMode::Multiply` shapes): `SuperRedFilter:0`, `Edge:0`/`BlueEdge:0`/
     `RedEdge:0`, `Reticule:2`/`RtNumbers*:2`, `Inner Lens Shading:3`. Rendering multiply
@@ -142,7 +144,14 @@ without introducing more scope models [hypothesis].
     `over.rgb + (max(world.rgb, 0) * mul + add) * (1 - over.a)` so multiply filters tint
     the zoomed world, additive glare/filters add cleanly, opaque masks cover everything
     outside the window, and the HUD stays on top [design].
-- The materials are the loader's (the NIF's own shaders, alpha and vertex colours).
+- The materials are the loader's (the NIF's own shaders, alpha and vertex colours), but a
+  lit shape (BSShaderPPLightingProperty, as `mildotscope.nif`'s `keepAdditive03:0`) is
+  drawn with no reflectance and no metallic on the scope's cameras, so their own ambient
+  light gives it its diffuse term and no highlight: Bevy's ambient highlight does not scale
+  with the surface colour, and under Physical lighting, where the NIF shader keeps it,
+  it lifted the reticle quad's black, opaque corners to grey over the black mask
+  (#6517) [hypothesis: the game's lit colour is texture × (ambient + emissive), with
+  highlights from lights only, nif.md §6 "Specular"; the scope picture has no lights].
 
 ## 4. Night vision
 

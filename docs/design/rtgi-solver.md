@@ -617,6 +617,7 @@ All are ours, none is a claim about the original game.
 | cap of g | 10; at most 1,000 may be asked for | [design] a room with little bounce keeps more of its ambient instead of a lamp's light made huge; g is found to 2^-24 of the cap, a small one to 2^-12 of itself |
 | least | 0.25 | [design] where no light is around, a quarter of the share still goes: dark corners get darker, not black |
 | colour pull | 0.7 | [design] a strongly coloured bounce does not turn the room's colour over |
+| knee | 1, 1/16 to 16 may be asked for | [design] a factor on `pay`, for developing the look (#7082; nvforever `NVF_PLAY_DEBUG_RTGI_FIT_KNEE`); at 1 the fit as it was, to the bit |
 | places and rays of a fit | 64 and 16; at most 4,096 places and 131,072 rays in all | [design] by equal area of the floor; "How near the fit comes" above |
 | negligible ambient | 0.5/255 | [design] half a display step: nothing to be taken |
 | largest ambient, and sum on a surface, of a fit | 1,000,000 in display values | [design] no light of a fit overflows `f32`; times a finite albedo it may, to an infinity that shows as 1, or as 0 below 0 |

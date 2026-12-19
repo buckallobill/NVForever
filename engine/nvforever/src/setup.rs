@@ -325,6 +325,30 @@ pub fn launcher_mods_used(mo2_start: bool, mod_layers_given: bool) -> bool {
     !mo2_start || mod_layers_given
 }
 
+/// Which folders under `mods_dir` are layered for a start without `--mo2`:
+/// - `--mod-layer` given: those exact folders, lowest priority first;
+/// - `--no-mod-layers` given: none (all mod folders disabled — do not fall back to
+///   loading every folder in `mods_dir`);
+/// - neither given: every folder under `mods_dir` in name order (`mod_folder_layers`).
+pub fn resolve_launcher_layers(
+    mo2: bool,
+    mod_layers: &[PathBuf],
+    no_mod_layers: bool,
+    mods_dir: &Path,
+) -> Vec<PathBuf> {
+    if mo2 {
+        Vec::new()
+    } else if !mod_layers.is_empty() {
+        mod_layers.to_vec()
+    } else if no_mod_layers {
+        Vec::new()
+    } else if mods_dir.is_dir() {
+        fnv_install::plugins::mod_folder_layers(mods_dir)
+    } else {
+        Vec::new()
+    }
+}
+
 /// The start's line about the launcher's mods folder (#6738).
 pub fn launcher_mods_line(used: bool, mo2_start: bool, mod_layers_given: bool, layers: usize) -> String {
     if !used {
@@ -351,6 +375,35 @@ mod tests {
         assert_eq!(launcher_mods_line(true, false, false, 3), "setup: launcher mods folder: 3 folder(s) layered (every folder, in name order)");
         assert_eq!(launcher_mods_line(true, false, true, 2), "setup: launcher mods folder: 2 folder(s) layered (the launcher's enabled folders)");
         assert_eq!(launcher_mods_line(true, true, true, 1), "setup: launcher mods folder: 1 folder(s) layered (the launcher's enabled folders, over Mod Organizer 2's)");
+    }
+
+    #[test]
+    fn no_mod_layers_suppresses_folder_fallback() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let mods_dir = std::env::temp_dir().join(format!("nvf-no-mod-layers-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(mods_dir.join("Alpha")).unwrap();
+        std::fs::create_dir_all(mods_dir.join("Beta")).unwrap();
+
+        // Direct CLI launch (neither flag): falls back to every folder in name order.
+        let fallback = resolve_launcher_layers(false, &[], false, &mods_dir);
+        assert_eq!(fallback, vec![mods_dir.join("Alpha"), mods_dir.join("Beta")]);
+
+        // Launcher start with all folders disabled (--no-mod-layers): loads zero mod folders.
+        let disabled = resolve_launcher_layers(false, &[], true, &mods_dir);
+        assert!(disabled.is_empty());
+
+        // Explicit --mod-layer list: keeps the exact order given.
+        let explicit = vec![mods_dir.join("Beta")];
+        assert_eq!(resolve_launcher_layers(false, &explicit, false, &mods_dir), explicit);
+        assert_eq!(resolve_launcher_layers(false, &explicit, true, &mods_dir), explicit);
+
+        // --mo2 ignores launcher mod folders regardless of flags.
+        assert!(resolve_launcher_layers(true, &explicit, false, &mods_dir).is_empty());
+
+        let _ = std::fs::remove_dir_all(&mods_dir);
     }
 
     #[test]

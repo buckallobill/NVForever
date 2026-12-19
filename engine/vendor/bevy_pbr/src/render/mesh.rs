@@ -10,7 +10,10 @@ use bevy_camera::{
     Camera, Projection,
 };
 use bevy_core_pipeline::{
-    core_3d::{AlphaMask3d, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT},
+    core_3d::{
+        AlphaMask3d, NvfSurfaceBuffer, Opaque3d, Transparent3d, CORE_3D_DEPTH_FORMAT,
+        NVF_SURFACE_BUFFER_TARGETS,
+    },
     deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
     oit::prepare_oit_buffers,
     prepass::MotionVectorPrepass,
@@ -399,6 +402,8 @@ pub fn check_views_need_specialization(
             Has<NvfAerialLutBindings>,
             // NVForever RT effects.
             Has<NvfRtEffectsBindings>,
+            // NVForever surface buffer.
+            Has<NvfSurfaceBuffer>,
         ),
     )>,
     mut seen_views: Local<HashSet<RetainedViewEntity>>,
@@ -429,6 +434,7 @@ pub fn check_views_need_specialization(
             nvf_skin_albedo,
             nvf_aerial_lut, // NVForever patch (#6073)
             nvf_rt_effects,
+            nvf_surface_buffer,
         ),
     ) in views.iter_mut()
     {
@@ -518,6 +524,14 @@ pub fn check_views_need_specialization(
         // NVForever RT effects: as the three above. No shader def follows from the bit.
         if nvf_rt_effects {
             view_key |= MeshPipelineKey::NVF_RT_EFFECTS;
+        }
+
+        // NVForever surface buffer: the main opaque pass attaches its targets from the same
+        // component (bevy_core_pipeline `NvfSurfaceBuffer`), with the view's sample count, which
+        // the pipeline's multisample state already has. material.rs takes the bit off again for
+        // what another pass draws.
+        if nvf_surface_buffer {
+            view_key |= MeshPipelineKey::NVF_SURFACE_BUFFER;
         }
 
         if view.invert_culling {
@@ -3359,7 +3373,12 @@ bitflags::bitflags! {
         // `NvfRtEffectsBindings` (bindings 58-61). Sets no shader def: a material that
         // traces pushes its own. Bit 34 by the slot table (#6214); 33 is held for #5963.
         const NVF_RT_EFFECTS                    = 1 << 34;
-        const LAST_FLAG                         = Self::NVF_RT_EFFECTS.bits();
+        // NVForever surface buffer (engine/vendor/README.md, #6151): a pipeline drawn in the
+        // main opaque pass of a view with `NvfSurfaceBuffer` (bevy_core_pipeline), any sample
+        // count: the buffer's colour targets after the main one and the def `NVF_SURFACE_BUFFER`
+        // ([`nvf_surface_buffer_fragment`]). One bit for every target the buffer has.
+        const NVF_SURFACE_BUFFER                = 1 << 35;
+        const LAST_FLAG                         = Self::NVF_SURFACE_BUFFER.bits();
 
         const ALL_PREPASS_BITS                  = Self::DEPTH_PREPASS.bits()
                                                 | Self::NORMAL_PREPASS.bits()
@@ -4016,21 +4035,26 @@ impl SpecializedMeshPipeline for MeshPipeline {
             ));
         }
 
+        let vertex_shader_defs = shader_defs.clone();
+        let mut targets = vec![Some(ColorTargetState {
+            format,
+            blend,
+            write_mask: ColorWrites::ALL,
+        })];
+        // NVForever surface buffer: the fragment stage alone, and nothing without the bit.
+        nvf_surface_buffer_fragment(key, &mut shader_defs, &mut targets);
+
         Ok(RenderPipelineDescriptor {
             vertex: VertexState {
                 shader: self.shader.clone(),
-                shader_defs: shader_defs.clone(),
+                shader_defs: vertex_shader_defs,
                 buffers: vec![vertex_buffer_layout],
                 ..default()
             },
             fragment: Some(FragmentState {
                 shader: self.shader.clone(),
                 shader_defs,
-                targets: vec![Some(ColorTargetState {
-                    format,
-                    blend,
-                    write_mask: ColorWrites::ALL,
-                })],
+                targets,
                 ..default()
             }),
             layout: bind_group_layout,
@@ -4065,6 +4089,61 @@ impl SpecializedMeshPipeline for MeshPipeline {
             label: Some(label),
             ..default()
         })
+    }
+}
+
+// NVForever surface buffer (engine/vendor/README.md, #6151).
+/// The shader def a pipeline with [`MeshPipelineKey::NVF_SURFACE_BUFFER`] gets: under it,
+/// `forward_io.wesl`'s `FragmentOutput` has one `nvf_surface_<n>` member a target.
+pub const NVF_SURFACE_BUFFER_DEF: &str = "NVF_SURFACE_BUFFER";
+
+/// What [`MeshPipelineKey::NVF_SURFACE_BUFFER`] adds to a mesh pipeline's fragment stage: the
+/// def [`NVF_SURFACE_BUFFER_DEF`] and, after the main target, one colour target an entry of
+/// bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS` (its format, not blended, written whole;
+/// a colour target has no sample count of its own: the pipeline's multisample state, the
+/// view's, is every attachment's).
+/// A shader that returns `FragmentOutput` and sets no `nvf_surface_<n>` writes zero there
+/// (WGSL zero-initialises `var out: FragmentOutput`): "no surface data". Without the bit it
+/// adds nothing, so such a pipeline is the one Bevy made.
+pub fn nvf_surface_buffer_fragment(
+    key: MeshPipelineKey,
+    shader_defs: &mut Vec<ShaderDefVal>,
+    targets: &mut Vec<Option<ColorTargetState>>,
+) {
+    if !key.contains(MeshPipelineKey::NVF_SURFACE_BUFFER) {
+        return;
+    }
+    shader_defs.push(NVF_SURFACE_BUFFER_DEF.into());
+    targets.extend(NVF_SURFACE_BUFFER_TARGETS.iter().map(|target| {
+        Some(ColorTargetState {
+            format: target.format,
+            blend: None,
+            write_mask: ColorWrites::ALL,
+        })
+    }));
+}
+
+/// For a material whose fragment entry point returns no `nvf_surface_<n>` outputs (it does not
+/// return `FragmentOutput`, e.g. nvf-assets' first-person shapes, whose output struct adds the
+/// depth): its pipeline keeps the buffer's targets, as every pipeline of a render pass names
+/// all of its attachments, with nothing written to them (an output a shader lacks would
+/// leave its target's values undefined). The pixels it covers keep what was drawn there
+/// before. Does nothing to a pipeline without [`MeshPipelineKey::NVF_SURFACE_BUFFER`].
+pub fn nvf_surface_buffer_writes_off(
+    descriptor: &mut RenderPipelineDescriptor,
+    key: MeshPipelineKey,
+) {
+    if !key.contains(MeshPipelineKey::NVF_SURFACE_BUFFER) {
+        return;
+    }
+    let Some(fragment) = descriptor.fragment.as_mut() else {
+        return;
+    };
+    if fragment.targets.len() != 1 + NVF_SURFACE_BUFFER_TARGETS.len() {
+        return;
+    }
+    for target in fragment.targets.iter_mut().skip(1).flatten() {
+        target.write_mask = ColorWrites::empty();
     }
 }
 

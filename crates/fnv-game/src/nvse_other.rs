@@ -10,20 +10,29 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// xNVSE's outer list contains one path array per current objective target; each
 /// path ends with the target (GECK wiki GetCurrentQuestObjectiveTeleportLinks).
 /// SUP's Alt interface instead returns the first visible marker of each path.
+///
+/// The targets share one search of the door graph from the player's place
+/// ([`crate::quest_targets::DoorWays`]), with the same paths as one search per target
+/// gives, and the quest's state is read in place instead of copied [observed:
+/// 2026-12-12, the script profiler, 244 plugins: about 540 µs a call on average, up to
+/// 31 ms; hypothesis: the 31 ms is the first call, which builds the door graph from
+/// every placed reference once].
 pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
-    use crate::quest_targets::{DoorGraph, Place};
+    use crate::quest_targets::{DoorGraph, DoorWays, Place};
     let mut paths = Vec::new();
     if let Some(quest) = g.ui.active_quest {
-        let current = g.quest_state(quest).objectives.iter()
-            .find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i);
+        let current = g.quests.get(&quest).and_then(|s| s.objectives.iter()
+            .find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i));
         let here = g.cell_of(FormId::PLAYER_REF).map(|c| Place::of_cell(g.world.placed, c));
         if let (Some(current), Some(here)) = (current, here) {
             let targets = g.check_quest_targets(quest);
+            let destroyed = g.destroyed_refs();
             g.other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
             let graph = g.other.objective_doors.as_ref().expect("initialized above");
+            let mut ways = DoorWays::new(graph, here);
             for target in targets.into_iter().filter(|t| t.objective == current && t.shown) {
                 let Some(there) = g.cell_of(target.target).map(|c| Place::of_cell(g.world.placed, c)) else { continue; };
-                let Some(mut path) = graph.path(&g.world, here, there, target.ignores_locks) else { continue; };
+                let Some(mut path) = ways.path(&g.world, &destroyed, there, target.ignores_locks) else { continue; };
                 path.push(target.target);
                 paths.push(path);
             }
@@ -308,7 +317,7 @@ impl<'a> Game<'a> {
     /// A base form's script, RemoveScript's and SetScript's changes first.
     pub fn base_script(&self, base: FormId) -> Option<FormId> {
         match self.other.scripts.get(&base) {
-            Some(s) => *s,
+            Some(s) => (*s).filter(|&id| self.data.enabled_script(id).is_some()),
             None => self.data.script_of_base(base),
         }
     }
@@ -474,16 +483,23 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
-        // [documented: AddSpellNS] AddSpell without its message, with a void return.
+        // [documented: AddSpellNS] AddSpell without its message. The catalogue lists a
+        // void return, but it reads as AddSpell does: 1 when newly added, 0 when the actor
+        // had it or the form is no SPEL [observed: #4615,
+        // `w6d12_01_addspell_addspellns_removespell_returns_and_pools`, `ns(1,0,is=1,r=1)`;
+        // docs/spec-notes/aid-items.md].
         "addspellns" => {
             let (Some(a), Some(s)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             if g.data.sig(g.unclone(s)) != Some(*b"SPEL") {
                 return Some(Ok(zero));
             }
-            if let Err(e) = crate::functions::console::call_words(g, Some(a), "AddSpell", &[format!("{:08X}", s.0)], "AddSpellNS") {
-                return Some(Err(e));
+            match crate::functions::console::call_words(g, Some(a), "AddSpell", &[format!("{:08X}", s.0)], "AddSpellNS") {
+                Ok(called) => match called.value {
+                    fnv_script::vm::Value::Num(x) => XVal::Num(x),
+                    _ => zero,
+                },
+                Err(e) => return Some(Err(e)),
             }
-            zero
         }
         // [documented: EndVATScam] exits VATS mode and queues a one-shot camera/mode exit
         // request for the engine (`Game::end_vats_cam`, `Game::take_end_vats_cam_request`).
@@ -595,7 +611,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let at = usize::from(name == "getnthexplicitref");
             let s = form(args, at).map(|f| if g.data.sig(f) == Some(*b"SCPT") { f } else { g.data.script_of_base(base(g, f)).unwrap_or(f) }).or(g.other.script);
             let refs: Vec<u32> = s
-                .and_then(|s| g.data.script(s))
+                .and_then(|s| g.data.enabled_script(s))
                 .map(|c| c.unit.refs.iter().map(|r| if let fnv_script::unit::RefSlot::Form(f) = r { *f } else { 0 }).collect())
                 .unwrap_or_default();
             if at == 0 {
@@ -637,7 +653,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let s = if g.data.sig(f) == Some(*b"SCPT") { Some(f) } else { g.data.script_of_base(base(g, f)) };
             let event = args.get(2).map(|_| num(args, 2, -1.0));
             let found = op >= 0.0
-                && s.and_then(|s| g.data.script(s)).is_some_and(|c| {
+                && s.and_then(|s| g.data.enabled_script(s)).is_some_and(|c| {
                     c.program.blocks.iter().filter(|b| event.is_none_or(|e| f64::from(b.event) == e)).any(|b| serde_json::to_value(b).is_ok_and(|v| calls_opcode(&v, op as u64)))
                 });
             yes(found)

@@ -120,6 +120,47 @@ fn a_lamp_scan_packs_only_changes_and_coalesces_to_the_latest_rows() {
     assert!(scan.ready(now).is_none(), "the latest successful pack clears the pending sample");
 }
 
+#[test]
+fn a_lamp_scan_ignores_tiny_display_drift_but_tracks_cumulative_and_discrete_changes() {
+    let origin = Vec3::ZERO;
+    let point = LampSeen { position: [128.0, 96.0, -256.0], display: [0.25; 3], range: 512.0, cone: None };
+    let bright = LampSeen { position: [512.0, 96.0, -256.0], display: [2.0; 3], range: 512.0, cone: None };
+    let sample = |scan: &mut LampScan, rows| {
+        let (light, rows) = light_of([0.0; 3], rows, Vec::new());
+        scan.changed(rows, light, origin)
+    };
+    let (_, rows) = light_of([0.0; 3], vec![point, bright], Vec::new());
+    let mut scan = LampScan::new(rows);
+
+    assert!(
+        !sample(&mut scan, vec![LampSeen { display: [0.253; 3], ..point }, LampSeen { display: [2.02; 3], ..bright }]),
+        "tiny display drift stays within perceptual tolerance"
+    );
+    assert!(!sample(&mut scan, vec![LampSeen { display: [0.256; 3], ..point }, bright]));
+    assert!(!sample(&mut scan, vec![LampSeen { display: [0.259; 3], ..point }, bright]));
+    assert!(
+        sample(&mut scan, vec![LampSeen { display: [0.262; 3], ..point }, bright]),
+        "cumulative drift against the packed anchor triggers once past threshold"
+    );
+    assert!(
+        sample(&mut scan, vec![LampSeen { display: [0.262; 3], ..point }, LampSeen { display: [2.05; 3], ..bright }]),
+        "relative threshold triggers on bright lamps"
+    );
+
+    let dim = LampSeen { display: [0.005; 3], ..point };
+    assert!(sample(&mut scan, vec![dim]));
+    assert!(sample(&mut scan, vec![LampSeen { display: [0.0; 3], ..dim }]), "turning off always packs");
+    assert!(sample(&mut scan, vec![LampSeen { display: [0.001; 3], ..dim }]), "turning on always packs");
+
+    let on = LampSeen { display: [0.001; 3], ..dim };
+    assert!(sample(&mut scan, vec![LampSeen { position: [129.0, 96.0, -256.0], ..on }]), "moved lamp always packs");
+    let moved = LampSeen { position: [129.0, 96.0, -256.0], ..on };
+    assert!(sample(&mut scan, vec![LampSeen { range: 256.0, ..moved }]), "range change always packs");
+    let shorter = LampSeen { range: 256.0, ..moved };
+    assert!(sample(&mut scan, vec![shorter, bright]), "added lamp always packs");
+    assert!(sample(&mut scan, vec![shorter]), "removed lamp always packs");
+}
+
 const OTHER: Place = Place { cell: 0x0001_6D71, travels: 1, game: Some(3) };
 
 /// Both writes of the request (the empty texture, a window's) go by one rule: in where there is

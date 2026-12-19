@@ -1129,7 +1129,7 @@ fn dispatch(
                         let aid = hotkeys.0[slot]
                             .and_then(|s| sim.forms.item(fnv_sim::FormId(s.item)))
                             .is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Aid);
-                        if slot != AMMO_SWAP && aid {
+                        if !hotkeys.is_ammo_swap(slot) && aid {
                             bar.placement.pins[slot] = !bar.placement.pins[slot];
                             bar.placement.save();
                         } else {
@@ -1137,7 +1137,7 @@ fn dispatch(
                         }
                     }
                     1 => {
-                        if slot != AMMO_SWAP {
+                        if !hotkeys.is_ammo_swap(slot) {
                             hotkeys.0[slot] = None;
                             bar.placement.pins[slot] = false;
                             bar.placement.save();
@@ -1238,7 +1238,8 @@ fn draw(
     previous.no_room = false;
     let mut entries = Vec::new();
     for (slot, _) in &g.slots {
-        let (name, count, aid) = if *slot == AMMO_SWAP {
+        // Slot 2 is Ammo Swap unless the Hotkey 2 tweak is on (#6527).
+        let (name, count, aid) = if hotkeys.is_ammo_swap(*slot) {
             ("Ammo Swap".into(), 1, false)
         } else if let Some(s) = hotkeys.0[*slot] {
             let name = sim
@@ -1790,7 +1791,7 @@ mod binding_release_tests {
         let item=fnv_sim::FormId(0xF203);
         forms.bases.insert(item,fnv_sim::forms::BaseForm{id:item,sig:*b"ALCH",edid:None,name:Some("Owned quantity stack".into()),
             script:None,prompt:None,voice_filter:false,data:fnv_sim::forms::BaseData::Item(fnv_sim::forms::Item{
-                kind:fnv_sim::forms::ItemKind::Aid,value:None,money:None,weight:None,slots:None,projectile:None,
+                kind:fnv_sim::forms::ItemKind::Aid,value:None,money:None,auto_worth:None,weight:None,slots:None,projectile:None,
                 health:None,non_playable:false,cant_drop:false,armor_class:default(),power_armor:false,
                 armor_dr:None,armor_dt:None,weapon_damage:None,weight_mods:[0.;3],drawable:false,not_for_npcs:false,
                 thrown:false,quest_item:false,icon:None,placed_count:None,teaches:None,cant_be_taken:false,

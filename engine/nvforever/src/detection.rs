@@ -60,17 +60,23 @@
 //!   sunlight, 0); indoors the brightest channel of the cell's ambient colour (the
 //!   Goodsprings cave 36.08 = 92/255, ambient (73, 92, 83)); plus each point light that
 //!   reaches the target, its brightest channel with the game's falloff 1 − (d/r)²
-//!   [hypothesis: the rooms with lamps read 99–100]; capped at 100. Outdoors the
+//!   [hypothesis: the rooms with lamps read 99–100]; capped at 100. A light's channels
+//!   are its display values (bytes / 255, as `lights::display_color` stores them, with no
+//!   second sRGB curve), and a light at intensity 0 counts nothing ([`light_strength`],
+//!   #7045). The player's own light level goes to player.GetActorLightAmount every
+//!   round, whether or not an NPC measures the player. Outdoors the
 //!   sunlight counts only when a ray from the target's chest towards the sun meets
 //!   nothing within [`SUN_REACH`] (where the target is in the loaded collision;
 //!   elsewhere it counts); a shaded target gets the weather's ambient instead, as indoors
 //!   [hypothesis, docs/design/detection.md §8]. While the player's flashlight (the Pip-Boy
-//!   light, flashlight.rs) is on, the game's Pip-Boy light counts as a point light at the
+//!   light, flashlight.rs; a script's TogglePipBoyLight switches it too, #7045) is on, the game's Pip-Boy light counts as a point light at the
 //!   player's chest: the LIGH [`PIPBOY_LIGHT`] with its own radius and colour
 //!   [documented: FalloutNV.esm, the loading screen "The light generated from your Pip-Boy
 //!   light actually makes you less stealthy" and Broad Daylight's "the light's sneak
 //!   penalty"; observed: the base effect PipLight 00021EC4, archetype Light, names that
 //!   LIGH; hypothesis: the penalty is that light in the light level, docs/design/detection.md §9].
+//!   Only the game's lights count ([`WorldLight`]): not the lamps of the minigames, the
+//!   creator view or photo mode, which are our own.
 //!   Our own flashlight cone is not counted: it is not the game's light. Nor is another
 //!   co-op player's (`flashlight::PeerFlashlight`): on the host, where their puppets are
 //!   measured, each puppet whose player has the flashlight on gets the Pip-Boy light at
@@ -170,7 +176,8 @@ impl Plugin for DetectionPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DetectionState>()
             .add_message::<crate::coop::PuppetShot>()
-            .add_systems(Update, measure.after(nvf_play::PlaySet::Scripts).before(crate::residents::drive))
+            // After the scripts' Pip-Boy light reached the flashlight (#7045).
+            .add_systems(Update, measure.after(nvf_play::PlaySet::Scripts).after(nvf_play::flashlight::script_light).before(crate::residents::drive))
             .add_systems(Last, report);
     }
 }
@@ -333,6 +340,24 @@ fn strength(c: [f32; 3]) -> f32 {
     c[0].max(c[1]).max(c[2])
 }
 
+/// A light's [`strength`] from its colour and intensity as stored, or none for a light at
+/// intensity 0 or below, which lights nothing (a grass fire's or a muzzle flash's before
+/// it lights) (#7045). The game's lights keep their display values (bytes / 255) in a
+/// `LinearRgba` unconverted (`lights::display_color`), and those are read as they are, as
+/// the light level is fitted on the bytes (docs/design/detection.md §3): converting them
+/// to sRGB again made a 0.15 lamp count 0.42. A colour made as sRGB (`Color::srgb`, the
+/// casino tables' lamps) reads as its sRGB values, as before.
+fn light_strength(color: Color, intensity: f32) -> Option<f32> {
+    if intensity <= 0.0 {
+        return None;
+    }
+    let c = match color {
+        Color::LinearRgba(c) => [c.red, c.green, c.blue],
+        other => other.to_srgba().to_f32_array_no_alpha(),
+    };
+    Some(strength(c))
+}
+
 /// The light level at a point, 0–100 (see the module notes).
 fn light_at(sky: Option<&SkyState>, lights: &[([f32; 3], f32, f32)], at: [f32; 3], sunlit: bool) -> f64 {
     use fnv_world::sky::ColorType;
@@ -428,7 +453,7 @@ fn current_settings(state: &mut DetectionState, g: &fnv_game::game::Game) -> Set
 /// Fred Wilks' body lay at z 454 with the player's feet at 449 (#3232) [observed: the
 /// report's log, `ragdoll: actor 060393EA at rest at (1896, -1574, 454)`].
 fn body_point(phys: Option<&PhysState>, id: u32, feet: [f32; 3]) -> [f32; 3] {
-    let world = phys.map(|p| &p.world);
+    let world = phys.map(|p| &*p.world);
     world.and_then(|w| w.ragdoll_center(id)).or_else(|| world.and_then(|w| w.actor_aim_point(id))).unwrap_or([feet[0], feet[1], feet[2] + BODY_LIFT])
 }
 
@@ -471,7 +496,7 @@ struct SightFilters {
 
 impl SightFilters {
     fn of(phys: &PhysState) -> SightFilters {
-        let mut walk = Filter { exclude_layers: layers::character_ignores().union(layers::actor_volumes()).union(see_through()), ..Default::default() };
+        let mut walk = Filter { exclude_layers: layers::object_ignores().union(layers::actor_volumes()).union(see_through()), ..Default::default() };
         walk.exclude.extend(phys.player.as_ref().map(|c| c.key()));
         let statics = Filter { no_actors: true, ..walk.clone() };
         SightFilters { walk, statics }
@@ -784,8 +809,8 @@ type Watched = (&'static ActorRig, &'static GlobalTransform, &'static InheritedV
 
 /// The light sources, the camera and the worldspace's records.
 type Scene<'w, 's> = (
-    Query<'w, 's, (Entity, &'static PointLight, &'static GlobalTransform, &'static InheritedVisibility), NotFlashlight>,
-    Query<'w, 's, (Entity, &'static SpotLight, &'static GlobalTransform, &'static InheritedVisibility), NotFlashlight>,
+    Query<'w, 's, (Entity, &'static PointLight, &'static GlobalTransform, &'static InheritedVisibility), WorldLight>,
+    Query<'w, 's, (Entity, &'static SpotLight, &'static GlobalTransform, &'static InheritedVisibility), WorldLight>,
     Query<'w, 's, &'static GlobalTransform, With<PlayerCamera>>,
     Option<Res<'w, WorldData>>,
     Option<Res<'w, crate::coop::LitPuppets>>,
@@ -793,6 +818,16 @@ type Scene<'w, 's> = (
 
 /// Lights that are no flashlight: this player's or another co-op player's.
 type NotFlashlight = (Without<crate::flashlight::PlayerFlashlight>, Without<crate::flashlight::PeerFlashlight>);
+
+/// The game's lights, the ones the light level counts (#7045): the placed LIGH lights
+/// (`lights::SessionLight`) and the others of the world the lamp shadows already tell
+/// apart (`light_shadows::ShadowSource`: muzzle flashes, explosions, grass fires, a
+/// script's AttachLight). Not our own scenes' and tools' lights, which carry neither: the
+/// minigames' (the Vigor Tester's key and fill lights on its camera, the caravan, poker
+/// and roulette tables' lamps, the pool table's), the creator view's, photo mode's, the
+/// torture benchmark's [design: they are not the game's lights, as the flashlight cone
+/// is not].
+type WorldLight = (NotFlashlight, Or<(With<crate::lights::SessionLight>, With<crate::light_shadows::ShadowSource>)>);
 
 /// What the player is doing and where, the player's weapons and the sky.
 type Inputs<'w> = (
@@ -1030,13 +1065,13 @@ fn measure(
     // The light sources that are on: game-space centre, radius, strength.
     let mut lights = Vec::new();
     for (e, l, g, v) in &point_lights {
-        if v.get() && !crate::world::in_staged_place(&staged, e) {
-            lights.push((bevy_to_game(g.translation()).to_array(), l.range, strength(l.color.to_srgba().to_f32_array_no_alpha())));
+        if let Some(lum) = light_strength(l.color, l.intensity).filter(|_| v.get() && !crate::world::in_staged_place(&staged, e)) {
+            lights.push((bevy_to_game(g.translation()).to_array(), l.range, lum));
         }
     }
     for (e, l, g, v) in &spot_lights {
-        if v.get() && !crate::world::in_staged_place(&staged, e) {
-            lights.push((bevy_to_game(g.translation()).to_array(), l.range, strength(l.color.to_srgba().to_f32_array_no_alpha())));
+        if let Some(lum) = light_strength(l.color, l.intensity).filter(|_| v.get() && !crate::world::in_staged_place(&staged, e)) {
+            lights.push((bevy_to_game(g.translation()).to_array(), l.range, lum));
         }
     }
     // The Pip-Boy light, on the player while it is on (the module notes).
@@ -1089,6 +1124,8 @@ fn measure(
     if let Some(&l) = light.first() {
         let (lo, hi) = state.stats.player_light.unwrap_or((l, l));
         state.stats.player_light = Some((lo.min(l), hi.max(l)));
+        // player.GetActorLightAmount, every round: no NPC need measure the player (#7045).
+        rt.game.set_player_light(l);
     }
     if pip_on {
         state.stats.pip_light_on += 1;
@@ -1688,6 +1725,29 @@ mod tests {
         assert_eq!(seen, vec![lamp]);
     }
 
+    /// #7045 follow-up: the light level counts the game's lights (a placed LIGH, an
+    /// attached or effect light), not a minigame's or a viewer's lamp, which carries
+    /// neither marker, nor a flashlight.
+    #[test]
+    fn only_the_games_lights_count_for_the_light_level() {
+        use crate::light_shadows::{ShadowSource, SourceKind};
+        let mut world = World::new();
+        let placed = world.spawn((PointLight::default(), crate::lights::SessionLight::test_stub())).id();
+        let attached = world.spawn((PointLight::default(), ShadowSource(SourceKind::Attached))).id();
+        let flash = world.spawn((SpotLight::default(), ShadowSource(SourceKind::MuzzleFlash))).id();
+        // The Vigor Tester's key light, a table lamp, a flashlight.
+        world.spawn(PointLight::default());
+        world.spawn(SpotLight::default());
+        world.spawn((PointLight::default(), crate::flashlight::PlayerFlashlight));
+        let mut points: Vec<Entity> = world.query_filtered::<Entity, (With<PointLight>, WorldLight)>().iter(&world).collect();
+        points.sort();
+        let mut wanted = vec![placed, attached];
+        wanted.sort();
+        assert_eq!(points, wanted);
+        let spots: Vec<Entity> = world.query_filtered::<Entity, (With<SpotLight>, WorldLight)>().iter(&world).collect();
+        assert_eq!(spots, vec![flash]);
+    }
+
     #[test]
     fn combat_distraction_excludes_own_targets_and_lost_detectors() {
         use fnv_game::awareness::{Awareness, Target};
@@ -1733,6 +1793,23 @@ mod tests {
         let dim = ([0.0, 0.0, 0.0], 200.0, 0.2);
         assert!((light_at(None, &[dim], [100.0, 0.0, 0.0], true) - 65.0).abs() < 1e-4);
         assert!((light_at(None, &[dim], [300.0, 0.0, 0.0], true) - 50.0).abs() < 1e-6);
+    }
+
+    /// #7045: a game light's stored display values are its strength, with no second sRGB
+    /// curve (0.15 stays 0.15; through `to_srgba` it was 0.4235), a light at intensity 0
+    /// gives none, and a colour made as sRGB reads as its sRGB values.
+    #[test]
+    fn a_lights_strength_is_its_display_value_and_none_while_dark() {
+        let lamp = crate::lights::display_color([0.15, 0.15, 0.15]);
+        let lum = light_strength(lamp, 1.0).expect("a lit lamp");
+        assert!((lum - 0.15).abs() < 1e-6, "{lum}");
+        // Half its radius off, over the 0.5 base: 50 + 100 × 0.15 × 0.75.
+        assert!((light_at(None, &[([0.0; 3], 200.0, lum)], [100.0, 0.0, 0.0], true) - 61.25).abs() < 1e-4);
+        assert_eq!(light_strength(lamp, 0.0), None, "a grass fire's light before it lights");
+        assert_eq!(light_strength(lamp, -1.0), None);
+        // The RedLight of o29_light, (255, 57, 47): its brightest channel, 1, either way.
+        assert_eq!(light_strength(crate::lights::display_color([1.0, 57.0 / 255.0, 47.0 / 255.0]), 1.0), Some(1.0));
+        assert_eq!(light_strength(Color::srgb(0.5, 0.4, 0.3), 1.0), Some(0.5));
     }
 
     /// People keep main's eye height, standing or crouched, at any scale: their hit

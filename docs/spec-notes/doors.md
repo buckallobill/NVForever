@@ -247,6 +247,42 @@ to the player.
 - Open, for a capture: whether the original's NPCs wait at a refusing door, take another
   way or never plan through it; whether a refusal is remembered.
 
+### 5.3 Locked doors whose block lets an actor through by name (#8055)
+
+- The case [documented: FalloutNV.esm SCPT 0x00172536 `VMcCarranSilusDoorSCRIPT`,
+  `fnvtool script decompile`; issue #8055]: both doors of the interrogation room in
+  McCarran are locked (level 255, no key) and their OnActivate block calls `Activate` when
+  the action reference is `LieutenantBoydREF`, the player or `CorporalHornsbyREF` (Silus
+  once `VFreeformMcCarran2.bSilusCanExit` is set). The quest moves Boyd in and then has
+  her walk out [observed: player report R-RY2SXZAT, the log of NVForever 0.9.2]; before
+  this rule her path planning took the lock as shut and she stayed in the room.
+- The rule [hypothesis: the quest is written for Boyd to leave through a door its script
+  admits her through, and no key exists]: a locked door is open to an actor's paths, as
+  a door it owns is, when the door's own OnActivate block, read without running it,
+  reaches a call of `Activate` for the action reference (`Activate` or `Activate
+  <actor>`, no run-on-activate flag) under conditions that
+  - are not false for that actor: `IsActionRef`, `GetActionRef` compared with `==`/`!=`
+    and `Begin OnActivate <ref or form list>` are decided for it; variables (globals, the
+    door's own, `Quest.var`) are read as they stand; numbers, references, comparisons,
+    `&&`, `||` and `If`/`ElseIf`/`Else` are followed in three values (true, false, not
+    known); any other function, arithmetic or extended expression is not known; a
+    `Return` the actor takes ends the walk;
+  - and name it: one of those action-reference tests came out true for it.
+- At the door the block runs as in §5.2; a block that activates the door for the actor
+  lets it through the lock as well (the lock is kept), and only for a door the rule above
+  admits it to. A block that does not refuses it as in §5.2: so a condition the read
+  could not know (Silus's variable is known; a function such as `GetDead` is not) is
+  settled by the block when the actor gets there.
+- Not counted [design: the narrowest rule]: a block that lets everyone but the player
+  through without naming anyone (`if IsActionRef player == 0 … Activate`, §5.1's 111
+  doors): its locked doors keep NPCs out as before. Whether the original lets an NPC
+  through such a locked door is open.
+- Code: `fnv_game::Game::door_script_admits` (`crates/fnv-game/src/npc_doors.rs`),
+  `fnv_ai` `path_params` and `ask_door` (`crates/fnv-ai/src/carry.rs`). Tests (synthetic
+  data): `crates/fnv-ai/tests/carry.rs`
+  `a_locked_door_whose_script_admits_an_actor_by_name_lets_only_that_actor_through`,
+  `door_script_admits_reads_the_guards_of_activate`.
+
 ## 6. A scripted load door and a player a script disabled (#2617)
 
 - **The Power Plant 01 elevator.** VHDODeckElevREF (REFR 0x0013151C, in

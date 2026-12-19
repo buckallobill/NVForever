@@ -236,6 +236,13 @@ fn tell(
         let clip = lo.and_then(|l| l.set.clips.get(&l.blend.cur.mv)).map(|c| {
             let rel = strip_meshes(&c.path);
             let k = rel.to_ascii_lowercase();
+            if crate::anim_probe::on() {
+                let hit = k.is_empty() || told_info.contains(&k);
+                use crate::anim_probe::{add, K};
+                add(K::StatePaths, 1);
+                add(K::StateBytes, rel.len() as u64 + k.len() as u64);
+                add(K::StateHits, hit as u64);
+            }
             if !k.is_empty() && told_info.insert(k) {
                 new_info.push((rel.clone(), sequence_info_of(&c.bound.clip)));
             }
@@ -290,6 +297,13 @@ fn tell(
     let player_clip = body.as_deref().and_then(|b| b.active_clip(first_person)).map(|(path, clip)| {
         let rel = strip_meshes(path);
         let k = rel.to_ascii_lowercase();
+        if crate::anim_probe::on() {
+            let hit = k.is_empty() || told_info.contains(&k);
+            use crate::anim_probe::{add, K};
+            add(K::StatePaths, 1);
+            add(K::StateBytes, rel.len() as u64 + k.len() as u64);
+            add(K::StateHits, hit as u64);
+        }
         if !k.is_empty() && told_info.insert(k) {
             new_info.push((rel.clone(), sequence_info_of(clip)));
         }

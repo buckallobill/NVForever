@@ -132,11 +132,27 @@ Code: `crates/fnv-game/src/crime.rs` (the rules, the script functions), the reco
   detected by the owner of an item, it will result in a karma loss"].
 - Seen by the owner (the owning NPC, or a member of the owning faction when it tracks
   crime [hypothesis: any rank]): that witness turns on the player and says **Steal**
-  [documented: Combat Tab]. Others who see it do nothing (a minor crime). The game's
-  owner first "tries to take it back"; NVForever goes straight to the fight [design: the
-  take-back is not built]. In one captured theft the owner ran procedure 47
-  (TAKE_BACK_ITEM) for 20 s before starting combat [observed:
-  npc-behaviour-compare.md §15.5].
+  [documented: Combat Tab]. Others who see it do nothing (a minor crime).
+- **The take-back** (#5551). The owner first tries to take the item back: in two
+  captured thefts it ran procedure 47 (TAKE_BACK_ITEM) for 20.0 s with IsInCombat 0 and
+  no combat target, then attacked, talking as it did [observed: npc-behaviour-compare.md
+  §15.5, §16.9]. NVForever: the theft counts at once (karma, the crime count, infamy, the
+  ITR events), and each witness that speaks for the owner starts a take-back
+  (`crime::TakeBack`, saved with the player) instead of turning on the player.
+  Meanwhile GetCurrentAIProcedure reads 47, GetCurrentAIPackage its own package
+  [hypothesis: the package was not recorded] and it is no crime enemy. After
+  `TAKE_BACK_SECONDS` (20 s of game time) [observed; hypothesis: the same for every owner
+  and item, no game setting known] it turns on the player and says Steal. It ends with no
+  fight when the player no longer holds what was stolen (dropped, put back or handed
+  over) [hypothesis: the wiki's Category:Crime has the owner attack when the take-back is
+  "unsuccessful"; what the original does was not recorded, §15.5 "Not seen"]. A second
+  theft it sees during the take-back, or a theft seen by an owner already hostile or
+  fighting, turns it at once [hypothesis: Category:Crime, "subsequent thefts"]. A witness
+  that dies, is knocked out or comes to ignore crime ends it with nothing; StopCombat
+  forgives it [design]. `iStealWarnings` (2 by default [documented: Complete List of
+  GameSettings]) is not read: what it counts was not recorded. A drink from owned water
+  (no item to take back) and an opened lock still turn the owner at once [design]. What
+  the owner does bodily during the take-back (walking up, speaking) is not built.
 
 ### 3.2 Opening an owned lock ("trespass" in the game's help)
 

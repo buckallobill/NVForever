@@ -328,7 +328,7 @@ fn response_text(g: &Game) -> Option<String> {
 }
 
 pub(crate) fn observe_classic(state: &mut crate::dialogue_touch::classic_state::State, game: &Game) {
-    state.observe(game, response_text);
+    state.observe(game, |g| crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()));
 }
 
 /// The subtitle of the response being said in the conversation: "Speaker: text".
@@ -406,7 +406,8 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         return None;
     }
     if c.line.is_some() || c.choices.is_empty() {
-        return Some(MenuView { speaker, line: response_text(g), choices: Vec::new(), goodbye: false });
+        // Talk subtitles off: the line is heard, not shown (#7519, `crate::voice::talk_line`).
+        return Some(MenuView { speaker, line: crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()), choices: Vec::new(), goodbye: false });
     }
     let choices = c
         .choices
@@ -587,6 +588,16 @@ impl DialogueScreen {
     /// excludes aid timers and the key counter, which also advances at list boundaries.
     pub fn progress(&self) -> impl std::fmt::Debug + '_ {
         (self.list, self.selected, self.framed)
+    }
+
+    /// After an act: the selection on a choice still offered. A failed speech challenge
+    /// with no failure line takes its own row away and leaves the list (the lines said, so
+    /// [`DialogueScreen::list`]) as it was; the last row's selection stood past the end and
+    /// the draw before the next input framed nothing (#7553, BUG-0192) [design].
+    fn keep_in(&mut self, conv: Option<&fnv_game::dialogue::Conversation>) {
+        if let Some(c) = conv {
+            self.selected = self.selected.min(c.choices.len().saturating_sub(1));
+        }
     }
 
     fn new(talks: Vec<TalkScript>, unattended: bool) -> DialogueScreen {
@@ -781,6 +792,7 @@ pub struct DialoguePlugin;
 
 impl Plugin for DialoguePlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
         let talks = match std::env::var("NVF_PLAY_TEST_TALK") {
             Ok(v) => match parse_talks(&v) {
                 Ok(t) => {
@@ -802,7 +814,7 @@ impl Plugin for DialoguePlugin {
             // After the keys of a script's menu (a key that answers a message box is not
             // also a choice), before the frame's scripts (a choice's line starts in the
             // frame it was made).
-            .add_systems(Update, input.in_set(PlaySet::Scripts).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
+            .add_systems(Update, input.in_set(crate::ScriptStep::Dialogue).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
             .add_plugins(crate::dialogue_menu::DialogueMenuPlugin)
             .add_systems(Update, (sync_state, draw).chain().in_set(PlaySet::Ui).before(crate::dialogue_menu::DrawMenu));
     }
@@ -820,7 +832,7 @@ pub fn held(g: &Game) -> bool {
 pub(crate) fn input(
     keys: crate::pad::ActionButtons<KeyCode>,
     controls: ControlInput,
-    scroll: Res<AccumulatedMouseScroll>,
+    (scroll, orbit): (Res<AccumulatedMouseScroll>, Option<Res<crate::dialogue_orbit::DialogueOrbit>>),
     time: (crate::pause::AidTime, Res<Time<Real>>),
     state: Res<State<PlayState>>,
     paused: Res<Paused>,
@@ -1028,7 +1040,10 @@ pub(crate) fn input(
             let len = conv.choices.len();
             let digits = [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9];
             let pads = [Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9];
-            let wheel = scroll.delta.y;
+            // The free camera has the wheel and the pointer while the right button holds it
+            // (`crate::dialogue_orbit`, #6623): no scrolling and no hover then.
+            let camera_holds = orbit.as_deref().is_some_and(|o| o.grabs(controls.mouse.pressed(MouseButton::Right)));
+            let wheel = if camera_holds { 0.0 } else { scroll.delta.y };
             // The hand-built buttons ask as the tiles do, for the list they were spawned or last
             // brought up to date for.
             for (i, b) in clicks.iter().filter(|(_, b)| !touch_active && b.1 == list_now) {
@@ -1037,6 +1052,9 @@ pub(crate) fn input(
                     PointerState::Hovered => asked.hover = Some(b.0),
                     PointerState::None => {}
                 }
+            }
+            if camera_holds {
+                asked.hover = None;
             }
             let (up, down) = (keys.any_just_pressed([ArrowUp, KeyW]) || wheel > 0.0, keys.any_just_pressed([ArrowDown, KeyS]) || wheel < 0.0);
             // The list drawn from its file opens with nothing framed and the first press frames
@@ -1089,6 +1107,7 @@ pub(crate) fn input(
             (None, _) => info!("dialogue: {op} {index:?} by {by}"),
         }
         notes.push(serde_json::json!({"kind": "talk_input", "op": op, "index": index, "by": by, "error": error}));
+        sc.keep_in(rt.game.dialogue.as_ref());
     }
     for n in notes {
         st.trace_note(n);

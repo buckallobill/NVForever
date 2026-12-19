@@ -2388,12 +2388,13 @@ pub struct Phase2cPlugin;
 
 impl Plugin for Phase2cPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModForms.configure(app);
         app.init_resource::<Phase2cBridge>()
             .add_systems(
                 Update,
                 (sync_phase2c_world, codemod_dialogue_input)
                     .chain()
-                    .in_set(crate::PlaySet::Scripts)
+                    .in_set(crate::ScriptStep::CodeModForms)
                     .run_if(in_state(crate::PlayState::Playing))
                     .run_if(crate::codemods::host_active_or_standalone),
             )

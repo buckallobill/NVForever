@@ -3,7 +3,7 @@
 //! launcher, so a player's run through the launcher is a player's run in every way.
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 
 pub(crate) fn game_from_ini(text: &str) -> Option<fnv_install::GameInstall> {
     fnv_install::Config::from_ini(text).game_dir.and_then(|path| fnv_install::GameInstall::open(path).ok())
@@ -97,18 +97,32 @@ pub fn in_game_folder(program: &Path, game: Option<&fnv_install::GameInstall>) -
 
 /// Start `exe` with `start`'s arguments, in its own folder (it finds `schemas/` beside itself).
 /// `mod_layers` are the enabled mod folders, lowest priority first. The game does not
-/// read `mod-order.txt`; these arguments are that list.
-pub fn spawn(exe: &Path, start: &Start, mod_layers: &[PathBuf]) -> std::io::Result<Child> {
-    check_command_line(exe, &start.args(), mod_layers, cfg!(windows))?;
+/// read `mod-order.txt`; these arguments are that list. Its stderr is piped for the
+/// launcher's watch ([`crate::watch`], #6520: read to its end off the window's thread, for a
+/// lost graphics device); its stdin and stdout are not used. The game's console lines are
+/// all in its run log too. [`fnv_install::LAUNCHER_STDERR_ENV`] tells the game its stderr is
+/// this pipe, so a load handoff does not pass it on to the new run (#8657).
+/// `extra` follows the start's own arguments (code-mod developer mode's flag).
+pub fn spawn(exe: &Path, start: &Start, extra: &[String], mod_layers: &[PathBuf]) -> std::io::Result<Child> {
+    let args = [start.args(), extra.to_vec()].concat();
+    check_command_line(exe, &args, mod_layers, cfg!(windows))?;
     let mut c = Command::new(exe);
-    c.args(start.args());
-    for layer in mod_layers {
-        c.arg("--mod-layer");
-        c.arg(layer);
+    c.args(args);
+    if mod_layers.is_empty() {
+        c.arg("--no-mod-layers");
+    } else {
+        for layer in mod_layers {
+            c.arg("--mod-layer");
+            c.arg(layer);
+        }
     }
     if let Some(dir) = exe.parent() {
         c.current_dir(dir);
     }
+    c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // The pipe is read only until this process ends: a load handoff's new run must not
+    // inherit it (#8657, engine/nvforever/src/handoff.rs).
+    c.env(fnv_install::LAUNCHER_STDERR_ENV, "1");
     c.spawn()
 }
 

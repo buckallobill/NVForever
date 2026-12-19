@@ -579,16 +579,18 @@ pub struct BodyPart {
     pub gore_rotate: [f32; 3],
 }
 
+/// The body part types by `GetHitLocation` number, 0 to 14 (see [`BodyPart::location`]).
+pub const BODY_LOCATIONS: [&str; 15] = [
+    "Torso", "Head 1", "Head 2", "Left Arm 1", "Left Arm 2", "Right Arm 1", "Right Arm 2", "Left Leg 1", "Left Leg 2", "Left Leg 3", "Right Leg 1",
+    "Right Leg 2", "Right Leg 3", "Brain", "Weapon",
+];
+
 impl BodyPart {
     /// The part's location as `GetHitLocation` numbers it (the BodyLocation enum: −1 none,
     /// 0 torso, 1–2 head, 3–4 left arm, 5–6 right arm, 7–9 left leg, 10–12 right leg, 13
     /// brain, 14 weapon) [documented: xEdit wbBodyLocationEnum; GECK wiki GetHitLocation].
     pub fn location(&self) -> i32 {
-        const NAMES: [&str; 15] = [
-            "Torso", "Head 1", "Head 2", "Left Arm 1", "Left Arm 2", "Right Arm 1", "Right Arm 2", "Left Leg 1", "Left Leg 2", "Left Leg 3", "Right Leg 1",
-            "Right Leg 2", "Right Leg 3", "Brain", "Weapon",
-        ];
-        self.part_type.as_deref().and_then(|t| NAMES.iter().position(|n| *n == t)).map_or(-1, |i| i as i32)
+        self.part_type.as_deref().and_then(|t| BODY_LOCATIONS.iter().position(|n| *n == t)).map_or(-1, |i| i as i32)
     }
 
     /// What kind of limb the part is, from its location.
@@ -1765,11 +1767,17 @@ mod tests {
         let vanilla_armor = FormId(0x0000_1234);
         let runtime_ammo = FormId(0xFE7F_8005);
 
-        let orig_w = WeaponStats { base_damage: 30, ..Default::default() };
+        let orig_w = WeaponStats {
+            base_damage: 30,
+            ..Default::default()
+        };
         forms.weapons.insert(vanilla_weap, orig_w);
         forms.sigs.insert(vanilla_weap, *b"WEAP");
 
-        let orig_ar = ArmorStats { dt: 12.0, ..Default::default() };
+        let orig_ar = ArmorStats {
+            dt: 12.0,
+            ..Default::default()
+        };
         forms.armor.insert(vanilla_armor, orig_ar);
         forms.sigs.insert(vanilla_armor, *b"ARMO");
 
@@ -1782,7 +1790,11 @@ mod tests {
         patched_ar.dt = 28.0;
         forms.upsert_runtime_armor(vanilla_armor, patched_ar);
 
-        let new_ammo = AmmoStats { value: 12, projectiles_per_shot: 3, ..Default::default() };
+        let new_ammo = AmmoStats {
+            value: 12,
+            projectiles_per_shot: 3,
+            ..Default::default()
+        };
         forms.upsert_runtime_ammo(runtime_ammo, new_ammo);
 
         // Both direct map lookups (`weapons.get` / `ammo.get` / `armor.get`) and helper methods see the live overlay,

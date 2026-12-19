@@ -276,6 +276,11 @@ pub struct Intro {
     intro_shown: bool,
     /// Scripted films are played (not in an unattended run without `NVF_PLAY_TEST_FILMS`).
     script_films: bool,
+    /// A co-op host's: a film's keys do not end it here; they press for the party
+    /// (`crate::coop_skip`), which ends it ([`Intro::skip_now`]).
+    party_skip: bool,
+    /// The film playing is to end now (`crate::coop_skip`).
+    skip_asked: bool,
 }
 
 impl Intro {
@@ -317,6 +322,19 @@ impl Intro {
             Film::Intro => None,
             Film::Script(f) => Some(!f.mute_audio),
         })
+    }
+
+    /// A co-op host's films are skipped by the party's rule, not by its own keys
+    /// (`crate::coop_skip`).
+    pub fn set_party_skip(&mut self, on: bool) {
+        self.party_skip = on;
+    }
+
+    /// End the film playing now, as its key would (`crate::coop_skip`).
+    pub fn skip_now(&mut self) {
+        if self.playing.is_some() {
+            self.skip_asked = true;
+        }
     }
 
     /// `path` is the intro film's.
@@ -421,7 +439,11 @@ pub fn world_sound_held(paused: bool, film_keeps: Option<bool>) -> bool {
 
 /// Let the held new game run (what New Game does once the film is over and the world's
 /// pipelines are ready, [`open`]).
-fn begin_game(paused: &mut Paused, next: &mut NextState<PlayState>) {
+fn begin_game(paused: &mut Paused, next: &mut NextState<PlayState>, console: Option<&mut crate::console::Console>) {
+    // A new game: no line of the game left behind is still held or waiting (#8482).
+    if let Some(c) = console {
+        c.clear_line();
+    }
     paused.0 = false;
     next.set(PlayState::Playing);
     info!("intro: the opening begins");
@@ -435,6 +457,7 @@ fn hold_opening(intro: &mut Intro, commands: &mut Commands, now: f64) {
 }
 
 /// The opening after the intro: held until the world's pipelines are ready (module notes).
+#[allow(clippy::too_many_arguments)]
 fn open(
     mut intro: ResMut<Intro>,
     mut loading: Option<ResMut<Loading>>,
@@ -443,6 +466,7 @@ fn open(
     mut commands: Commands,
     mut paused: ResMut<Paused>,
     mut next: ResMut<NextState<PlayState>>,
+    mut console: Option<ResMut<crate::console::Console>>,
 ) {
     let Some(w) = intro.opening.as_mut() else { return };
     let now = real.elapsed_secs_f64();
@@ -493,7 +517,7 @@ fn open(
         commands.entity(b).despawn();
     }
     intro.opening = None;
-    begin_game(&mut paused, &mut next);
+    begin_game(&mut paused, &mut next, console.as_deref_mut());
 }
 
 /// The game goes on after a scripted film.
@@ -698,6 +722,8 @@ fn play(
     let mouse = mouse.snapshot();
     let skip_after = intro.skip_after;
     let shot_at = intro.shot_at;
+    let party_skip = intro.party_skip;
+    let asked = std::mem::take(&mut intro.skip_asked);
     let Some(p) = intro.playing.as_mut() else { return };
     let now = real.elapsed_secs_f64();
     // The sound starts with the first frame shown, once its format is known.
@@ -764,13 +790,14 @@ fn play(
     }
     let by_aid = skip_after.is_some_and(|s| elapsed >= f64::from(s));
     // Not the key or click that chose New Game, a moment before.
-    let pressed = elapsed > 0.3 && p.film.skipped_by(&keys, &mouse);
-    let skipped = pressed || by_aid;
+    // In co-op a host's keys press for the party (`crate::coop_skip`), which asks.
+    let pressed = elapsed > 0.3 && !party_skip && p.film.skipped_by(&keys, &mouse);
+    let skipped = pressed || by_aid || asked;
     if !(skipped || (ended && p.waiting.is_none())) {
         return;
     }
     if skipped {
-        info!("{tag}: skipped at {elapsed:.1} s{}", if by_aid { " (test aid NVF_PLAY_TEST_INTRO_SKIP)" } else { "" });
+        info!("{tag}: skipped at {elapsed:.1} s{}", if by_aid { " (test aid NVF_PLAY_TEST_INTRO_SKIP)" } else if asked && !pressed { " (co-op skip)" } else { "" });
     } else {
         info!("{tag}: ended after {elapsed:.1} s");
     }

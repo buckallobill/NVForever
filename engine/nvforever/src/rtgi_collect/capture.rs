@@ -686,7 +686,7 @@ impl Capture<'_, '_> {
             if !scale.is_finite() { return Ok(()); }
             let visible = shown.get() && (room_hidden || layers.is_none_or(|l| l.intersects(&world)));
             let active = visible && scale > 0.0 && positive_emission(m);
-            kept.insert(entity.to_bits(), TranslucentWatch { entity, reference, scale, active, clip: up.clip, mesh: mesh.0.id(), transform: rows(place),
+            kept.insert((!active, entity.to_bits()), TranslucentWatch { entity, reference, scale, active, clip: up.clip, mesh: mesh.0.id(), transform: rows(place),
                 material: material_numbers(m), images: [m.base.base_color_texture.as_ref().map(Handle::id), m.base.emissive_texture.as_ref().map(Handle::id)] });
             if kept.len() > MAX_WATCHED_BLENDS {
                 if let Some((_, row)) = kept.pop_last().filter(|(_, row)| row.active) {

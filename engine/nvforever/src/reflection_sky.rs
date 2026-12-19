@@ -65,7 +65,7 @@
 //!     lights.rs:70) and the inverse of the Tony McMapface table otherwise (`NVF_TONEMAP=tony`);
 //!   - lit ground ([`ground_texel`]): the fork's display-value sum writes a diffuse surface as
 //!     the linear colour of min(diffuse's display value x (ambient + direct), 1)
-//!     (lights/display_shader.rs `DISPLAY_EDITS`, then x exposure / exposure), with no
+//!     (the display-value sum in pbr_functions.wesl, then x exposure / exposure), with no
 //!     inverse tone map;
 //!   - indoors ([`texel`]): no sky is drawn, so the ambient-matched identity stays: a
 //!     display value v (with the ambient's share) is v x max(v, 1e-6)^1.2, so a direction
@@ -249,7 +249,7 @@ pub fn sky_texel(scaled: Vec3, clip: bool) -> Vec3 {
 
 /// Lit ground's units (module notes): what the fork's display-value sum writes for a diffuse
 /// surface of linear colour `albedo` under the display-value light `light` (ambient +
-/// direct, lights/display_shader.rs `DISPLAY_EDITS`): the linear colour of min(albedo's
+/// direct, the display-value sum in pbr_functions.wesl): the linear colour of min(albedo's
 /// display value x light, 1) per channel, no inverse tone map (the surface itself is
 /// tone-mapped like the mirror).
 pub fn ground_texel(albedo: Vec3, light: Vec3) -> Vec3 {
@@ -1008,7 +1008,7 @@ pub fn box_from_rays(eye: Vec3, hits: [Option<f32>; 6]) -> Option<RoomBox> {
 /// left out by `no_actors`; the player's own capsule is left out by `PhysState::ray`).
 pub fn ray_box(phys: &mut nvf_play::phys::PhysState, eye: Vec3) -> Option<RoomBox> {
     let at = crate::world::bevy_to_game(eye);
-    let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+    let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
     let hits = ROOM_RAY_DIRECTIONS.map(|d| phys.ray(at.to_array(), d, ROOM_RAY_REACH, filter.clone()).map(|h| h.distance));
     box_from_rays(at, hits)
 }
@@ -1096,7 +1096,7 @@ pub enum Decision {
 /// decides what the world view's environment map holds (graphics-enhanced.md §3.25): on, the
 /// sky's image-based diffuse light with the reflection cube's specular paired onto it
 /// ([`decide`] then makes the cube; physical_ibl.rs `select_specular_map`) and the pairing
-/// after the physical light loop (lights.rs, lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`:
+/// after the physical light loop (lights.rs, pbr_functions.wesl `NVF_LIGHTS_PAIRING`:
 /// authored materials alone read the cube); off, the sky's image-based light, diffuse and
 /// specular, on every surface. So there it is on only where the mount has an authored set,
 /// the one case in which [`decide`] makes a cube: without one, the run lights as with the row
@@ -1224,6 +1224,11 @@ impl ReflectionSky {
         self.shown.as_ref()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_shown_for_test(&mut self, fill: ShownFill) {
+        self.shown = Some(fill);
+    }
+
     /// The summary line (without its prefix).
     pub fn line(&self) -> String {
         match self.phase {
@@ -1312,7 +1317,7 @@ fn interior_light(sky: &SkyState, sun: Option<(&DirectionalLight, &Transform)>, 
     let physical_gain = nvf_assets::authored::physical_pbr().then(|| sky.physical_directional_gain());
     let (sun, sun_dir) = directional(sun, physical_gain);
     let shown = |v: [u8; 3]| Vec3::from_array(v.map(|b| b as f32 / 255.0));
-    let fog_range = (!no_interior_fog).then_some([l.fog_near.max(0.0), l.fog_far, l.fog_power]);
+    let fog_range = (!no_interior_fog).then_some([l.fog_near.max(0.0), l.fog_far, crate::fog::interior_power(l.fog_power)]);
     Some(InteriorLight { cell, ambient: shown(l.ambient), fog: shown(l.fog_color), sun, sun_dir, fog_range })
 }
 
@@ -1340,7 +1345,7 @@ fn gather(sky: &SkyState, sun: Option<(&DirectionalLight, &Transform)>, mut s: S
             let near = s.lamps.iter().any(|(_, l)| l.position.distance(s.eye) - l.radius <= OUTDOOR_LAMP_REACH);
             let ground = near.then(|| {
                 let at = crate::world::bevy_to_game(s.eye);
-                let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+                let filter = fnv_phys::Filter { no_actors: true, no_dynamic: true, exclude_layers: fnv_phys::layers::object_ignores(), ..Default::default() };
                 let below = s.phys.as_deref_mut().and_then(|p| p.ray(at.to_array(), [0.0, 0.0, -1.0], GROUND_RAY_REACH, filter)).map(|h| h.distance);
                 ground_inputs(s.eye, s.eye.y - below.unwrap_or(EYE_HEIGHT), &s.lamps)
             });
@@ -1386,12 +1391,52 @@ fn log_interior(state: &mut ReflectionSky, cell: Option<u32>, room: Option<&Room
 }
 
 /// The placed lights (lights.rs `SessionLight`, cell-owned) as the room reads them.
+#[allow(clippy::type_complexity)]
 type PlacedLights<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static GlobalTransform, Option<&'static PointLight>, Option<&'static SpotLight>, Option<&'static crate::lights::MovingLight>, Option<&'static InheritedVisibility>),
+    (
+        Entity,
+        &'static GlobalTransform,
+        Option<&'static PointLight>,
+        Option<&'static SpotLight>,
+        Option<&'static crate::lights::MovingLight>,
+        Option<&'static InheritedVisibility>,
+        Option<&'static crate::place_layers::PlaceLayered>,
+        Has<crate::place_layers::Retag>,
+    ),
     With<crate::lights::SessionLight>,
 >;
+
+/// The current place's lights and active seamless-doors slot (`place_layers.rs`): keeps
+/// staged-place lamps out of the reflection cube and room probes, and tells new room probes
+/// which slot to spawn on.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct PlaceLights<'w, 's> {
+    lights: PlacedLights<'w, 's>,
+    slots: Option<Res<'w, crate::place_layers::PlaceSlots>>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    roots: Query<'w, 's, &'static crate::place_layers::PlaceRoot>,
+}
+
+impl PlaceLights<'_, '_> {
+    fn current_slot(&self) -> crate::place_layers::Slot {
+        self.slots.as_deref().map_or(crate::place_layers::Slot::A, |s| s.current)
+    }
+
+    fn lamps(&self) -> Vec<(u64, Lamp)> {
+        self.lights
+            .iter()
+            .filter(|(e, .., vis, placed, retag)| {
+                vis.is_none_or(|v| v.get())
+                    && self.slots.as_deref().is_none_or(|s| crate::place_layers::in_current_by_root(*e, *placed, *retag, s, &self.parents, &self.roots))
+            })
+            .filter_map(|(e, gt, point, spot, moving, ..)| {
+                lamp_of(gt.translation(), gt.forward().into(), point, spot, moving.map(|m| m.full)).map(|l| (e.to_bits(), l))
+            })
+            .collect()
+    }
+}
 
 type ReflectionCamera<'w, 's> = Query<
     'w,
@@ -1437,7 +1482,7 @@ pub fn produce(
     time: Res<Time<Real>>,
     rooms: Option<Res<crate::rooms::Rooms>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
-    lights: PlacedLights,
+    lights: PlaceLights,
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
     mut probes: Query<(Entity, &mut room_probes::RoomProbe)>,
     shown_room: Option<Res<ShownCaptureRoom>>,
@@ -1495,11 +1540,7 @@ pub fn produce(
     let started = Instant::now();
     state.last_check = Some(now);
     state.key = Some(key);
-    let lamps: Vec<(u64, Lamp)> = lights
-        .iter()
-        .filter(|(.., vis)| vis.is_none_or(|v| v.get()))
-        .filter_map(|(e, gt, point, spot, moving, _)| lamp_of(gt.translation(), gt.forward().into(), point, spot, moving.map(|m| m.full)).map(|l| (e.to_bits(), l)))
-        .collect();
+    let lamps = lights.lamps();
     let no_interior_fog = tweaks.as_ref().is_some_and(|t| t.no_interior_fog);
     // The rooms' probes (room_probes.rs): their own boxes and lamps, whichever room the eye
     // is in; under Scene not the bound capture's room.
@@ -1510,7 +1551,7 @@ pub fn produce(
         _ => (Vec::new(), None),
     };
     let fallback = DomeProfile::fallback();
-    room_probes::update(&mut state, &mut commands, &mut probes, light.as_ref(), &wanted, served, eye, &lamps, profile.as_deref().unwrap_or(&fallback));
+    room_probes::update(&mut state, &mut commands, &mut probes, light.as_ref(), &wanted, served, eye, &lamps, profile.as_deref().unwrap_or(&fallback), lights.current_slot());
     let surroundings = Surroundings { eye, cell, rooms: rooms.as_deref(), phys: phys.as_deref_mut(), lamps, no_interior_fog };
     let inputs = gather(&sky, sun.single().ok(), surroundings);
     let reason = state.last.as_ref()
@@ -1644,7 +1685,9 @@ impl Plugin for ReflectionSkyPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ReflectionSky { scene: self.scene, ..ReflectionSky::new(self.row, self.authored) })
             .init_resource::<ShownCaptureRoom>()
-            .add_systems(Update, (produce.after(crate::sky::update_sky), room_probes::apply.after(produce)))
+            // After seamless doors' staging (world.rs), so a place it re-slots this frame is
+            // read with its root's new slot (`PlaceLights::lamps`, #8334).
+            .add_systems(Update, (produce.after(crate::sky::update_sky).after(crate::world::stage_events), room_probes::apply.after(produce)))
             .add_systems(Last, report);
     }
 }

@@ -121,8 +121,17 @@ impl RoomParts {
                 statics.extend(&s.runs);
             }
         }
+        let started = crate::lamp_probe::on().then(std::time::Instant::now);
+        let runs_in = (statics.len() + fixtures.len()) as u64;
         out.statics = merged(statics);
         out.fixtures = merged(fixtures);
+        if let Some(t) = started {
+            use crate::lamp_probe::{add, K};
+            add(K::SplitMergeNs, t.elapsed().as_nanos() as u64);
+            add(K::SplitClasses, 1);
+            add(K::SplitRunsIn, runs_in);
+            add(K::SplitRunsOut, (out.statics.len() + out.fixtures.len()) as u64);
+        }
         out
     }
 
