@@ -9,6 +9,7 @@
 //! fading in over `blend` units below `top`; above it they keep their own weights. The
 //! links of neighbouring sectors are tied by springs so the sheet keeps together.
 
+use bevy::log::info;
 use bevy::math::{Affine3A, Vec2, Vec3};
 
 /// The generator's choices for one kind of shape.
@@ -358,6 +359,10 @@ pub(super) fn classify(
     let is_loose = |i: usize| loose[i] && eligible[i];
     let mut visited = vec![false; points.len()];
     let mut accepted = vec![false; points.len()];
+    // The biggest region seen (vertices, depth below `top`, supported, free hem), for the
+    // rejection's log line.
+    let mut biggest = (0usize, 0.0f32, false, false);
+    let mut regions = 0usize;
     for start in 0..points.len() {
         if visited[start] || !is_loose(start) {
             continue;
@@ -377,17 +382,39 @@ pub(super) fn classify(
                 }
             }
         }
-        if panel.len() >= MIN_PANEL && top - bottom >= DRAPE.min_len
-            && (supported || strip) && panel.iter().any(|&i| {
-                points[i].z <= bottom + 2.0 && boundary[i].iter().any(|&j| is_loose(j) && points[j].z <= bottom + 2.0)
-            })
-        {
+        let hem = panel.iter().any(|&i| {
+            points[i].z <= bottom + 2.0 && boundary[i].iter().any(|&j| is_loose(j) && points[j].z <= bottom + 2.0)
+        });
+        regions += 1;
+        if panel.len() > biggest.0 {
+            biggest = (panel.len(), top - bottom, supported || strip, hem);
+        }
+        if panel.len() >= MIN_PANEL && top - bottom >= DRAPE.min_len && (supported || strip) && hem {
             for i in panel {
                 accepted[i] = true;
             }
         }
     }
     if !accepted.contains(&true) {
+        let eligible_count = (0..points.len()).filter(|&i| used[i] && is_loose(i)).count();
+        let leg_samples = radii.map(|r| r.map(|r| (r * 10.0).round() / 10.0));
+        // Of the drawn vertices below the waist and held by the legs, the least clearance
+        // past any leg's fitted radius, in bins: up to 0, 2.5 (the margin), 5, 10, beyond.
+        let mut clearance = [0usize; 5];
+        for (i, p) in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= 0.85) {
+            let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
+            clearance[match least {
+                c if c <= 0.0 => 0,
+                c if c <= LEG_MARGIN => 1,
+                c if c <= 5.0 => 2,
+                c if c <= 10.0 => 3,
+                _ => 4,
+            }] += 1;
+        }
+        info!(
+            "cloth: no loose region: {} drawn vertices of {}, {eligible_count} clear of the legs below the waist (top {top:.1}, hip {hip:.1}, strip {strip}), {regions} region(s), biggest {} vertices {:.1} deep, supported {}, free hem {}, leg radii {leg_samples:?}, clearance histogram (<=0, <=2.5, <=5, <=10, more) {clearance:?}",
+            used.iter().filter(|&&u| u).count(), points.len(), biggest.0, biggest.1, biggest.2, biggest.3,
+        );
         return Err("no supported loose region with a free hem");
     }
     Ok(Panel {

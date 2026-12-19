@@ -100,10 +100,22 @@ struct ClothCache {
     rejected: HashSet<(String, usize, &'static str)>,
     rejection_counts: HashMap<&'static str, u32>,
     logged: HashSet<(String, usize)>,
+    placed_logged: HashSet<(AssetId<Mesh>, PlacedCloth)>,
+    placed_notes: HashMap<&'static str, u32>,
     time: f32,
 }
 
 impl ClothCache {
+    /// Count a placed candidate's step or skip; the first of each kind is logged, so a
+    /// run shows whether placed cloth was offered and where it stopped.
+    fn note_placed(&mut self, what: &'static str) {
+        let count = self.placed_notes.entry(what).or_default();
+        if *count == 0 {
+            info!("cloth: placed candidate: {what} (first of its kind)");
+        }
+        *count = count.saturating_add(1);
+    }
+
     fn reject(&mut self, candidate: &ClothCandidate, reason: &'static str) {
         let count = self.rejection_counts.entry(reason).or_default();
         *count = count.saturating_add(1);
@@ -577,6 +589,15 @@ fn rig_candidates(
         if held {
             continue;
         }
+        if placed.is_some() && rig.is_none() {
+            if !exterior {
+                cache.note_placed("skipped: not an ordinary exterior-cell draw");
+            } else if blended {
+                cache.note_placed("skipped: terrain-blend shape");
+            } else if aabb.is_none() {
+                cache.note_placed("waiting: no bounds yet");
+            }
+        }
         if let (Some(placed), Some(aabb)) = (placed.filter(|_| exterior && !blended), aabb) {
             let view = roots.get(entity).ok().map(|g| g.affine()).filter(|root| {
                 root.to_cols_array().iter().all(|v| v.is_finite()) && root.matrix3.determinant().abs() > 1e-6
@@ -584,8 +605,18 @@ fn rig_candidates(
             let source_bounds = rig.and_then(|r| r.placed.as_ref()).map_or(aabb, |motion| &motion.source_bounds);
             let distance = view.and_then(|root| placed::in_view(source_bounds, root, camera.map(|c| c.0), camera.and_then(|c| c.1)));
             if let Some((root, distance)) = view.zip(distance).filter(|_| visible.is_none_or(|v| v.get())) {
+                if rig.is_none() {
+                    cache.note_placed("offered for rigging");
+                }
                 ranked.push((distance, entity, None, Some((placed, *source_bounds)), mesh, skin, rig, false, root));
                 continue;
+            }
+            if rig.is_none() {
+                cache.note_placed(match (view, distance) {
+                    (None, _) => "skipped: invalid transform",
+                    (_, None) => "skipped: outside range or view",
+                    _ => "skipped: hidden",
+                });
             }
             if let Some(rig) = rig {
                 restore(&mut commands, entity, rig, mesh, skin);
@@ -633,7 +664,10 @@ fn rig_candidates(
         }
         if let Some((candidate, bounds)) = placed {
             let shape = &candidate.model.shapes[candidate.shape];
-            let Some(mesh) = mesh.filter(|m| skin.is_none() && m.0 == shape.mesh) else { continue };
+            let Some(mesh) = mesh.filter(|m| skin.is_none() && m.0 == shape.mesh) else {
+                cache.note_placed("skipped: draw mesh is not the prepared shape mesh, or is skinned");
+                continue;
+            };
             prepared += 1;
             // A prepared mesh handle belongs to one shape, including its model
             // transform and any companion rod. The support kind completes the binding key.
@@ -647,16 +681,20 @@ fn rig_candidates(
                 Ok(binding) => {
                     let label = format!("placed cloth {:?}, shape {}", candidate.kind, shape.block);
                     let rig = placed::instantiate(&mut commands, entity, binding, root, mesh, bounds, label);
+                    let told = format!("cloth: {}: rigged, {} simulated bones", rig.label, rig.rig.dynamic_count());
                     commands.entity(entity).insert(rig);
                     active += 1;
+                    if cache.placed_logged.len() < MAX_LOGGED && cache.placed_logged.insert(key) {
+                        info!("{told}");
+                    }
                 }
                 Err(reason) => {
                     let reason = *reason;
                     let count = cache.rejection_counts.entry(reason).or_default();
-                    if *count == 0 {
+                    *count = count.saturating_add(1);
+                    if cache.placed_logged.len() < MAX_LOGGED && cache.placed_logged.insert(key) {
                         info!("cloth: rejected placed {:?}, shape {}: {reason}", candidate.kind, shape.block);
                     }
-                    *count = count.saturating_add(1);
                     commands.entity(entity).insert(ClothNone);
                 }
             }
