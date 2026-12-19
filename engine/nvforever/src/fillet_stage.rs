@@ -38,16 +38,14 @@ const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
 /// The fist closes this share of the knife's length from the pommel (the handle's middle)
 /// [design: the handle is about the first third of the knife].
 const HANDLE_MID: f32 = 0.18;
-/// The blade leans this far from straight down, radians, no more [design: owner: point-down
-/// within about 30 degrees]. It leans so the fist is on the side of the tip towards
-/// [`FIST_SIDE`], which the low camera over the left wrist sees (straight above the tip the
-/// fist is a few units under the camera, off the top of the frame).
-const LEAN: f32 = 30.0 * std::f32::consts::PI / 180.0;
+/// The blade leans this far from straight down, radians, no more [design: owner: steep,
+/// point-down, the blade within about 20 degrees of vertical on the screen]. It leans towards
+/// the camera ([`FIST_SIDE`]), so the fist stands over the tip and a little nearer the player:
+/// on the screen the blade then runs up and down, not across.
+const LEAN: f32 = 13.0 * std::f32::consts::PI / 180.0;
 
-/// Table-local (x right, y away) where the fist leans towards, level: right of the hands and
-/// level with the gap row, so the fist stands up and away from the camera (behind the row it
-/// is a giant fist in the camera's lap), in the upper right of the view.
-const FIST_SIDE: Vec2 = Vec2::new(14.0, -2.0);
+/// Table-local (x right, y away) where the fist leans towards, level: the camera's place.
+const FIST_SIDE: Vec2 = Vec2::new(CAMERA_TARGET.x, CAMERA_TARGET.y);
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
@@ -55,9 +53,13 @@ const FIST_SIDE: Vec2 = Vec2::new(14.0, -2.0);
 // three units for skin depth. Leave room above the table for the full handle.
 const POSE_ORIGIN: Vec3 = Vec3::new(7.0, -32.0, -85.0);
 pub(crate) const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
-// [design] Over the left wrist, 17 behind the gap row and 28 above the table, looking down about
-// 64 degrees: the hand fills a quarter of the frame and the forearm falls below it.
-const CAMERA_TARGET: Vec3 = Vec3::new(3.0, -17.0, 28.0);
+// [design] 17 behind the gap row and 38 above the table, looking down about 65 degrees at
+// [`FOCUS`]: far enough that a steep knife's fist (about 20 above its tip) is inside the frame,
+// 15 or more from the camera, for every gap, waiting and in the stab (checked by
+// `fist_stays_in_the_frame_for_every_gap`); the hand takes about a fifth of the width.
+const CAMERA_TARGET: Vec3 = Vec3::new(3.0, -17.0, 38.0);
+/// What the camera looks at, table-local.
+const FOCUS: Vec3 = Vec3::new(0.0, -2.0, 3.0);
 /// Where the knife goes in each gap, table-local, left to right (x right, y away): the webs
 /// between the finger bases of the posed left hand, the outer two beside the little finger and
 /// between the index and the thumb [design: from the hand's own pose, `finger_angle`,
@@ -431,7 +433,7 @@ fn camera(staged: Res<Staged>, mut out: ResMut<FilletStage>, mut cams: Query<(&m
     let Ok((mut cam, camera)) = cams.single_mut() else { return };
     let from = t.from;
     let at = to_bevy(t.at(CAMERA_TARGET).to_array());
-    let focus = to_bevy(t.at(PALM + Vec3::new(0.0, 2.0, 3.0)).to_array());
+    let focus = to_bevy(t.at(FOCUS).to_array());
     let target = Transform::from_translation(at).looking_at(focus, Vec3::Y);
     // Reverse the camera move on exit.
     let k = smootherstep(t.progress);
@@ -537,15 +539,15 @@ mod tests {
                     let fist = fist_point(&knife, tip);
                     assert!(knife.transform_point3(tip).distance(p) < 1e-3);
                     // Handle inside the fist, the blade out below it and fully clear of it.
-                    assert!(fist.y > p.y + 5.0);
+                    assert!(fist.y > p.y + 15.0);
                     assert!((fist - p).length() > 12.0);
-                    // Within 30 degrees of straight down, the fist on the side of the tip towards FIST_SIDE.
+                    // Within 15 degrees of straight down, the fist on the side of the tip towards FIST_SIDE.
                     let dir = blade_dir(yaw, point);
-                    assert!(dir.dot(Vec3::NEG_Y) >= LEAN.cos() - 1e-4, "{}", dir.dot(Vec3::NEG_Y));
+                    assert!(dir.dot(Vec3::NEG_Y) >= 15.0_f32.to_radians().cos(), "{}", dir.dot(Vec3::NEG_Y));
                     let to = (FIST_SIDE - point.truncate()).normalize_or_zero();
                     if to != Vec2::ZERO {
                         let side = -left * to.x + forward * to.y;
-                        assert!((fist - p).dot(side) > 5.0, "{}", (fist - p).dot(side));
+                        assert!((fist - p).dot(side) > 3.0, "{}", (fist - p).dot(side));
                     }
                 }
             }
@@ -574,6 +576,32 @@ mod tests {
         assert!((29..=31).contains(&frames));
         // The body is back (arms-only off) while the camera is still short of the head.
         assert!(shown_at.is_some_and(|k| k > 0.0 && k < 1.0));
+    }
+
+    #[test]
+    fn fist_stays_in_the_frame_for_every_gap() {
+        // The model's tip (the real combat knife: blade along +Y, tip at y 25).
+        let tip = Vec3::new(0.0, 25.0, 0.0);
+        // 75 degrees across, 16:9 (the default view), as tangents of the half angles.
+        let (tan_x, tan_y) = ((75.0_f32.to_radians() / 2.0).tan(), (75.0_f32.to_radians() / 2.0).tan() * 9.0 / 16.0);
+        for yaw in [0.0_f32, 0.8, -2.3] {
+            let at = |v: Vec3| to_bevy((Quat::from_rotation_z(-yaw) * v).to_array());
+            let eye = Transform::from_translation(at(CAMERA_TARGET)).looking_at(at(FOCUS), Vec3::Y);
+            let view = eye.compute_affine().inverse();
+            for gap in 1..=5u8 {
+                let g = PROMPTS[usize::from(gap - 1)];
+                // Waiting (the hover), in contact, and the top of the stab's arc.
+                for z in [HOVER, 0.0, 4.0] {
+                    let local = g.with_z(z);
+                    let knife = knife_pose(yaw, at(local), tip, local);
+                    let fist = view.transform_point3(fist_point(&knife, tip));
+                    let depth = -fist.z;
+                    assert!(depth >= 15.0, "gap {gap} z {z}: {depth}");
+                    let (x, y) = (fist.x / depth / tan_x, fist.y / depth / tan_y);
+                    assert!(x.abs() <= 0.9 && y.abs() <= 0.9, "gap {gap} z {z} yaw {yaw}: {x} {y}");
+                }
+            }
+        }
     }
 
     #[test]
