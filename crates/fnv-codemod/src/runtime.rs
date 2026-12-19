@@ -480,7 +480,6 @@ pub struct Host {
     linker: Linker<Data>,
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
-    script_linker_v031: Linker<Data>,
     script_linker_v04: Linker<Data>,
     linker_v031: Linker<Data>,
     linker_v04: Linker<Data>,
@@ -654,7 +653,6 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v031 = v031_linker(script_engine)?;
         let script_linker_v04 = v04_linker(script_engine)?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
@@ -672,7 +670,6 @@ impl Host {
             linker,
             linker_v02,
             linker_v03,
-            script_linker_v031,
             script_linker_v04,
             linker_v031,
             linker_v04,
@@ -1180,9 +1177,8 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02 | ApiVersion::V03, true) => {
-                let linker = if is_script_host { &self.script_linker_v031 } else { &self.linker_v031 };
-                let pre = linker
+            (ApiVersion::V031, false) => {
+                let pre = self.linker_v031
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V031(
@@ -1190,7 +1186,8 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, is_script_host) => {
+            // The shared Luau component imports 0.4 even for older manifests.
+            (ApiVersion::V04, _) | (_, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v04
                 } else {
@@ -2058,7 +2055,7 @@ impl Host {
         let component = script_host::component(self.script_engine)
             .map_err(|e| format!("failed to load {} REPL host: {e:#}", runtime.label()))?;
         let pre = self
-            .script_linker_v031
+            .script_linker_v04
             .instantiate_pre(&component)
             .map_err(|e| format!("failed to link {} REPL host: {e:#}", runtime.label()))?;
         let scratch_id = format!("__devtools_repl_{}", runtime.label().to_ascii_lowercase());

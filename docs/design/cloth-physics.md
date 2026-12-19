@@ -408,7 +408,7 @@ loading proceed independently of cloth preparation.
 
 ## Code-mod chains
 
-An owned skinned glTF rig can carry named [secondary chains](../codemods/api-0.3.md#secondary-chains).
+An owned skinned glTF rig can carry named [secondary chains](../codemods/api-0.4.md#secondary-chains).
 The host checks the package scene before committing a declaration, including when
 spawn and declaration share a callback. Binding checks the live hierarchy again.
 The rig owns its solver states, so handle teardown also removes the chains.

@@ -9,6 +9,7 @@
 use super::ownership::ScopeError;
 use super::{gameplay, types, Data, ErrorCode};
 use crate::owned_handles::{HandleError, HandleKind, HandleToken, OwnedResource};
+use crate::phase3e;
 use crate::phase4a::{
     self, ActionFlags, ActorFrameIn, ActorPost, BonePose, ClaimBones, ClaimSpec, FrameFlags,
     GroundSample, Intent, MotionOut, Phase4aCommand, RootMotionMode, RootTransform,
@@ -85,7 +86,7 @@ mod wit_v04 {
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
     motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
-    world_destruct,
+    rig_chains, world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
@@ -1597,6 +1598,66 @@ impl events_v04::Host for Data {
             return;
         }
         self.extensions.events_v04_mask &= !from_wit_event_kind_v04(kind).bit();
+    }
+}
+
+impl Data {
+    fn rig_chain_change(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+        change: phase3e::ChainChange,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("rig-chains", "anim.rig")?;
+        let token = super::v03::parse_rig_handle(handle)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state.handles().get(&owner, token, HandleKind::SkinnedRig)
+            .map_err(handle_error)?;
+        state.validate_rig_chain(&owner, token, &id, &change).map_err(invalid_arg)?;
+        state.record_phase3e_command(&owner, phase3e::Phase3eCommand::RigChain { token, id, change });
+        Ok(())
+    }
+}
+
+impl rig_chains::Host for Data {
+    fn set_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        spec: rig_chains::RigChainSpec,
+    ) -> Result<(), types::Error> {
+        let chain = phase3e::ChainSpec {
+            bones: spec.bones,
+            stiffness: spec.stiffness,
+            damping: spec.damping,
+            drag: spec.drag,
+            gravity: spec.gravity,
+            wind_scale: spec.wind_scale,
+        };
+        self.rig_chain_change(handle, spec.id, phase3e::ChainChange::Set(chain))
+    }
+
+    fn drive_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+        drive: rig_chains::RigChainDrive,
+    ) -> Result<(), types::Error> {
+        let drive = phase3e::ChainDrive {
+            accel: drive.accel.map(from_vec3).unwrap_or_default(),
+            wind_scale: drive.wind_scale,
+            agitation: drive.agitation.unwrap_or_default(),
+        };
+        self.rig_chain_change(handle, id, phase3e::ChainChange::Drive(drive))
+    }
+
+    fn clear_rig_chain(
+        &mut self,
+        handle: super::v03::anim_ik::OwnedHandle,
+        id: String,
+    ) -> Result<(), types::Error> {
+        self.rig_chain_change(handle, id, phase3e::ChainChange::Clear)
     }
 }
 

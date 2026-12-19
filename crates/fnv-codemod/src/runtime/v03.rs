@@ -1758,49 +1758,14 @@ fn from_wit_ragdoll_group(g: anim_ik::RagdollBoneGroup) -> RagdollBoneGroup {
     }
 }
 
-fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
+pub(super) fn parse_rig_handle(handle: anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
     if handle.kind != anim_ik::AnimIkHandleKind::SkinnedRig {
         return Err(invalid_arg("handle is not an anim-ik skinned-rig handle"));
     }
     HandleToken::new(handle.token).ok_or_else(|| invalid_arg("handle token cannot be 0"))
 }
 
-impl Data {
-    fn rig_chain_change(&mut self, handle: anim_ik::OwnedHandle, id: String, change: phase3e::ChainChange)
-        -> Result<(), types::Error>
-    {
-        self.v03_stage("anim-ik", "anim.rig", true)?;
-        let token = parse_rig_handle(handle)?;
-        let owner = self.scope.owner.clone();
-        let mut state = self.scope.state();
-        state.drain_finished_phase2a_handles();
-        state.handles().get(&owner, token, owned_handles::HandleKind::SkinnedRig)
-            .map_err(|e| scope_error(ScopeError::Handle(e)))?;
-        state.validate_rig_chain(&owner, token, &id, &change).map_err(invalid_arg)?;
-        state.record_phase3e_command(&owner, Phase3eCommand::RigChain { token, id, change });
-        Ok(())
-    }
-}
-
 impl anim_ik::Host for Data {
-    fn set_rig_chain(&mut self, handle: anim_ik::OwnedHandle, s: anim_ik::RigChainSpec) -> Result<(), types::Error> {
-        self.rig_chain_change(handle, s.id, phase3e::ChainChange::Set(phase3e::ChainSpec {
-            bones: s.bones, stiffness: s.stiffness, damping: s.damping, drag: s.drag,
-            gravity: s.gravity, wind_scale: s.wind_scale,
-        }))
-    }
-
-    fn drive_rig_chain(&mut self, handle: anim_ik::OwnedHandle, id: String, d: anim_ik::RigChainDrive) -> Result<(), types::Error> {
-        self.rig_chain_change(handle, id, phase3e::ChainChange::Drive(phase3e::ChainDrive {
-            accel: d.accel.map(from_wit_vec3).unwrap_or_default(),
-            wind_scale: d.wind_scale, agitation: d.agitation.unwrap_or_default(),
-        }))
-    }
-
-    fn clear_rig_chain(&mut self, handle: anim_ik::OwnedHandle, id: String) -> Result<(), types::Error> {
-        self.rig_chain_change(handle, id, phase3e::ChainChange::Clear)
-    }
-
     fn spawn_skinned_rig(
         &mut self,
         spec: anim_ik::SkinnedRigSpec,

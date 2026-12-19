@@ -1079,6 +1079,7 @@ declare anim_ik: {
     stop_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, blend_out_secs: number) -> (boolean?, HostError?),
     set_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string, rot_euler_deg: Vec3, pos_offset: Vec3, weight: number) -> (boolean?, HostError?),
     clear_rig_joint_override: (handle: AnimIkOwnedHandle, joint_name: string) -> (boolean?, HostError?),
+    -- API 0.4 or newer, with anim.rig (rig-chains@0.4.0).
     set_rig_chain: (rig: AnimIkOwnedHandle, spec: {id: string, bones: {string}, stiffness: number, damping: number, drag: number, gravity: number, wind_scale: number}) -> (boolean?, HostError?),
     drive_rig_chain: (rig: AnimIkOwnedHandle, id: string, drive: {accel: Vec3?, wind_scale: number?, agitation: number?}) -> (boolean?, HostError?),
     clear_rig_chain: (rig: AnimIkOwnedHandle, id: string) -> (boolean?, HostError?),

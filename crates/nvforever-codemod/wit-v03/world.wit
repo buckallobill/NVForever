@@ -366,23 +366,6 @@ interface anim-ik {
     stop-rig-clip: func(handle: owned-handle, clip-name: string, blend-out-secs: f32) -> result<_, error>;
     set-rig-joint-override: func(handle: owned-handle, joint-name: string, rot-euler-deg: vec3, pos-offset: vec3, weight: f32) -> result<_, error>;
     clear-rig-joint-override: func(handle: owned-handle, joint-name: string) -> result<_, error>;
-    record rig-chain-spec {
-        id: string,
-        bones: list<string>,
-        stiffness: f32,
-        damping: f32,
-        drag: f32,
-        gravity: f32,
-        wind-scale: f32,
-    }
-    record rig-chain-drive {
-        accel: option<vec3>,
-        wind-scale: option<f32>,
-        agitation: option<f32>,
-    }
-    set-rig-chain: func(handle: owned-handle, spec: rig-chain-spec) -> result<_, error>;
-    drive-rig-chain: func(handle: owned-handle, id: string, drive: rig-chain-drive) -> result<_, error>;
-    clear-rig-chain: func(handle: owned-handle, id: string) -> result<_, error>;
     destroy-skinned-rig: func(handle: owned-handle) -> result<_, error>;
 
     set-ik-target: func(layer: string, spec: ik-target-spec) -> result<_, error>;

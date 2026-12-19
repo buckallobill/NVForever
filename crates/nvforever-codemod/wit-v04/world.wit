@@ -656,6 +656,30 @@ interface events-v04 {
     unsubscribe-v04: func(kind: event-v04-kind);
 }
 
+// Gameplay only, under anim.rig. Reuse the handle returned by spawn-skinned-rig.
+interface rig-chains {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/anim-ik@0.3.0.{owned-handle};
+
+    record rig-chain-spec {
+        id: string,
+        bones: list<string>,
+        stiffness: f32,
+        damping: f32,
+        drag: f32,
+        gravity: f32,
+        wind-scale: f32,
+    }
+    record rig-chain-drive {
+        accel: option<vec3>,
+        wind-scale: option<f32>,
+        agitation: option<f32>,
+    }
+    set-rig-chain: func(handle: owned-handle, spec: rig-chain-spec) -> result<_, error>;
+    drive-rig-chain: func(handle: owned-handle, id: string, drive: rig-chain-drive) -> result<_, error>;
+    clear-rig-chain: func(handle: owned-handle, id: string) -> result<_, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -666,6 +690,7 @@ world code-mod-host-v04 {
     import motion-kernels;
     import anim-events;
     import physical-rig;
+    import rig-chains;
     import motion-debug;
     import radio-audio;
     import combat-vats;
@@ -683,6 +708,7 @@ world code-mod-v04 {
     import motion-kernels;
     import anim-events;
     import physical-rig;
+    import rig-chains;
     import motion-debug;
     import radio-audio;
     import combat-vats;

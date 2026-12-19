@@ -294,9 +294,28 @@ end
 }
 
 #[test]
+fn inherited_anim_ik_has_no_chain_calls_before_v04() {
+    for api in ["0.3", "0.3.1"] {
+        let tmp = tempdir().unwrap();
+        let pkg = write_p5_package(
+            tmp.path(), "chains", api, r#""anim.rig""#, GuestKind::Luau,
+            Some(r#"
+function on_init()
+    assert(type(anim_ik.spawn_skinned_rig) == "function")
+    assert(anim_ik.set_rig_chain == nil)
+    assert(anim_ik.drive_rig_chain == nil)
+    assert(anim_ik.clear_rig_chain == nil)
+end
+"#),
+        );
+        run_pkg(tmp.path(), pkg);
+    }
+}
+
+#[test]
 fn rig_chains_are_validated_in_spawn_transaction() {
     let tmp = tempdir().unwrap();
-    let pkg = write_p5_package(tmp.path(), "chains", "0.3", r#""anim.rig""#, GuestKind::Luau,
+    let pkg = write_p5_package(tmp.path(), "chains", "0.4", r#""anim.rig""#, GuestKind::Luau,
         Some(r#"
 function on_init()
     local r = assert(anim_ik.spawn_skinned_rig({asset_path="assets/rig.glb", pos={x=0,y=0,z=0}}))

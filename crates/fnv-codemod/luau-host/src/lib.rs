@@ -1,9 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Unified Luau script host for NVForever Code Mods (`api = "0.1"` and `api = "0.2"`).
-//!
-//! Built with `mlua` (vendored Luau) targeting `wasm32-wasip2`. At load time it
-//! queries `codemod.api-version()` and exposes `0.2`-only modules (`mod_scope`)
-//! strictly when `api == "0.2"`.
+//! Shared Luau host. Install API extensions according to the manifest version.
 use mlua::{Function, Lua, LuaOptions, MultiValue, RegistryKey, StdLib, Value as LuaValue};
 use std::cell::RefCell;
 
@@ -19,12 +15,13 @@ mod payload;
 )]
 mod bindings {
     wit_bindgen::generate!({
-        path: "../../nvforever-codemod/wit-v031",
+        path: "../../nvforever-codemod/wit-v04",
         inline: r#"
         package nvforever:script-host;
 
         world sandbox {
-            include nvforever:api/rust-sdk-v031@0.3.1;
+            include nvforever:api/code-mod-v031@0.3.1;
+            import nvforever:api/rig-chains@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -87,6 +84,7 @@ mod bindings {
             "nvforever:api/audio-3d-ext@0.3.1": nvforever_codemod::v031::audio_3d_ext,
             "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
+            "nvforever:api/rig-chains@0.4.0": nvforever_codemod::v04::rig_chains,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
         },
     });

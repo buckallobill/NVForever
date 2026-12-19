@@ -102,3 +102,39 @@ permissions = ["events", "audio.radio"]
   prop's Rapier collider and `invalidate-navmesh` removes matching runtime
   navmesh regions, emitting `events-v04::prop-stage-changed` and
   `prop-fractured`.
+
+## Secondary chains
+
+With `api = "0.4"` or newer and the `anim.rig` permission, declare a chain
+once on an owned skinned rig. Use the handle returned by
+`anim_ik.spawn_skinned_rig` on the gameplay tier. The WIT interface
+`nvforever:api/rig-chains@0.4.0` (Rust SDK feature `v04`, module
+`nvforever_codemod::v04::rig_chains`) provides
+`set-rig-chain`, `drive-rig-chain` and `clear-rig-chain`. In Luau, for example,
+
+```luau
+assert(anim_ik.set_rig_chain(rig, {
+    id = "tail", bones = {"Pelvis", "Tail", "Tail1", "Tail2", "Tail3"},
+    stiffness = 0.55, damping = 7, drag = 2, gravity = 0.3, wind_scale = 1,
+}))
+-- Optional for one step. The engine already tracks running speed and outdoor wind.
+assert(anim_ik.drive_rig_chain(rig, "tail", {
+    accel = {x = 0, y = 0, z = 1}, wind_scale = 1.2, agitation = 0.2,
+}))
+-- When retiring this chain
+assert(anim_ik.clear_rig_chain(rig, "tail"))
+```
+
+Supply 2–8 exact glTF node names in direct parent-to-child order. The first node
+is pinned. The others receive local rotations over the current pose. Start at
+`Tail` to leave a procedural tail root entirely under mod control. Reusing an ID
+replaces its chain. Each rig accepts eight IDs. Destroying the rig clears them.
+
+All declaration fields are required. Stiffness and gravity (fraction of g) range
+from 0 to 1, damping from 0 to 15 per second, drag from 0 to 20 per second and
+wind scale from 0 to 2. Drive fields are optional. Acceleration uses game world
+axes (Z up), ±100 m/s² per component. Agitation ranges from 0 to 1. The last drive
+for the next step wins. After that step, acceleration and agitation return to zero
+and wind scale returns to the declaration value. Invalid paths, ranges, excess
+chains and drives for missing IDs return `nil, error`. Cloth settings control
+whether these cosmetic offsets are applied.
