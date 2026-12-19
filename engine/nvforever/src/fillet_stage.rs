@@ -92,6 +92,9 @@ fn gap_points() -> [Vec3; 5] {
 const HOVER: f32 = 2.0;
 /// Where the knife waits before the first prompt, table-local.
 const READY: Vec3 = Vec3::new(9.0, -6.0, 5.0);
+/// Where the knife rests once the game is over: lifted to the ready height, beside the hand on
+/// the right, past the thumb, clear of the fingers. Table-local.
+const REST_OVER: Vec3 = Vec3::new(14.0, -4.0, 6.0);
 
 /// The waiting place over gap `gap` (1 to 5).
 fn hover(gap: u8) -> Vec3 {
@@ -312,7 +315,8 @@ fn pose_hands(
     if let Some(g) = f.and_then(|f| f.game.as_ref()).filter(|g| g.state == FState::Prompt && (1..=5).contains(&g.gap)) {
         t.gap = g.gap;
     }
-    let goal = if t.gap > 0 { hover(t.gap) } else { READY };
+    let over = f.and_then(|f| f.game.as_ref()).is_some_and(|g| matches!(g.state, FState::Won | FState::Lost));
+    let goal = if over { REST_OVER } else if t.gap > 0 { hover(t.gap) } else { READY };
     t.rest = t.rest.lerp(goal, 1.0 - (-10.0 * real.delta_secs()).exp());
     let point = f.map_or(t.rest, |f| stroke_from(f.pose.1, time.elapsed_secs() - f.busy_until, t.rest));
     let world = |v| to_bevy(t.at(v).to_array());
@@ -660,6 +664,25 @@ mod tests {
                     assert!(4.9 * flat >= 2.5 * 1.6 * edge, "gap {gap} z {z} yaw {yaw}: {flat} {edge}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn knife_lifts_clear_of_the_hand_after_a_miss_and_when_the_game_is_over() {
+        // Over: at least the ready height, past the thumb side of the hand.
+        assert!(REST_OVER.z >= READY.z, "{}", REST_OVER.z);
+        assert!(REST_OVER.x > PROMPTS[4].x + 7.0, "{}", REST_OVER.x);
+        // The game over, the last stroke (any pose) ends at the rest point, not on the fingers.
+        for gap in 1..=5u8 {
+            for pose in [FPose::Stab(gap), FPose::Miss(gap)] {
+                let end = stroke_from(pose, 1.0, REST_OVER);
+                assert!(end.distance(REST_OVER) < 1e-3, "{pose:?}: {end}");
+            }
+            // A miss: a nick low by the finger, then up, 0.5 s on it hovers over the gap web.
+            let nick = stroke_from(FPose::Miss(gap), 0.0, hover(gap));
+            assert!(nick.z <= HOVER + 1e-3, "{nick}");
+            let after = stroke_from(FPose::Miss(gap), 0.5, hover(gap));
+            assert!(after.z >= HOVER - 1e-3 && after.truncate().distance(hover(gap).truncate()) < 1e-3, "{after}");
         }
     }
 
