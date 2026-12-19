@@ -168,9 +168,13 @@ fn hand_rotation(a: Vec3, p: Vec3, along: Vec3, palm: Vec3) -> Quat {
 /// The spread hand's angle between neighbouring fingers [design: wide, about 20 degrees;
 /// the five gaps of `minigames::GAP_AT` lie on that fan].
 pub(crate) const SPLAY: f32 = 20.0 * std::f32::consts::PI / 180.0;
-/// The spread thumb's angle out from the index finger, radians [design: lying out on the
-/// table about 38 degrees from the index, the joints nearly straight].
-const THUMB_OUT: f32 = 38.0 * std::f32::consts::PI / 180.0;
+/// The spread thumb's first segment, radians from the fingers' direction towards the thumb's
+/// side [design: the owner's drawing: leaving the palm's side diagonally, about 45 degrees up
+/// and out, towards the fingers rather than straight sideways].
+const THUMB_BASE: f32 = 45.0 * std::f32::consts::PI / 180.0;
+/// How far the middle and the tip joint bend the thumb back towards the index finger, radians
+/// [design: the drawing's relaxed thumb with a visible knuckle: about 30 and 22 degrees].
+const THUMB_BEND: [f32; 2] = [30.0 * std::f32::consts::PI / 180.0, 22.0 * std::f32::consts::PI / 180.0];
 /// A gripping finger's bend at each joint (knuckle, middle, tip), radians [design: a closed
 /// fist, 70 to 90 degrees a joint].
 pub(crate) const GRIP_CURL: [f32; 3] = [1.35, 1.5, 1.3];
@@ -191,13 +195,13 @@ fn digit_dirs(a: Vec3, side: Vec3, p: Vec3, i: usize, grip: bool) -> [Vec3; 3] {
             // Wrapped over the curled fingers: out, then across the palm, the tip across.
             [[0.5, 0.55, 0.65], [0.35, 0.2, 0.95], [-0.1, -0.7, 0.7]]
         } else {
-            // Out beyond the index by `THUMB_OUT`, lying on the table: sloping down a little
-            // more at each joint (towards the palm side, which faces the wood), so the tip
-            // rests on it instead of hovering at the palm's height.
-            let base = finger_angle(0) + THUMB_OUT;
-            [(0.0_f32, 0.18_f32), (0.05, 0.22), (0.09, 0.25)].map(|(more, down)| {
-                let t = base + more;
-                [t.cos(), t.sin(), down]
+            // Diagonally out by `THUMB_BASE`, then bending back towards the index at each joint
+            // (`THUMB_BEND`), lying on the table: sloping down a little more at each joint
+            // (towards the palm side, which faces the wood), so the pad rests on it.
+            let mut angle = THUMB_BASE;
+            [(0.0_f32, 0.18_f32), (THUMB_BEND[0], 0.22), (THUMB_BEND[1], 0.25)].map(|(bend, down)| {
+                angle -= bend;
+                [angle.cos(), angle.sin(), down]
             })
         };
         return thumb.map(|[x, y, z]| (a * x + side * y + p * z).normalize());
@@ -654,20 +658,23 @@ mod tests {
     }
 
     #[test]
-    fn spread_thumb_lies_out_flat_30_to_45_degrees_from_the_index() {
+    fn spread_thumb_leaves_the_palm_at_45_degrees_and_curls_back_towards_the_index() {
         let (a, side, p) = (Vec3::Y, Vec3::X, Vec3::Z);
-        let index = digit_dirs(a, side, p, 0, false);
         let thumb = digit_dirs(a, side, p, 4, false);
-        for (t, i) in thumb.iter().zip(&index) {
-            let out = t.angle_between(*i).to_degrees();
-            assert!((30.0..=45.0).contains(&out), "{out}");
-            // Flat: within a few degrees of the palm plane, never under the palm.
+        // The angle of each segment from the fingers' direction, towards the thumb's side.
+        let at = |d: Vec3| d.dot(side).atan2(d.dot(a)).to_degrees();
+        assert!((at(thumb[0]) - 45.0).abs() < 1.0, "{}", at(thumb[0]));
+        // Flexed at the middle (25-35) and the tip joint (20-30), towards the index.
+        let (b1, b2) = (at(thumb[0]) - at(thumb[1]), at(thumb[1]) - at(thumb[2]));
+        assert!((25.0..=35.0).contains(&b1), "{b1}");
+        assert!((20.0..=30.0).contains(&b2), "{b2}");
+        // The tip does not reach further out than the middle joint does (it curls back in).
+        let reach = |n: usize| thumb[..n].iter().map(|d| d.dot(side)).sum::<f32>();
+        assert!(reach(3) < reach(2));
+        // On or just above the table (the palm side faces the wood), never under the palm.
+        for t in thumb {
             assert!((0.1..0.35).contains(&t.dot(p)), "{}", t.dot(p));
         }
-        for pair in thumb.windows(2) {
-            assert!(pair[0].angle_between(pair[1]).to_degrees() < 10.0);
-        }
-        // Wider than before and still within the joints' reach.
         assert!((SPLAY.to_degrees() - 20.0).abs() < 1e-3);
     }
 
@@ -687,10 +694,11 @@ mod tests {
         let index = digit_dirs(a, side, p, 0, false);
         let thumb = digit_dirs(a, side, p, 4, false);
         for (t, i) in thumb.iter().zip(&index) {
-            // To the side of the index, level with or below the palm plane (p faces the table).
-            assert!(t.dot(side) > i.dot(side));
+            // Level with or below the palm plane (p faces the table).
             assert!(t.dot(p) >= i.dot(p));
         }
+        // Its first segment lies further out to the side than the index finger's.
+        assert!(thumb[0].dot(side) > index[0].dot(side));
         // The tip is lower, nearer the wood, than the base.
         assert!(thumb[2].dot(p) > thumb[0].dot(p));
     }
