@@ -84,6 +84,8 @@ pub struct VehicleSeatSnapshot {
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
     pub token: HandleToken,
+    /// The vehicle's body in `PhysState` (to tie its VATS box to it).
+    pub phys_id: u32,
     pub mod_id: String,
     pub vehicle_key: String,
     pub asset: String,
@@ -1345,6 +1347,7 @@ impl Phase2dBridge {
                 let reversing = has_driver && (v.last_gear < 0 || active_controls.throttle < -0.05);
                 VehicleRenderItem {
                     token: v.token,
+                    phys_id: v.phys_id,
                     mod_id: v.owner.mod_id.to_string(),
                     vehicle_key: v.vehicle_key.clone(),
                     asset: v.spec.asset.clone(),

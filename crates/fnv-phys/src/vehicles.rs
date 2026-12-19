@@ -325,6 +325,9 @@ pub(crate) struct VehicleBody {
     /// A co-op guest's stand-in for the host's vehicle ([`PhysWorld::set_vehicle_proxy_pose`]):
     /// kinematic, placed where the host says, never driven or dented here.
     pub proxy: bool,
+    /// Reference colliders that belong to this vehicle (its VATS box): its own wheel and
+    /// height rays pass through them ([`PhysWorld::set_vehicle_own_refs`]).
+    pub own_refs: BTreeSet<u32>,
 }
 
 const GEAR_RATIOS: [f32; 5] = [3.40, 2.20, 1.52, 1.12, 0.86];
@@ -549,6 +552,7 @@ impl PhysWorld {
                 pending_forces: Vec::new(),
                 pending_torques: Vec::new(),
                 proxy: false,
+                own_refs: BTreeSet::new(),
             },
         );
         Ok(())
@@ -871,6 +875,16 @@ impl PhysWorld {
         }
     }
 
+    /// Mark reference colliders as part of this vehicle, so its wheel and height rays skip
+    /// them (a VATS box around the car would otherwise be the "ground" its wheels stand on).
+    pub fn set_vehicle_own_refs(&mut self, vehicle_id: u32, refs: impl IntoIterator<Item = u32>) -> bool {
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        v.own_refs = refs.into_iter().collect();
+        true
+    }
+
     pub fn set_vehicle_occupants(&mut self, vehicle_id: u32, occupants: impl IntoIterator<Item = u32>) -> bool {
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
@@ -1114,6 +1128,7 @@ impl PhysWorld {
             if self.vehicles.get(&vid).is_some_and(|v| v.proxy) {
                 continue;
             }
+            let own_refs: Vec<u32> = self.vehicles.get(&vid).map(|v| v.own_refs.iter().copied().collect()).unwrap_or_default();
             let Some((body_h, drive_kind, mass, half_extents, wheels, tuning, mut controls, mut ai_drive, occupants, prev_comp, prev_spins, mut prev_omega, mut gear, mut shift_timer, mut smoothed_steer, mut rpm_cur, pending_forces, pending_torques)) =
                 self.vehicles.get_mut(&vid).map(|v| {
                     let spins: Vec<f32> = v.wheel_state.iter().map(|w| w.spin_rad).collect();
@@ -1312,6 +1327,7 @@ impl PhysWorld {
                 filter.exclude.push(Key::Character(*occ));
                 filter.exclude.push(Key::Actor(*occ));
             }
+            filter.exclude.extend(own_refs.iter().map(|r| Key::Ref(*r)));
 
             // Cast wheel rays (read-only borrow of self via Queries).
             let mut wheel_hits: Vec<Option<crate::world::RayHit>> = Vec::with_capacity(wheels.len());
@@ -3649,5 +3665,70 @@ mod tests {
         assert!(!parking_brake_holds(true, false, false, &gas, 0.2), "scripted throttle drives");
         assert!(!parking_brake_holds(true, false, false, &idle, 3.0), "a hit car rolls on");
         assert!(!parking_brake_holds(true, false, false, &idle, f32::NAN));
+    }
+
+    /// A closed box mesh (12 triangles) centred on `c` with half sizes `h`.
+    fn box_mesh(c: [f32; 3], h: [f32; 3]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+        let v: Vec<[f32; 3]> = (0..8)
+            .map(|i| {
+                let sx = if i & 1 == 0 { -1.0 } else { 1.0 };
+                let sy = if i & 2 == 0 { -1.0 } else { 1.0 };
+                let sz = if i & 4 == 0 { -1.0 } else { 1.0 };
+                [c[0] + sx * h[0], c[1] + sy * h[1], c[2] + sz * h[2]]
+            })
+            .collect();
+        let f = vec![
+            [0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4],
+            [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5],
+        ];
+        (v, f)
+    }
+
+    #[test]
+    fn a_vats_box_around_a_car_neither_lifts_it_nor_hides_from_rays() {
+        // Same car twice: bare, and with a VATS-style target box around it that follows it
+        // the way the renderer re-places it (every 4 units). The box must not lift the car.
+        let run = |boxed: bool| {
+            let mut w = flat_ground_world();
+            let vid = VEHICLE_PHYS_ID_BASE + 66;
+            let box_ref = 0x7E90_0001;
+            w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+            let mut at = w.vehicle_state(vid).expect("car").pos;
+            if boxed {
+                let (v, f) = box_mesh(at, [48.0, 90.0, 28.0]);
+                assert!(w.add_query_trimesh(box_ref, &v, &f));
+                assert!(w.set_vehicle_own_refs(vid, [box_ref]));
+                w.update_queries();
+            }
+            for _ in 0..600 {
+                w.step();
+                let pos = w.vehicle_state(vid).expect("car").pos;
+                let d = [pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]];
+                if boxed && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 16.0 {
+                    w.remove_ref(box_ref);
+                    let (v, f) = box_mesh(pos, [48.0, 90.0, 28.0]);
+                    w.add_query_trimesh(box_ref, &v, &f);
+                    w.update_queries();
+                    at = pos;
+                }
+            }
+            let end = w.vehicle_state(vid).expect("car").pos;
+            if boxed {
+                // VATS still finds it: a ray from above, past the car's own body, stops on the box.
+                let past_car = Filter::excluding(Key::Ref(vid));
+                let hit = w.queries().ray([end[0], end[1], end[2] + 300.0], [0.0, 0.0, -1.0], 600.0, &past_car);
+                assert!(
+                    matches!(hit.as_ref().map(|h| &h.owner), Some(Owner::Ref { form_id, .. }) if *form_id == box_ref),
+                    "the box must still be hit by rays: hit {:?}",
+                    hit.as_ref().map(|h| (&h.owner, h.point))
+                );
+            }
+            end
+        };
+        let bare = run(false);
+        let boxed = run(true);
+        eprintln!("vats box: bare z {:.1}, boxed z {:.1}", bare[2], boxed[2]);
+        assert!((boxed[2] - bare[2]).abs() < 2.0, "the box lifted the car: {:.1} vs {:.1}", boxed[2], bare[2]);
+        assert!((boxed[0] - bare[0]).abs() < 2.0 && (boxed[1] - bare[1]).abs() < 2.0, "the box shoved the car");
     }
 }
