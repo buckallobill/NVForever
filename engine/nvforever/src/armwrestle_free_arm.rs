@@ -34,7 +34,12 @@ pub(crate) fn world_of(e: Entity, root: Entity, parents: &Query<&ChildOf>, trans
             return None;
         }
     }
-    let mut g = *globals.get(root).ok()?;
+    // The player root can move this Update, before transform propagation.
+    let mut g = if let Ok(parent) = parents.get(root) {
+        globals.get(parent.parent()).ok()?.mul_transform(*transforms.get(root).ok()?)
+    } else {
+        GlobalTransform::from(*transforms.get(root).ok()?)
+    };
     for c in chain.iter().rev() {
         g = g.mul_transform(*transforms.get(*c).ok()?);
     }
@@ -137,6 +142,79 @@ struct Laid {
     span: (f32, f32),
 }
 
+fn palm_axes(knuckles: &[Vec3], thumb: Vec3, rest: bool) -> Option<(Vec3, Vec3, f32)> {
+    let k = knuckles.iter().sum::<Vec3>() / knuckles.len() as f32;
+    let a = k.try_normalize()?;
+    // The thumb base sits below the palm. For fillet measure the plane
+    // across the knuckles and use the thumb only to choose the radial side.
+    let across = if rest { thumb } else { *knuckles.first()? - *knuckles.last()? };
+    let mut side = (across - a * across.dot(a)).try_normalize()?;
+    if side.dot(thumb) < 0.0 {
+        side = -side;
+    }
+    Some((a, side, k.length() * PALM_MID))
+}
+
+fn hand_rotation(a: Vec3, p: Vec3, along: Vec3, palm: Vec3) -> Quat {
+    let basis = |x: Vec3, normal: Vec3| {
+        let y = normal.cross(x).normalize();
+        let m = Mat3::from_cols(x, y, x.cross(y));
+        debug_assert!((m.determinant() - 1.0).abs() < 1e-4);
+        m
+    };
+    Quat::from_mat3(&(basis(along, palm) * basis(a, p).transpose())).normalize()
+}
+
+fn digit_dirs(a: Vec3, side: Vec3, p: Vec3, i: usize, grip: bool) -> [Vec3; 3] {
+    if i == 4 {
+        let thumb = if grip {
+            [[0.3, 0.8, 0.8], [0.8, 0.1, 0.9], [0.9, -0.5, 0.1]]
+        } else {
+            [[0.4, 1.0, 0.12], [0.65, 1.0, 0.05], [0.8, 1.0, 0.0]]
+        };
+        return thumb.map(|[x, y, z]| (a * x + side * y + p * z).normalize());
+    }
+    let angle = if grip { 0.0 } else { (15.0 - i as f32 * 10.0).to_radians() };
+    let ray = a * angle.cos() + side * angle.sin();
+    let mut flex = 0.0_f32;
+    let curl = if grip { [0.95, 1.35, 0.85] } else { [0.0; 3] };
+    curl.map(|bend| {
+        flex += bend;
+        ray * flex.cos() + p * flex.sin()
+    })
+}
+
+// Swing the measured shaft, retaining bind roll. Limit the correction in
+// the joint's parent frame, never the accumulated hand-space rotation.
+fn joint_rotation(rest: Quat, shaft: Vec3, target: Vec3, limit: f32) -> Quat {
+    let swing = Quat::from_rotation_arc(rest * shaft, target);
+    let angle = swing.angle_between(Quat::IDENTITY);
+    let bounded = if angle > limit { Quat::IDENTITY.slerp(swing, limit / angle) } else { swing };
+    (bounded * rest).normalize()
+}
+
+fn pose_digit(rig: &ActorRig, chain: &[&str; 3], dirs: [Vec3; 3], thumb: bool, transforms: &mut Query<&mut Transform>) {
+    let [Some(base), Some(mid), Some(end)] = chain.map(|name| rig.skel.by_name.get(name).copied()) else { return };
+    let skel = &rig.skel;
+    let limits = if thumb { [1.4, 1.0, 1.3] } else { [std::f32::consts::FRAC_PI_2, 1.92, 1.4] };
+    let mut parent = Quat::IDENTITY;
+    for (j, bone) in [base, mid, end].into_iter().enumerate() {
+        let rest = skel.locals[bone];
+        // A leaf without an end marker continues the incoming bind ray.
+        let child = match j {
+            0 => Some(mid),
+            1 => Some(end),
+            _ => skel.parents.iter().position(|&b| b == Some(end)),
+        };
+        let axis = child.map_or_else(|| rest.rotation.inverse() * rest.translation, |c| skel.locals[c].translation);
+        let Some(shaft) = axis.try_normalize() else { return };
+        let q = joint_rotation(rest.rotation, shaft, parent.inverse() * dirs[j], limits[j]);
+        let Ok(mut tr) = transforms.get_mut(rig.nodes[bone]) else { return };
+        tr.rotation = q;
+        parent = (parent * q).normalize();
+    }
+}
+
 enum HandPose {
     Rest,
     Spread,
@@ -148,16 +226,18 @@ enum HandPose {
 pub(crate) fn fillet_hands(
     root: Entity, rig: &ActorRig, palm: Vec3, grip: Vec3, forward: Vec3,
     parents: &Query<&ChildOf>, transforms: &mut Query<&mut Transform>, globals: &Query<&GlobalTransform>,
-) -> Option<(Entity, GlobalTransform)> {
+) -> Option<(Entity, GlobalTransform, Vec3)> {
     let left = Vec3::Y.cross(forward);
     lay_hand(root, rig, &LEFT, HandPose::Spread, palm + Vec3::Y * PALM_DEPTH, forward,
-        left - forward, |_| 1.0, parents, transforms, globals).ok()?;
+        left * 0.12 - forward - Vec3::Y * 0.35, |_| 1.0, parents, transforms, globals).ok()?;
     // Wrist to the right of the handle, thumb up, fingers curling back
     // towards the player. Keep the elbow low and outside the gap row.
-    lay_hand(root, rig, &RIGHT, HandPose::Grip(-forward), grip + forward * 2.0, left,
-        -left - Vec3::Y, |_| 1.0, parents, transforms, globals).ok()?;
+    let along = (left + forward * 0.45).normalize();
+    let normal = Vec3::Y.cross(along);
+    let right = lay_hand(root, rig, &RIGHT, HandPose::Grip(normal), grip - normal * 2.0, along,
+        -left - Vec3::Y * 0.5 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
     let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
-    Some((hand, world_of(hand, root, parents, transforms, globals)?))
+    Some((hand, world_of(hand, root, parents, transforms, globals)?, right.reached - right.wrist))
 }
 
 /// Lays the hand of arm `names` with its palm's middle at `palm_mid` (Bevy) and
@@ -198,33 +278,37 @@ fn lay_hand(
     // down (the hand rests palm down on the lap [observed: the chair's sitting idle]).
     let at = |e: Entity| -> Option<Vec3> {
         (parents.get(e).ok()?.parent() == hand).then_some(())?;
-        Some(transforms.get(e).ok()?.translation)
+        if matches!(pose, HandPose::Rest) {
+            Some(transforms.get(e).ok()?.translation)
+        } else {
+            let i = rig.nodes.iter().position(|&b| b == e)?;
+            Some(rig.skel.locals.get(i)?.translation)
+        }
     };
     let knuckles: Vec<Vec3> = names.fingers.iter().filter_map(|f| node(f[0]).and_then(at)).collect();
     let frame = if knuckles.len() >= 2 {
-        let k = knuckles.iter().sum::<Vec3>() / knuckles.len() as f32;
         node(names.thumb[0]).and_then(at).and_then(|t| {
-            let a = k.try_normalize()?;
-            let t = (t - a * t.dot(a)).try_normalize()?;
-            let n = t.cross(a).normalize();
-            let tip = curl_tip(&names.fingers[1].map(node), transforms);
+            let (a, t, reach) = palm_axes(&knuckles, t, matches!(pose, HandPose::Rest))?;
+            let n = t.cross(a).try_normalize()?;
+
             // The idle's curl can change sign. Use handedness for fillet
             // so straightening the fingers never flips a palm over.
             let p = match pose {
                 HandPose::Spread => -n,
                 HandPose::Grip(_) => n,
-                HandPose::Rest => match tip.map(|v| v.dot(n)) {
+                HandPose::Rest => match curl_tip(&names.fingers[1].map(node), transforms).map(|v| v.dot(n)) {
                     Some(c) if c.abs() > 0.2 => n * c.signum(),
                     _ if (rot(&gh) * n).y < 0.0 => n,
                     _ => -n,
                 },
             };
-            Some((a, p, k.length() * PALM_MID, t))
+            Some((a, p, reach, t))
         })
     } else {
         None
     };
-    let reach = frame.map_or(0.0, |f| f.2);
+    let scale = if matches!(pose, HandPose::Rest) { 1.0 } else { gh.to_scale_rotation_translation().0.x.abs() };
+    let reach = frame.map_or(0.0, |f| f.2 * scale);
     let wrist = palm_mid - along_w * reach;
     let length = s.distance(e0) + e0.distance(h0);
     let span = s.distance(wrist);
@@ -242,7 +326,18 @@ fn lay_hand(
     let lu2 = (rp.inverse() * ru2).normalize();
     let cf = du * (h0 - e0);
     let df = Quat::from_rotation_arc(cf.normalize(), (h - e).normalize_or(Vec3::Y));
-    let lf2 = (ru2.inverse() * df * ru2 * lf.rotation).normalize();
+    let mut lf2 = (ru2.inverse() * df * ru2 * lf.rotation).normalize();
+    let palm_w = if let HandPose::Grip(normal) = pose { normal } else { Vec3::NEG_Y };
+    if let Some((_, p, _, _)) = frame.filter(|_| !matches!(pose, HandPose::Rest)) {
+        // Pronation belongs on the forearm. Rotate about the solved shaft,
+        // leaving the elbow and wrist fixed, before solving residual wrist bend.
+        let hand_index = *rig.skel.by_name.get(names.hand).ok_or("missing hand bind frame")?;
+        let bind = rig.skel.locals[hand_index].rotation;
+        let fore = ru2 * lf2;
+        let axis = (h - e).normalize();
+        let roll = forearm_roll(axis, fore * bind * p, palm_w);
+        lf2 = (ru2.inverse() * roll * fore).normalize();
+    }
     let (u2, f2) = (lu.rotation.slerp(lu2, w), lf.rotation.slerp(lf2, w));
     if let Ok(mut t) = transforms.get_mut(upper) {
         t.rotation = u2;
@@ -252,12 +347,9 @@ fn lay_hand(
     }
     // The hand flat, palm down, fingers along `along_w`.
     if let Some((a, p, _, thumb_side)) = frame {
-        let t = p.cross(a).normalize();
-        let palm_w = if let HandPose::Grip(normal) = pose { normal } else { Vec3::NEG_Y };
-        let thumb_w = palm_w.cross(along_w).normalize();
-        let world = Mat3::from_cols(along_w, thumb_w, palm_w) * Mat3::from_cols(a, t, p).transpose();
+        let world = hand_rotation(a, p, along_w, palm_w);
         let fore_w = rp * u2 * f2;
-        let to = (fore_w.inverse() * Quat::from_mat3(&world)).normalize();
+        let to = (fore_w.inverse() * world).normalize();
         if let Ok(mut tr) = transforms.get_mut(hand) {
             tr.rotation = lh.rotation.slerp(to, w);
         }
@@ -265,45 +357,37 @@ fn lay_hand(
         // and the thumb out to its own side: turning about along x palm bends towards the
         // palm.
         let bend = a.cross(p).normalize();
-        for (index, f) in names.fingers.iter().enumerate() {
-            let bones = f.map(node);
-            let Some(first) = bones[0] else { continue };
-            let Ok(l0) = transforms.get(first).copied() else { continue };
-            let spread = l0.rotation * Vec3::X;
-            let straight = match pose {
-                HandPose::Spread => {
-                    // Index through little run right to left. Aim each ray
-                    // between adjacent stab sites from its own knuckle.
-                    let gaps = nvf_play::minigames::GAP_AT;
-                    let (x, y) = gaps[3 - index];
-                    let (u, v) = gaps[4 - index];
-                    let target = a * (reach - crate::fillet_stage::PALM.y + (y + v) * 0.5)
-                        + thumb_side * ((x + u) * 0.5) + p * 1.5;
-                    (target - l0.translation).normalize_or(a)
-                }
-                HandPose::Grip(_) => a,
-                HandPose::Rest => (spread - p * spread.dot(p)).normalize_or(a),
-            };
-            let curl = match pose {
-                HandPose::Grip(_) => [0.85, 1.15, 0.8],
-                HandPose::Spread => [0.0; 3],
-                HandPose::Rest => REST_CURL,
-            };
-            let dirs = curl.iter().scan(0.0, |sum, c| {
-                *sum += c;
-                Some(Quat::from_axis_angle(bend, *sum) * straight)
-            });
-            lay(&bones, dirs, w, transforms);
+        if matches!(pose, HandPose::Rest) {
+            for f in names.fingers {
+                let bones = f.map(node);
+                let Some(first) = bones[0] else { continue };
+                let Ok(l0) = transforms.get(first).copied() else { continue };
+                let spread = l0.rotation * Vec3::X;
+                let straight = (spread - p * spread.dot(p)).normalize_or(a);
+                let dirs = REST_CURL.iter().scan(0.0, |sum, c| {
+                    *sum += c;
+                    Some(Quat::from_axis_angle(bend, *sum) * straight)
+                });
+                lay(&bones, dirs, w, transforms);
+            }
+            let dirs = THUMB_DIRS.iter().map(|d| (a * d[0] + thumb_side * d[1] + p * d[2]).normalize());
+            lay(&names.thumb.map(node), dirs, w, transforms);
+        } else {
+            let grip = matches!(pose, HandPose::Grip(_));
+            for (i, chain) in names.fingers.iter().chain([&names.thumb]).enumerate() {
+                let dirs = digit_dirs(a, thumb_side, p, i, grip);
+                pose_digit(rig, chain, dirs, i == 4, transforms);
+            }
         }
-        let thumb = match pose {
-            HandPose::Rest => THUMB_DIRS,
-            HandPose::Spread => [[0.25, 1.0, 0.25], [0.45, 1.0, 0.15], [0.65, 1.0, 0.1]],
-            HandPose::Grip(_) => [[0.3, 0.8, 0.8], [0.8, 0.1, 0.9], [0.9, -0.5, 0.1]],
-        };
-        let dirs = thumb.iter().map(|d| (a * d[0] + thumb_side * d[1] + p * d[2]).normalize());
-        lay(&names.thumb.map(node), dirs, w, transforms);
     }
     Ok(laid(h))
+}
+
+fn forearm_roll(axis: Vec3, from: Vec3, to: Vec3) -> Quat {
+    let project = |v: Vec3| (v - axis * axis.dot(v)).try_normalize();
+    let (Some(a), Some(b)) = (project(from), project(to)) else { return Quat::IDENTITY };
+    let angle = axis.dot(a.cross(b)).atan2(a.dot(b));
+    Quat::from_axis_angle(axis, angle)
 }
 
 /// Where a resting hand's palm lies, from the table's middle: back towards its wrestler,
@@ -499,6 +583,59 @@ fn lay(bones: &[Option<Entity>; 3], dirs: impl Iterator<Item = Vec3>, w: f32, tr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotated_bind_axes_keep_the_palm_down_and_digits_straight() {
+        let bind = Quat::from_euler(EulerRot::XYZ, 1.1, -0.8, 0.6);
+        let knuckles = [3.0, 1.0, -1.0, -3.0].map(|x| bind * Vec3::new(x, 8.0, 0.0));
+        let (a, side, reach) = palm_axes(&knuckles, bind * Vec3::new(4.0, 2.0, -2.0), false).unwrap();
+        let palm = a.cross(side).normalize();
+        for yaw in [0.0, 1.3, -2.6] {
+            let forward = Quat::from_rotation_y(yaw) * Vec3::NEG_Z;
+            let left = Vec3::Y.cross(forward);
+            let shoulder = left * 9.0 - forward * 32.0 + Vec3::Y * 20.0;
+            let elbow = shoulder - Vec3::Y * 26.0;
+            let wrist = Vec3::Y * PALM_DEPTH - forward * (7.0 + reach);
+            let pole = left * 0.12 - forward - Vec3::Y * 0.35;
+            let (e, h) = solve(shoulder, elbow, elbow + forward * 24.0, wrist, pole);
+            assert!(h.distance(wrist) < 1e-4);
+            assert!((h - e).normalize().dot(forward) > 0.9);
+            let rotation = hand_rotation(a, palm, forward, Vec3::NEG_Y);
+            assert!((rotation * palm).distance(Vec3::NEG_Y) < 1e-5);
+            assert!((rotation * side).distance(forward.cross(Vec3::Y)) < 1e-5);
+            let mut previous: Option<Vec3> = None;
+            for i in 0..4 {
+                let dirs = digit_dirs(a, side, palm, i, false);
+                if let Some(last) = previous {
+                    assert!((last.angle_between(dirs[0]).to_degrees() - 10.0).abs() < 0.01);
+                }
+                previous = Some(dirs[0]);
+                for ray in dirs {
+                    let q = joint_rotation(bind, Vec3::Y, ray, 0.4);
+                    assert!(q.angle_between(bind) <= 0.4);
+                    assert!((rotation * q * Vec3::Y).dot(forward) > 0.96);
+                    assert!((rotation * q * Vec3::Y).y.abs() < 1e-5);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grip_bends_toward_palm_and_joint_limits_reject_reversal() {
+        let dirs = digit_dirs(Vec3::Y, Vec3::X, Vec3::Z, 1, true);
+        let mut parent = Quat::IDENTITY;
+        for (ray, limit) in dirs.into_iter().zip([1.6, 1.92, 1.4]) {
+            let q = joint_rotation(Quat::IDENTITY, Vec3::Y, parent.inverse() * ray, limit);
+            assert!(q.angle_between(Quat::IDENTITY) <= limit);
+            parent *= q;
+            assert!((parent * Vec3::Y).distance(ray) < 1e-5);
+            let reversed = joint_rotation(Quat::IDENTITY, Vec3::Y, Vec3::NEG_Y, limit);
+            assert!((reversed.angle_between(Quat::IDENTITY) - limit).abs() < 1e-4);
+        }
+        let roll = forearm_roll(Vec3::NEG_Z, Vec3::X, Vec3::NEG_Y);
+        assert!((roll * Vec3::NEG_Z).distance(Vec3::NEG_Z) < 1e-5);
+        assert!((roll * Vec3::X).distance(Vec3::NEG_Y) < 1e-5);
+    }
 
     #[test]
     fn the_free_hand_lies_on_the_wrestlers_own_left() {

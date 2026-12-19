@@ -2318,6 +2318,12 @@ impl PlayerBody {
         self.script_rig(false)
     }
 
+    pub(crate) fn fillet_visibility(&mut self, head: bool, commands: &mut Commands, visibility: &mut Query<&mut Visibility>) {
+        let Some(body) = self.body.as_mut() else { return };
+        let hidden = body.third.seen.is_some_and(|seen| !seen.body);
+        show_rigs(body, commands, visibility, Seen::fillet(head), false, hidden);
+    }
+
     /// Where a player rig's root was posed this frame, before the first-person lens
     /// (`Rig::posed_root`): the rig's place in the world, as the scripts' world
     /// positions take it (`nif_mirror`).
@@ -5367,7 +5373,9 @@ fn effect_bone_part(skel: &PreparedSkeleton, mut bone: usize) -> EffectPart {
 }
 
 impl Seen {
-    const FILLET: Self = Self { arms_only: true, body: true, head: false, arms: true, weapon: false };
+    fn fillet(head: bool) -> Self {
+        Self { arms_only: !head, body: true, head, arms: true, weapon: false }
+    }
 
     fn effect_part(self, part: EffectPart) -> bool {
         self.body && match part {
@@ -6159,7 +6167,9 @@ fn drive_body(
         state.casing_entity = None;
         state.weapon_aim = None;
         let seen = if o.serial == crate::fillet_stage::SERIAL {
-            Seen::FILLET
+            // Keep the last partition until the final camera and blended head
+            // are available later this Update. Enter with the whole rig.
+            Seen::fillet(body.third.seen.is_none_or(|seen| !seen.arms_only))
         } else {
             Seen::on_furniture(third_view, own_body, state.out_of_view, o.lying)
         };
@@ -8091,11 +8101,11 @@ mod tests {
     }
 
     #[test]
-    fn fillet_only_shows_the_arm_shapes_until_the_camera_returns() {
-        let normal = Seen::on_furniture(true, false, false, false);
+    fn fillet_restores_head_and_torso_together() {
+        let normal = Seen::fillet(true);
         for (head, arm, visible) in [(false, true, true), (true, false, false), (false, false, false)] {
             let shape = Drawn { entity: Entity::PLACEHOLDER, head, arm };
-            assert_eq!(Seen::FILLET.part(&shape), visible);
+            assert_eq!(Seen::fillet(false).part(&shape), visible);
             assert!(normal.part(&shape));
         }
     }

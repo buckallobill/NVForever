@@ -22,17 +22,17 @@ use crate::codemod_content::StaticNifRoot;
 use std::sync::Arc;
 
 pub(crate) const SERIAL: u32 = 0xF111_E700;
-const CAMERA_MOVE: f32 = 1.0;
+const CAMERA_MOVE: f32 = 0.5;
 const HEAD_ARC: f32 = 14.0;
 const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
 
 // [design] In game units, +Y away from the player. Lower the standing idle
-// to put the shoulders about 20 above the surface, 30 behind the gap row.
+// to put the shoulders about 20 above the surface, 32 behind the gap row.
 // The palm centre is seven units behind the gaps. The arm solver adds
 // three units for skin depth. Leave room above the table for the full handle.
-const POSE_ORIGIN: Vec3 = Vec3::new(0.0, -30.0, -85.0);
+const POSE_ORIGIN: Vec3 = Vec3::new(7.0, -32.0, -85.0);
 pub(crate) const PALM: Vec3 = Vec3::new(0.0, -7.0, 0.0);
-const CAMERA_TARGET: Vec3 = Vec3::new(0.0, -14.0, 52.0);
+const CAMERA_TARGET: Vec3 = Vec3::new(0.0, -13.0, 62.0);
 const PROMPTS: [Vec3; 5] = {
     let mut points = [Vec3::ZERO; 5];
     let mut i = 0;
@@ -49,7 +49,7 @@ impl Plugin for FilletStagePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Staged>()
             .add_systems(Update, stage.before(nvf_play::player::BodySet))
-            .add_systems(Update, (pose_hands, camera).chain().after(nvf_play::control::place_camera));
+            .add_systems(Update, (pose_hands, camera, blend_body).chain().after(nvf_play::control::place_camera));
     }
 }
 
@@ -63,9 +63,10 @@ struct Table {
     model: Arc<PreparedModel>,
     tip: Vec3,
     holder: Option<Entity>,
-    since: f32,
-    from: Option<Transform>,
-    leaving: Option<f32>,
+    progress: f32,
+    from: Transform,
+    original: Vec<(Entity, Transform)>,
+    head: Option<(Entity, Entity)>,
 }
 
 impl Table {
@@ -90,21 +91,20 @@ fn stage(
     (sim, player, mut control): (Option<Res<SimState>>, Option<Res<Player>>, ResMut<PlayerControl>),
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
     real: Res<Time<Real>>,
+    bodies: Res<PlayerBody>,
+    transforms: Query<&Transform>,
+    cams: Query<&Transform, With<PlayerCamera>>,
     mut commands: Commands,
     mut visuals: Query<(&StaticNifRoot, &mut Visibility)>,
 ) {
     out.present = true;
     out.flat_at = staged.failed;
     let f = screen.0.as_ref().filter(|f| f.page == FPage::Play && f.game.is_some());
-    let now = real.elapsed_secs();
     if let Some(t) = staged.table.as_mut() {
-        if f.is_some_and(|f| f.knife == t.knife) {
-            t.leaving = None;
-        } else {
-            t.leaving.get_or_insert(now + CAMERA_MOVE);
-        }
+        let playing = f.is_some_and(|f| f.knife == t.knife);
+        t.progress = advance(t.progress, real.delta_secs(), playing);
     }
-    if staged.table.as_ref().is_some_and(|t| t.leaving.is_some_and(|end| now >= end)) {
+    if staged.table.as_ref().is_some_and(|t| t.progress <= 0.0 && f.is_none_or(|f| f.knife != t.knife)) {
         let t = staged.table.take().unwrap();
         if body.0.as_ref().is_some_and(|b| b.serial == SERIAL) {
             body.0 = None;
@@ -140,9 +140,16 @@ fn stage(
         let top = phys.as_deref_mut().and_then(|p| minigames::knife_top(p, f.knife, pos));
         // The code mod places the reference origin 23 units above the surface.
         let anchor = Vec3::new(pos[0], pos[1], top.unwrap_or(pos[2] - 23.0));
+        // Capture before BodySet replaces the pose and place_camera switches POV.
+        let Ok(&from) = cams.single() else { return };
+        let Some((root, rig)) = bodies.third_rig() else { return };
+        let head = rig.skel.by_name.get("Bip01 Head").and_then(|&i| rig.nodes.get(i)).map(|&e| (root, e));
+        let original = std::iter::once(root).chain(rig.nodes.into_iter().filter(|&e| e != root)).filter_map(|e| {
+            Some((e, *transforms.get(e).ok()?))
+        }).collect();
         staged.table = Some(Table {
             knife: f.knife, anchor, yaw: player.heading, pov: control.pov, weapon_out: control.weapon_out,
-            idle, model, tip, holder: None, since: now, from: None, leaving: None,
+            idle, model, tip, holder: None, progress: 0.0, from, original, head,
         });
     }
     let Some(t) = staged.table.as_ref() else { return };
@@ -174,7 +181,7 @@ fn knife_tip(model: &PreparedModel) -> Option<Vec3> {
 // The rules own contact time. Interpolate the tip to the table or, on a
 // mistake, to the neighbouring finger, then return it to the ready position.
 fn stroke(pose: FPose, relative: f32) -> Vec3 {
-    let ready = Vec3::new(12.0, -5.0, 4.0);
+    let ready = Vec3::new(9.0, -6.0, 5.0);
     let (gap, strike, duration) = match pose {
         FPose::Stab(g) => (g, Strike::Hit, fillet::HIT_SECONDS),
         FPose::Miss(g) => (g, Strike::Miss, fillet::MISS_SECONDS),
@@ -189,7 +196,8 @@ fn stroke(pose: FPose, relative: f32) -> Vec3 {
     }
     let down = fillet::Game::contact_after(strike);
     let span = if relative < 0.0 { down } else { duration - down };
-    target.lerp(ready, smootherstep(relative.abs() / span))
+    let k = smootherstep(relative.abs() / span);
+    target.lerp(ready, k) + Vec3::Z * (16.0 * k * (1.0 - k))
 }
 
 fn knife_pose(yaw: f32, point: Vec3, tip: Vec3) -> bevy::math::Affine3A {
@@ -212,13 +220,15 @@ fn pose_hands(
     let point = f.map_or_else(|| stroke(FPose::Ready, 0.0), |f| stroke(f.pose.1, time.elapsed_secs() - f.busy_until));
     let world = |v| to_bevy(t.at(v).to_array());
     let forward = (world(Vec3::Y) - world(Vec3::ZERO)).normalize();
-    let knife = knife_pose(t.yaw, world(point), t.tip);
+    let mut knife = knife_pose(t.yaw, world(point), t.tip);
     let grip = knife.transform_point3(Vec3::ZERO);
-    let Some((hand, hand_world)) = crate::armwrestle_free_arm::fillet_hands(
+    let Some((hand, hand_world, correction)) = crate::armwrestle_free_arm::fillet_hands(
         root, &rig, world(PALM), grip, forward, &parents, &mut transforms, &globals,
     ) else { return };
     // Cancel inherited actor scale. The handle origin and the hand solver
     // share one world-space grip, with the reference at unit scale.
+    // A short arm carries the knife with it instead of losing the grip.
+    knife.translation += bevy::math::Vec3A::from(correction);
     let local = hand_world.affine().inverse() * knife;
     let transform = Transform::from_matrix(Mat4::from(local));
     if let Some(holder) = t.holder {
@@ -237,24 +247,61 @@ fn pose_hands(
     t.holder = Some(holder);
 }
 
+fn head_visible(camera: Vec3, head: Vec3, forward: Vec3) -> bool {
+    (camera - head).dot(forward) <= 4.0
+}
+
+// Solve first, including the knife's hand-local attachment. Blend once in
+// local space so neither the elbow nor the handle slides during the move.
+#[allow(clippy::too_many_arguments)]
+fn blend_body(
+    staged: Res<Staged>, mut bodies: ResMut<PlayerBody>, mut commands: Commands,
+    mut visibility: Query<&mut Visibility>, cams: Query<Entity, With<PlayerCamera>>,
+    parents: Query<&ChildOf>, mut transforms: Query<&mut Transform>, globals: Query<&GlobalTransform>,
+) {
+    let Some(t) = staged.table.as_ref() else { return };
+    let k = smootherstep(t.progress);
+    if k < 1.0 {
+        for &(e, from) in &t.original {
+            if let Ok(mut tr) = transforms.get_mut(e) {
+                tr.translation = from.translation.lerp(tr.translation, k);
+                tr.rotation = from.rotation.slerp(tr.rotation, k);
+                tr.scale = from.scale.lerp(tr.scale, k);
+            }
+        }
+    }
+    let visible = t.head.and_then(|(root, head)| {
+        let camera = transforms.get(cams.single().ok()?).ok()?.translation;
+        let neck = crate::armwrestle_free_arm::world_of(head, root, &parents, &transforms, &globals)?;
+        let forward = Quat::from_rotation_y(-t.yaw) * Vec3::NEG_Z;
+        Some(head_visible(camera, neck.translation(), forward))
+    }).unwrap_or(true);
+    bodies.fillet_visibility(visible, &mut commands, &mut visibility);
+}
+
+fn advance(progress: f32, dt: f32, playing: bool) -> f32 {
+    let step = dt / CAMERA_MOVE;
+    (progress + if playing { step } else { -step }).clamp(0.0, 1.0)
+}
+
 fn smootherstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+    // Evaluate the nearer endpoint to avoid overshoot near one.
+    let x = t.min(1.0 - t);
+    let k = x * x * x * (x * (6.0 * x - 15.0) + 10.0);
+    if t > 0.5 { 1.0 - k } else { k }
 }
 
 /// The camera behind and above the hand, looking down, and the prompts on the screen.
-fn camera(mut staged: ResMut<Staged>, real: Res<Time<Real>>, mut out: ResMut<FilletStage>, mut cams: Query<(&mut Transform, &Camera), With<PlayerCamera>>) {
-    let Some(t) = staged.table.as_mut() else { return };
+fn camera(staged: Res<Staged>, mut out: ResMut<FilletStage>, mut cams: Query<(&mut Transform, &Camera), With<PlayerCamera>>) {
+    let Some(t) = staged.table.as_ref() else { return };
     let Ok((mut cam, camera)) = cams.single_mut() else { return };
-    let from = *t.from.get_or_insert(*cam);
+    let from = t.from;
     let at = to_bevy(t.at(CAMERA_TARGET).to_array());
-    let focus = to_bevy(t.at(PALM * 0.5).to_array());
+    let focus = to_bevy(t.at(PALM + Vec3::new(0.0, 2.0, 3.0)).to_array());
     let target = Transform::from_translation(at).looking_at(focus, Vec3::Y);
     // Reverse the camera move on exit.
-    let k = match t.leaving {
-        Some(end) => smootherstep((end - real.elapsed_secs()) / CAMERA_MOVE),
-        None => smootherstep((real.elapsed_secs() - t.since) / CAMERA_MOVE),
-    };
+    let k = smootherstep(t.progress);
     // Over the posed head, not through it (the straight line from the player's eye passes
     // inside the head and the view goes black) [engineering choice].
     let over_head = Vec3::Y * HEAD_ARC * (k * std::f32::consts::PI).sin();
@@ -271,6 +318,61 @@ fn camera(mut staged: ResMut<Staged>, real: Res<Time<Real>>, mut out: ResMut<Fil
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camera_and_body_reverse_without_jumping_and_keep_the_head_behind_the_plane() {
+        let head = Vec3::new(3.0, 12.0, -9.0);
+        let forward = Quat::from_rotation_y(1.2) * Vec3::NEG_Z;
+        let mut progress = 0.0;
+        for playing in [true, false] {
+            for _ in 0..51 {
+                let old = smootherstep(progress);
+                progress = advance(progress, 0.01, playing);
+                let k = smootherstep(progress);
+                assert!(if playing { k >= old } else { k <= old });
+                let distance = -50.0 + 70.0 * k;
+                let camera = head + forward * distance + Vec3::Y * HEAD_ARC;
+                let shown = head_visible(camera, head, forward);
+                if distance <= 0.0 {
+                    assert!(shown);
+                } else if distance > 5.0 {
+                    assert!(!shown);
+                }
+            }
+            assert_eq!(progress, if playing { 1.0 } else { 0.0 });
+        }
+        let partial = advance(0.0, 0.2, true);
+        assert!((advance(partial, 0.05, false) - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn stage_wrist_targets_preserve_segment_lengths_through_each_strike() {
+        use crate::armwrestle_free_arm::solve;
+        // Representative vanilla proportions, in Bevy space at yaw zero.
+        let shoulder = to_bevy((POSE_ORIGIN + Vec3::new(16.0, 0.0, 105.0)).to_array());
+        let elbow = shoulder - Vec3::Y * 26.0;
+        let wrist = elbow - Vec3::Z * 24.0;
+        let along = (Vec3::NEG_X + Vec3::NEG_Z * 0.45).normalize();
+        let normal = Vec3::Y.cross(along);
+        let tip = Vec3::Y * 23.0;
+        let down = fillet::Game::contact_after(Strike::Hit);
+        for gap in 1..=5 {
+            let mut peak = 0.0_f32;
+            for frame in 0..=20 {
+                let point = stroke(FPose::Stab(gap), -down * frame as f32 / 20.0);
+                peak = peak.max(point.z);
+                let grip = knife_pose(0.0, to_bevy(point.to_array()), tip).transform_point3(Vec3::ZERO);
+                let target = grip - normal * 2.0 - along * 5.0;
+                let (e, h) = solve(shoulder, elbow, wrist, target, Vec3::X - Vec3::Y * 0.5 + Vec3::Z * 0.2);
+                assert!(target.distance(h) < 1e-4);
+                assert!((e.distance(shoulder) - 26.0).abs() < 1e-4);
+                assert!((h.distance(e) - 24.0).abs() < 1e-4);
+            }
+            assert!((6.0..=8.0).contains(&peak));
+        }
+        let (_, h) = solve(shoulder, elbow, wrist, shoulder + Vec3::X * 100.0, Vec3::NEG_Y);
+        assert!(shoulder.distance(h) <= 50.0);
+    }
 
     #[test]
     fn scaled_wrist_keeps_the_blade_vertical_at_unit_scale_and_on_target() {
