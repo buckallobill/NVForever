@@ -1404,6 +1404,10 @@ struct Drawn {
     /// Five Finger Fillet table camera looks down over the shoulders, where these filled the
     /// bottom of the view; only forearms and hands are drawn there.
     upper: bool,
+    /// Of the right arm from the shoulder to the wrist, not its hand (the fist round the
+    /// knife stays): the Five Finger Fillet table camera sees the knife hand, not the arm
+    /// reaching over the frame to it.
+    right: bool,
 }
 
 /// Where a layer's time is after going round the repeated part of its clip, `start` to
@@ -3559,6 +3563,91 @@ fn body_upper_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool]) 
     upper
 }
 
+/// Whether partition body part `bp` is the right arm's (BP_RIGHTARM, BP_RIGHTARM2 and their
+/// torso sections).
+fn is_right_arm_part(bp: u16) -> bool {
+    matches!(bp, 5 | 6 | 5000 | 6000)
+}
+
+/// Whether a bone is of the hand: the hand itself or a finger (the thumb is `Finger0`).
+fn is_hand_bone(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("hand") || n.contains("finger")
+}
+
+/// The heaviest skin bone of each vertex of `cpu` (`bones`: the skin's bone names).
+fn vertex_top_bones<'a>(cpu: &Mesh, bones: &'a [String]) -> Vec<Option<&'a str>> {
+    let (Some(VertexAttributeValues::Uint16x4(j)), Some(VertexAttributeValues::Float32x4(w))) =
+        (cpu.attribute(Mesh::ATTRIBUTE_JOINT_INDEX), cpu.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT))
+    else {
+        return Vec::new();
+    };
+    j.iter().zip(w).map(|(j, w)| {
+        let k = (0..4).max_by(|&a, &b| w[a].total_cmp(&w[b]))?;
+        bones.get(usize::from(j[k])).map(String::as_str)
+    }).collect()
+}
+
+/// Splits the triangles `indices` (3 vertices each) of a right arm partition into the hand's
+/// (two of three vertices weigh most on the hand or a finger) and the rest, the wrist, forearm
+/// and upper arm. `top`: each vertex's heaviest bone.
+fn split_hand_triangles(top: &[Option<&str>], indices: &[u32]) -> (Vec<u32>, Vec<u32>) {
+    let (mut hand, mut rest) = (Vec::new(), Vec::new());
+    for tri in indices.chunks_exact(3) {
+        let on_hand = tri.iter().filter(|&&v| top.get(v as usize).copied().flatten().is_some_and(is_hand_bone)).count();
+        if on_hand >= 2 { hand.extend_from_slice(tri) } else { rest.extend_from_slice(tri) }
+    }
+    (hand, rest)
+}
+
+/// Per shape of part `u` (`arms`: as [`body_arm_shapes`]; `upper`: as [`body_upper_shapes`]),
+/// whether it is the right arm's shoulder, upper arm or forearm without its hand. A right arm
+/// partition that also draws the hand is split by triangle, the hand's kept, and the shape is
+/// split by partition, the arm's draw pushed after the others.
+fn body_right_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, arms: &[bool], upper: &[bool]) -> Vec<bool> {
+    let n = u.part.shapes.len().min(arms.len()).min(upper.len());
+    let mut right = vec![false; u.part.shapes.len()];
+    for si in 0..n {
+        let s = &u.part.shapes[si];
+        if !arms[si] || upper[si] || s.cap || !s.partitions.iter().any(|p| !p.cap && is_right_arm_part(p.body_part)) {
+            continue;
+        }
+        let cpu = part_mesh(u, si, meshes);
+        let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
+        let tops = vertex_top_bones(cpu, bones);
+        let (mut parts, mut split) = (Vec::new(), Vec::new());
+        for p in s.partitions.iter() {
+            if p.cap || p.indices.is_empty() || !is_right_arm_part(p.body_part) {
+                parts.push(p.clone());
+                split.push(false);
+                continue;
+            }
+            let (hand, rest) = split_hand_triangles(&tops, &p.indices);
+            if !rest.is_empty() {
+                parts.push(Partition { indices: rest, ..p.clone() });
+                split.push(true);
+            }
+            if !hand.is_empty() {
+                parts.push(Partition { indices: hand, ..p.clone() });
+                split.push(false);
+            }
+        }
+        if !split.iter().any(|&x| x) {
+            continue;
+        }
+        let all = parts.iter().zip(&split).all(|(p, &x)| x || p.cap || p.indices.is_empty());
+        Arc::make_mut(&mut u.part).shapes[si].partitions = Arc::new(parts);
+        if all {
+            right[si] = true;
+        } else {
+            split_shape(u, meshes, si, &split);
+        }
+    }
+    // The shapes a split pushed are the arm's draw.
+    right.resize(u.part.shapes.len(), true);
+    right
+}
+
 /// Per shape of part `u` of the third-person body, whether it is of the head (`whole`: the
 /// head itself, the hair or headgear, every shape; `by_shape`: a piece covering the upper
 /// body and a head slot, [`first_person::head_by_shape`], its hood alone). Of such a piece
@@ -3817,20 +3906,26 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     // camera of Five Finger Fillet draws the forearms and hands alone).
     let mut arms = arms;
     let mut hide = hide;
-    let upper: Vec<Vec<bool>> = uses
+    let (upper, right): (Vec<Vec<bool>>, Vec<Vec<bool>>) = uses
         .iter_mut()
         .zip(arms.iter_mut().zip(hide.iter_mut()))
         .map(|((_, u), (a, h))| {
             if view != View::Third {
-                return vec![false; a.len()];
+                return (vec![false; a.len()], vec![false; a.len()]);
             }
             let up = body_upper_shapes(u, &mut ctx.models.meshes, a);
             // A split pushed shapes after the others: the same arm shapes, not head ones.
             a.resize(up.len(), true);
             h.resize(up.len(), false);
-            up
+            // The right arm without its hand, likewise.
+            let right = body_right_arm_shapes(u, &mut ctx.models.meshes, a, &up);
+            a.resize(right.len(), true);
+            h.resize(right.len(), false);
+            let mut up = up;
+            up.resize(right.len(), false);
+            (up, right)
         })
-        .collect();
+        .unzip();
     let part_index: Vec<usize> = uses.iter().map(|(i, _)| *i).collect();
     let mut uses: Vec<PartUse> = uses.into_iter().map(|(_, u)| u).collect();
     if view == View::First {
@@ -3856,7 +3951,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         });
     }
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
-        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s], upper: upper[p][s] })
+        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s], upper: upper[p][s], right: right[p][s] })
         .collect();
     if view == View::Third {
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
@@ -5494,7 +5589,7 @@ impl Seen {
     }
 
     fn part(self, d: &Drawn) -> bool {
-        self.body && (!self.arms_only || (d.arm && !d.upper)) && (self.head || !d.head) && (self.arms || !d.arm)
+        self.body && (!self.arms_only || (d.arm && !d.upper && !d.right)) && (self.head || !d.head) && (self.arms || !d.arm)
     }
 
     /// A shape of the weapon model: the ones on a bone of their own (the minigun's
@@ -8167,7 +8262,7 @@ mod tests {
             skeleton: String::new(), skel: Arc::new(PreparedSkeleton::default()), nodes: vec![root], base_scale: 1.0,
         });
         let mut pb = PlayerBody::synthetic_script_models(rig(third), Some(rig(first)));
-        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true, upper: false });
+        pb.body.as_mut().unwrap().third.drawn.push(Drawn { entity: sleeve, head: false, arm: true, upper: false, right: false });
         world.insert_resource(pb);
         for outside in [true, false] {
             world.run_system_once(move |mut pb: ResMut<PlayerBody>, mut commands: Commands, mut vis: Query<&mut Visibility>| {
@@ -8186,15 +8281,36 @@ mod tests {
     fn fillet_restores_head_and_torso_together() {
         let normal = Seen::fillet(true);
         for (head, arm, visible) in [(false, true, true), (true, false, false), (false, false, false)] {
-            let shape = Drawn { entity: Entity::PLACEHOLDER, head, arm, upper: false };
+            let shape = Drawn { entity: Entity::PLACEHOLDER, head, arm, upper: false, right: false };
             assert_eq!(Seen::fillet(false).part(&shape), visible);
             assert!(normal.part(&shape));
         }
         // Arms only while the stage is up: forearms and hands, not shoulders or upper arms.
-        let upper = Drawn { entity: Entity::PLACEHOLDER, head: false, arm: true, upper: true };
+        let upper = Drawn { entity: Entity::PLACEHOLDER, head: false, arm: true, upper: true, right: false };
         assert!(!Seen::fillet(false).part(&upper));
         assert!(Seen::fillet(true).part(&upper));
         assert!(Seen::fillet(false).part(&Drawn { upper: false, ..upper }));
+        // The right forearm is hidden with the stage up, the fist stays; both return after it.
+        let forearm = Drawn { upper: false, right: true, ..upper };
+        assert!(!Seen::fillet(false).part(&forearm));
+        assert!(Seen::fillet(true).part(&forearm));
+        assert!(Seen::fillet(false).part(&Drawn { right: false, ..forearm }));
+    }
+
+    #[test]
+    fn right_arm_partitions_lose_their_arm_and_keep_the_hand() {
+        assert!([5, 6, 5000, 6000].into_iter().all(is_right_arm_part));
+        assert!(![0, 3, 4, 3000, 4000, 7].into_iter().any(is_right_arm_part));
+        // Two triangles on the hand and fingers, a cuff triangle on the forearm, one on the upper arm.
+        let top = [
+            Some("Bip01 R Hand"), Some("Bip01 R Finger1"), Some("Bip01 R Finger0"),
+            Some("Bip01 R Forearm"), Some("Bip01 R UpperArm"), None,
+            Some("Bip01 R Hand"), Some("Bip01 R Forearm"), Some("Bip01 R Finger2"),
+        ];
+        let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 0, 3, 4];
+        let (hand, rest) = split_hand_triangles(&top, &indices);
+        assert_eq!(hand, vec![0, 1, 2, 6, 7, 8]);
+        assert_eq!(rest, vec![3, 4, 5, 0, 3, 4]);
     }
 
     #[test]

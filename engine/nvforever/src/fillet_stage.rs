@@ -315,16 +315,15 @@ fn pose_hands(
     let point = f.map_or(t.rest, |f| stroke_from(f.pose.1, time.elapsed_secs() - f.busy_until, t.rest));
     let world = |v| to_bevy(t.at(v).to_array());
     let forward = (world(Vec3::Y) - world(Vec3::ZERO)).normalize();
-    let mut knife = knife_pose(t.yaw, world(point), t.tip);
+    let knife = knife_pose(t.yaw, world(point), t.tip);
     // The hand's target is the fist on the handle, solved from the tip's place, not the wrist.
     let grip = fist_point(&knife, t.tip);
-    let Some((hand, hand_world, correction)) = crate::armwrestle_free_arm::fillet_hands(
+    let Some((hand, hand_world, _)) = crate::armwrestle_free_arm::fillet_hands(
         root, &rig, world(PALM), grip, forward, -blade_dir(t.yaw), &parents, &mut transforms, &globals,
     ) else { return };
     // Cancel inherited actor scale. The handle's middle and the hand solver
     // share one world-space grip, with the reference at unit scale.
-    // A short arm carries the knife with it instead of losing the grip.
-    knife.translation += bevy::math::Vec3A::from(correction);
+    // The knife arm is stretched to reach (see `fillet_hands`): the knife keeps its tip on the gap.
     let local = hand_world.affine().inverse() * knife;
     let transform = Transform::from_matrix(Mat4::from(local));
     if let Some(holder) = t.holder {
@@ -603,6 +602,35 @@ mod tests {
                     // The fist above the top edge (the arm comes in from there), inside sideways.
                     let c = screen(fist);
                     assert!(c.x.abs() / half_w <= 0.95 && c.y / half_h >= 1.0, "gap {gap} z {z}: {c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rendered_tip_lands_on_each_gap_through_the_hand_and_holder_chain() {
+        let tip = Vec3::new(0.0, 25.0, 0.0);
+        let (tan_x, tan_y) = ((75.0_f32.to_radians() / 2.0).tan(), (75.0_f32.to_radians() / 2.0).tan() * 9.0 / 16.0);
+        let (half_w, half_h) = (480.0_f32, 270.0_f32);
+        // A hand bone anywhere, scaled and turned: the knife is stored in its space, then drawn.
+        let hand = bevy::math::Affine3A::from_scale_rotation_translation(
+            Vec3::splat(1.1), Quat::from_euler(EulerRot::XYZ, 0.4, -1.1, 0.8), Vec3::new(-4.0, 30.0, 9.0),
+        );
+        for yaw in [0.0_f32, 0.8, -2.3] {
+            let at = |v: Vec3| to_bevy((Quat::from_rotation_z(-yaw) * v).to_array());
+            let eye = Transform::from_translation(at(CAMERA_TARGET)).looking_at(at(FOCUS), Vec3::Y);
+            let view = eye.compute_affine().inverse();
+            let screen = |p: Vec3| {
+                let v = view.transform_point3(p);
+                Vec2::new(v.x / -v.z / tan_x * half_w, v.y / -v.z / tan_y * half_h)
+            };
+            for gap in 1..=5u8 {
+                for z in [hover(gap).z, 0.0] {
+                    let target = at(PROMPTS[usize::from(gap - 1)].with_z(z));
+                    let holder = Transform::from_matrix(Mat4::from(hand.inverse() * knife_pose(yaw, target, tip)));
+                    let drawn = (hand * holder.compute_affine()).transform_point3(tip);
+                    // Within a tenth of a pixel of the gap's own point on the screen.
+                    assert!(screen(drawn).distance(screen(target)) < 0.1, "gap {gap} z {z} yaw {yaw}");
                 }
             }
         }

@@ -306,6 +306,24 @@ enum HandPose {
     Grip(Vec3),
 }
 
+/// How much longer the knife arm is made while the fillet table's camera is up. The arm
+/// itself is not drawn (only the fist is), and the fist stands high above the table, far
+/// from the shoulder: a body-length arm fell short of the handle and dragged the knife off
+/// its gap with it.
+const KNIFE_ARM_STRETCH: f32 = 1.5;
+
+/// Lengthens the arm `names` by `k` times its bind pose: the forearm and the hand sit `k`
+/// times as far from their parents.
+fn stretch_arm(rig: &ActorRig, names: &ArmNames, k: f32, transforms: &mut Query<&mut Transform>) {
+    for name in [names.fore, names.hand] {
+        let Some(&i) = rig.skel.by_name.get(name) else { continue };
+        let (Some(&node), Some(bind)) = (rig.nodes.get(i), rig.skel.locals.get(i)) else { continue };
+        if let Ok(mut t) = transforms.get_mut(node) {
+            t.translation = bind.translation * k;
+        }
+    }
+}
+
 /// Reuse the measured palm frame and two-bone reach for both fillet hands.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fillet_hands(
@@ -321,6 +339,7 @@ pub(crate) fn fillet_hands(
     let across = (left + forward * 0.45).normalize();
     let along = (across - handle * across.dot(handle)).try_normalize()?;
     let normal = handle.cross(along);
+    stretch_arm(rig, &RIGHT, KNIFE_ARM_STRETCH, transforms);
     let right = lay_hand(root, rig, &RIGHT, HandPose::Grip(normal), grip - normal * PALM_DEPTH, along,
         -left * 2.0 - Vec3::Y * 0.9 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
     let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
