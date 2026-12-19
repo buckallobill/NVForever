@@ -6,6 +6,7 @@
 
 use crate::furniture::{BodyClip, BodyOverride};
 use crate::player_body::PlayerBody;
+use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use fnv_game::fillet::{self, Strike};
 use fnv_sim::FormId;
@@ -21,6 +22,16 @@ use nvf_play::PlayerCamera;
 use crate::codemod_content::StaticNifRoot;
 use std::sync::Arc;
 
+/// A warm lamp over the table for as long as the stage is up, in light-record brightness
+/// [design: the saloon's own light leaves the hands near black; this one is soft, no shadows].
+const LAMP: f32 = 1.4;
+const LAMP_RANGE: f32 = 140.0;
+/// Where it hangs, table-local: over and a little behind the hands.
+const LAMP_AT: Vec3 = Vec3::new(2.0, -8.0, 38.0);
+
+#[derive(Component)]
+struct StageLamp;
+
 pub(crate) const SERIAL: u32 = 0xF111_E700;
 const CAMERA_MOVE: f32 = 0.5;
 const HEAD_ARC: f32 = 14.0;
@@ -28,10 +39,12 @@ const KNIFE: &str = r"meshes\weapons\1handmelee\combatknife.nif";
 /// The fist closes this share of the knife's length from the pommel (the handle's middle)
 /// [design: the handle is about the first third of the knife].
 const HANDLE_MID: f32 = 0.18;
-/// The blade leans this far from straight down, towards the player's left and a little
-/// forward, radians [design: the fist stays right of the left hand and the overhead
-/// camera sees the whole blade beside it instead of behind the fist].
-const LEAN: f32 = 12.0 * std::f32::consts::PI / 180.0;
+/// The blade leans this far from straight down, radians, tip forward of the fist (the fist
+/// toward the player and a little right of the tip) [design: from the low camera over the left
+/// wrist the fist at 17 above the tip is off the top of the frame; at about 28 degrees it is
+/// 16 above and 8 nearer the player, in the upper middle, and the blade stays near-vertical on
+/// the screen].
+const LEAN: f32 = 28.0 * std::f32::consts::PI / 180.0;
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
@@ -58,7 +71,7 @@ impl Plugin for FilletStagePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Staged>()
             .add_systems(Update, stage.before(nvf_play::player::BodySet))
-            .add_systems(Update, (pose_hands, camera, blend_body).chain().after(nvf_play::control::place_camera));
+            .add_systems(Update, (pose_hands, camera, blend_body, lamp).chain().after(nvf_play::control::place_camera));
     }
 }
 
@@ -218,10 +231,10 @@ fn table_axes(yaw: f32) -> (Vec3, Vec3) {
     (forward, Vec3::Y.cross(forward))
 }
 
-/// Where the blade points, from the fist to the tip: down, leaning left and a little forward.
+/// Where the blade points, from the fist to the tip: down, leaning forward and a little left.
 fn blade_dir(yaw: f32) -> Vec3 {
     let (forward, left) = table_axes(yaw);
-    let lean = (forward * 0.3 + left * 0.954).normalize();
+    let lean = (forward * 0.97 + left * 0.25).normalize();
     (Vec3::NEG_Y * LEAN.cos() + lean * LEAN.sin()).normalize()
 }
 
@@ -283,6 +296,33 @@ fn pose_hands(
 
 fn head_visible(camera: Vec3, head: Vec3, forward: Vec3) -> bool {
     (camera - head).dot(forward) <= 4.0
+}
+
+/// The lamp: on with the stage blend (off at its start), gone with the table.
+fn lamp(
+    staged: Res<Staged>, mut commands: Commands,
+    mut lamps: Query<(Entity, &mut PointLight, &mut Transform), With<StageLamp>>,
+) {
+    let Some(t) = staged.table.as_ref() else {
+        for (e, ..) in &lamps {
+            commands.entity(e).try_despawn();
+        }
+        return;
+    };
+    let intensity = crate::lights::lumens(LAMP * smootherstep(t.progress), crate::sky::light_unit());
+    let at = to_bevy(t.at(LAMP_AT).to_array());
+    if let Ok((_, mut light, mut tr)) = lamps.single_mut() {
+        light.intensity = intensity;
+        tr.translation = at;
+        return;
+    }
+    commands.spawn((
+        Name::new("Fillet lamp"),
+        StageLamp,
+        PointLight { color: crate::lights::display_color([1.0, 0.82, 0.58]), intensity, range: LAMP_RANGE, shadow_maps_enabled: false, ..default() },
+        Transform::from_translation(at),
+        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER]),
+    ));
 }
 
 // Solve first, including the knife's hand-local attachment. Blend once in
@@ -442,9 +482,9 @@ mod tests {
                     // Handle inside the fist, the blade out below it and fully clear of it.
                     assert!(fist.y > p.y + 5.0);
                     assert!((fist - p).length() > 12.0);
-                    // To the player's right of the tip and the table's near side of it.
-                    assert!((fist - p).dot(-left) > 3.0, "{}", (fist - p).dot(-left));
-                    assert!((fist - p).dot(forward) < 0.0);
+                    // To the player's right of the tip (a little) and well on the near side of it.
+                    assert!((fist - p).dot(-left) > 1.0, "{}", (fist - p).dot(-left));
+                    assert!((fist - p).dot(forward) < -5.0, "{}", (fist - p).dot(forward));
                 }
             }
         }
