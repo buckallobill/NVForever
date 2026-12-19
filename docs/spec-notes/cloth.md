@@ -12,12 +12,28 @@ base archive provenance, matching skin and skeleton binds, supported topology,
 and a panel that clears the geometric checks. See
 [the cloth design](../design/cloth-physics.md) for the solver and lifecycle.
 
+[observed 2026-12-19, real run] The vanilla duster (ARMO 0x00129254,
+combatranger.nif) has a 110-vertex, 45-unit-deep supported region whose lowest loose
+row is not an open edge: the true hem rows hug the legs, so they are not loose. [design]
+A free hem is therefore any open mesh edge, with both ends in the lowest quarter of the
+region's depth (at least 2 units), that touches the region or a vertex next to it.
+Size, depth, support and leg clearance limits are unchanged, so bare legs and body
+shapes still do not rig.
+
 ## Placed cloth admission
 
 [observed 2026-12-12, owner's vanilla install, fnvtool NIF decode of the base mesh archive]
 Tent walls and doors are unskinned static shapes with fixed collision. The
 Hidden Valley banner has a separate rod shape. The static NCR flag has no skin
 or authored animation. Other surveyed flags have bone chains or vertex morphs.
+
+[observed 2026-12-19, real run] The Bitter Springs refugee tent was listed but refused for
+carrying controllers. [design] Only skin and controllers, interpolators or data that
+move nodes or vertices (transform, keyframe, path, look-at, morph) disqualify a model;
+visibility, alpha, colour and texture controllers and their manager and sequences do
+not. The list also names the NCR flipped flag and the three Great Khan tents (base
+archive; the generic tent anchoring decides per shape and refuses what does not fit).
+DLC tents (dlcanch, another archive) and flagpole01 (a pole) stay out.
 
 [design] Ordinary exterior reference draws can become candidates only for a
 reviewed path from the resolved base mesh archive. Reject models with skin or

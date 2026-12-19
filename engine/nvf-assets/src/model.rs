@@ -150,10 +150,21 @@ pub fn base_mesh(data: &GameData, path: &str) -> bool {
     data.vfs.source_of(path).is_some_and(|source| source.eq_ignore_ascii_case("Fallout - Meshes.bsa"))
 }
 
+/// Whether nothing in the file moves or deforms the cloth geometry. Skin and the
+/// controllers, interpolators and data that move nodes or vertices (transform, keyframe,
+/// path, look-at, morph) disqualify it. Controllers that only change appearance or
+/// timing (visibility, alpha, material colour, texture transform, flips, text keys, and
+/// the controller manager and sequences that carry them) leave the vertices where they
+/// are, so a tent with such a controller still qualifies; `PlacedClothCandidate::new`
+/// separately refuses a model whose rig was built.
 fn static_cloth_source<'a>(blocks: impl IntoIterator<Item = &'a str>, has_skin: bool) -> bool {
     !has_skin && !blocks.into_iter().any(|kind| {
-        kind.ends_with("SkinInstance") || kind.ends_with("Controller")
-            || matches!(kind, "NiControllerManager" | "NiControllerSequence")
+        kind.ends_with("SkinInstance")
+            || matches!(kind, "NiGeomMorpherController" | "NiMorphData" | "NiTransformData" | "NiKeyframeData")
+            || ["TransformController", "KeyframeController", "PathController", "LookAtController", "MorphController",
+                "TransformInterpolator", "PathInterpolator", "LookAtInterpolator", "BSplineCompTransformInterpolator",
+                "BSplineTransformInterpolator"]
+                .iter().any(|moving| kind.ends_with(moving))
     })
 }
 

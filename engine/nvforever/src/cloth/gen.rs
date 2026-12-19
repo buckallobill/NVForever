@@ -382,8 +382,18 @@ pub(super) fn classify(
                 }
             }
         }
-        let hem = panel.iter().any(|&i| {
-            points[i].z <= bottom + 2.0 && boundary[i].iter().any(|&j| is_loose(j) && points[j].z <= bottom + 2.0)
+        // A free hem is an open mesh edge low in the region. A real coat's lowest rows can
+        // hug the legs (so they are not loose themselves) or sit ragged, so the edge may
+        // belong to a vertex next to the region and need only lie in the lowest quarter of
+        // the region's depth, not within 2 units of its very bottom.
+        let band = bottom + ((top - bottom) * 0.25).max(2.0);
+        let mut member = vec![false; points.len()];
+        for &i in &panel {
+            member[i] = true;
+        }
+        let near = |i: usize| member[i] || adjacent[i].iter().any(|&j| member[j]);
+        let hem = (0..points.len()).any(|u| {
+            points[u].z <= band && near(u) && boundary[u].iter().any(|&v| points[v].z <= band)
         });
         regions += 1;
         if panel.len() > biggest.0 {
