@@ -642,7 +642,9 @@ impl Graphics {
             (self.aerial_perspective, "aerial perspective"),
             (self.night_sky_detail, "night sky detail"),
             (self.physical_pbr, "physical PBR lighting"),
-            (self.subsurface_scattering, "subsurface scattering"),
+            // The effect needs Physical lighting (main.rs logs it off without it), so the
+            // line names it only when that is on (#8524).
+            (self.subsurface_scattering && self.physical_pbr, "subsurface scattering"),
             (self.ssgi, "screen-space global illumination"),
             (self.screen_space_reflections, "screen-space reflections on authored materials"),
             (self.distant_lights, "distant lights"),
@@ -2242,6 +2244,17 @@ mod tests {
         assert_eq!(graphics, vec![vanilla, Graphics::only(&["taa".into(), "light-shafts".into()]).unwrap(), enhanced, vanilla, vanilla]);
         assert_eq!(cycle.iter().map(|c| c.no_sun_shadows).collect::<Vec<_>>(), vec![false, false, false, true, false]);
         assert_eq!((cycle[4].shadow_distance, cycle[4].cascades), (Some(8000.0), Some(3)));
+    }
+
+    /// #8524: the `graphics:` line names subsurface scattering only when Physical lighting
+    /// is on, the condition the effect itself needs (main.rs logs it off without it).
+    #[test]
+    fn subsurface_scattering_is_named_only_with_physical_lighting() {
+        let mut g = Graphics::preset(Preset::Vanilla);
+        g.subsurface_scattering = true;
+        assert!(!g.describe().contains("subsurface scattering"), "named without Physical lighting");
+        g.physical_pbr = true;
+        assert!(g.describe().contains("subsurface scattering"), "not named with Physical lighting");
     }
 
     #[test]

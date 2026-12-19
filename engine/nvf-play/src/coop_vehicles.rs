@@ -722,18 +722,32 @@ fn for_me(mut rec: CoopVehicle, me: u8) -> CoopVehicle {
     rec
 }
 
+/// The clock, the shared-vehicle state, the lobby and the world [`sync`] works on.
+type SyncWorld<'w> = (
+    Res<'w, Time>,
+    ResMut<'w, CoopVehicles>,
+    Option<ResMut<'w, Tables>>,
+    Option<Res<'w, Phase2dBridge>>,
+    Option<ResMut<'w, crate::sim::SimState>>,
+);
+
+/// The open menu and the container-open message [`sync`] drives for a guest.
+type SyncUi<'w> = (
+    Option<ResMut<'w, ActiveMenu>>,
+    MessageWriter<'w, crate::OpenContainer>,
+);
+
+/// The current and next play state, which [`sync`] reads and may change for a guest.
+type SyncPlayState<'w> = (
+    Res<'w, State<crate::PlayState>>,
+    ResMut<'w, NextState<crate::PlayState>>,
+);
+
 /// The shared vehicles and trunks, each frame (module notes).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
-    time: Res<Time>,
-    mut share: ResMut<CoopVehicles>,
-    tables: Option<ResMut<Tables>>,
-    bridge: Option<Res<Phase2dBridge>>,
-    mut sim: Option<ResMut<crate::sim::SimState>>,
-    mut active_menu: Option<ResMut<ActiveMenu>>,
-    mut open_container: MessageWriter<crate::OpenContainer>,
-    state: Res<State<crate::PlayState>>,
-    mut next_state: ResMut<NextState<crate::PlayState>>,
+    (time, mut share, tables, bridge, mut sim): SyncWorld,
+    (mut active_menu, mut open_container): SyncUi,
+    (state, mut next_state): SyncPlayState,
 ) {
     let share = &mut *share;
     let role = match tables.as_deref() {
@@ -752,7 +766,7 @@ pub(crate) fn sync(
     };
     if role != share.role {
         match share.role {
-            Role::Guest => leave_guest(share, sim, active_menu.as_deref_mut(), &*state, &mut *next_state),
+            Role::Guest => leave_guest(share, sim, active_menu.as_deref_mut(), &state, &mut next_state),
             Role::Host => leave_host(share, bridge, sim),
             Role::Off => {}
         }
@@ -762,8 +776,8 @@ pub(crate) fn sync(
     let Some(mut tables) = tables else { return };
     let dt = time.delta_secs();
     match role {
-        Role::Host => host_tick(share, &mut *tables, bridge, sim, active_menu.as_deref_mut(), dt),
-        Role::Guest => guest_tick(share, &mut *tables, bridge, sim, active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
+        Role::Host => host_tick(share, &mut tables, bridge, sim, active_menu.as_deref_mut(), dt),
+        Role::Guest => guest_tick(share, &mut tables, (bridge, sim), active_menu.as_deref_mut(), &mut open_container, (&*state, &mut *next_state), dt),
         Role::Off => {}
     }
 }
@@ -1032,12 +1046,10 @@ fn reconcile_view(share: &mut CoopVehicles, tables: &mut Tables, sim: &mut crate
     refresh_menu(menu, sim, Some(container));
 }
 
-#[allow(clippy::too_many_arguments)]
 fn guest_tick(
     share: &mut CoopVehicles,
     tables: &mut Tables,
-    bridge: &Phase2dBridge,
-    sim: &mut crate::sim::SimState,
+    (bridge, sim): (&Phase2dBridge, &mut crate::sim::SimState),
     mut menu: Option<&mut ActiveMenu>,
     open: &mut MessageWriter<crate::OpenContainer>,
     (state, next): (&State<crate::PlayState>, &mut NextState<crate::PlayState>),
@@ -1142,7 +1154,7 @@ fn guest_tick(
     if done {
         if let Some(v) = share.view.take() {
             send_to(tables, 0, &Msg::Close { net: v.net });
-            close_view_menu(menu.as_deref_mut(), v.container, state, next);
+            close_view_menu(menu, v.container, state, next);
             drop_view(sim, v.container);
         }
     }

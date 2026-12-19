@@ -254,7 +254,7 @@ pub fn recompute_normals(
 ) {
     let n = positions.len().min(normals.len()).min(dirty.len());
     let mut acc = vec![Vec3::ZERO; n];
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         if a >= n || b >= n || c >= n {
             continue;
@@ -283,7 +283,7 @@ pub fn recompute_normals(
 /// that has a moved corner.
 pub fn normals_dirty_mask(indices: &[u32], moved: &[bool]) -> Vec<bool> {
     let mut dirty = moved.to_vec();
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let idx = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
         if idx.iter().any(|&i| moved.get(i).copied().unwrap_or(false)) {
             for i in idx {
@@ -339,7 +339,7 @@ mod tests {
         assert!(close(r, DENT_MAX_RADIUS));
         assert!(close(dpt, DENT_MAX_DEPTH));
         let (r_small, _) = dent_size(DENT_MIN_DV_KMH + 0.01).unwrap();
-        assert!(r_small >= DENT_MIN_RADIUS && r_small < DENT_MIN_RADIUS + 0.1);
+        assert!((DENT_MIN_RADIUS..DENT_MIN_RADIUS + 0.1).contains(&r_small));
     }
 
     #[test]

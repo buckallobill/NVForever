@@ -328,6 +328,8 @@ struct Spot {
     /// Pre-rolled hit `(rolled_pct, hit)` for Classic VATS so `shoot()` / `melee_step()`
     /// consumes the exact roll already evaluated by `classic_cameras` (no double-roll).
     prerolled_hit: Option<(f32, bool)>,
+    /// Explicit Code Mods 0.4 custom weakpoint handle token (`None` for vanilla body parts).
+    custom_weakpoint: Option<u64>,
     /// Pre-rolled critical hit roll in `[0, 1)` handed to `crate::combat` so actual impact
     /// matches the pre-rolled `VatsOutcome::critical`.
     prerolled_crit: Option<f32>,
@@ -685,6 +687,8 @@ pub struct ClassicPart {
     pub selected: bool,
     /// Where it is now, game space.
     pub point: [f32; 3],
+    /// Explicit Code Mods 0.4 custom weakpoint handle token (`None` for vanilla body parts).
+    pub custom_weakpoint: Option<u64>,
 }
 
 /// What the classic style's target screen shows (`crate::tiles::vats_menu` writes it into
@@ -888,6 +892,7 @@ impl VatsMode {
                 value: p.spot.condition,
                 selected: p.under,
                 point: p.spot.point,
+                custom_weakpoint: p.spot.custom_weakpoint,
             })
             .collect();
         let queue = self.spots.iter().map(|s| queued_text(&s.name, &s.part, s.special)).collect();
@@ -975,9 +980,108 @@ impl VatsMode {
                 value: p.spot.condition,
                 selected: p.under,
                 point: p.spot.point,
+                custom_weakpoint: p.spot.custom_weakpoint,
             })
             .collect();
         Some(ClassicView { bare: true, parts, queue: Vec::new(), special: None })
+    }
+
+    /// Build the VATS target screen augmented with any Code Mods 0.4 custom weakpoints
+    /// registered on the active target (`combat-vats`).
+    pub fn target_screen_with_codemods(
+        &self,
+        bridge: Option<&crate::codemod_p4b::Phase4bBridge>,
+    ) -> Option<ClassicView> {
+        let mut view = self.target_screen()?;
+        let Some(bridge) = bridge else {
+            return Some(view);
+        };
+        let Some(actor_id) = self.bar_target() else {
+            return Some(view);
+        };
+        let base_chance = view
+            .parts
+            .first()
+            .map_or(75.0, |p| p.chance);
+        let base_point = view
+            .parts
+            .first()
+            .map_or([0.0; 3], |p| p.point);
+        let custom = bridge.vats_parts_for_target(
+            fnv_codemod::phase4b::VatsTarget::ActorRef(actor_id),
+        );
+        for (tok, part) in custom {
+            if view.parts.iter().any(|p| p.custom_weakpoint == Some(tok.get())) {
+                continue;
+            }
+            let index = view.parts.len();
+            let chance = (base_chance + part.spec.hit_chance_mod).clamp(0.0, 95.0);
+            let condition = Some((part.hp / part.spec.max_hp.max(1.0)).clamp(0.0, 1.0));
+            let point = [
+                base_point[0] + part.spec.local_offset[0],
+                base_point[1] + part.spec.local_offset[1],
+                base_point[2] + part.spec.local_offset[2],
+            ];
+            view.parts.push(ClassicPart {
+                index,
+                name: part.spec.display_name,
+                chance,
+                condition,
+                value: None,
+                selected: false,
+                point,
+                custom_weakpoint: Some(tok.get()),
+            });
+        }
+        Some(view)
+    }
+
+    /// Return `(target_actor_id, part_name, custom_weakpoint_token)` for the VATS shot
+    /// currently being fired or struck. Vanilla body parts always return `None` for the token.
+    pub fn active_shooting_part(&self) -> Option<(u32, &str, Option<u64>)> {
+        if self.phase != Phase::Firing {
+            return None;
+        }
+        let idx = self.shooting.or(self.striking)?;
+        let mark = self.queue.marks().get(idx)?;
+        let spot = self.spots.get(idx)?;
+        Some((mark.target.0, spot.part.as_str(), spot.custom_weakpoint))
+    }
+
+    /// Resolve a VATS shot against a Code Mods 0.4 custom weakpoint by its exact handle token,
+    /// returning `(effective_damage, remaining_hp, destroyed)`.
+    pub fn resolve_codemod_vats_hit_by_token(
+        bridge: &crate::codemod_p4b::Phase4bBridge,
+        token_raw: u64,
+        raw_damage: f32,
+    ) -> Option<(f32, f32, bool)> {
+        let tok = fnv_codemod::owned_handles::HandleToken::new(token_raw)?;
+        bridge.apply_vats_hit_with_effective(tok, raw_damage)
+    }
+
+    /// Resolve a VATS shot against a Code Mods 0.4 custom weakpoint if `part_name`
+    /// matches one registered on `actor_id`, returning `(effective_damage, remaining_hp, destroyed)`.
+    pub fn resolve_codemod_vats_hit(
+        bridge: &crate::codemod_p4b::Phase4bBridge,
+        actor_id: u32,
+        part_name: &str,
+        raw_damage: f32,
+    ) -> Option<(f32, f32, bool)> {
+        bridge.apply_vats_hit_by_target(
+            fnv_codemod::phase4b::VatsTarget::ActorRef(actor_id),
+            part_name,
+            raw_damage,
+        )
+    }
+
+    /// Resolve a VATS shot against any custom target (actor, vehicle, or skinned rig).
+    pub fn resolve_codemod_vats_hit_any(
+        bridge: &crate::codemod_p4b::Phase4bBridge,
+        target: fnv_codemod::phase4b::VatsTarget,
+        part_name: &str,
+        raw_damage: f32,
+    ) -> Option<(f32, f32, bool)> {
+        bridge.apply_vats_hit_by_target(target, part_name, raw_damage)
     }
 
     /// The special attack of the blow being struck, when it was queued as one
@@ -1856,6 +1960,7 @@ struct ClassicIn<'w, 's> {
     slowdown: Res<'w, VatsSlowdown>,
     kill_cam: Option<Res<'w, crate::kill_cam::KillCam>>,
     cameras: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<PlayerCamera>>,
+    p4b: Option<Res<'w, crate::codemod_p4b::Phase4bBridge>>,
 }
 
 /// The combat state `update` reads: the projectiles and shots, the weapon's clip, the
@@ -1880,7 +1985,7 @@ fn update(
     mut sounds: Sounds,
     (mut touch, place): (touch::Consumer, crate::script::ScriptPlace),
 ) {
-    let ClassicIn { style, slowdown, kill_cam, cameras } = settings;
+    let ClassicIn { style, slowdown, kill_cam, cameras, p4b } = settings;
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
     let v = &mut *vats;
     let was_firing = v.phase == Phase::Firing;
@@ -1984,7 +2089,7 @@ fn update(
                     match validate_enter(*style, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed) {
                         Ok(ready) => {
                             let melee = ready.weapon.style == AttackStyle::Melee;
-                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, classic_entry_dir(&control, &player), frustum, &combat, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
+                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, classic_entry_dir(&control, &player), frustum, &combat, mines.as_deref(), p4b.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
                             if first.is_some() {
                                 v.draw_weapon = true;
                             } else {
@@ -1997,7 +2102,7 @@ fn update(
                     }
                 } else {
                     let entry_ap = try_enter(v, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed, &mut hud, &mut sounds);
-                    classic_enter(v, &combat, &parts, mines.as_deref(), frustum, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, entry_ap, &mut sounds);
+                    classic_enter(v, &combat, &parts, mines.as_deref(), p4b.as_deref(), frustum, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, entry_ap, &mut sounds);
                 }
             }
         }
@@ -2011,7 +2116,7 @@ fn update(
                 v.phase = Phase::Off;
                 (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
                 let entry_ap = try_enter(v, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, true, &mut hud, &mut sounds);
-                classic_enter(v, &combat, &parts, mines.as_deref(), frustum, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, entry_ap, &mut sounds);
+                classic_enter(v, &combat, &parts, mines.as_deref(), p4b.as_deref(), frustum, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, entry_ap, &mut sounds);
                 if v.phase == Phase::Off {
                     v.put_away |= std::mem::take(&mut v.drew_weapon);
                 }
@@ -2035,7 +2140,7 @@ fn update(
             }
             if direct.fire { keys.accept = true; }
             let chosen = if v.style == VatsStyle::Classic {
-                classic_frame(v, &keys, &combat, &parts, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, &mut player, &control, real.delta_secs(), !direct.hold_camera || direct_part.is_none(), &mut sounds)
+                classic_frame(v, &keys, &combat, &parts, mines.as_deref(), p4b.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, &mut player, &control, real.delta_secs(), !direct.hold_camera || direct_part.is_none(), &mut sounds)
             } else {
                 // A finger selects a real ray-hit actor for this preview only.
                 // Mark and Fire has no Classic target list or camera follow.
@@ -2044,7 +2149,7 @@ fn update(
             // (The classic style has ended the mode when no target is left.)
             let on = v.phase == Phase::Marking;
             if on {
-                preview(v, &combat, &parts, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, &player, &control, chosen);
+                preview(v, &combat, &parts, mines.as_deref(), p4b.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, &player, &control, chosen);
             }
             let direct_part = direct_part.filter(|s| {
                 let target = ClassicTarget::Actor(s.actor);
@@ -2066,7 +2171,7 @@ fn update(
                 // accept, through the existing branch below on a later contact.
                 let point = point_of(&phys, s.actor, s.part).unwrap_or(player.eye());
                 let before = v.queue.len();
-                mark_actor(v, &combat, &parts, script.as_deref_mut(), &mut sim, &mut phys, &player, &mut hud, &mut sounds, s.actor, s.part, point, false);
+                mark_actor(v, &combat, &parts, script.as_deref_mut(), &mut sim, &mut phys, &player, &mut hud, &mut sounds, s.actor, s.part, point, false, None);
                 touch.queued(v.queue.len() > before);
             } else if keys.toggle {
                 end(v, "V pressed again", &mut sounds);
@@ -2113,15 +2218,14 @@ fn update(
             } else if (keys.mark || keys.special) && v.style == VatsStyle::Classic {
                 // The selected target's selected part (vats-classic.md §4), with the
                 // weapon's attack or its special attack (§9).
-                let on = v.classic.selected.zip(v.preview.parts.get(v.classic.part).map(|p| (p.part, p.spot.point)));
-                match on {
-                    Some((ClassicTarget::Actor(actor), (part, point))) => {
-                        mark_actor(v, &combat, &parts, script.as_deref_mut(), &mut sim, &mut phys, &player, &mut hud, &mut sounds, actor, part, point, keys.special);
+                match selected_preview_mark(v) {
+                    Some(SelectedPreviewMark { target: ClassicTarget::Actor(actor), part, point, custom }) => {
+                        mark_actor(v, &combat, &parts, script.as_deref_mut(), &mut sim, &mut phys, &player, &mut hud, &mut sounds, actor, part, point, keys.special, custom);
                     }
-                    Some((ClassicTarget::Object(object), (_, point))) => {
-                        mark_object(v, object, point, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, &player, &mut hud, &mut sounds);
+                    Some(SelectedPreviewMark { target: ClassicTarget::Object(object), point, custom, .. }) => {
+                        mark_object(v, object, point, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, &player, &mut hud, &mut sounds, custom);
                     }
-                    Some((ClassicTarget::Projectile(pid), (_, _))) => {
+                    Some(SelectedPreviewMark { target: ClassicTarget::Projectile(pid), .. }) => {
                         let is_grenade = combat.live_grenades().iter().any(|g| g.id == pid);
                         let proj = combat.vats_projectiles().into_iter().find(|p| p.id == pid).or_else(|| {
                             combat.live_grenades().into_iter().find(|g| g.id == pid).map(|g| crate::combat::VatsProjectile {
@@ -2845,10 +2949,12 @@ fn view_coords(frustum: Option<EntryFrustum>, dir: [f32; 3], eye: [f32; 3], poin
 /// is a target [design: the fork owner's tester, 2026-11-10, V did nothing in a fight until
 /// one enemy was down; hypothesis: that enemy's aim point was hidden, the one rule here
 /// that a fight changes].
+#[allow(clippy::too_many_arguments)]
 fn classic_targets(
     v: &VatsMode,
     combat: &Combat,
     mines: Option<&crate::mines::Mines>,
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
     script: Option<&mut ScriptState>,
     sim: &mut SimState,
     phys: &mut PhysState,
@@ -2856,7 +2962,37 @@ fn classic_targets(
 ) -> (Vec<Candidate>, Option<usize>, classic::Missed) {
     let reach = v.weapon.as_ref().map_or(REACH, |w| w.reach);
     let melee = v.weapon.as_ref().is_some_and(|w| w.style == AttackStyle::Melee);
-    classic_targets_for(reach, melee, v.classic.entry_dir, v.classic.entry_frustum, combat, mines, script, sim, phys, eye)
+    classic_targets_for(reach, melee, v.classic.entry_dir, v.classic.entry_frustum, combat, mines, p4b, script, sim, phys, eye)
+}
+
+/// Discover all live Classic VATS `ClassicTarget::Object` candidate FormIDs using the
+/// production candidate-discovery pipeline (exposed for cross-crate integration tests).
+pub fn classic_vats_discover_objects(
+    weapon_reach: f32,
+    dir: [f32; 3],
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
+    phys: &mut PhysState,
+    eye: [f32; 3],
+) -> Vec<u32> {
+    static EMPTY_FORMS: std::sync::LazyLock<fnv_sim::forms::FormStore> =
+        std::sync::LazyLock::new(Default::default);
+    static EMPTY_REFS: std::sync::LazyLock<fnv_sim::refs::RefTable> =
+        std::sync::LazyLock::new(Default::default);
+    let mut sim = SimState {
+        forms: &EMPTY_FORMS,
+        refs: &EMPTY_REFS,
+        world: fnv_sim::World::new(&EMPTY_FORMS, &EMPTY_REFS, Default::default()),
+    };
+    let combat = Combat::from_forms(fnv_combat::CombatForms::default());
+    let (candidates, _, _) =
+        classic_targets_for(weapon_reach, false, dir, None, &combat, None, p4b, None, &mut sim, phys, eye);
+    candidates
+        .into_iter()
+        .filter_map(|c| match c.target {
+            ClassicTarget::Object(id) => Some(id),
+            _ => None,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2867,6 +3003,7 @@ fn classic_targets_for(
     frustum: Option<EntryFrustum>,
     combat: &Combat,
     mines: Option<&crate::mines::Mines>,
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
     mut script: Option<&mut ScriptState>,
     sim: &mut SimState,
     phys: &mut PhysState,
@@ -2951,6 +3088,26 @@ fn classic_targets_for(
                 out.push(Candidate { target: ClassicTarget::Object(id), bearing, off });
             }
         }
+        // Live Code Mods 0.4 spawned Vehicles & Rigs with registered custom VATS weakpoints.
+        if let Some(p4b) = p4b {
+            for (ref_id, pos) in p4b.bound_vats_objects() {
+                if seen_objects.contains(&ref_id) {
+                    continue;
+                }
+                let p = phys.world.ref_collision_middle(ref_id).unwrap_or(pos);
+                let centre = crate::combat::distance(eye, p);
+                if !(1.0..=reach).contains(&centre) {
+                    continue;
+                }
+                let Some((bearing, off)) = view_coords(frustum, dir, eye, p) else { continue };
+                if !object_in_sight(phys, eye, ref_id, p) {
+                    continue;
+                }
+                if seen_objects.insert(ref_id) {
+                    out.push(Candidate { target: ClassicTarget::Object(ref_id), bearing, off });
+                }
+            }
+        }
         let mut seen_proj = std::collections::HashSet::new();
         for g in combat.live_grenades() {
             let centre = crate::combat::distance(eye, g.at);
@@ -2990,12 +3147,20 @@ fn classic_targets_for(
 }
 
 /// Where a classic target is now (game space), for turning the view and building its preview.
-fn classic_target_point_of(phys: &PhysState, combat: &Combat, mines: Option<&crate::mines::Mines>, sim: &SimState, target: ClassicTarget) -> Option<[f32; 3]> {
+fn classic_target_point_of(
+    phys: &PhysState,
+    combat: &Combat,
+    mines: Option<&crate::mines::Mines>,
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
+    sim: &SimState,
+    target: ClassicTarget,
+) -> Option<[f32; 3]> {
     match target {
         ClassicTarget::Actor(actor) => phys.world.actor_aim_point(actor),
         ClassicTarget::Object(id) => phys
             .world
             .ref_collision_middle(id)
+            .or_else(|| p4b.and_then(|b| b.bound_object_pose(id)))
             .or_else(|| mines.and_then(|m| m.pos(FormId(id))))
             .or_else(|| sim.world.peek(FormId(id)).map(|r| r.pos))
             .or_else(|| sim.refs.get(FormId(id)).map(|r| r.pos)),
@@ -3057,6 +3222,7 @@ fn classic_enter(
     combat: &Combat,
     parts: &ActorParts,
     mines: Option<&crate::mines::Mines>,
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
     frustum: Option<EntryFrustum>,
     mut script: Option<&mut ScriptState>,
     sim: &mut SimState,
@@ -3078,7 +3244,7 @@ fn classic_enter(
         scanned_at: v.now,
         ..ClassicState::default()
     };
-    let (targets, first, missed) = classic_targets(v, combat, mines, script.as_deref_mut(), sim, phys, player.eye());
+    let (targets, first, missed) = classic_targets(v, combat, mines, p4b, script.as_deref_mut(), sim, phys, player.eye());
     let Some(first) = first else {
         // Not a stay: nothing of it is counted or shown. Clear any draw made for this
         // attempt without playing `UIVATSExit`.
@@ -3109,7 +3275,7 @@ fn classic_enter(
     // Populate the initial target's preview and pick its best/head part on Frame 0 so
     // `classic_view()`, `classic_header()`, and `highlighted()` are immediately ready.
     let auto_head = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.vats_auto_head);
-    preview(v, combat, parts, mines, script, sim, phys, player, control, Some((target, 0)));
+    preview(v, combat, parts, mines, p4b, script, sim, phys, player, control, Some((target, 0)));
     pick_initial_classic_part(v, target, auto_head);
 }
 
@@ -3126,6 +3292,7 @@ fn classic_frame(
     combat: &Combat,
     parts: &ActorParts,
     mines: Option<&crate::mines::Mines>,
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
     mut script: Option<&mut ScriptState>,
     sim: &mut SimState,
     phys: &mut PhysState,
@@ -3139,7 +3306,7 @@ fn classic_frame(
     let auto_head = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.vats_auto_head);
     if v.now - v.classic.scanned_at >= CLASSIC_SCAN {
         v.classic.scanned_at = v.now;
-        let (targets, first, missed) = classic_targets(v, combat, mines, script.as_deref_mut(), sim, phys, eye);
+        let (targets, first, missed) = classic_targets(v, combat, mines, p4b, script.as_deref_mut(), sim, phys, eye);
         // Queued attacks whose target is no longer one.
         let mut i = v.queue.len();
         while i > 0 {
@@ -3186,7 +3353,7 @@ fn classic_frame(
     // selection, UI, and same-frame queueing see the new target immediately.
     let preview_rebuilt = v.preview.target != Some(target);
     if preview_rebuilt {
-        preview(v, combat, parts, mines, script, sim, phys, player, control, Some((target, 0)));
+        preview(v, combat, parts, mines, p4b, script, sim, phys, player, control, Some((target, 0)));
     }
     pick_initial_classic_part(v, target, auto_head);
     let parts_len = if v.preview.target == Some(target) { v.preview.parts.len() } else { 0 };
@@ -3227,7 +3394,7 @@ fn classic_frame(
     }
     // Keep a validated body contact under its finger until the terminal edge.
     // Ordinary selection resumes target follow (vats-classic.md §5).
-    if let Some(p) = classic_target_point_of(phys, combat, mines, sim, target).filter(|_| follow_target) {
+    if let Some(p) = classic_target_point_of(phys, combat, mines, p4b, sim, target).filter(|_| follow_target) {
         let (heading, pitch) = Crosshair::aim_at(control.crosshair.as_ref(), eye, p);
         player.heading = classic::ease_angle(player.heading, heading, classic::TURN_RATE, real_dt);
         player.pitch = classic::ease_angle(player.pitch, pitch, classic::TURN_RATE, real_dt);
@@ -3382,11 +3549,46 @@ fn spot_on(v: &VatsMode, combat: &Combat, parts: &ActorParts, script: Option<&mu
         }),
         _ => (HitPerks::default(), Vec::new()),
     };
-    let mut spot = Spot { point, name, part: part_name, condition, base, size, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine: false, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None };
+    let mut spot = Spot { point, name, part: part_name, condition, base, size, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine: false, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None, custom_weakpoint: None };
     if let Some(w) = v.weapon.as_ref() {
         spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
     }
     (spot, names)
+}
+
+/// Selected Code Mods 0.4 custom weakpoint metadata carried from a [`PreviewPart`]
+/// into a queued [`Spot`].
+#[derive(Debug, Clone, PartialEq)]
+struct CustomWeakpointMark {
+    token: u64,
+    display_name: String,
+    base_to_hit: f32,
+}
+
+/// Resolved Classic VATS preview selection passed to [`mark_actor`] / [`mark_object`].
+struct SelectedPreviewMark {
+    target: ClassicTarget,
+    part: Option<u8>,
+    point: [f32; 3],
+    custom: Option<CustomWeakpointMark>,
+}
+
+/// Resolve the currently selected Classic VATS preview part into the arguments
+/// passed to [`mark_actor`] / [`mark_object`], preserving any custom weakpoint token.
+fn selected_preview_mark(v: &VatsMode) -> Option<SelectedPreviewMark> {
+    let target = v.classic.selected?;
+    let p = v.preview.parts.get(v.classic.part)?;
+    let custom = p.spot.custom_weakpoint.map(|token| CustomWeakpointMark {
+        token,
+        display_name: p.spot.part.clone(),
+        base_to_hit: p.spot.base,
+    });
+    Some(SelectedPreviewMark {
+        target,
+        part: p.part,
+        point: p.spot.point,
+        custom,
+    })
 }
 
 /// One body part's chance before it is marked (§17.5).
@@ -3408,6 +3610,8 @@ struct PreviewPart {
     /// What one attack on it would take off the target's Health if it lands (a burst's
     /// rounds together), read as often as the parts are.
     damage: f32,
+    /// Local world-space offset for Code Mods 0.4 custom weakpoints.
+    custom_offset: [f32; 3],
 }
 
 /// The head among a target's parts: the one whose condition actor value is Perception
@@ -3565,6 +3769,7 @@ fn preview(
     combat: &Combat,
     parts: &ActorParts,
     mines: Option<&crate::mines::Mines>,
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
     mut script: Option<&mut ScriptState>,
     sim: &mut SimState,
     phys: &mut PhysState,
@@ -3608,9 +3813,62 @@ fn preview(
                     } else if v.style == VatsStyle::Classic && !in_sight(phys, player.eye(), point) {
                         spot.chance = 0.0;
                     }
-                    pv.parts.push(PreviewPart { part, spot, shown: false, under: false, queued: 0, condition: None, damage: 0.0 });
+                    pv.parts.push(PreviewPart { part, spot, shown: false, under: false, queued: 0, condition: None, damage: 0.0, custom_offset: [0.0; 3] });
                 }
                 v.preview_list = list;
+                // Append any Code Mods 0.4 custom VATS weakpoints registered for this actor.
+                if let Some(p4b) = p4b {
+                    let base_point = pv
+                        .parts
+                        .first()
+                        .map(|p| p.spot.point)
+                        .or_else(|| point_of(phys, actor, None))
+                        .unwrap_or([0.0; 3]);
+                    for (tok, custom_part) in p4b.vats_parts_for_target(
+                        fnv_codemod::phase4b::VatsTarget::ActorRef(actor),
+                    ) {
+                        let off = custom_part.spec.local_offset;
+                        let custom_point = [
+                            base_point[0] + off[0],
+                            base_point[1] + off[1],
+                            base_point[2] + off[2],
+                        ];
+                        let (mut spot, _) = spot_on(
+                            v,
+                            combat,
+                            parts,
+                            script.as_deref_mut(),
+                            sim,
+                            player,
+                            actor,
+                            None,
+                            custom_point,
+                            0,
+                        );
+                        spot.part = custom_part.spec.display_name;
+                        spot.base = (WHOLE_TO_HIT + custom_part.spec.hit_chance_mod).clamp(0.0, 95.0);
+                        spot.custom_weakpoint = Some(tok.get());
+                        if let (true, Some(w)) = (sees, v.weapon.as_ref()) {
+                            spot.seen = Some(part_seen(phys, player.eye(), custom_point));
+                            spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
+                        } else if v.style == VatsStyle::Classic && !in_sight(phys, player.eye(), custom_point) {
+                            spot.chance = 0.0;
+                        } else if let Some(w) = v.weapon.as_ref() {
+                            spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
+                        }
+                        let condition = Some((custom_part.hp / custom_part.spec.max_hp.max(1.0)).clamp(0.0, 1.0));
+                        pv.parts.push(PreviewPart {
+                            part: None,
+                            spot,
+                            shown: false,
+                            under: false,
+                            queued: 0,
+                            condition,
+                            damage: 0.0,
+                            custom_offset: off,
+                        });
+                    }
+                }
                 // What an attack on each part would do (the enemy bar's damage in sight).
                 if let Some(w) = v.weapon.as_ref() {
                     let rounds = match w.style {
@@ -3638,7 +3896,7 @@ fn preview(
                 }
             }
             Some(ClassicTarget::Object(object)) => {
-                if let Some(point) = classic_target_point_of(phys, combat, mines, sim, ClassicTarget::Object(object)) {
+                if let Some(point) = classic_target_point_of(phys, combat, mines, p4b, sim, ClassicTarget::Object(object)) {
                     let name = object_name(sim, script.as_deref(), object);
                     let shot = v.weapon.as_ref().map(|w| fnv_game::vats::VatsShot {
                         weapon: w.id,
@@ -3675,6 +3933,7 @@ fn preview(
                         prerolled_crit: None,
                         prerolled_dismember: None,
                         prerolled_outcome: None,
+                        custom_weakpoint: None,
                     };
                     if let Some(w) = v.weapon.as_ref() {
                         spot.chance = if v.style == VatsStyle::Classic && !object_in_sight(phys, player.eye(), object, point) {
@@ -3686,7 +3945,69 @@ fn preview(
                     if changed {
                         info!("vats mode: preview {} {object:08X}: {}", spot.name, chance_text(spot.chance));
                     }
-                    pv.parts.push(PreviewPart { part: None, spot, shown: false, under: false, queued: 0, condition: None, damage: 0.0 });
+                    let base_object_name = spot.name.clone();
+                    pv.parts.push(PreviewPart { part: None, spot, shown: false, under: false, queued: 0, condition: None, damage: 0.0, custom_offset: [0.0; 3] });
+                    // Also append any Code Mods 0.4 custom VATS weakpoints registered on a
+                    // Vehicle or Rig HandleToken explicitly bound to this world-reference FormId
+                    // (never cast `FormId` directly to `HandleToken`).
+                    if let Some(p4b) = p4b {
+                        let bound_targets = [
+                            p4b.vehicle_token_for_ref(object).map(fnv_codemod::phase4b::VatsTarget::Vehicle),
+                            p4b.rig_token_for_ref(object).map(fnv_codemod::phase4b::VatsTarget::Rig),
+                        ];
+                        for target_kind in bound_targets.into_iter().flatten() {
+                            for (tok, custom_part) in p4b.vats_parts_for_target(target_kind) {
+                                let off = custom_part.spec.local_offset;
+                                let custom_point = [
+                                    point[0] + off[0],
+                                    point[1] + off[1],
+                                    point[2] + off[2],
+                                ];
+                                let mut cspot = Spot {
+                                    point: custom_point,
+                                    name: base_object_name.clone(),
+                                    part: custom_part.spec.display_name,
+                                    condition: None,
+                                    base: (WHOLE_TO_HIT + custom_part.spec.hit_chance_mod).clamp(0.0, 95.0),
+                                    size: SIZE_TORSO,
+                                    perks: HitPerks::default(),
+                                    earlier: 0,
+                                    chance: 0.0,
+                                    landed: None,
+                                    special: false,
+                                    damage: 0.0,
+                                    projectile: None,
+                                    mine: false,
+                                    lost: false,
+                                    seen: None,
+                                    watch_serial: 0,
+                                    prerolled_hit: None,
+                                    prerolled_crit: None,
+                                    prerolled_dismember: None,
+                                    prerolled_outcome: None,
+                                    custom_weakpoint: Some(tok.get()),
+                                };
+                                if let Some(w) = v.weapon.as_ref() {
+                                    cspot.chance = if v.style == VatsStyle::Classic && !object_in_sight(phys, player.eye(), object, custom_point) {
+                                        0.0
+                                    } else {
+                                        chance_of(&cspot, w, player.eye(), combat.vats_cone)
+                                    };
+                                }
+                                let condition = Some((custom_part.hp / custom_part.spec.max_hp.max(1.0)).clamp(0.0, 1.0));
+                                pv.parts.push(PreviewPart {
+                                    part: None,
+                                    spot: cspot,
+                                    shown: false,
+                                    under: false,
+                                    queued: 0,
+                                    condition,
+                                    damage: 0.0,
+                                    custom_offset: off,
+                                });
+                            }
+                        }
+                    }
                 }
             }
             Some(ClassicTarget::Projectile(pid)) => {
@@ -3705,7 +4026,7 @@ fn preview(
                     if changed {
                         info!("vats mode: preview {} proj:{pid}: {}", spot.name, chance_text(spot.chance));
                     }
-                    pv.parts.push(PreviewPart { part: None, spot, shown: false, under: false, queued: 0, condition: None, damage: 0.0 });
+                    pv.parts.push(PreviewPart { part: None, spot, shown: false, under: false, queued: 0, condition: None, damage: 0.0, custom_offset: [0.0; 3] });
                 }
             }
             _ => {}
@@ -3722,15 +4043,19 @@ fn preview(
         for (i, p) in pv.parts.iter_mut().enumerate() {
             let at = match target {
                 ClassicTarget::Actor(actor) => point_of(phys, actor, p.part),
-                ClassicTarget::Object(object) => classic_target_point_of(phys, combat, mines, sim, ClassicTarget::Object(object)),
+                ClassicTarget::Object(object) => classic_target_point_of(phys, combat, mines, p4b, sim, ClassicTarget::Object(object)),
                 ClassicTarget::Projectile(pid) => combat.projectile_at(pid),
             };
             if let Some(at) = at {
-                p.spot.point = at;
+                p.spot.point = [
+                    at[0] + p.custom_offset[0],
+                    at[1] + p.custom_offset[1],
+                    at[2] + p.custom_offset[2],
+                ];
             }
             let queued = match target {
-                ClassicTarget::Actor(actor) => v.queue.marks().iter().zip(&v.spots).filter(|(m, s)| s.projectile.is_none() && s.part != "object" && m.target.0 == actor && m.part == p.part).count() as u32,
-                ClassicTarget::Object(object) => v.queue.marks().iter().zip(&v.spots).filter(|(m, s)| s.projectile.is_none() && s.part == "object" && m.target.0 == object).count() as u32,
+                ClassicTarget::Actor(actor) => v.queue.marks().iter().zip(&v.spots).filter(|(m, s)| s.projectile.is_none() && s.part != "object" && m.target.0 == actor && m.part == p.part && s.custom_weakpoint == p.spot.custom_weakpoint).count() as u32,
+                ClassicTarget::Object(object) => v.queue.marks().iter().zip(&v.spots).filter(|(m, s)| s.projectile.is_none() && s.part == "object" && m.target.0 == object && s.custom_weakpoint == p.spot.custom_weakpoint).count() as u32,
                 ClassicTarget::Projectile(pid) => v.spots.iter().filter(|s| s.projectile == Some(pid)).count() as u32,
             };
             if let Some((_, place)) = chosen {
@@ -3808,7 +4133,7 @@ fn mark(
         // The player's tweak: a live mine lying in the world [design: docs/design/tweaks.md].
         let targetable = targetable || (rules.mines && mines.is_some_and(|m| m.is_live(FormId(object))));
         if targetable {
-            mark_object(v, object, point, mines, script, sim, phys, player, hud, sounds);
+            mark_object(v, object, point, mines, script, sim, phys, player, hud, sounds, None);
         } else {
             info!("vats mode: nothing to mark under the crosshair ({object:08X} is not a VATS target)");
         }
@@ -3822,7 +4147,7 @@ fn mark(
         return;
     };
     let fallback = hit.map_or(from, |h| h.point);
-    mark_actor(v, combat, parts, script, sim, phys, player, hud, sounds, actor, part, fallback, false);
+    mark_actor(v, combat, parts, script, sim, phys, player, hud, sounds, actor, part, fallback, false, None);
 }
 
 /// Mark `actor` on `part` (§6, §7.2): the crosshair's click, and the classic style's
@@ -3843,6 +4168,7 @@ fn mark_actor(
     part: Option<u8>,
     fallback: [f32; 3],
     special: bool,
+    custom_weakpoint: Option<CustomWeakpointMark>,
 ) {
     // SetVATSTargetable 0 (`fnv_game::nvse_jip14`).
     if script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.actor_vats_targetable(FormId(actor))) {
@@ -3884,10 +4210,22 @@ fn mark_actor(
     let cost = special.map_or(v.queue.cost, |(_, cost)| cost);
     match v.queue.push_costing(FormId(actor), part, ap_now, cost) {
         Ok(k) => {
-            let point = point_of(phys, actor, part).unwrap_or(fallback);
+            let point = if custom_weakpoint.is_some() {
+                fallback
+            } else {
+                point_of(phys, actor, part).unwrap_or(fallback)
+            };
             v.stats.marks += 1;
             let sees = throw_sees(v, combat, script.as_deref());
             let (mut spot, names) = spot_on(v, combat, parts, script.as_deref_mut(), sim, player, actor, part, point, earlier);
+            if let Some(cw) = custom_weakpoint {
+                spot.part = cw.display_name;
+                spot.base = cw.base_to_hit;
+                spot.custom_weakpoint = Some(cw.token);
+                if let Some(w) = v.weapon.as_ref() {
+                    spot.chance = chance_of(&spot, w, player.eye(), combat.vats_cone);
+                }
+            }
             // The player's tweak: a thrown weapon's chance by how much of the part shows.
             // Otherwise, in Classic VATS an occluded part queues at 0% and stays 0% across
             // subsequent `rechance` passes.
@@ -3909,14 +4247,14 @@ fn mark_actor(
                 (Some(AttackStyle::Burst { shots, .. }), Some(m)) if shots > 0 => m.shots as f32 / shots as f32,
                 _ => 1.0,
             };
-            spot.damage = v.preview.parts.iter().find(|p| v.preview.target == Some(ClassicTarget::Actor(actor)) && p.part == part).map_or(0.0, |p| p.damage) * burst_share * special.map_or(1.0, |(s, _)| s.dam_mult);
+            spot.damage = v.preview.parts.iter().find(|p| v.preview.target == Some(ClassicTarget::Actor(actor)) && p.part == part && p.spot.custom_weakpoint == spot.custom_weakpoint).map_or(0.0, |p| p.damage) * burst_share * special.map_or(1.0, |(s, _)| s.dam_mult);
             if let Some((s, cost)) = special {
                 info!("vats mode: classic: mark {k} is a special attack: damage x{:.2}, {cost:.0} AP", s.dam_mult);
             }
             let perk_text = if names.is_empty() { String::new() } else { format!(", perks {}", names.join(", ")) };
             let cf = if spot.perks.concentrated_fire && earlier > 0 { format!(", concentrated fire +{earlier}") } else { String::new() };
             // What the preview showed for this part (§17.5): the same figure.
-            let previewed = match v.preview.parts.iter().find(|p| earlier == 0 && v.preview.target == Some(ClassicTarget::Actor(actor)) && p.part == part) {
+            let previewed = match v.preview.parts.iter().find(|p| earlier == 0 && v.preview.target == Some(ClassicTarget::Actor(actor)) && p.part == part && p.spot.custom_weakpoint == spot.custom_weakpoint) {
                 Some(p) => format!("; previewed {}", chance_text(p.spot.chance)),
                 None => String::new(),
             };
@@ -3958,6 +4296,7 @@ fn mark_object(
     player: &Player,
     hud: &mut HudMessage,
     sounds: &mut Sounds,
+    custom_weakpoint: Option<CustomWeakpointMark>,
 ) {
     let ap_now = ap_to_mark(script.as_deref_mut(), sim);
     let earlier = v.queue.marks().iter().filter(|m| m.target.0 == object).count() as u32;
@@ -3978,7 +4317,11 @@ fn mark_object(
                 (Some(shot), Some(rt)) => with_world(rt, sim, |rt| rt.game.vats_hit_perks(shot)),
                 _ => HitPerks::default(),
             };
-            let mut spot = Spot { point, name, part: "object".into(), condition: None, base: WHOLE_TO_HIT, size: SIZE_TORSO, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None };
+            let mut spot = Spot { point, name, part: "object".into(), condition: None, base: WHOLE_TO_HIT, size: SIZE_TORSO, perks, earlier, chance: 0.0, landed: None, special: false, damage: 0.0, projectile: None, mine, lost: false, seen: None, watch_serial: 0, prerolled_hit: None, prerolled_crit: None, prerolled_dismember: None, prerolled_outcome: None, custom_weakpoint: None };
+            if let Some(cw) = custom_weakpoint {
+                spot.base = cw.base_to_hit;
+                spot.custom_weakpoint = Some(cw.token);
+            }
             if v.style == VatsStyle::Classic && !object_in_sight(phys, player.eye(), object, point) {
                 spot.seen = Some(0.0);
                 spot.chance = 0.0;
@@ -5352,7 +5695,7 @@ mod tests {
         let head = Spot { point: [900.0, 0.0, 60.0], part: "Head".into(), base: 30.0, size: 0.4, ..Default::default() };
         let mut v = VatsMode { phase: Phase::Marking, queue: MarkQueue::new(20.0, 1, 100), weapon: Some(gun.clone()), style: VatsStyle::DeadEye, ..Default::default() };
         let previewed = chance_of(&head, &gun, [0.0; 3], Some(1.5));
-        v.preview = Preview { health: None, target: Some(ClassicTarget::Actor(7)), parts: vec![PreviewPart { part: Some(1), spot: Spot { chance: previewed, ..head.clone() }, shown: true, under: true, queued: 0, condition: None, damage: 0.0 }], built_at: 0.0 };
+        v.preview = Preview { health: None, target: Some(ClassicTarget::Actor(7)), parts: vec![PreviewPart { part: Some(1), spot: Spot { chance: previewed, ..head.clone() }, shown: true, under: true, queued: 0, condition: None, damage: 0.0, custom_offset: [0.0; 3] }], built_at: 0.0 };
         // Marked, the part's chance is worked out again the marks' way: the same figure.
         v.queue.push(FormId(7), Some(1), f32::INFINITY).unwrap();
         v.spots.push(head);
@@ -7548,7 +7891,7 @@ End)"#,
         phys.world.update_queries();
 
         // Melee weapons must not discover non-actor objects/mines/grenades.
-        let (melee_targets, _, _) = classic_targets_for(500.0, true, [1.0, 0.0, 0.0], None, &combat, Some(&mines), Some(&mut script), &mut sim, &mut phys, [0.0, 0.0, 112.0]);
+        let (melee_targets, _, _) = classic_targets_for(500.0, true, [1.0, 0.0, 0.0], None, &combat, Some(&mines), None, Some(&mut script), &mut sim, &mut phys, [0.0, 0.0, 112.0]);
         assert!(melee_targets.is_empty(), "melee weapons exclude destructibles, mines, and mid-air grenades");
 
         let mut app = App::new();
@@ -7669,7 +8012,7 @@ End)"#,
         let wide_cam = make_cam(100.0, 16.0 / 9.0, true);
         let wide_frustum = EntryFrustum::from_camera(&wide_cam, &cam_t);
         assert!(wide_frustum.is_some());
-        let (targets, first, _) = classic_targets_for(REACH, false, [1.0, 0.0, 0.0], wide_frustum, &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, first, _) = classic_targets_for(REACH, false, [1.0, 0.0, 0.0], wide_frustum, &combat, None, None, None, &mut sim, &mut phys, eye);
         assert_eq!(
             targets.iter().map(|c| c.target).collect::<Vec<_>>(),
             vec![ClassicTarget::Actor(WIDE_LEFT), ClassicTarget::Actor(CENTER), ClassicTarget::Actor(MID_RIGHT)]
@@ -7680,7 +8023,7 @@ End)"#,
         // excludes both WIDE_LEFT and MID_RIGHT (even though MID_RIGHT < 55 deg).
         let narrow_cam = make_cam(30.0, 1.0, true);
         let narrow_frustum = EntryFrustum::from_camera(&narrow_cam, &cam_t);
-        let (targets, first, missed) = classic_targets_for(REACH, false, [1.0, 0.0, 0.0], narrow_frustum, &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, first, missed) = classic_targets_for(REACH, false, [1.0, 0.0, 0.0], narrow_frustum, &combat, None, None, None, &mut sim, &mut phys, eye);
         assert_eq!(targets.iter().map(|c| c.target).collect::<Vec<_>>(), vec![ClassicTarget::Actor(CENTER)]);
         assert_eq!(first, Some(0));
         assert_eq!(missed.aside, 2);
@@ -7688,7 +8031,7 @@ End)"#,
         // 3. Headless camera (no viewport -> logical_viewport_size() is None): falls back to CLASSIC_FRONT = 55 deg.
         let headless_cam = make_cam(30.0, 1.0, false);
         assert!(EntryFrustum::from_camera(&headless_cam, &cam_t).is_none());
-        let (targets, first, missed) = classic_targets_for(REACH, false, [1.0, 0.0, 0.0], None, &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, first, missed) = classic_targets_for(REACH, false, [1.0, 0.0, 0.0], None, &combat, None, None, None, &mut sim, &mut phys, eye);
         assert_eq!(
             targets.iter().map(|c| c.target).collect::<Vec<_>>(),
             vec![ClassicTarget::Actor(CENTER), ClassicTarget::Actor(MID_RIGHT)]
@@ -7918,18 +8261,18 @@ End)"#,
         let frustum = EntryFrustum::from_camera(&cam, &cam_t).expect("viewport frustum");
 
         // Along the body's look the actor is behind the eye and never a target (the bug).
-        let (targets, first, missed) = classic_targets_for(REACH, false, player.look_dir(), Some(frustum), &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, first, missed) = classic_targets_for(REACH, false, player.look_dir(), Some(frustum), &combat, None, None, None, &mut sim, &mut phys, eye);
         assert!(targets.is_empty() && first.is_none());
         assert_eq!(missed.aside, 1);
         // Along the camera's line it is the target, with the viewport's frustum…
-        let (targets, first, _) = classic_targets_for(REACH, false, dir, Some(frustum), &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, first, _) = classic_targets_for(REACH, false, dir, Some(frustum), &combat, None, None, None, &mut sim, &mut phys, eye);
         assert_eq!(targets.iter().map(|c| c.target).collect::<Vec<_>>(), vec![ClassicTarget::Actor(AHEAD_OF_CAMERA)]);
         assert_eq!(first, Some(0));
         // …and without one (the `CLASSIC_FRONT` cone around the entry line).
-        let (targets, first, _) = classic_targets_for(REACH, false, dir, None, &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, first, _) = classic_targets_for(REACH, false, dir, None, &combat, None, None, None, &mut sim, &mut phys, eye);
         assert_eq!(targets.iter().map(|c| c.target).collect::<Vec<_>>(), vec![ClassicTarget::Actor(AHEAD_OF_CAMERA)]);
         assert_eq!(first, Some(0));
-        let (targets, _, _) = classic_targets_for(REACH, false, player.look_dir(), None, &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, _, _) = classic_targets_for(REACH, false, player.look_dir(), None, &combat, None, None, None, &mut sim, &mut phys, eye);
         assert!(targets.is_empty(), "the body's look keeps the actor out of the cone");
     }
 
@@ -7966,7 +8309,7 @@ End)"#,
             (g.world.forms, g.world.placed)
         };
         let mut sim = SimState { forms: s_forms, refs, world: fnv_sim::World::new(s_forms, refs, Default::default()) };
-        let (targets, _, missed) = classic_targets_for(REACH, false, dir, Some(tp_frustum), &combat, None, None, &mut sim, &mut phys, eye);
+        let (targets, _, missed) = classic_targets_for(REACH, false, dir, Some(tp_frustum), &combat, None, None, None, &mut sim, &mut phys, eye);
         assert_eq!(targets.iter().map(|c| c.target).collect::<Vec<_>>(), vec![ClassicTarget::Actor(FRONT)]);
         assert_eq!(missed.aside, 1, "target behind player.eye() must be rejected");
 
@@ -7985,7 +8328,7 @@ End)"#,
         iso_phys.world.set_actor_volume(HORIZ, HitVolume { feet: [300.0, -160.0, 22.0], radius: 20.0, height: 180.0, dead: false });
         iso_phys.world.set_actor_volume(VERT, HitVolume { feet: [300.0, 0.0, 142.0], radius: 20.0, height: 180.0, dead: false });
         iso_phys.world.update_queries();
-        let (iso_targets, iso_first, _) = classic_targets_for(REACH, false, dir, Some(iso_frustum), &combat, None, None, &mut sim, &mut iso_phys, eye);
+        let (iso_targets, iso_first, _) = classic_targets_for(REACH, false, dir, Some(iso_frustum), &combat, None, None, None, &mut sim, &mut iso_phys, eye);
         assert_eq!(iso_targets[iso_first.unwrap()].target, ClassicTarget::Actor(VERT), "isotropic 16:9 distance prefers closer-in-pixels VERT over HORIZ");
 
         // 3. EntryFrustum snapshot persists across CLASSIC_SCAN re-scan even after live PlayerCamera
@@ -8181,5 +8524,382 @@ End)"#,
         assert_eq!(v.spots[3].watch_serial, 0, "projectile mark must not arm kill-cam watch_serial");
         start_mark(&mut v, 4, Some(&mut script), &mut sim);
         assert_eq!(v.spots[4].watch_serial, 1, "living actor mark arms kill-cam watch_serial");
+    }
+
+    #[test]
+    fn custom_weakpoint_preview_to_queued_spot_and_resolution() {
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase4b::{EventV04, Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
+
+        const ACTOR: u32 = 0x0010_0042;
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "vats-e2e-mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(777).unwrap();
+        bridge
+            .execute(Phase4bCommand::RegisterVatsPart {
+                owner,
+                token: tok,
+                target: VatsTarget::ActorRef(ACTOR),
+                spec: VatsPartSpec {
+                    part_id: "core_reactor".into(),
+                    display_name: "Core Reactor".into(),
+                    bone_or_node: "Spine2".into(),
+                    local_offset: [0.0, 0.0, 20.0],
+                    hit_radius: 12.0,
+                    hit_chance_mod: -10.0,
+                    damage_mult: 3.0,
+                    max_hp: 50.0,
+                    destructible: true,
+                },
+            })
+            .unwrap();
+
+        let script = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let game = &script.rt.as_ref().unwrap().game;
+            (game.world.forms, game.world.placed)
+        };
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut phys = PhysState::default();
+        phys.world.set_actor_volume(
+            ACTOR,
+            fnv_phys::HitVolume { feet: [0.0, 120.0, 0.0], radius: 20.0, height: 180.0, dead: false },
+        );
+        phys.world.update_queries();
+        let combat = Combat::from_forms(fnv_combat::CombatForms::default());
+        let parts = ActorParts::default();
+        let player = Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 112.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        };
+        let control = PlayerControl { weapon_out: true, ..Default::default() };
+        let mut hud = HudMessage::default();
+        let mut world = World::new();
+        world.init_resource::<Messages<PlaySound>>();
+        world.init_resource::<Messages<LoopSound>>();
+        world.init_resource::<Messages<ActorFire>>();
+        let mut sounds_state = bevy::ecs::system::SystemState::<Sounds>::new(&mut world);
+        let mut sounds = sounds_state.get_mut(&mut world).unwrap();
+
+        let mut v = VatsMode {
+            phase: Phase::Marking,
+            style: VatsStyle::Classic,
+            queue: MarkQueue::new(15.0, 1, 10),
+            ..Default::default()
+        };
+        v.classic.selected = Some(ClassicTarget::Actor(ACTOR));
+
+        // 1. Run production `preview(...)` with `Phase4bBridge`: both vanilla whole-body and custom weakpoint appear.
+        preview(
+            &mut v,
+            &combat,
+            &parts,
+            None,
+            Some(&bridge),
+            None,
+            &mut sim,
+            &mut phys,
+            &player,
+            &control,
+            Some((ClassicTarget::Actor(ACTOR), 0)),
+        );
+        let custom_idx = v
+            .preview
+            .parts
+            .iter()
+            .position(|p| p.spot.custom_weakpoint == Some(tok.get()))
+            .expect("preview must include registered custom weakpoint");
+        let vanilla_idx = v
+            .preview
+            .parts
+            .iter()
+            .position(|p| p.spot.custom_weakpoint.is_none())
+            .expect("preview must retain vanilla body part");
+
+        // 2. Select the custom weakpoint and queue via the exact production `selected_preview_mark` -> `mark_actor` path.
+        v.classic.part = custom_idx;
+        let SelectedPreviewMark { target: ClassicTarget::Actor(a0), part: part0, point: pt0, custom: cw0 } =
+            selected_preview_mark(&v).expect("custom weakpoint selection must resolve")
+        else {
+            panic!("expected actor target");
+        };
+        assert_eq!(a0, ACTOR);
+        assert_eq!(cw0.as_ref().map(|c| c.token), Some(tok.get()));
+        mark_actor(
+            &mut v,
+            &combat,
+            &parts,
+            None,
+            &mut sim,
+            &mut phys,
+            &player,
+            &mut hud,
+            &mut sounds,
+            a0,
+            part0,
+            pt0,
+            false,
+            cw0,
+        );
+
+        // 3. Also select the vanilla part and queue via the exact same path -> custom_weakpoint must be None.
+        v.classic.part = vanilla_idx;
+        let SelectedPreviewMark { target: ClassicTarget::Actor(a1), part: part1, point: pt1, custom: cw1 } =
+            selected_preview_mark(&v).expect("vanilla selection must resolve")
+        else {
+            panic!("expected actor target");
+        };
+        assert!(cw1.is_none(), "vanilla selection must not carry a custom weakpoint token");
+        mark_actor(
+            &mut v,
+            &combat,
+            &parts,
+            None,
+            &mut sim,
+            &mut phys,
+            &player,
+            &mut hud,
+            &mut sounds,
+            a1,
+            part1,
+            pt1,
+            false,
+            cw1,
+        );
+
+        // 4. Enter firing and inspect `active_shooting_part()` for both queued shots.
+        v.phase = Phase::Firing;
+        v.shooting = Some(0);
+        let (target0, name0, tok0) = v.active_shooting_part().expect("shot 0 must be active");
+        assert_eq!(target0, ACTOR);
+        assert_eq!(name0, "Core Reactor");
+        assert_eq!(tok0, Some(tok.get()));
+
+        v.shooting = Some(1);
+        let (target1, _name1, tok1) = v.active_shooting_part().expect("shot 1 must be active");
+        assert_eq!(target1, ACTOR);
+        assert_eq!(tok1, None, "vanilla queued shot must carry custom_weakpoint = None");
+
+        // 5. Resolve live VATS damage using the queued token -> 3.0x multiplier & destroyed event.
+        let (scaled, hp, destroyed) =
+            VatsMode::resolve_codemod_vats_hit_by_token(&bridge, tok0.unwrap(), 20.0)
+                .expect("queued custom weakpoint token must resolve");
+        assert!((scaled - 60.0).abs() < 1e-3);
+        assert_eq!(hp, 0.0);
+        assert!(destroyed);
+        let events = bridge.drain_events();
+        assert!(events.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
+        assert!(events.iter().any(|e| matches!(e, EventV04::VatsPartDestroyed { .. })));
+    }
+
+    #[test]
+    fn distinct_vehicle_and_rig_ref_ids_preview_queue_and_resolve_object_impacts() {
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase4b::{EventV04, Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
+
+        const VEHICLE_REF: u32 = 0x0001_2345;
+        const RIG_REF: u32 = 0x0001_2346;
+        let vehicle_handle = HandleToken::new(99).unwrap();
+        let rig_handle = HandleToken::new(107).unwrap();
+        let veh_wp = HandleToken::new(920).unwrap();
+        let rig_wp = HandleToken::new(921).unwrap();
+
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "veh-rig-e2e-mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        // Bind distinct world-reference FormIDs to distinct Vehicle/Rig HandleTokens.
+        bridge.bind_vehicle_ref(vehicle_handle, VEHICLE_REF);
+        bridge.bind_rig_ref(rig_handle, RIG_REF);
+        assert_eq!(bridge.vehicle_token_for_ref(99), None, "raw HandleToken must never alias as FormId");
+        assert_eq!(bridge.vehicle_token_for_ref(VEHICLE_REF), Some(vehicle_handle));
+        assert_eq!(bridge.rig_token_for_ref(RIG_REF), Some(rig_handle));
+
+        bridge
+            .execute(Phase4bCommand::RegisterVatsPart {
+                owner: owner.clone(),
+                token: veh_wp,
+                target: VatsTarget::Vehicle(vehicle_handle),
+                spec: VatsPartSpec {
+                    part_id: "axle".into(),
+                    display_name: "Front Axle".into(),
+                    bone_or_node: "Axle_F".into(),
+                    local_offset: [0.0, 0.0, 10.0],
+                    hit_radius: 18.0,
+                    hit_chance_mod: 0.0,
+                    damage_mult: 2.5,
+                    max_hp: 40.0,
+                    destructible: true,
+                },
+            })
+            .unwrap();
+        bridge
+            .execute(Phase4bCommand::RegisterVatsPart {
+                owner,
+                token: rig_wp,
+                target: VatsTarget::Rig(rig_handle),
+                spec: VatsPartSpec {
+                    part_id: "core".into(),
+                    display_name: "Power Core".into(),
+                    bone_or_node: "Spine".into(),
+                    local_offset: [0.0, 0.0, 15.0],
+                    hit_radius: 14.0,
+                    hit_chance_mod: 0.0,
+                    damage_mult: 4.0,
+                    max_hp: 30.0,
+                    destructible: true,
+                },
+            })
+            .unwrap();
+
+        let script = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let game = &script.rt.as_ref().unwrap().game;
+            (game.world.forms, game.world.placed)
+        };
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut phys = PhysState::default();
+        let box_verts = |c: [f32; 3]| {
+            vec![
+                [c[0] - 10.0, c[1] - 10.0, c[2] - 10.0],
+                [c[0] + 10.0, c[1] - 10.0, c[2] - 10.0],
+                [c[0] + 10.0, c[1] + 10.0, c[2] - 10.0],
+                [c[0] - 10.0, c[1] + 10.0, c[2] - 10.0],
+                [c[0] - 10.0, c[1] - 10.0, c[2] + 10.0],
+                [c[0] + 10.0, c[1] - 10.0, c[2] + 10.0],
+                [c[0] + 10.0, c[1] + 10.0, c[2] + 10.0],
+                [c[0] - 10.0, c[1] + 10.0, c[2] + 10.0],
+            ]
+        };
+        let box_idx = vec![
+            [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+            [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
+            [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
+        ];
+        phys.world.add_static_trimesh(VEHICLE_REF, &box_verts([0.0, 140.0, 40.0]), &box_idx);
+        phys.world.add_static_trimesh(RIG_REF, &box_verts([40.0, 140.0, 40.0]), &box_idx);
+        phys.world.update_queries();
+
+        let combat = Combat::from_forms(fnv_combat::CombatForms::default());
+        let parts = ActorParts::default();
+        let player = Player {
+            heading: 0.0,
+            pitch: 0.0,
+            eye_height: 112.0,
+            feet: [0.0; 3],
+            body_eye: None,
+            body_view: None,
+            placed: None,
+        };
+        let control = PlayerControl { weapon_out: true, ..Default::default() };
+        let mut hud = HudMessage::default();
+        let mut world = World::new();
+        world.init_resource::<Messages<PlaySound>>();
+        world.init_resource::<Messages<LoopSound>>();
+        world.init_resource::<Messages<ActorFire>>();
+        let mut sounds_state = bevy::ecs::system::SystemState::<Sounds>::new(&mut world);
+        let mut sounds = sounds_state.get_mut(&mut world).unwrap();
+
+        let mut v = VatsMode {
+            phase: Phase::Marking,
+            style: VatsStyle::Classic,
+            queue: MarkQueue::new(15.0, 1, 10),
+            ..Default::default()
+        };
+
+        // 1. Preview & queue Vehicle weakpoint via ClassicTarget::Object(VEHICLE_REF) -> distinct HandleToken(99).
+        v.classic.selected = Some(ClassicTarget::Object(VEHICLE_REF));
+        preview(
+            &mut v, &combat, &parts, None, Some(&bridge), None, &mut sim, &mut phys, &player, &control,
+            Some((ClassicTarget::Object(VEHICLE_REF), 0)),
+        );
+        let veh_idx = v
+            .preview
+            .parts
+            .iter()
+            .position(|p| p.spot.custom_weakpoint == Some(veh_wp.get()))
+            .expect("ClassicTarget::Object(VEHICLE_REF) preview must include Vehicle weakpoint via bound HandleToken(99)");
+        v.classic.part = veh_idx;
+        let SelectedPreviewMark { target: ClassicTarget::Object(o0), point: pt0, custom: cw0, .. } =
+            selected_preview_mark(&v).expect("vehicle weakpoint selection must resolve")
+        else {
+            panic!("expected object target");
+        };
+        mark_object(&mut v, o0, pt0, None, None, &mut sim, &mut phys, &player, &mut hud, &mut sounds, cw0);
+
+        // 2. Preview & queue Rig weakpoint via ClassicTarget::Object(RIG_REF) -> distinct HandleToken(107).
+        v.classic.selected = Some(ClassicTarget::Object(RIG_REF));
+        preview(
+            &mut v, &combat, &parts, None, Some(&bridge), None, &mut sim, &mut phys, &player, &control,
+            Some((ClassicTarget::Object(RIG_REF), 0)),
+        );
+        let rig_idx = v
+            .preview
+            .parts
+            .iter()
+            .position(|p| p.spot.custom_weakpoint == Some(rig_wp.get()))
+            .expect("ClassicTarget::Object(RIG_REF) preview must include Rig weakpoint via bound HandleToken(107)");
+        v.classic.part = rig_idx;
+        let SelectedPreviewMark { target: ClassicTarget::Object(o1), point: pt1, custom: cw1, .. } =
+            selected_preview_mark(&v).expect("rig weakpoint selection must resolve")
+        else {
+            panic!("expected object target");
+        };
+        mark_object(&mut v, o1, pt1, None, None, &mut sim, &mut phys, &player, &mut hud, &mut sounds, cw1);
+
+        // 3. Enter firing, verify active_shooting_part() carries the distinct RefIds + weakpoint tokens,
+        // and resolve BOTH projectile and melee object impacts!
+        v.phase = Phase::Firing;
+        v.shooting = Some(0);
+        let (t0, _, tok0) = v.active_shooting_part().expect("vehicle shot active");
+        assert_eq!(t0, VEHICLE_REF);
+        assert_eq!(tok0, Some(veh_wp.get()));
+        let proj_by = crate::combat::By {
+            actor: FormId::PLAYER_REF,
+            weapon: FormId(0x600),
+            ammo: None,
+            harmless: false,
+            sure: None,
+            vats: true,
+            sneaking: false,
+            vats_crit_roll: None,
+            vats_dismember_roll: None,
+            vats_weakpoint: Some((t0, tok0.unwrap())),
+            sound: None,
+        };
+        let proj_dealt = crate::combat::resolve_projectile_vats_weakpoint_damage(
+            Some(&bridge), &proj_by, FormId(VEHICLE_REF), 20.0,
+        );
+        assert!((proj_dealt - 50.0).abs() < 1e-3);
+        let evs0 = bridge.drain_events();
+        assert!(evs0.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
+        assert!(evs0.iter().any(|e| matches!(e, EventV04::VatsPartDestroyed { .. })));
+
+        v.shooting = Some(1);
+        let (t1, _, tok1) = v.active_shooting_part().expect("rig shot active");
+        assert_eq!(t1, RIG_REF);
+        assert_eq!(tok1, Some(rig_wp.get()));
+        let melee_dealt = crate::combat::resolve_melee_vats_weakpoint_damage(
+            Some(&bridge), Some((t1, tok1.unwrap())), true, FormId(RIG_REF), 10.0,
+        );
+        assert!((melee_dealt - 40.0).abs() < 1e-3);
+        let evs1 = bridge.drain_events();
+        assert!(evs1.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
+        assert!(evs1.iter().any(|e| matches!(e, EventV04::VatsPartDestroyed { .. })));
     }
 }

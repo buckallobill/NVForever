@@ -11,6 +11,16 @@
 //! [`dialogue`] is the screen for its conversations (docs/design/dialogue-play.md);
 //! [`dialogue_look`] turns the player's view to the actor they talk to.
 
+/// A line to stderr that never panics. `std::eprintln!` panics when the write fails, and a
+/// game's stderr can be a pipe whose reader has gone (the launcher's after a load handoff,
+/// #8657); the line is then lost, not the game. Shadows `std::eprintln!` in this crate.
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 pub mod after_combat;
 pub mod armwrestle;
 pub mod armwrestle_coop;
@@ -64,6 +74,7 @@ pub mod codemod_p3g;
 pub mod codemod_p3h;
 pub mod codemod_audio_live;
 pub mod codemod_p4a;
+pub mod codemod_p4b;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
@@ -120,6 +131,7 @@ pub mod drowning;
 pub mod falls;
 pub mod file_bytes;
 pub mod key_repeat;
+pub mod observe_job;
 pub mod query_job;
 pub mod swing_traps;
 pub mod flashlight;
@@ -268,6 +280,7 @@ pub mod vats_classic;
 pub mod vats_mode;
 pub mod kill_cam;
 pub mod weapon_wheel;
+pub mod window_shot;
 pub mod coop_voice;
 pub mod voice;
 pub mod voice_filter;
@@ -365,6 +378,8 @@ pub enum ScriptStep {
     Run,
     /// The code mods' hooks on what the scripts did this frame (Phase 2B).
     CodeModHooks,
+    /// Phase 4B runtime bridge (cutscenes, VATS weakpoints, radio, destructibles) [design].
+    CodeModPhase4b,
     /// What follows from the scripts' frame: world aids, control locks, the player walked or
     /// held, the clock's rate, exits.
     After,
@@ -737,7 +752,8 @@ impl Plugin for PlayPlugin {
             .add_plugins(codemod_p2d::CodemodPhase2dPlugin)
             .add_plugins(vehicle_prompt::VehiclePromptPlugin)
             .add_plugins(codemod_ride::CodemodRidePlugin)
-            .add_plugins(vehicle_custom::VehicleCustomPlugin);
+            .add_plugins(vehicle_custom::VehicleCustomPlugin)
+            .add_plugins(codemod_p4b::CodemodPhase4bPlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

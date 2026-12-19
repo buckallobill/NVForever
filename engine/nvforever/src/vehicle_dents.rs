@@ -34,22 +34,31 @@ pub struct VehicleDentsState {
     applied: BTreeMap<HandleToken, (Entity, u32)>,
 }
 
+/// A vehicle model primitive's mesh, dent state and material handles.
+pub type DentPrimData = (
+    &'static Mesh3d,
+    Option<&'static DentedPrim>,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
+    Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
+);
+
 #[derive(SystemParam)]
 pub struct VehicleDentQueries<'w, 's> {
     children: Query<'w, 's, &'static Children>,
     parents: Query<'w, 's, &'static ChildOf>,
     transforms: Query<'w, 's, &'static Transform>,
     names: Query<'w, 's, &'static Name>,
-    prims: Query<
-        'w,
-        's,
-        (
-            &'static Mesh3d,
-            Option<&'static DentedPrim>,
-            Option<&'static MeshMaterial3d<StandardMaterial>>,
-            Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
-        ),
-    >,
+    prims: Query<'w, 's, DentPrimData>,
+}
+
+/// The read-only resources `sync_vehicle_dents` reads: the vehicle damage bridge, the rendered
+/// vehicles, and the material assets used to tell glass from body.
+#[derive(SystemParam)]
+pub struct VehicleDentInputs<'w> {
+    bridge2d: Option<Res<'w, Phase2dBridge>>,
+    vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
+    std_mats: Option<Res<'w, Assets<StandardMaterial>>>,
+    pbr_mats: Option<Res<'w, Assets<CodemodPbrMaterial>>>,
 }
 
 /// Node names that never dent: wheels and steering parts.
@@ -140,17 +149,14 @@ pub(crate) fn dented_mesh(orig: &Mesh, dents: &[Dent], to_mesh_local: Mat4) -> O
 
 /// Rebuild dented body meshes for every Phase 2D vehicle whose damage changed (or whose
 /// render hierarchy was respawned), and restore the shared meshes after a repair.
-#[allow(clippy::too_many_arguments)]
 pub fn sync_vehicle_dents(
     mut commands: Commands,
     mut state: ResMut<VehicleDentsState>,
-    bridge2d: Option<Res<Phase2dBridge>>,
-    vehicles2d: Option<Res<CodemodVehiclesRenderState>>,
+    inputs: VehicleDentInputs,
     meshes: Option<ResMut<Assets<Mesh>>>,
-    std_mats: Option<Res<Assets<StandardMaterial>>>,
-    pbr_mats: Option<Res<Assets<CodemodPbrMaterial>>>,
     q: VehicleDentQueries,
 ) {
+    let VehicleDentInputs { bridge2d, vehicles2d, std_mats, pbr_mats } = inputs;
     let (Some(bridge2d), Some(vehicles2d), Some(mut meshes), Some(std_mats)) =
         (bridge2d, vehicles2d, meshes, std_mats)
     else {

@@ -396,10 +396,62 @@ pub struct By {
     /// Pre-rolled dismemberment roll in `[0, 1)` from Classic VATS (`crate::vats_mode`),
     /// so actual dismemberment matches the pre-rolled `VatsOutcome::dismember` / `explode`.
     pub vats_dismember_roll: Option<f32>,
+    /// Custom Code Mods 0.4 VATS weakpoint `(target_id, handle_token)` captured at shot
+    /// launch so delayed projectile impacts resolve their own originating weakpoint even
+    /// if a subsequent VATS shot is already active.
+    pub vats_weakpoint: Option<(u32, u64)>,
     /// The sound level of the shot, the weapon's as it was fired with the unit's mods on
     /// ([`shot_level`]): its flight and its impacts are heard at it (nvforever
     /// `detection`, #7418, #7364).
     pub sound: Option<SoundLevel>,
+}
+
+/// Resolve custom Code Mods 0.4 VATS weakpoint damage for a projectile impact using
+/// the weakpoint token captured on `by.vats_weakpoint` at shot-launch time (never
+/// transient `Combat::active_vats_weakpoint`).
+pub(crate) fn resolve_projectile_vats_weakpoint_damage(
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
+    by: &By,
+    target: FormId,
+    dealt: f32,
+) -> f32 {
+    if !by.vats {
+        return dealt;
+    }
+    if let (Some(p4b), Some((v_target, token))) = (p4b, by.vats_weakpoint) {
+        if v_target == target.0 {
+            if let Some((eff, _, _)) =
+                crate::vats_mode::VatsMode::resolve_codemod_vats_hit_by_token(p4b, token, dealt)
+            {
+                return eff;
+            }
+        }
+    }
+    dealt
+}
+
+/// Resolve custom Code Mods 0.4 VATS weakpoint damage for a melee impact using the
+/// active melee VATS weakpoint token (only when the melee blow is a VATS attack).
+pub(crate) fn resolve_melee_vats_weakpoint_damage(
+    p4b: Option<&crate::codemod_p4b::Phase4bBridge>,
+    active_vats_weakpoint: Option<(u32, u64)>,
+    is_vats: bool,
+    target: FormId,
+    dealt: f32,
+) -> f32 {
+    if !is_vats {
+        return dealt;
+    }
+    if let (Some(p4b), Some((v_target, token))) = (p4b, active_vats_weakpoint) {
+        if v_target == target.0 {
+            if let Some((eff, _, _)) =
+                crate::vats_mode::VatsMode::resolve_codemod_vats_hit_by_token(p4b, token, dealt)
+            {
+                return eff;
+            }
+        }
+    }
+    dealt
 }
 
 /// The sound level a shot of `weapon` makes with the mod flags `mods` on (slots 1-3 as
@@ -1690,6 +1742,11 @@ pub struct Combat {
     mine_blasts: Vec<(FormId, V3)>,
     /// Debris of destroyed objects for the engine to throw (nvforever `dismember.rs`).
     pub debris: Vec<ObjectDebris>,
+    /// Code Mods 0.4 Cut 4A bridge for live destructibles & custom VATS weakpoints.
+    pub phase4b: Option<crate::codemod_p4b::Phase4bBridge>,
+    /// Active VATS custom weakpoint `(target_ref, weakpoint_token)` synced from `VatsMode`.
+    /// `None` for all vanilla VATS body-part shots so custom parts can never hijack vanilla hits.
+    pub active_vats_weakpoint: Option<(u32, u64)>,
     cycle: Option<Cycle>,
     kick: Kick,
     flying: Vec<Flying>,
@@ -1879,6 +1936,8 @@ impl Combat {
             meltdowns: HashSet::new(),
             mine_blasts: Vec::new(),
             debris: Vec::new(),
+            phase4b: None,
+            active_vats_weakpoint: None,
             cycle: None,
             kick: Kick::default(),
             flying: Vec::new(),
@@ -1976,8 +2035,9 @@ impl Combat {
         self.cycle = Some(cycle);
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test_sighted_gun(weapon: FormId, sight_fov: f32) -> Self {
+    /// Public but hidden for cross-crate tests because nvf-play has no test-only feature gate.
+    #[doc(hidden)]
+    pub fn for_test_sighted_gun(weapon: FormId, sight_fov: f32) -> Self {
         let mut forms = CombatForms::default();
         forms.weapons.insert(weapon, WeaponStats { sight_fov, ..Default::default() });
         let mut c = Self::from_forms(forms);
@@ -2081,7 +2141,7 @@ impl Combat {
         let stats = fnv_combat::data::ProjectileStats { kind: Some("Missile".into()), speed, range: 4000.0, ..Default::default() };
         let mut p = Projectile::spawn(&stats, None, pos, dir, Some(PLAYER), 0.0, &self.tuning);
         p.vel = vel;
-        let by = By { actor: FormId::PLAYER_REF, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: true, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        let by = By { actor: FormId::PLAYER_REF, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: true, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, vats_weakpoint: None, sound: None };
         self.flying.push(Flying {
             p,
             vats_aim: None,
@@ -2121,7 +2181,7 @@ impl Combat {
         };
         let dir = [1.0, 0.0, 0.0];
         let p = Projectile::spawn(&stats, Some(explosion), pos, dir, Some(thrower.0 as ActorId), 0.0, &self.tuning);
-        let by = By { actor: thrower, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        let by = By { actor: thrower, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, vats_weakpoint: None, sound: None };
         self.flying.push(Flying {
             p,
             vats_aim: None,
@@ -5345,6 +5405,13 @@ pub(crate) fn fire(
                 // ShowOff's SetProjectileTracerChanceOverride and SetForceDrawHitscanProjectiles.
                 let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
                 let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
+                let vats_weakpoint = if vats_shot.is_some() {
+                    vats.as_deref()
+                        .and_then(|v| v.active_shooting_part())
+                        .and_then(|(t, _, tok)| tok.map(|tok| (t, tok)))
+                } else {
+                    None
+                };
                 let mut vats_spawned_id = None;
                 for p in shots {
                     let roll = c.rng.next_f32() < tracer_chance;
@@ -5371,6 +5438,7 @@ pub(crate) fn fire(
                         sneaking: control.sneak,
                         vats_crit_roll: if first_vats_pellet { vats_crit } else { None },
                         vats_dismember_roll: if first_vats_pellet { vats_dismember } else { None },
+                        vats_weakpoint,
                         sound,
                     };
                     let vats_aim = vats_shot.filter(|_| p.explosion.is_some() && !p.mine);
@@ -7103,7 +7171,14 @@ fn melee(
                 let roll = c.rng.next_f32();
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                damage_destructible(c, &mut sim, script.as_deref_mut(), r, d.dealt, Some(Cause { actor: FormId::PLAYER_REF, weapon: id, vats: vats_mark.is_some() }));
+                let dealt = resolve_melee_vats_weakpoint_damage(
+                    c.phase4b.as_ref(),
+                    c.active_vats_weakpoint,
+                    vats_mark.is_some(),
+                    r,
+                    d.dealt,
+                );
+                damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause { actor: FormId::PLAYER_REF, weapon: id, vats: vats_mark.is_some() }));
                 stats.object_scripts += ran as u32;
                 info!(
                     "combat: blow hits {} {r} at ({:.0}, {:.0}, {:.0}){}",
@@ -7188,10 +7263,26 @@ fn melee(
             items.extend(vats_special.and_then(|s| s.effect));
             note_hit_point(script.as_deref_mut(), target, hit.point);
             note_armour(script.as_deref_mut(), target, &d);
+            let mut dealt = d.dealt;
+            if vats_mark.is_some() {
+                if let (Some(p4b), Some((v_target, token))) =
+                    (c.phase4b.as_ref(), c.active_vats_weakpoint)
+                {
+                    if v_target == target.0 {
+                        if let Some((eff, _, _)) =
+                            crate::vats_mode::VatsMode::resolve_codemod_vats_hit_by_token(
+                                p4b, token, dealt,
+                            )
+                        {
+                            dealt = eff;
+                        }
+                    }
+                }
+            }
             // A co-op guest's power attack goes to the host with the blow: the host's NPC's block
             // does not stop it (`remote_hits`).
             stats.relay_power = stats.relay.is_some() && power.is_some();
-            let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some());
+            let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some());
             stats.relay_power = false;
             armour_lines(script.as_deref_mut(), Some(FormId::PLAYER_REF), target, &d, c.tuning.dt_floor);
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
@@ -7340,6 +7431,10 @@ fn queue_destruction(c: &mut Combat, sim: &SimState, r: FormId, ch: &Destruction
 /// Object damage to a destructible reference through the script runtime; `cause` set off
 /// the stages' explosions.
 fn damage_destructible(c: &mut Combat, sim: &mut SimState, script: Option<&mut ScriptState>, r: FormId, amount: f32, cause: Option<Cause>) {
+    if let Some(p4b) = c.phase4b.as_ref() {
+        let pos = sim.world.peek(r).map(|s| s.pos).or_else(|| sim.refs.get(r).map(|p| p.pos)).unwrap_or([0.0; 3]);
+        p4b.apply_world_ref_damage(r.0, pos, [0.0, 0.0, 64.0], amount);
+    }
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
     let ch = with_world(rt, sim, |rt| rt.game.damage_object(r, amount as f64));
     if let Some(ch) = ch {
@@ -7539,7 +7634,7 @@ fn actor_attacks(
         }
         let (tracer_chance, force) = projectile.map_or((0.0, 0.0), |p| (p.tracer_chance, p.impact_force));
         let sound = shot_level(c.forms.weapons.get(&s.weapon), mods);
-        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound };
+        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, vats_weakpoint: None, sound };
         let rng = &mut c.rng;
         let mut rand = || rng.next_f32();
         let mut ps = projectile.map_or_else(Vec::new, |p| shot::fire_projectile(p, &chain, leaving.origin, leaving.aim, s.cone, Some(own), gravity, &c.tuning, &mut rand));
@@ -9017,7 +9112,8 @@ fn fly(
                 // A destructible object takes the hit's damage (no armour) (step C7).
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                damage_destructible(c, &mut sim, script.as_deref_mut(), r, d.dealt, Some(Cause::of(&p.by)));
+                let dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, r, d.dealt);
+                damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause::of(&p.by)));
                 // A loose object is knocked away.
                 let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
                 let pushed = phys.world.push_ref(obj as u32, p.point, impulse, OBJECT_PUSH_MAX_SPEED);
@@ -9086,7 +9182,8 @@ fn fly(
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
         note_armour(script.as_deref_mut(), target, &d);
-        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats);
+        let dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, target, d.dealt);
+        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats);
         armour_lines(script.as_deref_mut(), Some(shooter), target, &d, c.tuning.dt_floor);
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
         if fatigue > 0.0 && r.as_ref().is_some_and(|r| !r.immune) {
@@ -10038,7 +10135,7 @@ mod tests {
 
     #[test]
     fn a_blast_hit_is_its_causes_not_the_players() {
-        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, vats_weakpoint: None, sound: None };
         let expl = FormId(0xFF00_0042);
         let info = blast_hit_info(Some(Cause::of(&by)), Some(expl), 125.0);
         assert_eq!(
@@ -10670,6 +10767,8 @@ mod tests {
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
+            phase4b: None,
+            active_vats_weakpoint: None,
                 cycle: Some(cycle.clone()),
                 kick: Kick::default(),
                 flying: Vec::new(),
@@ -10810,6 +10909,7 @@ mod tests {
                     kind,
                     value: Some(10),
                     money: None,
+                    auto_worth: None,
                     weight: Some(1.0),
                     slots: None,
                     projectile: None,
@@ -10903,6 +11003,8 @@ mod tests {
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
+            phase4b: None,
+            active_vats_weakpoint: None,
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
@@ -11277,6 +11379,8 @@ mod tests {
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
+            phase4b: None,
+            active_vats_weakpoint: None,
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
@@ -11350,6 +11454,7 @@ mod tests {
                     kind: ItemKind::Armor,
                     value: Some(50),
                     money: None,
+                    auto_worth: None,
                     weight: Some(5.0),
                     slots: Some(slots),
                     projectile: None,
@@ -11624,6 +11729,8 @@ mod tests {
                 meltdowns: HashSet::new(),
                 mine_blasts: Vec::new(),
                 debris: Vec::new(),
+            phase4b: None,
+            active_vats_weakpoint: None,
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
@@ -12107,5 +12214,188 @@ mod undrawn_death_drop_tests {
         let fresh = [far, drawn, player, unarmed, far];
         let out = undrawn_death_drops(&fresh, |id| id == drawn.0, |id| id == player.0, weapon_of);
         assert_eq!(out, vec![(far, gun)], "only the undrawn, non-player, armed actor, and once");
+    }
+
+    #[test]
+    fn delayed_projectile_impact_resolves_its_own_vats_weakpoint_not_transient_combat_state() {
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase4b::{EventV04, Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
+
+        const TARGET: FormId = FormId(0x0010_8888);
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "vats-proj-mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(901).unwrap();
+        bridge
+            .execute(Phase4bCommand::RegisterVatsPart {
+                owner,
+                token: tok,
+                target: VatsTarget::ActorRef(TARGET.0),
+                spec: VatsPartSpec {
+                    part_id: "fuel_cell".into(),
+                    display_name: "Fuel Cell".into(),
+                    bone_or_node: "Spine".into(),
+                    local_offset: [0.0; 3],
+                    hit_radius: 15.0,
+                    hit_chance_mod: 0.0,
+                    damage_mult: 3.0,
+                    max_hp: 100.0,
+                    destructible: true,
+                },
+            })
+            .unwrap();
+
+        let mut combat = Combat::from_forms(fnv_combat::CombatForms::default());
+        combat.phase4b = Some(bridge.clone());
+
+        // Shot 1 launched targeting custom weakpoint `tok`.
+        let shot1_by = By {
+            actor: FormId::PLAYER_REF,
+            weapon: FormId(0x600),
+            ammo: None,
+            harmless: false,
+            sure: None,
+            vats: true,
+            sneaking: false,
+            vats_crit_roll: None,
+            vats_dismember_roll: None,
+            vats_weakpoint: Some((TARGET.0, tok.get())),
+            sound: None,
+        };
+        // Shot 2 launched targeting a vanilla body part (no custom weakpoint).
+        let shot2_by = By {
+            vats_weakpoint: None,
+            ..shot1_by
+        };
+
+        // Transient combat state has ALREADY moved on to Shot 2 (vanilla = None) before Shot 1 lands!
+        combat.active_vats_weakpoint = None;
+        let shot1_dealt = resolve_projectile_vats_weakpoint_damage(
+            combat.phase4b.as_ref(),
+            &shot1_by,
+            TARGET,
+            20.0,
+        );
+        assert!(
+            (shot1_dealt - 60.0).abs() < 1e-3,
+            "delayed Shot 1 impact must still resolve its captured weakpoint token (3.0x)"
+        );
+        let evs1 = bridge.drain_events();
+        assert!(evs1.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
+
+        // Conversely, even if transient combat state is pointing at `tok`, vanilla Shot 2 must NOT hit `tok`.
+        combat.active_vats_weakpoint = Some((TARGET.0, tok.get()));
+        let shot2_dealt = resolve_projectile_vats_weakpoint_damage(
+            combat.phase4b.as_ref(),
+            &shot2_by,
+            TARGET,
+            20.0,
+        );
+        assert!(
+            (shot2_dealt - 20.0).abs() < 1e-3,
+            "vanilla Shot 2 must not inherit transient active_vats_weakpoint"
+        );
+        assert!(
+            bridge.drain_events().is_empty(),
+            "vanilla Shot 2 must not fire custom weakpoint events"
+        );
+    }
+
+    #[test]
+    fn vehicle_and_rig_object_impacts_resolve_custom_vats_weakpoints() {
+        use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+        use fnv_codemod::owned_handles::HandleToken;
+        use fnv_codemod::phase4b::{EventV04, Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget};
+
+        const VEHICLE_OBJ: u32 = 0x0000_0500;
+        const RIG_OBJ: u32 = 0x0000_0501;
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "obj-vats-mod",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let veh_wp = HandleToken::new(910).unwrap();
+        let rig_wp = HandleToken::new(911).unwrap();
+        bridge
+            .execute(Phase4bCommand::RegisterVatsPart {
+                owner: owner.clone(),
+                token: veh_wp,
+                target: VatsTarget::Vehicle(HandleToken::new(u64::from(VEHICLE_OBJ)).unwrap()),
+                spec: VatsPartSpec {
+                    part_id: "tire".into(),
+                    display_name: "Front Tire".into(),
+                    bone_or_node: "Wheel_FL".into(),
+                    local_offset: [0.0; 3],
+                    hit_radius: 20.0,
+                    hit_chance_mod: 0.0,
+                    damage_mult: 2.5,
+                    max_hp: 40.0,
+                    destructible: true,
+                },
+            })
+            .unwrap();
+        bridge
+            .execute(Phase4bCommand::RegisterVatsPart {
+                owner,
+                token: rig_wp,
+                target: VatsTarget::Rig(HandleToken::new(u64::from(RIG_OBJ)).unwrap()),
+                spec: VatsPartSpec {
+                    part_id: "sensor".into(),
+                    display_name: "Optic Sensor".into(),
+                    bone_or_node: "Head".into(),
+                    local_offset: [0.0; 3],
+                    hit_radius: 15.0,
+                    hit_chance_mod: 0.0,
+                    damage_mult: 4.0,
+                    max_hp: 30.0,
+                    destructible: true,
+                },
+            })
+            .unwrap();
+
+        // 1. Projectile object impact on Vehicle weakpoint applies 2.5x and destroys weakpoint.
+        let proj_by = By {
+            actor: FormId::PLAYER_REF,
+            weapon: FormId(0x600),
+            ammo: None,
+            harmless: false,
+            sure: None,
+            vats: true,
+            sneaking: false,
+            vats_crit_roll: None,
+            vats_dismember_roll: None,
+            vats_weakpoint: Some((VEHICLE_OBJ, veh_wp.get())),
+            sound: None,
+        };
+        let proj_dealt = resolve_projectile_vats_weakpoint_damage(
+            Some(&bridge),
+            &proj_by,
+            FormId(VEHICLE_OBJ),
+            20.0,
+        );
+        assert!((proj_dealt - 50.0).abs() < 1e-3);
+        let evs_proj = bridge.drain_events();
+        assert!(evs_proj.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
+        assert!(evs_proj.iter().any(|e| matches!(e, EventV04::VatsPartDestroyed { .. })));
+
+        // 2. Melee object impact on Rig weakpoint applies 4.0x and destroys weakpoint.
+        let melee_dealt = resolve_melee_vats_weakpoint_damage(
+            Some(&bridge),
+            Some((RIG_OBJ, rig_wp.get())),
+            true,
+            FormId(RIG_OBJ),
+            10.0,
+        );
+        assert!((melee_dealt - 40.0).abs() < 1e-3);
+        let evs_melee = bridge.drain_events();
+        assert!(evs_melee.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
+        assert!(evs_melee.iter().any(|e| matches!(e, EventV04::VatsPartDestroyed { .. })));
     }
 }

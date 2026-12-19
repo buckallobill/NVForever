@@ -111,6 +111,13 @@ packager reports what it left out. The existing size and file limits and path
 rules apply to the whole package, and an over-limit package stops with the
 largest files named.
 
+[design, #8191] `fnvtool codemod package` also makes no ZIP when a packed file
+has the content (size, then SHA-256) of a file in an official game or add-on
+archive, and lists every such file; empty files are ignored and there is no
+override. `codemod check --game-files` does the same over a folder, and the
+source template passes it at release time. Without a game it reports that game
+files were not checked. The launcher does not check downloads.
+
 ### 4.3 Manifest (`codemod.toml`)
 
 ```toml

@@ -14,6 +14,7 @@ use crate::phase4a::{
     GroundSample, Intent, MotionOut, Phase4aCommand, RootMotionMode, RootTransform,
     SkeletonInfo, SpeedClass, Stance,
 };
+use crate::phase4b::{self, Phase4bCommand};
 
 mod wit_v04 {
     wasmtime::component::bindgen!({
@@ -69,14 +70,27 @@ mod wit_v04 {
             "nvforever:api/world-sim@0.3.0": crate::runtime::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": crate::runtime::v03::events_v03,
             "nvforever:api/pad-input@0.3.0": crate::runtime::v03::pad_input,
+            "nvforever:api/input-camera-ext@0.3.1": crate::runtime::v031::input_camera_ext,
+            "nvforever:api/assets@0.3.1": crate::runtime::v031::assets,
+            "nvforever:api/world-builder-ext@0.3.1": crate::runtime::v031::world_builder_ext,
+            "nvforever:api/anim-ik-ext@0.3.1": crate::runtime::v031::anim_ik_ext,
+            "nvforever:api/events-v031@0.3.1": crate::runtime::v031::events_v031,
+            "nvforever:api/audio-3d-ext@0.3.1": crate::runtime::v031::audio_3d_ext,
+            "nvforever:api/spatial-query-ext@0.3.1": crate::runtime::v031::spatial_query_ext,
+            "nvforever:api/world-sim-ext@0.3.1": crate::runtime::v031::world_sim_ext,
+            "nvforever:api/audio-live@0.3.1": crate::runtime::v031::audio_live,
         },
     });
 }
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control,
+    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
+    motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
+    world_destruct,
 };
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
+
+/// `on-event-v04`: `(event) -> ()`.
+pub(super) type EventV04Func = wasmtime::component::TypedFunc<(events_v04::EventV04,), ()>;
 
 /// `on-motion-prepare`: `(dt, frames) -> motion-outs`.
 pub(super) type MotionPrepareFunc = wasmtime::component::TypedFunc<
@@ -942,6 +956,648 @@ pub(super) fn to_wit_post(p: ActorPost) -> motion_types::ActorPost {
 
 pub(super) fn from_wit_pose_out(p: motion_types::PoseOut) -> (u32, Vec<BonePose>, Vec<u64>) {
     (p.actor, p.pose.into_iter().map(from_pose).collect(), p.mask)
+}
+
+// ---------------------------------------------------------------------------
+// Cut 4A (Pillars 1–3): radio-audio, combat-vats, camera-cinematic,
+// world-destruct, events-v04
+// ---------------------------------------------------------------------------
+
+const MAX_RADIO_STATIONS_PER_MOD: usize = 8;
+const MAX_MUSIC_STEMS_PER_MOD: usize = 8;
+const MAX_VATS_PARTS_PER_MOD: usize = 64;
+const MAX_CUTSCENES_PER_MOD: usize = 8;
+const MAX_DESTRUCTIBLES_PER_MOD: usize = 256;
+
+fn wit_vec3(v: types::Vec3) -> [f32; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn to_wit_vec3(v: [f32; 3]) -> types::Vec3 {
+    types::Vec3 {
+        x: v[0],
+        y: v[1],
+        z: v[2],
+    }
+}
+
+fn from_wit_body_visibility(
+    v: crate::runtime::v031::input_camera_ext::BodyVisibility,
+) -> crate::phase2b::BodyVisibility {
+    use crate::runtime::v031::input_camera_ext::BodyVisibility as W;
+    match v {
+        W::Inherit => crate::phase2b::BodyVisibility::Inherit,
+        W::HideThirdPerson => crate::phase2b::BodyVisibility::HideThirdPerson,
+        W::HideAll => crate::phase2b::BodyVisibility::HideAll,
+    }
+}
+
+fn to_wit_cutscene_state(s: phase4b::CutsceneState) -> camera_cinematic::CutsceneState {
+    match s {
+        phase4b::CutsceneState::Playing => camera_cinematic::CutsceneState::Playing,
+        phase4b::CutsceneState::Completed => camera_cinematic::CutsceneState::Completed,
+        phase4b::CutsceneState::Skipped => camera_cinematic::CutsceneState::Skipped,
+        phase4b::CutsceneState::Cancelled => camera_cinematic::CutsceneState::Cancelled,
+    }
+}
+
+fn from_wit_event_kind_v04(kind: events_v04::EventV04Kind) -> phase4b::EventV04Kind {
+    match kind {
+        events_v04::EventV04Kind::RadioTrackFinished => phase4b::EventV04Kind::RadioTrackFinished,
+        events_v04::EventV04Kind::RadioQuestNews => phase4b::EventV04Kind::RadioQuestNews,
+        events_v04::EventV04Kind::VatsPartHit => phase4b::EventV04Kind::VatsPartHit,
+        events_v04::EventV04Kind::VatsPartDestroyed => phase4b::EventV04Kind::VatsPartDestroyed,
+        events_v04::EventV04Kind::CutsceneFinished => phase4b::EventV04Kind::CutsceneFinished,
+        events_v04::EventV04Kind::PropStageChanged => phase4b::EventV04Kind::PropStageChanged,
+        events_v04::EventV04Kind::PropFractured => phase4b::EventV04Kind::PropFractured,
+    }
+}
+
+pub(super) fn to_wit_event_v04(event: &phase4b::EventV04) -> events_v04::EventV04 {
+    match event {
+        phase4b::EventV04::RadioTrackFinished {
+            station,
+            station_key,
+            track_id,
+            ..
+        } => events_v04::EventV04::RadioTrackFinished(events_v04::RadioTrackEvent {
+            station: station.get(),
+            station_key: station_key.clone(),
+            track_id: track_id.clone(),
+        }),
+        phase4b::EventV04::RadioQuestNews {
+            station,
+            station_key,
+            quest,
+            stage,
+            ..
+        } => events_v04::EventV04::RadioQuestNews(events_v04::RadioQuestNewsEvent {
+            station: station.get(),
+            station_key: station_key.clone(),
+            quest: *quest,
+            stage: *stage,
+        }),
+        phase4b::EventV04::VatsPartHit {
+            part,
+            part_id,
+            damage,
+            remaining_hp,
+            destroyed,
+            ..
+        } => events_v04::EventV04::VatsPartHit(events_v04::VatsPartHitEvent {
+            part: part.get(),
+            part_id: part_id.clone(),
+            damage: *damage,
+            remaining_hp: *remaining_hp,
+            destroyed: *destroyed,
+        }),
+        phase4b::EventV04::VatsPartDestroyed {
+            part,
+            part_id,
+            damage,
+            remaining_hp,
+            destroyed,
+            ..
+        } => events_v04::EventV04::VatsPartDestroyed(events_v04::VatsPartHitEvent {
+            part: part.get(),
+            part_id: part_id.clone(),
+            damage: *damage,
+            remaining_hp: *remaining_hp,
+            destroyed: *destroyed,
+        }),
+        phase4b::EventV04::CutsceneFinished {
+            cutscene,
+            key,
+            state,
+            ..
+        } => events_v04::EventV04::CutsceneFinished(events_v04::CutsceneFinishedEvent {
+            cutscene: cutscene.get(),
+            key: key.clone(),
+            state: to_wit_cutscene_state(*state),
+        }),
+        phase4b::EventV04::PropStageChanged {
+            handle,
+            stage_index,
+            remaining_hp,
+            breached,
+            impact_point,
+            ..
+        } => events_v04::EventV04::PropStageChanged(events_v04::PropFractureEvent {
+            handle: handle.get(),
+            stage_index: *stage_index,
+            remaining_hp: *remaining_hp,
+            breached: *breached,
+            impact_point: to_wit_vec3(*impact_point),
+        }),
+        phase4b::EventV04::PropFractured {
+            handle,
+            stage_index,
+            remaining_hp,
+            breached,
+            impact_point,
+            ..
+        } => events_v04::EventV04::PropFractured(events_v04::PropFractureEvent {
+            handle: handle.get(),
+            stage_index: *stage_index,
+            remaining_hp: *remaining_hp,
+            breached: *breached,
+            impact_point: to_wit_vec3(*impact_point),
+        }),
+    }
+}
+
+impl Data {
+    fn phase4b_host(&self) -> Result<std::sync::Arc<dyn phase4b::Phase4bHost>, types::Error> {
+        let state = self.scope.state();
+        Ok(state
+            .phase4b()
+            .unwrap_or_else(|| std::sync::Arc::new(phase4b::NullPhase4bHost)))
+    }
+
+    fn alloc_phase4b_handle(
+        &self,
+        kind: HandleKind,
+        quota: usize,
+    ) -> Result<HandleToken, types::Error> {
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        if state.handles().owner_kind_backends(&owner, kind).len() >= quota {
+            return Err(failed(format!(
+                "{} quota exceeded (max {quota} per mod)",
+                kind.name()
+            )));
+        }
+        state
+            .insert_handle(
+                &owner,
+                OwnedResource::new(kind, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(scope_error)
+    }
+
+    fn check_phase4b_handle(&self, raw: u64, kind: HandleKind) -> Result<HandleToken, types::Error> {
+        let token = HandleToken::new(raw)
+            .ok_or_else(|| invalid_arg(format!("invalid {} handle", kind.name())))?;
+        let state = self.scope.state();
+        if state.handles().get(&self.scope.owner, token, kind).is_err() {
+            return Err(gameplay::error(
+                ErrorCode::NotFound,
+                format!("{} handle {raw} not owned by this mod", kind.name()),
+            ));
+        }
+        Ok(token)
+    }
+
+    fn release_phase4b_handle(
+        &self,
+        raw: u64,
+        kind: HandleKind,
+    ) -> Result<Option<HandleToken>, types::Error> {
+        let Some(token) = HandleToken::new(raw) else {
+            return Ok(None);
+        };
+        let mut state = self.scope.state();
+        if state.handles().get(&self.scope.owner, token, kind).is_err() {
+            return Ok(None);
+        }
+        state
+            .release_handle(&self.scope.owner, token, kind)
+            .map_err(handle_error)?;
+        Ok(Some(token))
+    }
+}
+
+impl radio_audio::Host for Data {
+    fn register_radio_station(
+        &mut self,
+        spec: radio_audio::RadioStationSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let spec = phase4b::RadioStationSpec {
+            key: spec.key,
+            name: spec.name,
+            transmitter: spec.transmitter.map(|tx| phase4b::RadioTransmitter {
+                world_id: tx.world_id,
+                position: wit_vec3(tx.position),
+                radius: tx.radius,
+                static_falloff: tx.static_falloff,
+            }),
+            tracks: spec
+                .tracks
+                .into_iter()
+                .map(|t| phase4b::RadioTrack {
+                    id: t.id,
+                    asset: t.asset,
+                    title: t.title,
+                    artist: t.artist,
+                    duration_secs: t.duration_secs,
+                })
+                .collect(),
+            shuffle: spec.shuffle,
+            loop_playlist: spec.loop_playlist,
+            initial_enabled: spec.initial_enabled,
+        };
+        phase4b::validate_radio_station(&spec).map_err(invalid_arg)?;
+        let token = self.alloc_phase4b_handle(HandleKind::RadioStation, MAX_RADIO_STATIONS_PER_MOD)?;
+        let host = self.phase4b_host()?;
+        if let Err(err) = host.execute(Phase4bCommand::RegisterRadioStation {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::RadioStation);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn unregister_radio_station(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let Some(token) = self.release_phase4b_handle(handle, HandleKind::RadioStation)? else {
+            return Ok(false);
+        };
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::UnregisterRadioStation {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+
+    fn queue_radio_dj_line(
+        &mut self,
+        station: u64,
+        asset: String,
+        subtitle: Option<String>,
+        interrupt: bool,
+    ) -> Result<(), types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        phase4b::validate_dj_line(&asset, subtitle.as_deref()).map_err(invalid_arg)?;
+        let token = self.check_phase4b_handle(station, HandleKind::RadioStation)?;
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::QueueRadioDjLine {
+            owner: self.scope.owner.clone(),
+            station: token,
+            asset,
+            subtitle,
+            interrupt,
+        })
+        .map_err(failed)
+    }
+
+    fn set_music_stems(
+        &mut self,
+        spec: radio_audio::MusicStemsSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        let spec = phase4b::MusicStemsSpec {
+            key: spec.key,
+            stems: spec
+                .stems
+                .into_iter()
+                .map(|s| phase4b::MusicStem {
+                    name: s.name,
+                    asset: s.asset,
+                    weight: s.weight,
+                })
+                .collect(),
+            crossfade_ms: spec.crossfade_ms,
+            volume: spec.volume,
+        };
+        phase4b::validate_music_stems(&spec).map_err(invalid_arg)?;
+        let token = self.alloc_phase4b_handle(HandleKind::MusicStems, MAX_MUSIC_STEMS_PER_MOD)?;
+        let host = self.phase4b_host()?;
+        if let Err(err) = host.execute(Phase4bCommand::SetMusicStems {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::MusicStems);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn update_music_stem_weights(
+        &mut self,
+        handle: u64,
+        weights: Vec<(String, f32)>,
+        crossfade_ms: u32,
+    ) -> Result<(), types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        phase4b::validate_stem_weights(&weights, crossfade_ms).map_err(invalid_arg)?;
+        let token = self.check_phase4b_handle(handle, HandleKind::MusicStems)?;
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::UpdateMusicStemWeights {
+            owner: self.scope.owner.clone(),
+            token,
+            weights,
+            crossfade_ms,
+        })
+        .map_err(failed)
+    }
+
+    fn clear_music_stems(&mut self, handle: u64, fade_ms: u32) -> Result<bool, types::Error> {
+        self.v04_api("radio-audio")?;
+        self.permit_mutation("audio.radio")?;
+        if fade_ms > 30_000 {
+            return Err(invalid_arg("fade_ms must be <= 30000"));
+        }
+        let Some(token) = self.release_phase4b_handle(handle, HandleKind::MusicStems)? else {
+            return Ok(false);
+        };
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::ClearMusicStems {
+            owner: self.scope.owner.clone(),
+            token,
+            fade_ms,
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+}
+
+impl combat_vats::Host for Data {
+    fn register_vats_part(
+        &mut self,
+        target: combat_vats::VatsTarget,
+        spec: combat_vats::VatsPartSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_api("combat-vats")?;
+        self.permit_mutation("combat.vats")?;
+        let target = match target {
+            combat_vats::VatsTarget::ActorRef(r) => phase4b::VatsTarget::ActorRef(r),
+            combat_vats::VatsTarget::Vehicle(h) => {
+                let tok = self.check_phase4b_handle(h, HandleKind::Vehicle)?;
+                phase4b::VatsTarget::Vehicle(tok)
+            }
+            combat_vats::VatsTarget::Rig(h) => {
+                let tok = self.check_phase4b_handle(h, HandleKind::SkinnedRig)?;
+                phase4b::VatsTarget::Rig(tok)
+            }
+        };
+        let spec = phase4b::VatsPartSpec {
+            part_id: spec.part_id,
+            display_name: spec.display_name,
+            bone_or_node: spec.bone_or_node,
+            local_offset: wit_vec3(spec.local_offset),
+            hit_radius: spec.hit_radius,
+            hit_chance_mod: spec.hit_chance_mod,
+            damage_mult: spec.damage_mult,
+            max_hp: spec.max_hp,
+            destructible: spec.destructible,
+        };
+        phase4b::validate_vats_part(&spec).map_err(invalid_arg)?;
+        let token = self.alloc_phase4b_handle(HandleKind::VatsPart, MAX_VATS_PARTS_PER_MOD)?;
+        let host = self.phase4b_host()?;
+        if let Err(err) = host.execute(Phase4bCommand::RegisterVatsPart {
+            owner: self.scope.owner.clone(),
+            token,
+            target,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::VatsPart);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn unregister_vats_part(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("combat-vats")?;
+        self.permit_mutation("combat.vats")?;
+        let Some(token) = self.release_phase4b_handle(handle, HandleKind::VatsPart)? else {
+            return Ok(false);
+        };
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::UnregisterVatsPart {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+
+    fn get_vats_part_hp(&mut self, handle: u64) -> Result<f32, types::Error> {
+        self.v04_api("combat-vats")?;
+        self.permit("combat.vats")?;
+        let token = self.check_phase4b_handle(handle, HandleKind::VatsPart)?;
+        let host = self.phase4b_host()?;
+        host.get_vats_part_hp(&self.scope.owner, token)
+            .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "VATS part not found"))
+    }
+}
+
+impl camera_cinematic::Host for Data {
+    fn play_cutscene(&mut self, spec: camera_cinematic::CutsceneSpec) -> Result<u64, types::Error> {
+        self.v04_api("camera-cinematic")?;
+        self.permit_mutation("camera.cinematic")?;
+        let spec = phase4b::CutsceneSpec {
+            key: spec.key,
+            duration_secs: spec.duration_secs,
+            camera_track: spec
+                .camera_track
+                .into_iter()
+                .map(|kf| phase4b::CameraKeyframe {
+                    time_secs: kf.time_secs,
+                    position: wit_vec3(kf.position),
+                    look_at: wit_vec3(kf.look_at),
+                    fov_deg: kf.fov_deg,
+                    roll_deg: kf.roll_deg,
+                })
+                .collect(),
+            actor_cues: spec
+                .actor_cues
+                .into_iter()
+                .map(|c| phase4b::ActorCue {
+                    time_secs: c.time_secs,
+                    actor: c.actor,
+                    move_to: c.move_to.map(wit_vec3),
+                    anim_group: c.anim_group,
+                    look_at: c.look_at.map(wit_vec3),
+                })
+                .collect(),
+            subtitles: spec
+                .subtitles
+                .into_iter()
+                .map(|s| phase4b::SubtitleCue {
+                    time_secs: s.time_secs,
+                    duration_secs: s.duration_secs,
+                    speaker: s.speaker,
+                    text: s.text,
+                    voice_asset: s.voice_asset,
+                })
+                .collect(),
+            letterbox: spec.letterbox,
+            body_visibility: from_wit_body_visibility(spec.body_visibility),
+            skippable: spec.skippable,
+            lock_movement: spec.lock_movement,
+            priority: spec.priority,
+        };
+        phase4b::validate_cutscene(&spec).map_err(invalid_arg)?;
+        let token = self.alloc_phase4b_handle(HandleKind::Cutscene, MAX_CUTSCENES_PER_MOD)?;
+        let host = self.phase4b_host()?;
+        if let Err(err) = host.execute(Phase4bCommand::PlayCutscene {
+            owner: self.scope.owner.clone(),
+            token,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::Cutscene);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn stop_cutscene(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("camera-cinematic")?;
+        self.permit_mutation("camera.cinematic")?;
+        let Some(token) = self.release_phase4b_handle(handle, HandleKind::Cutscene)? else {
+            return Ok(false);
+        };
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::StopCutscene {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+
+    fn cutscene_status(
+        &mut self,
+        handle: u64,
+    ) -> Result<camera_cinematic::CutsceneState, types::Error> {
+        self.v04_api("camera-cinematic")?;
+        self.permit("camera.cinematic")?;
+        let token = self.check_phase4b_handle(handle, HandleKind::Cutscene)?;
+        let host = self.phase4b_host()?;
+        host.cutscene_status(&self.scope.owner, token)
+            .map(to_wit_cutscene_state)
+            .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "cutscene not found"))
+    }
+}
+
+impl world_destruct::Host for Data {
+    fn register_destructible(
+        &mut self,
+        target: world_destruct::DestructTarget,
+        spec: world_destruct::DestructibleSpec,
+    ) -> Result<u64, types::Error> {
+        self.v04_api("world-destruct")?;
+        self.permit_mutation("world.destruct")?;
+        let target = match target {
+            world_destruct::DestructTarget::WorldRef(r) => phase4b::DestructTarget::WorldRef(r),
+            world_destruct::DestructTarget::PropHandle(h) => {
+                let tok = self.check_phase4b_handle(h, HandleKind::MeshInstance)?;
+                phase4b::DestructTarget::PropHandle(tok)
+            }
+        };
+        let spec = phase4b::DestructibleSpec {
+            max_hp: spec.max_hp,
+            stages: spec
+                .stages
+                .into_iter()
+                .map(|s| phase4b::FractureStage {
+                    hp_threshold: s.hp_threshold,
+                    replacement_asset: s.replacement_asset,
+                    sound_asset: s.sound_asset,
+                    vfx_id: s.vfx_id,
+                })
+                .collect(),
+            debris: spec.debris.map(|d| phase4b::DebrisSpec {
+                chunk_count: d.chunk_count,
+                chunk_asset: d.chunk_asset,
+                impulse_scale: d.impulse_scale,
+                lifetime_secs: d.lifetime_secs,
+            }),
+            invalidate_navmesh: spec.invalidate_navmesh,
+            disable_collision_on_breach: spec.disable_collision_on_breach,
+        };
+        phase4b::validate_destructible(&spec).map_err(invalid_arg)?;
+        let token = self.alloc_phase4b_handle(HandleKind::Destructible, MAX_DESTRUCTIBLES_PER_MOD)?;
+        let host = self.phase4b_host()?;
+        if let Err(err) = host.execute(Phase4bCommand::RegisterDestructible {
+            owner: self.scope.owner.clone(),
+            token,
+            target,
+            spec,
+        }) {
+            let _ = self.release_phase4b_handle(token.get(), HandleKind::Destructible);
+            return Err(failed(err));
+        }
+        Ok(token.get())
+    }
+
+    fn unregister_destructible(&mut self, handle: u64) -> Result<bool, types::Error> {
+        self.v04_api("world-destruct")?;
+        self.permit_mutation("world.destruct")?;
+        let Some(token) = self.release_phase4b_handle(handle, HandleKind::Destructible)? else {
+            return Ok(false);
+        };
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::UnregisterDestructible {
+            owner: self.scope.owner.clone(),
+            token,
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+
+    fn fracture_prop(
+        &mut self,
+        handle: u64,
+        impact_point: types::Vec3,
+        impulse: types::Vec3,
+        damage: f32,
+    ) -> Result<bool, types::Error> {
+        self.v04_api("world-destruct")?;
+        self.permit_mutation("world.destruct")?;
+        let impact_point = wit_vec3(impact_point);
+        let impulse = wit_vec3(impulse);
+        phase4b::validate_fracture_impulse(impact_point, impulse, damage).map_err(invalid_arg)?;
+        let token = self.check_phase4b_handle(handle, HandleKind::Destructible)?;
+        let host = self.phase4b_host()?;
+        host.execute(Phase4bCommand::FractureProp {
+            owner: self.scope.owner.clone(),
+            token,
+            impact_point,
+            impulse,
+            damage,
+        })
+        .map_err(failed)?;
+        Ok(true)
+    }
+
+    fn get_destructible_hp(&mut self, handle: u64) -> Result<f32, types::Error> {
+        self.v04_api("world-destruct")?;
+        self.permit("world.destruct")?;
+        let token = self.check_phase4b_handle(handle, HandleKind::Destructible)?;
+        let host = self.phase4b_host()?;
+        host.get_destructible_hp(&self.scope.owner, token)
+            .ok_or_else(|| gameplay::error(ErrorCode::NotFound, "destructible not found"))
+    }
+}
+
+impl events_v04::Host for Data {
+    fn subscribe_v04(&mut self, kind: events_v04::EventV04Kind) {
+        if self.api < crate::ApiVersion::V04 || !self.permissions.contains("events") {
+            return;
+        }
+        self.extensions.events_v04_mask |= from_wit_event_kind_v04(kind).bit();
+    }
+
+    fn unsubscribe_v04(&mut self, kind: events_v04::EventV04Kind) {
+        if self.api < crate::ApiVersion::V04 || !self.permissions.contains("events") {
+            return;
+        }
+        self.extensions.events_v04_mask &= !from_wit_event_kind_v04(kind).bit();
+    }
 }
 
 #[cfg(test)]

@@ -380,7 +380,6 @@ enum CompanionStage {
     },
     FollowOnFoot {
         vehicle_id: u32,
-        reason: &'static str,
         pos: [f32; 3],
         heading: f32,
     },
@@ -508,7 +507,8 @@ impl VehiclePassengersState {
         self.seats = next;
     }
 
-    /// Return the current seat table (for tests and diagnostics).
+    /// Return the current seat table (for tests).
+    #[cfg(test)]
     pub fn seat_assignments(&self) -> &BTreeMap<(u32, usize), VehicleOccupant> {
         &self.seats
     }
@@ -1888,7 +1888,6 @@ fn drive_companions(
                             name,
                             stage: CompanionStage::FollowOnFoot {
                                 vehicle_id: vid,
-                                reason: "no free seat",
                                 pos,
                                 heading,
                             },
@@ -1904,7 +1903,6 @@ fn drive_companions(
                         name,
                         stage: CompanionStage::FollowOnFoot {
                             vehicle_id: vid,
-                            reason,
                             pos,
                             heading,
                         },

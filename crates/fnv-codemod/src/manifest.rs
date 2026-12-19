@@ -311,12 +311,20 @@ impl Manifest {
                 );
             }
             Runtime::ScriptHost | Runtime::Luau => {
-                // The bundled script hosts link the 0.3 worlds; the 0.4 motion
-                // tier is for compiled components (code-mods-0.4-animation.md §5).
-                ensure!(
-                    api < ApiVersion::V04,
-                    "api = \"0.4\" requires a compiled component; script runtimes support up to \"0.3.1\""
-                );
+                // The 0.4 motion tier requires a compiled Wasm component
+                // (code-mods-0.4-animation.md §5); all non-motion 0.4 pillars
+                // (radio, VATS/cinematics, destructibles, procedural, world)
+                // are available to Luau script mods.
+                for permission in manifest
+                    .permissions
+                    .iter()
+                    .chain(&manifest.script_permissions)
+                {
+                    ensure!(
+                        !crate::capabilities::is_motion_tier_token(permission),
+                        "motion-tier permission {permission:?} requires runtime = \"wasm\" (compiled component)"
+                    );
+                }
                 ensure!(
                     manifest.component.is_empty(),
                     "script runtimes use a bundled script host component"

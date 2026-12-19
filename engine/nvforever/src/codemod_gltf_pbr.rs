@@ -64,6 +64,7 @@ impl CodemodPbrUniform {
 }
 
 /// Exact IEC 61966-2-1 sRGB-to-linear transfer function matching `codemod_pbr.wesl`.
+#[cfg(test)]
 #[inline]
 pub fn srgb_to_linear_channel(u: f32) -> f32 {
     let c = u.clamp(0.0, 1.0);
@@ -76,6 +77,7 @@ pub fn srgb_to_linear_channel(u: f32) -> f32 {
 
 /// Pure-Rust CPU mirror of the `codemod_pbr.wesl` vehicle paint sRGB math (`bake.py` formula):
 /// `col = K + W * clamp(shade * rgb, 0, 255)` with `shade = (mrs_alpha / 255) * 1.45`.
+#[cfg(test)]
 pub fn eval_vehicle_paint_srgb(kw_rgba: [u8; 4], mrs_alpha: u8, paint_rgb: [u8; 3]) -> [f32; 3] {
     let w = kw_rgba[3] as f32 / 255.0;
     let shade = (mrs_alpha as f32 / 255.0) * 1.45;
@@ -89,6 +91,7 @@ pub fn eval_vehicle_paint_srgb(kw_rgba: [u8; 4], mrs_alpha: u8, paint_rgb: [u8; 
 
 /// Pure-Rust CPU mirror of `codemod_pbr.wesl`'s final painted linear RGB base color
 /// (`srgb_to_linear(srgb / 255) * base_factor`).
+#[cfg(test)]
 pub fn eval_vehicle_paint_linear(
     kw_rgba: [u8; 4],
     mrs_alpha: u8,

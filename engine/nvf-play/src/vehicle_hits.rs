@@ -626,6 +626,21 @@ type HitCombatIo<'w> = (
     Option<ResMut<'w, Dismemberment>>,
 );
 
+/// The clock, combat settings and hit bookkeeping the vehicle-hit system reads and keeps.
+type HitBookkeeping<'w> = (
+    Res<'w, Time>,
+    Res<'w, Combat>,
+    ResMut<'w, VehicleHitState>,
+    ResMut<'w, VehicleHitQueue>,
+);
+
+/// The physics, simulation and script state the vehicle-hit system works against.
+type HitWorld<'w> = (
+    Option<ResMut<'w, PhysState>>,
+    ResMut<'w, SimState>,
+    Option<ResMut<'w, ScriptState>>,
+);
+
 type HitMessages<'w> = (
     MessageWriter<'w, ActorHit>,
     MessageWriter<'w, ActorPush>,
@@ -637,16 +652,10 @@ type HitMessages<'w> = (
 ///
 /// Runs inside [`crate::combat::CombatSteps`] right before [`crate::dismember::resolve`]
 /// so any gore / dismemberment checks queued here resolve in the same frame.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_vehicle_hits(
-    time: Res<Time>,
-    combat: Res<Combat>,
-    mut state: ResMut<VehicleHitState>,
-    mut queue: ResMut<VehicleHitQueue>,
-    mut phys: Option<ResMut<PhysState>>,
+    (time, combat, mut state, mut queue): HitBookkeeping,
+    (mut phys, mut sim, mut script): HitWorld,
     (p2d, p2c, mut ride): VehicleSources,
-    mut sim: ResMut<SimState>,
-    mut script: Option<ResMut<ScriptState>>,
     (mut stats, mut feedback, mut hud, parts, mut dm): HitCombatIo,
     (mut actor_hits, mut actor_pushes, mut knockbacks, mut forced): HitMessages,
 ) {

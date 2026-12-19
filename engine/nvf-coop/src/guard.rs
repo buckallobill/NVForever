@@ -730,7 +730,7 @@ mod tests {
     }
 
     fn state(s: PlayerState) -> Msg {
-        Msg::State { id: 1, seq: 1, state: s }
+        Msg::State { id: 1, seq: 1, state: Box::new(s) }
     }
 
     /// Guest 1's message, from its address.

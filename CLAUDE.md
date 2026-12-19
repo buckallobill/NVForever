@@ -195,6 +195,46 @@ without `--data` that must start like a player's sets `NVF_REPORTS=0`.
 - Comment on the issue that a pull request is under way (link it). Leaving work
   unfinished: say so in the draft's description and on the issue, or close it.
 
+## Graphics board (rendering and graphics options)
+
+Who does what on the graphics work is on one GitHub Project, for people and sessions alike:
+https://github.com/users/LootJunkieAzza/projects/2. A card is an issue; the order of the work is
+in #6214. The rules of "Claiming work" above stay: **the comment on the issue is the
+claim**, the board only shows it, and a card can lag behind.
+
+- **Idea or Ready:** a new idea is an issue first, then a card. `Ready` means that the issue
+  says what done looks like and nothing has to happen first. Anything else is `Idea`, with
+  **Waits on** filled in. Whoever adds the missing details moves the card to `Ready`.
+- **What needs a yes first:** a change to a default, or to the picture with every option
+  off. It stays in `Idea` until the maintainer (LootJunkieAzza) says yes on the issue. A bug
+  fix, a speed-up that leaves the picture as it is, or a new option that is off by default
+  needs none; anyone may object on the issue. "Settings rows" below still applies.
+- **Picking work:** read the board once (the first command; no polling, see "GitHub API"
+  below). Look at what is in progress or in review in the same **Area** too: it often changes
+  the same files. Then read the issue's comments and look for an open pull request, as
+  "Claiming work" says: a claimed card may still stand in `Ready`.
+- **Taking a card:** comment on the issue, read its comments once more, and stop if an
+  earlier one claims it. Then move the card to `In progress`.
+- **Moving it on:** `In review` when the pull request is marked ready, `Done` when the issue
+  closes. Stopping: say so on the issue and move the card back to `Ready`.
+- A pull request that is one part of a bigger issue (`Part of #n`) gets a card of its own.
+  One that closes its issue does not.
+- **No write access, or `gh` without the `project` scope?** The comment and the draft pull
+  request are enough: say in the comment that the card needs moving, and don't retry. Only
+  the user adds the scope (`gh auth refresh -h github.com -s project`).
+
+```
+# the whole board but Done, in one call: column, area, number, title, what it waits on
+gh project item-list 2 --owner LootJunkieAzza --limit 400 --query '-status:Done -label:"human contributor"' --format json --jq '.items[] | [.status, .area, .content.number, .title, .["waits on"]] | @tsv'
+# the card of an issue: prints its id, and adds the card if there is none (then set its column)
+gh project item-add 2 --owner LootJunkieAzza --url <issue URL> --format json --jq .id
+# move it
+gh project item-edit --id <card id> --project-id PVT_kwHODhU_8c4BwL5u --field-id PVTSSF_lAHODhU_8c4BwL5uzhuJMbM --single-select-option-id <column>
+# columns: Idea a4f6a4e9, Ready 78d3b388, In progress 2682441c, In review aea578cb, Done 44fe20af
+# say what it waits on
+gh project item-edit --id <card id> --project-id PVT_kwHODhU_8c4BwL5u --field-id PVTF_lAHODhU_8c4BwL5uzhuJMcE --text "<text>"
+```
+
 ## Settings rows: keep the page's system
 
 Adding or changing a row of the settings page (the pause menu's Settings): follow

@@ -836,7 +836,7 @@ pub struct Game<'w> {
     world: Option<Res<'w, PlayWorld>>,
     location: Option<Res<'w, Location>>,
     player: Option<Res<'w, Player>>,
-    radio: Option<Res<'w, Radio>>,
+    radio: Option<ResMut<'w, Radio>>,
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
@@ -1076,6 +1076,8 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.popup = None;
         st.travel_marker = None;
         st.press = None;
+        st.drag_from = None;
+        st.map_click = None;
     }
     if !st.was_open {
         st.was_open = true;
@@ -1291,6 +1293,14 @@ impl DataState {
     pub(crate) fn publish_map(&mut self, tab: usize, window: Rect, hints: Vec<Rect>) {
         self.map_window = Some((tab, window));
         self.button_rects = (tab, hints);
+    }
+
+    /// Cancel any in-flight map press, drag, or deferred map click after a UI tile control
+    /// (such as a tab button in `MM_Tabline` or a hint button) consumed the pointer click [design].
+    pub(crate) fn cancel_map_click(&mut self) {
+        self.press = None;
+        self.drag_from = None;
+        self.map_click = None;
     }
 
     /// The map on tab `tab` drawn from the file in another window than the one it was gathered in
@@ -1903,8 +1913,21 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                 (b, s.and_then(|s| s.name.clone().or_else(|| s.edid.clone())).unwrap_or_else(|| FormId(b).to_string()))
             })
             .collect();
+        for cm in &radio.codemod_stations {
+            if let Some(id) = radio.codemod_station_id(cm.handle) {
+                out.stations.push((id, cm.name.clone()));
+            }
+        }
         let p = &g.radio.pipboy;
-        out.playing = p.station.filter(|_| p.on).and_then(|s| places.sites.get(&s.0)).map(|s| s.base);
+        out.playing = radio
+            .tuned_codemod_station
+            .and_then(|h| radio.codemod_station_id(h))
+            .or_else(|| {
+                p.station
+                    .filter(|_| p.on)
+                    .and_then(|s| places.sites.get(&s.0))
+                    .map(|s| s.base)
+            });
     }
     out
 }
@@ -2307,7 +2330,24 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             }
         }
         RADIO => {
-            let (Some((base, name)), Some(places)) = (l.stations.get(i), game.places.as_ref()) else { return };
+            let Some((base, name)) = l.stations.get(i) else { return };
+            if let Some(radio) = game.radio.as_deref_mut() {
+                if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
+                    if l.playing == Some(*base) {
+                        radio.tune_codemod_station(None);
+                        info!("pipboy data: codemod radio off");
+                    } else {
+                        radio.tune_codemod_station(Some(cm_handle));
+                        if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
+                            rt.game.radio.pipboy.on = false;
+                        }
+                        info!("pipboy data: codemod radio tuned to {name}");
+                    }
+                    return;
+                }
+                radio.tune_codemod_station(None);
+            }
+            let Some(places) = game.places.as_ref() else { return };
             let Some(&station) = places.station_ref.get(base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;
@@ -6113,6 +6153,40 @@ mod tests {
             mouse(&mut w, false);
             page_frame(&mut w, tiles);
             assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: the hint's click");
+            // A drag starting inside an excluded tab/hint rect does not pan the map either.
+            let centre_before_excluded = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: excluded control drag asks nothing");
+            assert_eq!(st.centre[WORLD], centre_before_excluded, "tiles {tiles}: excluded control suppresses map drag");
+            // A drag starting outside excluded button/tab bounds still pans the map cleanly.
+            let open_spot = at + Vec2::new(80.0, 0.0);
+            assert!(!hint.contains(open_spot));
+            w.resource_mut::<PipBoyScreen>().pointer = Some(open_spot);
+            let centre_before_open = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(open_spot + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: open canvas drag asks nothing");
+            assert_ne!(st.centre[WORLD], centre_before_open, "tiles {tiles}: open canvas drag outside button/tab bounds still pans");
+            // Cancelling a map click after a UI tile control consumes it clears press/drag/click.
+            {
+                let mut st = w.resource_mut::<DataState>();
+                st.press = Some((at, 0.0));
+                st.drag_from = Some(at);
+                st.map_click = Some(WORLD);
+                st.cancel_map_click();
+                assert_eq!((st.press, st.drag_from, st.map_click), (None, None, None));
+            }
         }
     }
 

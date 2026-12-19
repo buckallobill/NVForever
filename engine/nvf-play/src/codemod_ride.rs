@@ -269,7 +269,7 @@ fn collect_mesh_triangles(mesh: &Mesh, local_to_bike_m: Affine3A, out: &mut Vec<
     };
     match mesh.indices() {
         Some(Indices::U32(indices)) => {
-            for tri in indices.chunks_exact(3) {
+            for tri in indices.as_chunks::<3>().0 {
                 if let (Some(a), Some(b), Some(c)) = (
                     xform(tri[0] as usize),
                     xform(tri[1] as usize),
@@ -280,7 +280,7 @@ fn collect_mesh_triangles(mesh: &Mesh, local_to_bike_m: Affine3A, out: &mut Vec<
             }
         }
         Some(Indices::U16(indices)) => {
-            for tri in indices.chunks_exact(3) {
+            for tri in indices.as_chunks::<3>().0 {
                 if let (Some(a), Some(b), Some(c)) = (
                     xform(tri[0] as usize),
                     xform(tri[1] as usize),
@@ -380,13 +380,13 @@ impl BikeSurface {
                     .clamp(0, (Self::Y_BANDS - 1) as isize) as usize;
                 let mut ybuf_a = [Vec3::ZERO; MAX_CLIP_POLY];
                 let mut ybuf_b = [Vec3::ZERO; MAX_CLIP_POLY];
-                for j in j0..=j1 {
+                for (j, band) in band_half_width[i].iter_mut().enumerate().take(j1 + 1).skip(j0) {
                     let by0 = y_min + j as f32 * y_step - 1e-5;
                     let by1 = y_min + (j + 1) as f32 * y_step + 1e-5;
                     let yn = clip_poly(slice_poly, &mut ybuf_a, |p| p.y - by0);
                     let yn = clip_poly(&ybuf_a[..yn], &mut ybuf_b, |p| by1 - p.y);
                     for &p in &ybuf_b[..yn] {
-                        band_half_width[i][j] = band_half_width[i][j].max(p.z.abs());
+                        *band = band.max(p.z.abs());
                     }
                 }
 
@@ -478,11 +478,7 @@ impl BikeSurface {
         let j1 = (((hi_y - self.y_min) / self.y_step).floor() as isize)
             .clamp(0, (Self::Y_BANDS - 1) as isize) as usize;
         let slice_hw = |i: usize| -> f32 {
-            let mut m = 0.0_f32;
-            for j in j0..=j1 {
-                m = m.max(self.band_half_width[i][j]);
-            }
-            m
+            self.band_half_width[i][j0..=j1].iter().fold(0.0_f32, |m, &w| m.max(w))
         };
         let f = (x - (self.x_min + 0.5 * self.x_step)) / self.x_step;
         if f <= 0.0 {
@@ -1546,6 +1542,7 @@ fn next_speed_scaled(
     (v + a * dt).clamp(0.0, top)
 }
 
+#[cfg(test)]
 fn next_speed(v: f32, gas: f32, brake: f32, reversing: bool, top: f32, dt: f32) -> f32 {
     next_speed_scaled(v, gas, brake, reversing, top, 1.0, dt)
 }
@@ -1670,6 +1667,7 @@ struct Bank {
 }
 
 impl Bank {
+    #[cfg(test)]
     fn steer(&mut self, direct: f32, v: f32, gravity: f32, dt: f32) -> f32 {
         self.steer_with_limit(direct, v, gravity, BANK_LIMIT, dt)
     }
@@ -1705,35 +1703,13 @@ impl Bank {
         direct + blend * (g * self.angle.tan() / v.max(1.0) - direct)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn integrate(
-        &mut self,
-        gravity: f32,
-        pos: &mut Vec3,
-        yaw: &mut f32,
-        speed: &mut f32,
-        controls: RideControls,
-        reversing: bool,
-        up: bool,
-        top: f32,
-        dt: f32,
-    ) {
-        self.integrate_scaled(gravity, pos, yaw, speed, controls, reversing, up, top, 1.0, dt);
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn integrate_scaled(
         &mut self,
         gravity: f32,
         pos: &mut Vec3,
         yaw: &mut f32,
         speed: &mut f32,
-        controls: RideControls,
-        reversing: bool,
-        up: bool,
-        top: f32,
-        accel_mult: f32,
-        dt: f32,
+        RideStep { controls, reversing, up, top, accel_mult, dt }: RideStep,
     ) {
         let dt = dt.clamp(0.0, MAX_DT);
         let walking =
@@ -1753,6 +1729,31 @@ impl Bank {
         *yaw += self.steer_with_limit(steer_input * rate, *speed, gravity, lean_limit, dt) * dt;
         let (s, c) = yaw.sin_cos();
         *pos += Vec3::new(c, s, 0.0) * (*speed * dt);
+    }
+}
+
+/// The per-tick inputs for one step of the bike's speed, turn and lean integration.
+#[derive(Clone, Copy)]
+struct RideStep {
+    /// Rider input for this tick.
+    controls: RideControls,
+    /// Whether the bike is in reverse.
+    reversing: bool,
+    /// Whether the front wheel is up (a wheelie).
+    up: bool,
+    /// Top speed in game units a second.
+    top: f32,
+    /// Engine upgrade multiplier on acceleration (1.0 for stock).
+    accel_mult: f32,
+    /// Time step in seconds.
+    dt: f32,
+}
+
+#[cfg(test)]
+impl RideStep {
+    /// A stock-engine step (no acceleration scaling).
+    fn new(controls: RideControls, reversing: bool, up: bool, top: f32, dt: f32) -> Self {
+        Self { controls, reversing, up, top, accel_mult: 1.0, dt }
     }
 }
 
@@ -2981,29 +2982,30 @@ fn rebound(velocity: Vec3, normal: [f32; 3]) -> Vec3 {
     (velocity - incoming) * SLIDE_RETENTION - incoming * RESTITUTION
 }
 
+/// Test helper: [`constrain_with_pillion`] with no pillion rider.
+/// `from` is the previous tick's `(position, yaw)`.
+#[cfg(test)]
 fn constrain(
     phys: &mut PhysState,
-    start: Vec3,
-    old: f32,
+    from: (Vec3, f32),
     pos: &mut Vec3,
     yaw: &mut f32,
     speed: &mut f32,
     bike: Option<u32>,
     slip: &mut f32,
 ) -> Sweep {
-    constrain_with_pillion(phys, start, old, pos, yaw, speed, bike, None, slip)
+    constrain_with_pillion(phys, from, pos, yaw, speed, [bike, None], slip)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Sweep the bike from `from` (the previous tick's `(position, yaw)`) to `pos`/`yaw`.
+/// `exclude` is `[bike chassis, pillion occupant]`, both ignored by the sweep.
 fn constrain_with_pillion(
     phys: &mut PhysState,
-    start: Vec3,
-    old: f32,
+    (start, old): (Vec3, f32),
     pos: &mut Vec3,
     yaw: &mut f32,
     speed: &mut f32,
-    bike: Option<u32>,
-    pillion: Option<u32>,
+    [bike, pillion]: [Option<u32>; 2],
     slip: &mut f32,
 ) -> Sweep {
     // Leave the step clearance out of the sweep only. The parked box reaches the floor.
@@ -3544,13 +3546,22 @@ fn sweep_downed_compound(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where and how a downed bike lay at the start of a slide step.
+#[derive(Clone, Copy)]
+struct DownedPose {
+    /// Position at the start of the step (game units).
+    pos: Vec3,
+    /// Heading in radians.
+    yaw: f32,
+    /// Nose-up pitch in radians.
+    pitch: f32,
+    /// Side lean in radians.
+    lean: f32,
+}
+
 fn constrain_downed_slide(
     phys: &mut PhysState,
-    start: Vec3,
-    yaw: f32,
-    pitch: f32,
-    lean: f32,
+    DownedPose { pos: start, yaw, pitch, lean }: DownedPose,
     pos: &mut Vec3,
     speed: &mut f32,
     slip: &mut f32,
@@ -3760,21 +3771,40 @@ fn log_crash_separation(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The bike's motion just before a crash, taken before the crash resets it.
+struct CrashSnapshot {
+    /// Heading in radians.
+    yaw: f32,
+    /// Signed forward speed in game units a second.
+    speed: f32,
+    /// Linear velocity in game units a second.
+    linvel: Vec3,
+    /// Angular velocity in radians a second.
+    angvel: Vec3,
+    /// Side lean in radians when the crash began.
+    start_lean: f32,
+    /// Speed lost in the crash (game units a second).
+    lost: f32,
+    /// What caused the crash.
+    kind: CrashKind,
+}
+
 fn crash_mounted(
     ride: &mut RideToggle,
     seat: &mut PlayerSeat,
-    mut player: Option<&mut Player>,
-    mut phys: Option<&mut PhysState>,
-    mut script: Option<&mut ScriptState>,
-    mut fell: Option<&mut Messages<Fell>>,
-    pre_yaw: f32,
-    pre_speed: f32,
-    pre_linvel: Vec3,
-    pre_angvel: Vec3,
-    start_lean: f32,
-    lost: f32,
-    crash_kind: CrashKind,
+    player: Option<&mut Player>,
+    phys: Option<&mut PhysState>,
+    script: Option<&mut ScriptState>,
+    fell: Option<&mut Messages<Fell>>,
+    CrashSnapshot {
+        yaw: pre_yaw,
+        speed: pre_speed,
+        linvel: pre_linvel,
+        angvel: pre_angvel,
+        start_lean,
+        lost,
+        kind: crash_kind,
+    }: CrashSnapshot,
 ) -> Option<(Entity, Quat)> {
     let m = ride.mounted.take()?;
     let forward = Quat::from_rotation_z(pre_yaw) * Vec3::X;
@@ -3806,7 +3836,7 @@ fn crash_mounted(
         kinematics.throw_vel.x, kinematics.throw_vel.y, kinematics.throw_vel.z
     );
     let chassis_id = ride.chassis.get(&m.root).copied();
-    if let Some(p) = phys.as_deref_mut() {
+    if let Some(p) = phys {
         if let Some(c) = p.player.as_mut() {
             c.carrier = None;
         }
@@ -3814,7 +3844,7 @@ fn crash_mounted(
             p.world.clear_ref_passes_ragdoll(id);
         }
     }
-    if let Some(player) = player.as_deref_mut() {
+    if let Some(player) = player {
         player.body_eye = None;
         if !seat.moved_away && seat.hold.is_some() && seat.on.is_none() {
             player.pitch = m.previous_pitch;
@@ -3829,7 +3859,6 @@ fn crash_mounted(
     }
     let throw = kinematics.throw_vel.to_array();
     let knocked = script
-        .as_deref_mut()
         .and_then(|s| s.rt.as_mut())
         .is_some_and(|rt| rt.game.knock_down(FormId::PLAYER_REF, None, throw));
     if knocked {
@@ -3852,7 +3881,7 @@ fn crash_mounted(
     }
     let height = crash_fall_height(lost);
     if height > 0.0 {
-        if let Some(fell) = fell.as_deref_mut() {
+        if let Some(fell) = fell {
             fell.write(Fell {
                 actor: FormId::PLAYER_REF,
                 height,
@@ -3918,13 +3947,15 @@ fn knock_mounted(ride: &mut RideToggle, rider: &mut Rider, knock: RideKnock) -> 
         rider.phys.as_deref_mut(),
         rider.script.as_deref_mut(),
         rider.fell.as_deref_mut(),
-        pre_yaw,
-        pre_speed,
-        pre_linvel,
-        pre_angvel,
-        start_lean,
-        lost,
-        CrashKind::Knock(knock),
+        CrashSnapshot {
+            yaw: pre_yaw,
+            speed: pre_speed,
+            linvel: pre_linvel,
+            angvel: pre_angvel,
+            start_lean,
+            lost,
+            kind: CrashKind::Knock(knock),
+        },
     ) {
         rider.commands.queue(move |world: &mut World| {
             if let Some(mut tf) = world.get_mut::<Transform>(node) {
@@ -4016,10 +4047,7 @@ fn step_downed(
             if bike.speed != 0.0 {
                 constrain_downed_slide(
                     p,
-                    start,
-                    bike.yaw,
-                    pitch,
-                    prev_lean,
+                    DownedPose { pos: start, yaw: bike.yaw, pitch, lean: prev_lean },
                     &mut bike.pos,
                     &mut bike.speed,
                     &mut bike.slip,
@@ -4079,7 +4107,23 @@ fn step_downed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The optional world resources the `drive` system reads and writes.
+#[derive(bevy::ecs::system::SystemParam)]
+struct DriveWorld<'w> {
+    /// Upgrade data for the bike being ridden.
+    custom: Option<Res<'w, crate::vehicle_custom::VehicleCustomState>>,
+    /// Physics world for sweeps and ground probes.
+    phys: Option<ResMut<'w, PhysState>>,
+    /// The player, moved with the bike.
+    player: Option<ResMut<'w, Player>>,
+    /// Script state used when the rider is thrown.
+    script: Option<ResMut<'w, ScriptState>>,
+    /// Fall messages sent when the rider is thrown.
+    fell: Option<ResMut<'w, Messages<Fell>>>,
+    /// Queue of vehicle-hits-actor events.
+    vehicle_hits: Option<ResMut<'w, crate::vehicle_hits::VehicleHitQueue>>,
+}
+
 fn drive(
     time: Res<Time<Fixed>>,
     mut ride: ResMut<RideToggle>,
@@ -4087,13 +4131,16 @@ fn drive(
     mut roots: Query<&mut Transform, With<RideMesh>>,
     mut bars: Query<&mut Transform, Without<RideMesh>>,
     handle_tokens: Query<&crate::vehicle_custom::VehicleHandleToken>,
-    custom: Option<Res<crate::vehicle_custom::VehicleCustomState>>,
-    mut phys: Option<ResMut<PhysState>>,
-    mut player: Option<ResMut<Player>>,
-    mut script: Option<ResMut<ScriptState>>,
-    mut fell: Option<ResMut<Messages<Fell>>>,
-    mut vehicle_hits: Option<ResMut<crate::vehicle_hits::VehicleHitQueue>>,
+    world: DriveWorld,
 ) {
+    let DriveWorld {
+        custom,
+        mut phys,
+        mut player,
+        mut script,
+        mut fell,
+        mut vehicle_hits,
+    } = world;
     let base_top = ride.speed_limit.unwrap_or(DEFAULT_TOP_SPEED);
     let (engine_stage, armor_tier) = ride
         .mounted
@@ -4186,12 +4233,14 @@ fn drive(
                 &mut m.pos,
                 &mut m.yaw,
                 &mut m.speed,
-                drive_controls,
-                reversing,
-                is_up,
-                top,
-                accel_mult,
-                dt,
+                RideStep {
+                    controls: drive_controls,
+                    reversing,
+                    up: is_up,
+                    top,
+                    accel_mult,
+                    dt,
+                },
             );
             // Rear-wheel handbrake slide: moderate rear braking, yaw kick for sharp turns,
             // rear slip angle sliding out smoothly (no low-speed crash).
@@ -4230,13 +4279,11 @@ fn drive(
             let incoming = m.speed.abs();
             m.sweep = constrain_with_pillion(
                 p,
-                start,
-                old,
+                (start, old),
                 &mut m.pos,
                 &mut m.yaw,
                 &mut m.speed,
-                bike,
-                pillion_occ,
+                [bike, pillion_occ],
                 &mut m.slip,
             );
             // Sweep the motorcycle hull against NPCs/creatures along the step (excluding rider).
@@ -4251,9 +4298,7 @@ fn drive(
                         (start + z_off).to_array(),
                         (m.pos + z_off).to_array(),
                         [m.yaw.cos(), m.yaw.sin()],
-                        half_f,
-                        half_r,
-                        half_u,
+                        [half_f, half_r, half_u],
                         Some(fnv_sim::FormId::PLAYER_REF.0),
                     );
                     let vel_mps = (pre_linvel / crate::vehicle_hits::UNITS_PER_METRE).to_array();
@@ -4492,15 +4537,15 @@ fn drive(
             m.pose.heading = (FRAC_PI_2 - m.yaw).rem_euclid(std::f32::consts::TAU);
             m.pose.pitch = m.suspension.pitch;
             m.pose.bike_frame = bike_frame_from_rotation(root.rotation);
-            Some((
-                pre_yaw,
-                pre_speed,
-                pre_linvel,
-                pre_angvel,
+            Some(CrashSnapshot {
+                yaw: pre_yaw,
+                speed: pre_speed,
+                linvel: pre_linvel,
+                angvel: pre_angvel,
                 start_lean,
                 lost,
-                crash_kind,
-            ))
+                kind: crash_kind,
+            })
         } else {
             if m.suspension.airborne() {
                 m.stunt_log_timer += dt;
@@ -4640,9 +4685,7 @@ fn drive(
             None
         }
     };
-    if let Some((pre_yaw, pre_speed, pre_linvel, pre_angvel, start_lean, lost, crash_kind)) =
-        crash_payload
-    {
+    if let Some(snapshot) = crash_payload {
         if let Some((node, rest)) = crash_mounted(
             &mut ride,
             &mut seat,
@@ -4650,13 +4693,7 @@ fn drive(
             phys.as_deref_mut(),
             script.as_deref_mut(),
             fell.as_deref_mut(),
-            pre_yaw,
-            pre_speed,
-            pre_linvel,
-            pre_angvel,
-            start_lean,
-            lost,
-            crash_kind,
+            snapshot,
         ) {
             if let Ok(mut tf) = bars.get_mut(node) {
                 tf.rotation = rest;
@@ -5464,13 +5501,15 @@ fn bike_command(
                 rider.phys.as_deref_mut(),
                 rider.script.as_deref_mut(),
                 rider.fell.as_deref_mut(),
-                pre_yaw,
-                pre_speed,
-                pre_linvel,
-                pre_angvel,
-                start_lean,
-                lost,
-                CrashKind::Impact,
+                CrashSnapshot {
+                    yaw: pre_yaw,
+                    speed: pre_speed,
+                    linvel: pre_linvel,
+                    angvel: pre_angvel,
+                    start_lean,
+                    lost,
+                    kind: CrashKind::Impact,
+                },
             ) {
                 rider.commands.queue(move |world: &mut World| {
                     if let Some(mut tf) = world.get_mut::<Transform>(node) {
@@ -6192,7 +6231,13 @@ mod tests {
             let mut pos = start + Vec3::X * 35.0;
             let (mut yaw, mut speed) = (0.0, MAX_SPEED);
             let sweep = constrain(
-                &mut phys, start, yaw, &mut pos, &mut yaw, &mut speed, None, &mut 0.0,
+                &mut phys,
+                (start, yaw),
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                None,
+                &mut 0.0,
             );
             assert!(matches!(sweep, Sweep::Clear(_)), "{sweep:?}");
             let road = axle_road(&mut phys, pos, yaw, 0.0, AXLE_OFFSET, None);
@@ -6225,13 +6270,12 @@ mod tests {
         assert!(matches!(
             constrain(
                 &mut phys,
-                Vec3::ZERO,
-                0.0,
+                (Vec3::ZERO, 0.0),
                 &mut pos,
                 &mut yaw,
                 &mut speed,
                 None,
-                &mut 0.0
+                &mut 0.0,
             ),
             Sweep::Clear(_)
         ));
@@ -6241,8 +6285,7 @@ mod tests {
             .add_static_box(503, [102.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
         constrain(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
+            (Vec3::ZERO, 0.0),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6262,8 +6305,7 @@ mod tests {
         let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
         constrain(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
+            (Vec3::ZERO, 0.0),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6282,25 +6324,26 @@ mod tests {
             .add_static_box(505, [HALF[0] + 2.0, 0.0, 50.0], [2.0, 100.0, 50.0]));
         for steer in [-1.0, 1.0] {
             let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
-            Bank::default().integrate(
+            Bank::default().integrate_scaled(
                 686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                RideControls {
-                    gas: 1.0,
-                    steer,
-                    ..default()
-                },
-                false,
-                false,
-                MAX_SPEED,
-                MAX_DT,
+                RideStep::new(
+                    RideControls {
+                        gas: 1.0,
+                        steer,
+                        ..default()
+                    },
+                    false,
+                    false,
+                    MAX_SPEED,
+                    MAX_DT,
+                ),
             );
             constrain(
                 &mut phys,
-                Vec3::ZERO,
-                0.0,
+                (Vec3::ZERO, 0.0),
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -6323,8 +6366,7 @@ mod tests {
             let (mut pos, mut yaw, mut speed) = (Vec3::X * 0.25, 0.0, 15.0);
             let result = constrain(
                 &mut phys,
-                Vec3::ZERO,
-                0.0,
+                (Vec3::ZERO, 0.0),
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -6347,8 +6389,7 @@ mod tests {
             let (mut pos, mut yaw, mut speed) = (Vec3::X * 10.0, 0.0, MAX_SPEED);
             constrain(
                 &mut phys,
-                Vec3::ZERO,
-                0.0,
+                (Vec3::ZERO, 0.0),
                 &mut pos,
                 &mut yaw,
                 &mut speed,
@@ -6394,8 +6435,7 @@ mod tests {
         let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
         let result = constrain(
             &mut phys,
-            Vec3::ZERO,
-            yaw,
+            (Vec3::ZERO, yaw),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6426,8 +6466,7 @@ mod tests {
         let mut speed = MAX_SPEED;
         let result = constrain(
             &mut phys,
-            Vec3::ZERO,
-            yaw,
+            (Vec3::ZERO, yaw),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6468,13 +6507,16 @@ mod tests {
             }
         }
         assert!(reversing);
-        Bank::default().integrate(
-            686.0, &mut pos, &mut yaw, &mut speed, brake, true, false, MAX_SPEED, MAX_DT,
+        Bank::default().integrate_scaled(
+            686.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            RideStep::new(brake, true, false, MAX_SPEED, MAX_DT),
         );
         let result = constrain(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
+            (Vec3::ZERO, 0.0),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6511,9 +6553,12 @@ mod tests {
             ),
         ] {
             let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
-            Bank::default().integrate(
-                686.0, &mut pos, &mut yaw, &mut speed, controls, reversing, false, MAX_SPEED,
-                MAX_DT,
+            Bank::default().integrate_scaled(
+                686.0,
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                RideStep::new(controls, reversing, false, MAX_SPEED, MAX_DT),
             );
             assert_eq!(yaw, TURN_CREEP * MAX_DT);
         }
@@ -6537,8 +6582,7 @@ mod tests {
         let (mut pos, mut yaw, mut speed) = (Vec3::X * 35.0, 0.0, MAX_SPEED);
         constrain(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
+            (Vec3::ZERO, 0.0),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6559,8 +6603,7 @@ mod tests {
         let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, TURN_HIGH * MAX_DT, 0.0);
         constrain(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
+            (Vec3::ZERO, 0.0),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6571,8 +6614,7 @@ mod tests {
         yaw = 0.01;
         constrain(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
+            (Vec3::ZERO, 0.0),
             &mut pos,
             &mut yaw,
             &mut speed,
@@ -6679,33 +6721,31 @@ mod tests {
     #[test]
     fn idle_stays_put_and_braking_reaches_zero_before_reverse() {
         let (mut pos, mut yaw, mut speed) = (Vec3::ZERO, 0.0, 0.0);
-        Bank::default().integrate(
+        Bank::default().integrate_scaled(
             686.0,
             &mut pos,
             &mut yaw,
             &mut speed,
-            RideControls::default(),
-            false,
-            false,
-            MAX_SPEED,
-            MAX_DT,
+            RideStep::new(RideControls::default(), false, false, MAX_SPEED, MAX_DT),
         );
         assert_eq!(pos, Vec3::ZERO);
         speed = MAX_SPEED;
         for _ in 0..20 {
-            Bank::default().integrate(
+            Bank::default().integrate_scaled(
                 686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                RideControls {
-                    brake: 1.0,
-                    ..default()
-                },
-                false,
-                false,
-                MAX_SPEED,
-                MAX_DT,
+                RideStep::new(
+                    RideControls {
+                        brake: 1.0,
+                        ..default()
+                    },
+                    false,
+                    false,
+                    MAX_SPEED,
+                    MAX_DT,
+                ),
             );
             assert!(speed >= 0.0);
             if speed == 0.0 {
@@ -6723,16 +6763,12 @@ mod tests {
             ..default()
         };
         for _ in 0..60 {
-            Bank::default().integrate(
+            Bank::default().integrate_scaled(
                 686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                controls,
-                false,
-                false,
-                MAX_SPEED,
-                1.0 / 60.0,
+                RideStep::new(controls, false, false, MAX_SPEED, 1.0 / 60.0),
             );
         }
         assert!(speed > 0.95 * MAX_SPEED && speed <= MAX_SPEED);
@@ -6740,16 +6776,12 @@ mod tests {
         assert!(pos.x > 0.0 && pos.x < MAX_SPEED);
         let start = pos;
         for _ in 0..60 {
-            Bank::default().integrate(
+            Bank::default().integrate_scaled(
                 686.0,
                 &mut pos,
                 &mut yaw,
                 &mut speed,
-                controls,
-                false,
-                false,
-                MAX_SPEED,
-                1.0 / 60.0,
+                RideStep::new(controls, false, false, MAX_SPEED, 1.0 / 60.0),
             );
         }
         assert!((pos - start - Vec3::X * MAX_SPEED).length() < 0.01);
@@ -6764,15 +6796,23 @@ mod tests {
             ..default()
         };
         let mut bank = Bank::default();
-        bank.integrate(
-            686.0, &mut pos, &mut yaw, &mut speed, controls, false, false, MAX_SPEED, 10.0,
+        bank.integrate_scaled(
+            686.0,
+            &mut pos,
+            &mut yaw,
+            &mut speed,
+            RideStep::new(controls, false, false, MAX_SPEED, 10.0),
         );
         assert!(yaw < TURN_HIGH * MAX_DT);
         assert!((pos.length() - MAX_SPEED * MAX_DT).abs() < 1e-4);
         assert!(pos.y > 0.0);
         for _ in 1..20 {
-            bank.integrate(
-                686.0, &mut pos, &mut yaw, &mut speed, controls, false, false, MAX_SPEED, MAX_DT,
+            bank.integrate_scaled(
+                686.0,
+                &mut pos,
+                &mut yaw,
+                &mut speed,
+                RideStep::new(controls, false, false, MAX_SPEED, MAX_DT),
             );
         }
         assert!((0.8 * TURN_HIGH..TURN_HIGH).contains(&yaw));
@@ -7438,10 +7478,7 @@ mod tests {
         let mut slip = 0.0;
         constrain_downed_slide(
             &mut phys,
-            Vec3::ZERO,
-            0.0,
-            0.0,
-            0.0,
+            DownedPose { pos: Vec3::ZERO, yaw: 0.0, pitch: 0.0, lean: 0.0 },
             &mut pos,
             &mut speed,
             &mut slip,
@@ -8721,16 +8758,12 @@ mod tests {
             ..default()
         };
         for _ in 0..60 {
-            bank_up.integrate(
+            bank_up.integrate_scaled(
                 686.0,
                 &mut pos_up,
                 &mut yaw_up,
                 &mut speed_up,
-                steer_ctrl,
-                false,
-                true,
-                MAX_SPEED,
-                1.0 / 60.0,
+                RideStep::new(steer_ctrl, false, true, MAX_SPEED, 1.0 / 60.0),
             );
         }
         assert!(

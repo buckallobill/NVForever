@@ -641,35 +641,6 @@ pub(crate) fn vehicle_spot_light(
     }
 }
 
-/// Build a vehicle point light (tail, brake, or reverse light) reusing the flashlight's
-/// exact `PointLight` construction, display colour/lumens scaling, and shadow depth bias.
-pub(crate) fn vehicle_point_light(
-    colour: [f32; 3],
-    range: f32,
-    brightness: f32,
-    shadows: bool,
-) -> PointLight {
-    let beam = Beam {
-        kind: LightKind::Point,
-        shadows,
-        colour,
-        range: range.max(1.0),
-        brightness: brightness.max(0.0),
-        outer_deg: OUTER_DEG,
-        inner_deg: INNER_DEG,
-    };
-    let color = crate::lights::display_color(beam.colour);
-    let intensity = crate::lights::lumens(beam.brightness, crate::sky::light_unit());
-    match made(&beam, color, intensity) {
-        Made::Point(l) => PointLight {
-            shadow_map_near_z: NEAR,
-            affects_lightmapped_mesh_diffuse: true,
-            ..l
-        },
-        Made::Spot(_) => unreachable!(),
-    }
-}
-
 /// The smoke scenario `flashlight-settings` reads this line.
 fn log_beam(beam: &Beam) {
     info!(

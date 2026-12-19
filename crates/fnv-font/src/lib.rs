@@ -146,6 +146,7 @@ impl Line {
     /// font's picture was not read).
     pub fn text_spaced(&self, font: &Font) -> String {
         let space = font.glyph(b' ').advance();
+        let caps_only = self.glyphs.iter().any(|g| g.ch.is_lowercase()) && font.caps_only();
         let mut out = String::new();
         let mut end = 0.0;
         let mut previous = None;
@@ -157,7 +158,7 @@ impl Line {
                 out.extend(std::iter::repeat_n(' ', n));
             }
             out.push(g.ch);
-            end = g.x + font.glyph_of(g.ch).advance();
+            end = g.x + font.glyph_of_in(caps_only, g.ch).advance();
             previous = Some(g.ch);
         }
         out
@@ -358,12 +359,42 @@ impl Font {
         (provider.metrics)(c, self.size)
     }
 
-    /// The primary glyph, a runtime CJK glyph, or `?`.
-    pub fn glyph_of(&self, c: char) -> Glyph {
-        self.native_glyph(c)
+    /// Whether ASCII capitals `A..=Z` have pictures while lowercase `a..=z` are all empty
+    /// (as in `Glow_Futura_Caps_Large.fnt`, font 8).
+    fn caps_only(&self) -> bool {
+        (b'A'..=b'Z').all(|b| self.glyph(b).drawn()) && !(b'a'..=b'z').any(|b| self.glyph(b).drawn())
+    }
+
+    /// Fold an unpopulated lowercase letter to an uppercase bitmap glyph representable in the
+    /// active code page so `glyph_of`, `width`, and `Placed.code` / `bitmap_glyph` always agree.
+    fn resolve_display_char(&self, caps_only: bool, c: char) -> char {
+        if !caps_only || !c.is_lowercase() {
+            return c;
+        }
+        let page = fnv_util::text::code_page();
+        if self.extra.get(&c).is_some_and(Glyph::drawn) || page.code_of(c).is_some_and(|code| self.glyph(code).drawn()) {
+            return c;
+        }
+        let mut upper = c.to_uppercase();
+        if let (Some(up), None) = (upper.next(), upper.next()) {
+            if up != c && page.code_of(up).is_some_and(|code| self.glyph(code).drawn()) {
+                return up;
+            }
+        }
+        c
+    }
+
+    fn glyph_of_in(&self, caps_only: bool, c: char) -> Glyph {
+        let resolved = self.resolve_display_char(caps_only, c);
+        self.native_glyph(resolved)
             .copied()
             .or_else(|| self.cjk_glyph(c))
             .unwrap_or(*self.glyph(b'?'))
+    }
+
+    /// The primary glyph, a runtime CJK glyph, or `?`.
+    pub fn glyph_of(&self, c: char) -> Glyph {
+        self.glyph_of_in(c.is_lowercase() && self.caps_only(), c)
     }
 
     /// The bitmap slot drawn for a placed character, or its runtime CJK glyph.
@@ -395,14 +426,15 @@ impl Font {
 
     /// The width of a text set in one line.
     pub fn width(&self, text: &str) -> f32 {
+        let caps_only = text.chars().any(char::is_lowercase) && self.caps_only();
         if text.is_ascii() {
-            return text.chars().map(|c| self.glyph_of(c).advance()).sum();
+            return text.chars().map(|c| self.glyph_of_in(caps_only, c).advance()).sum();
         }
         let mut previous = None;
         let mut width = 0.0;
         for c in text.chars() {
             width += self.mixed_script_gap(previous, c);
-            width += self.glyph_of(c).advance();
+            width += self.glyph_of_in(caps_only, c).advance();
             previous = Some(c);
         }
         width
@@ -416,6 +448,7 @@ impl Font {
     }
 
     fn lines_with_cjk_wrap(&self, text: &str, wrap: Option<f32>, cjk_wrap: bool) -> Vec<Line> {
+        let caps_only = text.chars().any(char::is_lowercase) && self.caps_only();
         let mut out = Vec::new();
         for para in text.replace("\r\n", "\n").split('\n') {
             let mut line = Line::default();
@@ -438,9 +471,9 @@ impl Font {
                     let mut x = line.width + gap;
                     for c in run.chars() {
                         x += self.mixed_script_gap(previous, c);
-                        let code = code_of(c);
+                        let code = code_of(self.resolve_display_char(caps_only, c));
                         line.glyphs.push(Placed { code, ch: c, x });
-                        x += self.glyph_of(c).advance();
+                        x += self.glyph_of_in(caps_only, c).advance();
                         previous = Some(c);
                     }
                     line.width = x;
@@ -748,5 +781,68 @@ mod tests {
         assert_eq!(line("café", Windows1252).text_in(Windows1252), "café");
         // Read as Latin-1 the same codes were other letters (the old stand-in text).
         assert_ne!(line("Привет", Windows1251).text_in(Windows1252), "Привет");
+    }
+
+    #[test]
+    fn caps_only_bitmap_font_folds_missing_lowercase_to_uppercase_glyphs() {
+        let mut bytes = file();
+        // Clear lowercase ASCII glyphs `a..=z` to 0x0 with after=2.0 (matching Glow_Futura_Caps_Large).
+        for code in b'a'..=b'z' {
+            let at = HEADER + NAME_ROOM + usize::from(code) * GLYPH;
+            for k in 0..14 {
+                let v = if k == 12 { 2.0f32 } else { 0.0f32 };
+                bytes[at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        let font = Font::parse(&bytes).unwrap();
+        // Raw table preserves empty lowercase glyphs (needed by interface::x_height caps-only detection).
+        assert!(!font.glyph(b'o').drawn());
+        assert!(font.glyph(b'O').drawn());
+        // Shaping, width, bitmap lookup, and placed codes fold to the uppercase glyphs.
+        assert_eq!(font.glyph_of('o'), *font.glyph(b'O'));
+        assert_eq!(font.width("Sample Speaker"), font.width("SAMPLE SPEAKER"));
+        let line = &font.lines("Sample Speaker", None)[0];
+        let drawn_codes: Vec<u8> = line.glyphs.iter().map(|g| g.code).collect();
+        assert_eq!(drawn_codes, b"SAMPLESPEAKER");
+        assert_eq!(line.text_spaced(&font), "Sample Speaker");
+        assert!(line.glyphs.iter().all(|g| font.bitmap_glyph(g).drawn()));
+        // Uppercase ink bounds apply to trailing folded lowercase letters too.
+        let last = line.glyphs.last().unwrap();
+        let r_glyph = font.glyph(b'R');
+        assert_eq!(font.ink(line).map(|(_, end)| end), Some(last.x + r_glyph.before + r_glyph.width));
+    }
+
+    #[test]
+    fn caps_only_bitmap_folding_agrees_with_bitmap_glyph_for_non_ascii() {
+        assert_eq!(fnv_util::text::code_page(), fnv_util::text::CodePage::Windows1252);
+        let mut bytes = file();
+        for code in b'a'..=b'z' {
+            let at = HEADER + NAME_ROOM + usize::from(code) * GLYPH;
+            for k in 0..14 {
+                let v = if k == 12 { 2.0f32 } else { 0.0f32 };
+                bytes[at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        // Populate Windows-1252 uppercase `'É'` (0xC9) while leaving lowercase `'é'` (0xE9) empty.
+        let cap_at = HEADER + NAME_ROOM + 0xC9usize * GLYPH;
+        for (k, v) in [(9, 12.0f32), (10, 26.0), (12, 2.0), (13, 24.0)] {
+            bytes[cap_at + 4 * k..cap_at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let mut font = Font::parse(&bytes).unwrap();
+        // Add an extended uppercase `'Č'` (not in Windows-1252) only in `extra`.
+        font.extra.insert('Č', Glyph { width: 15.0, height: 26.0, ascent: 24.0, ..Glyph::default() });
+
+        // Code-page accented `'é'` folds to `0xC9` cleanly across glyph_of and bitmap_glyph.
+        let line_latin1 = &font.lines("é", None)[0];
+        assert_eq!(line_latin1.glyphs[0].code, 0xC9);
+        assert_eq!(font.glyph_of('é'), *font.glyph(0xC9));
+        assert_eq!(font.bitmap_glyph(&line_latin1.glyphs[0]), font.glyph_of('é'));
+
+        // Unrepresentable extended `'č'` -> `'Č'` in `extra` is NOT folded into `glyph_of`
+        // or `Placed.code`, so shaping and bitmap placement both use `?`.
+        let line_ext = &font.lines("č", None)[0];
+        assert_eq!(line_ext.glyphs[0].code, b'?');
+        assert_eq!(font.glyph_of('č'), *font.glyph(b'?'));
+        assert_eq!(font.bitmap_glyph(&line_ext.glyphs[0]), font.glyph_of('č'));
     }
 }

@@ -927,7 +927,7 @@ pub enum Msg {
     /// The host removed this guest (Kick); with `banned` it will not let its key in again
     /// while the lobby lasts (Ban), and answers its Hellos so.
     Kicked { banned: bool },
-    State { id: u8, seq: u32, state: PlayerState },
+    State { id: u8, seq: u32, state: Box<PlayerState> },
     /// "Still here", from a game with no state to send (a guest choosing its save).
     Ping,
     Bye { id: u8 },
@@ -1037,7 +1037,7 @@ pub enum Event {
     Incompatible(Mismatch),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
-    State { id: u8, state: PlayerState },
+    State { id: u8, state: Box<PlayerState> },
     /// A peer went quiet; it keeps its slot for [`GRACE`].
     Lost(u8),
     /// A lost peer is back.
@@ -1939,7 +1939,7 @@ impl Session {
             let msg = match self.state {
                 Some(state) => {
                     self.seq = self.seq.wrapping_add(1);
-                    Msg::State { id, seq: self.seq, state }
+                    Msg::State { id, seq: self.seq, state: Box::new(state) }
                 }
                 None => Msg::Ping,
             };
@@ -2305,12 +2305,12 @@ impl Session {
                     return;
                 }
                 // The blows its block took are the host's count, not the guest's.
-                let state = PlayerState { blocks: block_hits, ..state };
-                let relay = Msg::State { id, seq, state };
+                let state = PlayerState { blocks: block_hits, ..*state };
+                let relay = Msg::State { id, seq, state: Box::new(state) };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
                 }
-                self.push_event(Event::State { id, state });
+                self.push_event(Event::State { id, state: Box::new(state) });
             }
             Msg::Ping => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
@@ -3642,7 +3642,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                     _ => return None,
                 }
             }
-            Msg::State { id, seq, state }
+            Msg::State { id, seq, state: Box::new(state) }
         }
         5 => Msg::Bye { id: r.u8()? },
         6 => Msg::Who,
@@ -3972,12 +3972,12 @@ mod tests {
             Msg::Ping,
             Msg::Look { id: 2, look: vec![1, 2, 3, 250] },
             Msg::Rel { epoch: 3, frame: Frame { ack: 9, first: u32::MAX, items: vec![vec![1, 2], Vec::new(), vec![7; ITEM_MAX]] } },
-            Msg::State { id: 1, seq: 7, state: state(-12.5) },
-            Msg::State { id: 0, seq: u32::MAX, state: PlayerState { place: Place::Interior(0xA002), ..state(0.0) } },
+            Msg::State { id: 1, seq: 7, state: Box::new(state(-12.5)) },
+            Msg::State { id: 0, seq: u32::MAX, state: Box::new(PlayerState { place: Place::Interior(0xA002), ..state(0.0) }) },
             Msg::State {
                 id: 2,
                 seq: 9,
-                state: PlayerState {
+                state: Box::new(PlayerState {
                     pitch: -0.3,
                     flags: flag::DRAWN | flag::SIGHTS,
                     weapon: 0xA003,
@@ -3992,10 +3992,10 @@ mod tests {
                     more: more_flag::SWIMMING | more_flag::BLOCKING,
                     emote: EmoteState { id: 5, variant: 1, phase: emote::STAY, step: 2, t: 3.25 },
                     ..state(4.0)
-                },
+                }),
             },
-            Msg::State { id: 0, seq: 3, state: PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) } },
-            Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
+            Msg::State { id: 0, seq: 3, state: Box::new(PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) }) },
+            Msg::State { id: 1, seq: 4, state: Box::new(PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) }) },
             Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
             Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
@@ -4027,7 +4027,7 @@ mod tests {
     fn a_block_is_told_and_counted_on_the_wire() {
         // Blocking rides its own bit, not the aiming one, and the count goes with the state.
         let s = PlayerState { flags: flag::DRAWN, more: more_flag::BLOCKING, blocks: 9, ..state(1.0) };
-        let Some(Msg::State { state: got, .. }) = decode(&encode(&Msg::State { id: 1, seq: 1, state: s })) else { panic!() };
+        let Some(Msg::State { state: got, .. }) = decode(&encode(&Msg::State { id: 1, seq: 1, state: Box::new(s) })) else { panic!() };
         assert_eq!((got.more & more_flag::BLOCKING, got.blocks, got.has(flag::AIMING)), (more_flag::BLOCKING, 9, false));
         let n = NpcState { blocks: npc_block::BLOCKING | 3, ..npc(5) };
         let Some(Msg::Npcs { npcs, .. }) = decode(&encode(&Msg::Npcs { seq: 1, npcs: vec![n] })) else { panic!() };
@@ -4811,8 +4811,8 @@ mod tests {
 
     #[test]
     fn the_flashlights_look_goes_with_the_state_only_while_it_is_on() {
-        let on = encode(&Msg::State { id: 1, seq: 1, state: PlayerState { flags: flag::LIGHT, light: YELLOW_SPOT, ..state(1.0) } });
-        let off = encode(&Msg::State { id: 1, seq: 1, state: PlayerState { light: YELLOW_SPOT, ..state(1.0) } });
+        let on = encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { flags: flag::LIGHT, light: YELLOW_SPOT, ..state(1.0) }) });
+        let off = encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { light: YELLOW_SPOT, ..state(1.0) }) });
         // Kind, shadows, the colour and four numbers.
         assert_eq!(on.len(), off.len() + 5 + 16);
         // Off, the look is not sent: it reads back as the default light.
@@ -4823,7 +4823,7 @@ mod tests {
         let mut bad = on.clone();
         bad[kind_at] = 2;
         assert!(decode(&bad).is_none(), "unknown kind");
-        let nan = encode(&Msg::State { id: 1, seq: 1, state: PlayerState { flags: flag::LIGHT, light: LightLook { range: f32::NAN, ..YELLOW_SPOT }, ..state(1.0) } });
+        let nan = encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { flags: flag::LIGHT, light: LightLook { range: f32::NAN, ..YELLOW_SPOT }, ..state(1.0) }) });
         assert!(decode(&nan).is_none(), "not finite");
         assert!(decode(&on[..on.len() - 1]).is_none(), "short");
     }
@@ -4840,7 +4840,7 @@ mod tests {
             mask: vehicle_light_mask::HEAD_HIGH | vehicle_light_mask::TAIL,
         };
         s.set_vehicle_lights(&[truck, moto]);
-        let msg = Msg::State { id: 0, seq: 11, state: s };
+        let msg = Msg::State { id: 0, seq: 11, state: Box::new(s) };
         let encoded = encode(&msg);
         let decoded = decode(&encoded).expect("vehicle lights state decodes");
         assert_eq!(decoded, msg);
@@ -4848,7 +4848,7 @@ mod tests {
         // Also round-trips when paired with Pip-Boy flashlight on.
         let mut both = PlayerState { flags: flag::LIGHT, light: YELLOW_SPOT, ..state(2.0) };
         both.set_vehicle_lights(&[truck]);
-        let both_msg = Msg::State { id: 1, seq: 12, state: both };
+        let both_msg = Msg::State { id: 1, seq: 12, state: Box::new(both) };
         assert_eq!(decode(&encode(&both_msg)), Some(both_msg));
 
         // Rejects unknown mask bits, zero vehicle id, or truncated vehicle light trailer.
@@ -4860,7 +4860,7 @@ mod tests {
         let bad_id = encode(&Msg::State {
             id: 0,
             seq: 13,
-            state: PlayerState {
+            state: Box::new(PlayerState {
                 vehicle_lights: [
                     VehicleLightSync { vehicle_id: 0, mask: vehicle_light_mask::TAIL },
                     VehicleLightSync::default(),
@@ -4873,7 +4873,7 @@ mod tests {
                 ],
                 vehicle_lights_len: 1,
                 ..state(1.0)
-            },
+            }),
         });
         assert!(decode(&bad_id).is_none(), "zero vehicle id rejected");
     }
@@ -4900,7 +4900,7 @@ mod tests {
             occupant_id: 2,
         };
         s.set_vehicle_seats(&[driver, companion, guest]);
-        let msg = Msg::State { id: 0, seq: 21, state: s };
+        let msg = Msg::State { id: 0, seq: 21, state: Box::new(s) };
         let encoded = encode(&msg);
         assert_eq!(decode(&encoded), Some(msg));
 
@@ -4911,7 +4911,7 @@ mod tests {
             mask: vehicle_light_mask::HEAD_LOW | vehicle_light_mask::TAIL,
         }]);
         combined.set_vehicle_seats(&[driver, companion]);
-        let combined_msg = Msg::State { id: 0, seq: 22, state: combined };
+        let combined_msg = Msg::State { id: 0, seq: 22, state: Box::new(combined) };
         assert_eq!(decode(&encode(&combined_msg)), Some(combined_msg));
 
         // Rejects truncated trailer, invalid occupant kind, and out-of-range seat index.
@@ -4924,7 +4924,7 @@ mod tests {
             occupant_id: 1,
         };
         bad_kind.vehicle_seats_len = 1;
-        assert!(decode(&encode(&Msg::State { id: 0, seq: 23, state: bad_kind })).is_none());
+        assert!(decode(&encode(&Msg::State { id: 0, seq: 23, state: Box::new(bad_kind) })).is_none());
 
         let mut bad_seat = state(1.0);
         bad_seat.vehicle_seats[0] = VehicleSeatSync {
@@ -4934,12 +4934,12 @@ mod tests {
             occupant_id: 1,
         };
         bad_seat.vehicle_seats_len = 1;
-        assert!(decode(&encode(&Msg::State { id: 0, seq: 24, state: bad_seat })).is_none());
+        assert!(decode(&encode(&Msg::State { id: 0, seq: 24, state: Box::new(bad_seat) })).is_none());
     }
 
     #[test]
     fn bad_packets_are_dropped() {
-        let good = encode(&Msg::State { id: 1, seq: 1, state: state(1.0) });
+        let good = encode(&Msg::State { id: 1, seq: 1, state: Box::new(state(1.0)) });
         assert!(decode(&good[..good.len() - 1]).is_none(), "short");
         let mut long = good.clone();
         long.push(0);
@@ -4948,9 +4948,9 @@ mod tests {
         wrong[..5].copy_from_slice(b"NVCO\xc9");
         assert!(decode(&wrong).is_none(), "legacy wire 201");
         for bad in [f32::NAN, f32::INFINITY] {
-            assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: state(bad) })).is_none(), "feet not finite");
-            assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: PlayerState { yaw: bad, ..state(0.0) } })).is_none(), "yaw not finite");
-            assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: PlayerState { pitch: bad, ..state(0.0) } })).is_none(), "pitch not finite");
+            assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: Box::new(state(bad)) })).is_none(), "feet not finite");
+            assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { yaw: bad, ..state(0.0) }) })).is_none(), "yaw not finite");
+            assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: Box::new(PlayerState { pitch: bad, ..state(0.0) }) })).is_none(), "pitch not finite");
         }
         // A kind this protocol does not have does not parse.
         let mut other = encode(&Msg::Ping);
@@ -4982,7 +4982,7 @@ mod tests {
         look.extend_from_slice(&vec![0; LOOK_MAX + 1]);
         assert!(decode(&look).is_none());
         // Too many worn items.
-        let mut s = encode(&Msg::State { id: 1, seq: 1, state: state(1.0) });
+        let mut s = encode(&Msg::State { id: 1, seq: 1, state: Box::new(state(1.0)) });
         let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2 + 1;
         assert_eq!(s[worn_at], 0);
         s[worn_at] = MAX_WORN as u8 + 1;
@@ -5257,13 +5257,13 @@ mod tests {
         }
         raw.send_to(b"not a packet", addr(1)).unwrap();
         // A state naming guest 2, far away in the same place.
-        raw.send_to(&encode(&Msg::State { id: 2, seq: 1000, state: state(90_000.0) }), addr(1)).unwrap();
+        raw.send_to(&encode(&Msg::State { id: 2, seq: 1000, state: Box::new(state(90_000.0)) }), addr(1)).unwrap();
         // A plausible one naming guest 2: it is guest 1's.
-        raw.send_to(&encode(&Msg::State { id: 2, seq: 1001, state: state(5.0) }), addr(1)).unwrap();
+        raw.send_to(&encode(&Msg::State { id: 2, seq: 1001, state: Box::new(state(5.0)) }), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         let events = host.take_events();
-        assert!(events.contains(&Event::State { id: 1, state: state(5.0) }), "{events:?}");
+        assert!(events.contains(&Event::State { id: 1, state: Box::new(state(5.0)) }), "{events:?}");
         assert!(!events.iter().any(|e| matches!(e, Event::State { id, state } if *id == 2 || state.feet[0] > 1000.0)), "{events:?}");
         assert_eq!(host.bad_messages(1), 6, "{:?}", host.guard_stats());
         assert_eq!(host.bad_messages(2), 0);
@@ -5371,15 +5371,15 @@ mod tests {
         let mut s = Session::host_on(Box::new(h), Box::new(secret()));
         s.push_event(Event::Joined { id: 1, name: String::new() });
         for i in 0..10_000 {
-            s.push_event(Event::State { id: 1, state: state(i as f32) });
+            s.push_event(Event::State { id: 1, state: Box::new(state(i as f32)) });
             s.push_event(Event::Look { id: 1, look: vec![i as u8] });
         }
         assert_eq!(s.events.len(), 3);
-        assert_eq!(s.events[1], Event::State { id: 1, state: state(9_999.0) });
+        assert_eq!(s.events[1], Event::State { id: 1, state: Box::new(state(9_999.0)) });
         // After the player left and came back, a new state does not jump ahead of that.
         s.push_event(Event::Left(1));
-        s.push_event(Event::State { id: 1, state: state(1.0) });
-        assert_eq!(s.events.last(), Some(&Event::State { id: 1, state: state(1.0) }));
+        s.push_event(Event::State { id: 1, state: Box::new(state(1.0)) });
+        assert_eq!(s.events.last(), Some(&Event::State { id: 1, state: Box::new(state(1.0)) }));
         for _ in 0..EVENTS_MAX * 2 {
             s.push_event(Event::Lost(2));
         }
@@ -5541,7 +5541,7 @@ mod tests {
         let mut back = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
         drop(a);
         back.set_state(state(2.0));
-        let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].contains(&Event::State { id, state: state(2.0) }));
+        let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].contains(&Event::State { id, state: Box::new(state(2.0)) }));
         assert_eq!(back.id(), Some(id), "same slot");
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. })), "not a new guest: {:?}", seen[0]);
     }
@@ -5836,7 +5836,7 @@ mod tests {
                 stage: 4,
             },
         ]);
-        let msg = Msg::State { id: 0, seq: 7, state: s };
+        let msg = Msg::State { id: 0, seq: 7, state: Box::new(s) };
         let bytes = encode(&msg);
         let decoded = decode(&bytes).expect("decode vehicle paints state");
         assert_eq!(decoded, msg);

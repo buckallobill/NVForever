@@ -94,6 +94,13 @@ New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9, 2026-11-25, `GSDocMitchellHouse`
 `k0=17|init(0,0)|disC(cd=1,kd=1,dk=1)|enC(0,0)|disK(kd=1,cd=1,dk=1)|enK=0|oob(0,0,0,0)`;
 no DLL or source consulted].
 
+On a controller [#8723]: DisableControl closes the control's controller binding too (the
+JIP sentence above), and DisableButton (§3a) every control whose binding uses a button it
+names; DisableKey closes only the keyboard key it names [hypothesis: the page names a
+scancode only; observer check 8723-disabled-activate-on-a-controller]. A controller press
+that began while its control was closed stays closed until the button is let go, even when
+the script enables it before the release [design, #8723].
+
 **TapKey** `TapKey scanCode` (tk): fakes a press of that key **for one frame**
 [documented: TapKey]. **TapControl** `TapControl controlCode` (tc): taps whatever is bound
 to the control, e.g. `TapControl 13` to switch the camera [documented: TapControl].

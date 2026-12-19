@@ -234,7 +234,10 @@ fn script_drawn_emittance(
 /// lights (a light's colour × fade, as the display-value lighting sum takes a light's,
 /// world.md §8) [hypothesis]. A region's colour is its shown weather's sunlight; while
 /// the sky fades between weathers it fades from the outgoing weather's pick to the
-/// incoming one's by the same progress [hypothesis, as the sky's own colours fade].
+/// incoming one's by the same progress [hypothesis, as the sky's own colours fade]: the game's
+/// weather fade (`SkyState::prev`, `fade`), not the drawn one, since these lights' colours are
+/// what the stealth light and GetActorLightAmount / GetLightAmountAtPoint read (detection.rs); in a
+/// stretched fade such a light may change up to 90 s ahead of the drawn sky [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
 fn color(source: &Source, sky: &SkyState) -> (LinearRgba, LinearRgba) {
     match source {
         Source::Weather(r, ws) => {
@@ -281,6 +284,7 @@ pub(crate) fn update_emittance(
         state.refresh_session_lights(&world, game);
     }
     let moved = state.hour.is_none_or(|h| (h - sky.hour).abs() > 1.0 / 60.0);
+    // The game's fade, as `color` (#5492).
     let shown = (sky.weather.form_id, sky.prev.as_ref().map(|p| p.form_id), if sky.prev.is_some() { sky.fade } else { 1.0 });
     let weather_moved = state.shown.is_none_or(|(w, p, f)| w != shown.0 || p != shown.1 || (f - shown.2).abs() > 0.01);
     let removed = !removed_lights.is_empty();
@@ -394,5 +398,41 @@ mod tests {
         world.despawn(light_e);
         schedule.run(&mut world);
         assert_eq!(world.resource::<EmittanceState>().weather_daylight_luma, 0.0);
+    }
+
+    /// #5492: a weather-driven light's colour follows the game's weather fade, which the stealth
+    /// light and GetActorLightAmount read (detection.rs), never the drawn one: the drawn fade at
+    /// 0.1 or 0.9 gives the same colour, the game's at another fraction another.
+    #[test]
+    fn a_weather_lights_colour_follows_the_games_fade() {
+        let weather = |id: u32, sun: [u8; 3]| {
+            let mut w = Weather { form_id: id, colors: vec![vec![[0; 3]; 4]; 10], ..Default::default() };
+            w.colors[ColorType::Sunlight as usize] = vec![sun; 4];
+            w
+        };
+        let (bright, dark) = (weather(0x15e, [255, 220, 160]), weather(0x15f, [10, 10, 10]));
+        let colour = |game_fade: f32, look_fade: f32| {
+            let mut ws = HashMap::new();
+            ws.insert(bright.form_id, bright.clone());
+            ws.insert(dark.form_id, dark.clone());
+            let mut world = World::new();
+            let mut sky = SkyState::default();
+            (sky.climate.sunrise, sky.climate.sunset, sky.hour) = ((5.0, 7.0), (18.0, 20.0), 12.0);
+            sky.weather = bright.clone();
+            (sky.prev, sky.fade) = (Some(dark.clone()), game_fade);
+            (sky.look.prev, sky.look.fade) = (Some(dark.clone()), look_fade);
+            let mut state = EmittanceState::default();
+            state.sources.insert(1, Some(Source::Weather(RegionEmittance { listed: vec![0x15e, 0x15f], best: 0x15e }, ws)));
+            world.insert_resource(sky);
+            world.insert_resource(state);
+            world.insert_resource(Assets::<NifMaterial>::default());
+            let light = world.spawn((LightEmittance { source: 1, color: LinearRgba::WHITE }, PointLight::default())).id();
+            let mut schedule = Schedule::default();
+            schedule.add_systems(update_emittance);
+            schedule.run(&mut world);
+            world.get::<PointLight>(light).unwrap().color
+        };
+        assert_eq!(colour(0.5, 0.1), colour(0.5, 0.9), "the drawn fade changes nothing");
+        assert_ne!(colour(0.5, 0.1), colour(0.9, 0.1), "the game's fade moves it");
     }
 }

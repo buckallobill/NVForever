@@ -105,6 +105,31 @@ pub struct LiveSkinnedRig {
     pub active_clips: Vec<RigClipLayer>,
     pub joint_overrides: BTreeMap<usize, RigJointOverride>,
     pub morphs: Vec<crate::codemod_gltf::RigMorph>,
+    /// Synthetic world-reference FormID registered in `PhysWorld` and `Phase4bBridge`
+    /// so VATS object targeting can discover and hit this rig.
+    pub vats_ref_id: Option<u32>,
+}
+
+fn rig_collider_box(center: [f32; 3], scale: f32) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let [cx, cy, cz] = center;
+    let s = scale.abs().max(0.25);
+    let (hx, hy, hz) = (24.0 * s, 24.0 * s, 64.0 * s);
+    let verts = vec![
+        [cx - hx, cy - hy, cz],
+        [cx + hx, cy - hy, cz],
+        [cx + hx, cy + hy, cz],
+        [cx - hx, cy + hy, cz],
+        [cx - hx, cy - hy, cz + hz * 2.0],
+        [cx + hx, cy - hy, cz + hz * 2.0],
+        [cx + hx, cy + hy, cz + hz * 2.0],
+        [cx - hx, cy + hy, cz + hz * 2.0],
+    ];
+    let indices = vec![
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
+        [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
+    ];
+    (verts, indices)
 }
 
 impl LiveSkinnedRig {
@@ -276,6 +301,10 @@ impl ActiveRagdollSpring {
     }
 }
 
+/// Synthetic world-reference FormID base for spawned Code Mods skinned rigs so VATS
+/// object targeting maps `FormId -> HandleToken` without aliasing raw tokens.
+const RIG_VATS_REF_BASE: u32 = 0x7EA0_0000;
+
 #[derive(Resource, Default)]
 pub struct AnimIkRuntime {
     pub rigs: BTreeMap<(OwnerScope, HandleToken), LiveSkinnedRig>,
@@ -283,6 +312,7 @@ pub struct AnimIkRuntime {
     pub tracked_actors: HashSet<Entity>,
     pub active_override_mods: HashSet<String>,
     pub retired_override_mods: Vec<String>,
+    next_rig_ref_seq: u32,
 }
 
 fn game_transform_to_bevy(pos: [f32; 3], rot: [f32; 4], scale: f32) -> Transform {
@@ -778,13 +808,17 @@ fn resolve_actor_entity(
         .map(|(e, _)| e)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn drain_anim_ik_ops(
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
     p2c: Option<Res<Phase2cBridge>>,
-    scene: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+    (scene, p4b, mut phys): (
+        Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+        Option<Res<nvf_play::codemod_p4b::Phase4bBridge>>,
+        Option<ResMut<nvf_play::phys::PhysState>>,
+    ),
     mut runtime: ResMut<AnimIkRuntime>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
@@ -836,6 +870,7 @@ fn drain_anim_ik_ops(
                             active_clips: Vec::new(),
                             joint_overrides: BTreeMap::new(),
                             morphs: spawned.morphs,
+                            vats_ref_id: None,
                         };
                         if let Some(clip) = &spec.initial_clip {
                             live.play_clip(clip, 1.0, spec.speed, spec.looping, 0.0);
@@ -851,8 +886,23 @@ fn drain_anim_ik_ops(
                                     .collect(),
                             );
                         }
+                        let ref_id = RIG_VATS_REF_BASE.wrapping_add(runtime.next_rig_ref_seq);
+                        runtime.next_rig_ref_seq = runtime.next_rig_ref_seq.wrapping_add(1);
+                        live.vats_ref_id = Some(ref_id);
                         if let Some(prev) = runtime.rigs.insert((owner, token), live) {
                             commands.entity(prev.root).try_despawn();
+                            if let (Some(old_id), Some(phys)) = (prev.vats_ref_id, phys.as_deref_mut()) {
+                                phys.world.remove_ref(old_id);
+                            }
+                        }
+                        if let Some(phys) = phys.as_deref_mut() {
+                            let (verts, indices) = rig_collider_box(spec.pos, spec.scale);
+                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            phys.world.update_queries();
+                        }
+                        if let Some(p4b) = p4b.as_deref() {
+                            p4b.bind_rig_ref(token, ref_id);
+                            p4b.update_bound_object_pose(ref_id, spec.pos);
                         }
                     }
                     Err(e) => {
@@ -878,6 +928,17 @@ fn drain_anim_ik_ops(
                         *root_tf = tf;
                     } else {
                         commands.entity(rig.root).insert(tf);
+                    }
+                    if let Some(ref_id) = rig.vats_ref_id {
+                        if let Some(p4b) = p4b.as_deref() {
+                            p4b.update_bound_object_pose(ref_id, pos);
+                        }
+                        if let Some(phys) = phys.as_deref_mut() {
+                            phys.world.remove_ref(ref_id);
+                            let (verts, indices) = rig_collider_box(pos, scale);
+                            phys.world.add_static_trimesh(ref_id, &verts, &indices);
+                            phys.world.update_queries();
+                        }
                     }
                 }
             }
@@ -939,6 +1000,12 @@ fn drain_anim_ik_ops(
             Phase3eEngineOp::DestroySkinnedRig { owner, token } => {
                 if let Some(rig) = runtime.rigs.remove(&(owner, token)) {
                     commands.entity(rig.root).try_despawn();
+                    if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                        phys.world.remove_ref(ref_id);
+                    }
+                }
+                if let Some(p4b) = p4b.as_deref() {
+                    p4b.unbind_rig_ref(token);
                 }
             }
             Phase3eEngineOp::ImpulseActiveRagdoll {
@@ -966,6 +1033,12 @@ fn drain_anim_ik_ops(
                 for key in to_remove {
                     if let Some(rig) = runtime.rigs.remove(&key) {
                         commands.entity(rig.root).try_despawn();
+                        if let (Some(ref_id), Some(phys)) = (rig.vats_ref_id, phys.as_deref_mut()) {
+                            phys.world.remove_ref(ref_id);
+                        }
+                    }
+                    if let Some(p4b) = p4b.as_deref() {
+                        p4b.unbind_rig_ref(key.1);
                     }
                 }
                 let mod_key = format!("{ANIM_IK_OVERRIDE_PREFIX}{}", owner.mod_id);
@@ -1576,6 +1649,7 @@ mod tests {
             ],
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
+            vats_ref_id: None,
         };
 
         let poses = evaluate_rig_blend_tree(&rig);
@@ -1640,6 +1714,7 @@ mod tests {
             active_clips: Vec::new(),
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
+            vats_ref_id: None,
         };
 
         // Target in Bevy world space: (1, 0, 1) -> in game space: to_game((1, 0, 1)) = [1, -1, 0].
@@ -1689,6 +1764,7 @@ mod tests {
             active_clips: Vec::new(),
             joint_overrides: BTreeMap::new(),
             morphs: Vec::new(),
+            vats_ref_id: None,
         };
         rig.joint_overrides.insert(
             0,

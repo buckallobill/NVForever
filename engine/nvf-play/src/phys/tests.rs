@@ -1817,3 +1817,22 @@ fn a_ragdoll_started_straddling_a_road_deck_rises_onto_it() {
     let through_shelf = [(0, [3500.0, 3500.0, GNG_TERRAIN + 5.0]), (1, [3505.0, 3500.0, GNG_TERRAIN + 60.0])];
     assert_eq!(p.lift_onto_deck(&through_shelf, 0.0), None);
 }
+
+/// Only actors marked drawn standing in the current frame are yielded by
+/// [`PhysState::standing_drawn`]; cached sinks for undrawn actors stay kept without
+/// showing up as drawn.
+#[test]
+fn standing_drawn_yields_only_actors_drawn_this_frame() {
+    let mut p = PhysState::default();
+    let here = [100.0, 200.0, 30.0];
+    let away = [400.0, 500.0, 60.0];
+    p.begin_standing_drawn();
+    let drawn = p.standing_drawn_feet(1, here, true);
+    p.mark_standing_drawn(1);
+    let _ = p.standing_drawn_feet(2, away, true);
+    let shown: Vec<_> = p.standing_drawn().collect();
+    assert_eq!(shown, vec![(1, drawn)]);
+    // Next frame: an actor not marked again drops out of `standing_drawn`.
+    p.begin_standing_drawn();
+    assert_eq!(p.standing_drawn().count(), 0);
+}

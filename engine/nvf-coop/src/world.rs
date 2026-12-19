@@ -780,7 +780,7 @@ mod tests {
         add_world_rules(&mut |k, r| g.add_rule(k, r));
         let mut s = PlayerState::at(Place::Exterior(0xDA726), [0.0, 0.0, 100.0], 0.0);
         s.weapon = weapon;
-        assert_eq!(g.check(addr(), Some(1), &mut Msg::State { id: 1, seq: 1, state: s }, now), Verdict::Accept);
+        assert_eq!(g.check(addr(), Some(1), &mut Msg::State { id: 1, seq: 1, state: Box::new(s) }, now), Verdict::Accept);
         g
     }
 
@@ -799,7 +799,7 @@ mod tests {
         let mut s = PlayerState::at(Place::Exterior(0xDA726), [1.0, 0.0, 100.0], 0.0);
         s.weapon = KNIFE;
         let later = now + Duration::from_millis(50);
-        assert_eq!(g.check(addr(), Some(1), &mut Msg::State { id: 1, seq: 2, state: s }, later), Verdict::Accept);
+        assert_eq!(g.check(addr(), Some(1), &mut Msg::State { id: 1, seq: 2, state: Box::new(s) }, later), Verdict::Accept);
         assert_eq!(g.check(addr(), Some(1), &mut msg(hit()), later), Verdict::Accept);
         assert_eq!(g.check(addr(), Some(1), &mut msg(HitView { weapon: KNIFE, ..hit() }), later), Verdict::Accept);
         let much_later = later + WEAPON_SWITCH_GRACE + Duration::from_secs(1);

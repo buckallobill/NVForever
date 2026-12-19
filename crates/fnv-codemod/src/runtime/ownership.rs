@@ -31,6 +31,7 @@ use crate::phase3f::{
     MAX_PREVIEW_3D_PER_PANEL, MAX_WIDGETS_PER_PANEL,
 };
 use crate::phase4a::{Phase4aAction, Phase4aCommand, Phase4aHost};
+use crate::phase4b::{Phase4bCommand, Phase4bHost};
 use crate::phase3h::{
     ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPresetParams,
     SimAgentEvent, SimAgentSnapshot, SimAgentState, MAX_GLOBAL_REVERB_ZONES,
@@ -253,6 +254,7 @@ pub struct ScopeState {
     audio_live_rules: AudioLiveRuleTracker,
     new_sounds_this_frame: BTreeMap<String, usize>,
     phase4a: Option<Arc<dyn Phase4aHost>>,
+    phase4b: Option<Arc<dyn Phase4bHost>>,
     committed_sim_agent_keys: BTreeMap<OwnerScope, BTreeMap<HandleToken, String>>,
     committed_reverb_layers: BTreeMap<OwnerScope, BTreeSet<String>>,
     interop: InteropRegistry,
@@ -291,6 +293,7 @@ impl ScopeState {
             audio_live_rules: AudioLiveRuleTracker::default(),
             new_sounds_this_frame: BTreeMap::new(),
             phase4a: None,
+            phase4b: None,
             committed_sim_agent_keys: BTreeMap::new(),
             committed_reverb_layers: BTreeMap::new(),
             interop: InteropRegistry::default(),
@@ -392,6 +395,14 @@ impl ScopeState {
 
     pub(super) fn phase4a(&self) -> Option<Arc<dyn Phase4aHost>> {
         self.phase4a.clone()
+    }
+
+    pub(super) fn set_phase4b(&mut self, host: Arc<dyn Phase4bHost>) {
+        self.phase4b = Some(host);
+    }
+
+    pub(super) fn phase4b(&self) -> Option<Arc<dyn Phase4bHost>> {
+        self.phase4b.clone()
     }
 
     pub(super) fn drain_phase3h_events(&self) -> Vec<SimAgentEvent> {
@@ -1580,6 +1591,7 @@ impl ScopeState {
                         if let Some(phase4a) = &self.phase4a {
                             phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
                         }
+                        forward_phase4b_release(&self.phase4b, &event);
                         if let Some(phase3h) = &self.phase3h {
                             phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
                         }
@@ -1737,6 +1749,7 @@ impl ScopeState {
                 if let Some(phase4a) = &self.phase4a {
                     phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
                 }
+                forward_phase4b_release(&self.phase4b, &event);
                 if let Some(phase3h) = &self.phase3h {
                     phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
                 }
@@ -2404,6 +2417,7 @@ impl ScopeState {
         if let Some(phase4a) = &self.phase4a {
             phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
         }
+        forward_phase4b_release(&self.phase4b, &event);
         if let Some(phase3h) = &self.phase3h {
             phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
         }
@@ -2636,12 +2650,14 @@ impl super::Host {
 
     /// Retire every active guest while the game is attached, then return its
     /// post-shutdown records. Each unload also purges that guest's message boxes.
+    /// Goes from the last of the load order to the first, so that a dependent's
+    /// `on-shutdown` runs while its dependencies are loaded.
     pub fn retire_all_in_game(&mut self, game: &mut Game<'_>) -> BTreeMap<String, fnv_save::CodeModSaveState> {
         let ids: Vec<_> = self.mods.iter()
             .filter(|module| module.gameplay.is_some())
             .map(|module| module.id.clone())
             .collect();
-        for id in ids {
+        for id in ids.into_iter().rev() {
             let _ = self.unload_in_game(&id, game);
         }
         self.snapshot()
@@ -2733,6 +2749,44 @@ impl super::Host {
             }
         }
         Ok(())
+    }
+}
+
+fn forward_phase4b_release(phase4b: &Option<Arc<dyn Phase4bHost>>, event: &ScopeEvent) {
+    let Some(host) = phase4b else {
+        return;
+    };
+    let (owner, released, is_owner_retire) = match event {
+        ScopeEvent::HandlesReleased { owner, released } => (owner, released, false),
+        ScopeEvent::OwnerRetired {
+            owner, released, ..
+        } => (owner, released, true),
+        ScopeEvent::LayersCleared { .. } => return,
+    };
+    let filtered: Vec<_> = released
+        .iter()
+        .filter(|(_, res)| {
+            matches!(
+                res.kind,
+                HandleKind::RadioStation
+                    | HandleKind::MusicStems
+                    | HandleKind::VatsPart
+                    | HandleKind::Cutscene
+                    | HandleKind::Destructible
+            )
+        })
+        .cloned()
+        .collect();
+    if !filtered.is_empty() {
+        let _ = host.execute(Phase4bCommand::ReleaseHandles {
+            owner: owner.clone(),
+            released: filtered,
+        });
+    }
+    if is_owner_retire {
+        let _ = host.execute(Phase4bCommand::RetireOwner {
+            owner: owner.clone(),
+        });
     }
 }
 

@@ -379,19 +379,55 @@ impl BindPosture {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What every posing step needs to know about the bike and the moment: the ride
+/// pose, the bike's orientation in the rider's skeleton space, and the idle motion.
+#[derive(Clone, Copy)]
+struct RideFrame {
+    pose: RidePose,
+    bike: Quat,
+    motion: Life,
+}
+
+/// How the rider is placed in the world: the direction they face and the model scale.
+#[derive(Clone, Copy)]
+struct RiderView {
+    facing: Quat,
+    scale: f32,
+}
+
+/// Per-hand settings for gripping the handlebar.
+#[derive(Clone, Copy)]
+struct GripStyle {
+    /// -1 for the left hand, +1 for the right.
+    side: f32,
+    /// True in first person, where the shoulder follows the grip.
+    first: bool,
+    /// True when a clip drives the arm, so its elbow bias is kept.
+    authored: bool,
+    motion: Life,
+}
+
+/// One foot to plant on a peg: the leg bones, the toe bone name, the peg position
+/// in skeleton space, and which side the leg is on (-1 left, +1 right).
+#[derive(Clone, Copy)]
+struct FootTarget<'a> {
+    leg: [usize; 3],
+    toe: &'a str,
+    peg: Vec3,
+    side: f32,
+}
+
 fn apply_posture(
     a: &mut Animator,
     pelvis: usize,
     arms: [[usize; 3]; 2],
     bind_posture: &BindPosture,
-    bike: Quat,
+    frame: RideFrame,
+    view: RiderView,
     root_rotation: Quat,
-    facing: Quat,
-    scale: f32,
-    pose: RidePose,
-    motion: Life,
 ) {
+    let RideFrame { pose, bike, motion } = frame;
+    let RiderView { facing, scale } = view;
     let shift = pose.weight_shift.clamp(-1.0, 1.0);
     let speed_tuck = ease((pose.speed_fraction - TUCK_START) / (1.0 - TUCK_START));
     let pelvis_pitch = (PELVIS_PITCH_REST
@@ -514,18 +550,16 @@ fn apply_posture(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn solve_arms(
     a: &mut Animator,
     arms: [Option<[usize; 3]>; 2],
-    pose: RidePose,
+    frame: RideFrame,
     clip: Option<&BasePose>,
     hold: Option<&ClipInfo>,
     inverse: Affine3A,
-    bike: Quat,
     first: bool,
-    motion: Life,
 ) {
+    let RideFrame { pose, bike, motion } = frame;
     let bar = match pose.grips {
         [Some(l), Some(r)] => inverse
             .transform_vector3(r - l)
@@ -537,16 +571,19 @@ fn solve_arms(
         if let Some(grip) = target {
             // Rotate both the palm and its offset about the steered bar.
             let hand_frame = wrist_frame(bike, bar, side, motion.roll);
+            let style = GripStyle {
+                side,
+                first,
+                authored: clip.is_some(),
+                motion,
+            };
             grip_arm(
                 a,
                 arm,
                 inverse.transform_point3(grip),
                 bike,
                 hand_frame,
-                side,
-                first,
-                clip.is_some(),
-                motion,
+                style,
             );
             curl(a, hold, clip, hand_frame, side, motion.brake);
         } else {
@@ -556,17 +593,16 @@ fn solve_arms(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn solve_legs(
     a: &mut Animator,
     legs: [Option<[usize; 3]>; 2],
-    pose: RidePose,
+    frame: RideFrame,
     bind_posture: &BindPosture,
     inverse: Affine3A,
-    bike: Quat,
     root: &Transform,
     surface: Option<&BikeSurface>,
 ) {
+    let RideFrame { pose, .. } = frame;
     let banked = pose.bike_frame;
     for (((side, toe), leg), (peg, sole)) in [(-1.0, "Bip01 L Toe0"), (1.0, "Bip01 R Toe0")]
         .into_iter()
@@ -589,32 +625,27 @@ fn solve_legs(
             let current = model_rot(a, leg[2]);
             turn(a, leg[2], sole * current.inverse());
         }
-        plant_foot_with_clearance(
-            a,
+        let foot = FootTarget {
             leg,
             toe,
-            inverse.transform_point3(peg),
-            bike,
+            peg: inverse.transform_point3(peg),
             side,
-            pose,
-            root,
-            surface,
-        );
+        };
+        plant_foot_with_clearance(a, foot, frame, root, surface);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pose_third_body(
     a: &mut Animator,
     root: &mut Transform,
     pose: RidePose,
     clip: Option<&BasePose>,
     hold: Option<&ClipInfo>,
-    scale: f32,
-    facing: Quat,
-    motion: Life,
+    view: RiderView,
     surface: Option<&BikeSurface>,
 ) -> (bool, Option<BodyCheck>) {
+    let scale = view.scale;
+    let motion = life(pose);
     let Some(&pelvis) = a.skel.by_name.get("Bip01 Pelvis") else {
         return (false, None);
     };
@@ -639,6 +670,7 @@ fn pose_third_body(
     root.rotation = banked * bind.inverse();
     let bike = root.rotation.inverse() * banked;
     let bind_posture = BindPosture::capture(a, pelvis);
+    let frame = RideFrame { pose, bike, motion };
 
     // 1. Subtle base motion from the clip (35% on body, full curl on fingers).
     if let Some(clip) = clip {
@@ -650,12 +682,9 @@ fn pose_third_body(
         pelvis,
         [left, right],
         &bind_posture,
-        bike,
+        frame,
+        view,
         root.rotation,
-        facing,
-        scale,
-        pose,
-        motion,
     );
     // Anchor the animated pelvis after the clip has rotated its ancestors.
     root.translation = seat_target(pose) - root.rotation * (point(a, pelvis) * scale);
@@ -666,19 +695,9 @@ fn pose_third_body(
         chain(a, ["Bip01 R Thigh", "Bip01 R Calf", "Bip01 R Foot"]),
     ];
     // 3. Leg / peg IK (after pelvis tilt, preserving standing sole and stopped foot-down).
-    solve_legs(a, legs, pose, &bind_posture, inverse, bike, root, None);
+    solve_legs(a, legs, frame, &bind_posture, inverse, root, None);
     // 4. Arm / grip IK (shoulders positioned by forward torso and rounded clavicles).
-    solve_arms(
-        a,
-        [Some(left), Some(right)],
-        pose,
-        clip,
-        hold,
-        inverse,
-        bike,
-        false,
-        motion,
-    );
+    solve_arms(a, [Some(left), Some(right)], frame, clip, hold, inverse, false);
     // 5. Push the rider's skinned body out of the real bike mesh (pelvis/spine up/back
     //    first, then re-solve leg IK with lateral clearance and arm IK to the grips).
     let check = if let Some(surface) = surface {
@@ -696,27 +715,8 @@ fn pose_third_body(
         if moved || legs_clip {
             a.locals.copy_from_slice(&pre_ik);
             let inverse = affine(*root).inverse();
-            solve_legs(
-                a,
-                legs,
-                pose,
-                &bind_posture,
-                inverse,
-                bike,
-                root,
-                Some(surface),
-            );
-            solve_arms(
-                a,
-                [Some(left), Some(right)],
-                pose,
-                clip,
-                hold,
-                inverse,
-                bike,
-                false,
-                motion,
-            );
+            solve_legs(a, legs, frame, &bind_posture, inverse, root, Some(surface));
+            solve_arms(a, [Some(left), Some(right)], frame, clip, hold, inverse, false);
         }
         Some(measure_body_check(
             a,
@@ -724,8 +724,7 @@ fn pose_third_body(
             pelvis,
             bind_posture.spine[0],
             legs,
-            bike,
-            pose,
+            frame,
             surface,
         ))
     } else {
@@ -735,7 +734,6 @@ fn pose_third_body(
     (true, check)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn pose(
     rig: &mut Rig,
     pose: RidePose,
@@ -769,9 +767,7 @@ pub(super) fn pose(
             pose,
             clip,
             hold.as_deref(),
-            scale,
-            facing,
-            motion,
+            RiderView { facing, scale },
             surface,
         );
         if !ok {
@@ -798,16 +794,15 @@ pub(super) fn pose(
             pose.eye + banked * Vec3::new(0.0, -5.0, -16.0) - root.rotation * (shoulders * scale);
         let inverse = affine(root).inverse();
         let bike = root.rotation.inverse() * banked;
+        let frame = RideFrame { pose, bike, motion };
         solve_arms(
             a,
             [Some(left), Some(right)],
-            pose,
+            frame,
             clip,
             hold.as_deref(),
             inverse,
-            bike,
             true,
-            motion,
         );
         None
     };
@@ -975,17 +970,16 @@ fn leg_lateral_deficit(
     max_def
 }
 
-#[allow(clippy::too_many_arguments)]
 fn measure_body_check(
     a: &Animator,
     root: &Transform,
     pelvis: usize,
     spine: Option<(usize, Quat)>,
     legs: [Option<[usize; 3]>; 2],
-    bike: Quat,
-    pose: RidePose,
+    frame: RideFrame,
     surface: &BikeSurface,
 ) -> BodyCheck {
+    let RideFrame { pose, bike, .. } = frame;
     let pelvis_m = world_to_bike_m(pose, root.transform_point(point(a, pelvis)));
     let pelvis_up = surface.top_y(pelvis_m.x).map_or(0.0, |h| pelvis_m.y - h);
     let belly_gap = spine
@@ -1024,18 +1018,15 @@ fn knee_pole_dir(bike: Quat, side: f32, opening_rad: f32) -> Vec3 {
     bike * Vec3::new(side * s, c, 0.0)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn plant_foot_with_clearance(
     a: &mut Animator,
-    leg: [usize; 3],
-    toe: &str,
-    peg: Vec3,
-    bike: Quat,
-    side: f32,
-    pose: RidePose,
+    target: FootTarget,
+    frame: RideFrame,
     root: &Transform,
     surface: Option<&BikeSurface>,
 ) {
+    let FootTarget { leg, toe, peg, side } = target;
+    let RideFrame { pose, bike, .. } = frame;
     let foot = leg[2];
     // Preserve the standing sole orientation. Toe0 pivots at the ball of the foot.
     let rest = model_rot(a, foot);
@@ -1113,17 +1104,18 @@ fn plant_foot(
     side: f32,
     hang_off: f32,
 ) {
-    plant_foot_with_clearance(
-        a,
-        leg,
-        toe,
-        peg,
-        bike,
-        side,
-        RidePose {
+    let frame = RideFrame {
+        pose: RidePose {
             hang_off,
             ..default()
         },
+        bike,
+        motion: Life::default(),
+    };
+    plant_foot_with_clearance(
+        a,
+        FootTarget { leg, toe, peg, side },
+        frame,
         &Transform::IDENTITY,
         None,
     );
@@ -1173,18 +1165,15 @@ fn wrist_frame(bike: Quat, bar: Vec3, side: f32, roll: f32) -> Quat {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn grip_arm(
     a: &mut Animator,
     arm: [usize; 3],
     grip: Vec3,
     bike: Quat,
     hand_frame: Quat,
-    side: f32,
-    first: bool,
-    authored: bool,
-    motion: Life,
+    style: GripStyle,
 ) {
+    let GripStyle { side, first, authored, motion } = style;
     let [s, e, h] = arm.map(|i| point(a, i));
     let hand = arm[2];
     let (length, local_basis_inv) = hand_geometry(a, hand, side);
@@ -1372,17 +1361,13 @@ fn palms_reach_both_grips_with_elbows_out() {
         };
         let mut a = Animator::new(Arc::new(skel), vec![Entity::PLACEHOLDER; 6], None);
         let grip = bike * Vec3::new(side * 24.0, 32.0, -14.0);
-        grip_arm(
-            &mut a,
-            [1, 2, 3],
-            grip,
-            bike,
-            bike,
+        let style = GripStyle {
             side,
-            false,
-            false,
-            Life::default(),
-        );
+            first: false,
+            authored: false,
+            motion: Life::default(),
+        };
+        grip_arm(&mut a, [1, 2, 3], grip, bike, bike, style);
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
         assert!(palm.distance(grip) < 1.0, "{palm:?} missed {grip:?}");
         let outward = bike * Vec3::X * side;
@@ -1410,17 +1395,13 @@ fn palms_reach_both_grips_with_elbows_out() {
         let frame = wrist_frame(bike, bike * Vec3::X, side, motion.roll);
         let expected = if side > 0.0 { 25.0 } else { 0.0 };
         assert!((frame.angle_between(bike).to_degrees() - expected).abs() < 0.1);
-        grip_arm(
-            &mut a,
-            [1, 2, 3],
-            grip,
-            bike,
-            frame,
+        let style = GripStyle {
             side,
-            false,
-            false,
+            first: false,
+            authored: false,
             motion,
-        );
+        };
+        grip_arm(&mut a, [1, 2, 3], grip, bike, frame, style);
         let palm = a.model_space(3).transform_point3(Vec3::new(0.0, 4.8, -3.0));
         assert!(palm.distance(grip) < 1.0);
         curl(&mut a, None, None, frame, side, 0.0);
@@ -1595,9 +1576,7 @@ fn posture_sets_rider_triangle_at_rest_and_tuck() {
                 pose,
                 clip,
                 None,
-                1.0,
-                Quat::IDENTITY,
-                life(pose),
+                RiderView { facing: Quat::IDENTITY, scale: 1.0 },
                 None,
             )
             .0);
@@ -1777,8 +1756,8 @@ pub(crate) fn posed_test_rider(pose: RidePose) -> (Animator, Transform) {
         &Mesh::from(Cuboid::new(1.8, 0.858, 0.28)),
         Affine3A::from_translation(Vec3::Y * 0.429),
     ).unwrap();
-    assert!(pose_third_body(&mut a, &mut root, pose, None, None, 1.0,
-        pose.bike_frame, life(pose), Some(&surface)).0);
+    assert!(pose_third_body(&mut a, &mut root, pose, None, None,
+        RiderView { facing: pose.bike_frame, scale: 1.0 }, Some(&surface)).0);
     (a, root)
 }
 
@@ -1827,8 +1806,8 @@ fn pelvis_in_mesh_coordinates_is_invariant_at_38_degrees() {
         };
         let mut a = Animator::new(skel.clone(), vec![Entity::PLACEHOLDER; 29], None);
         let mut root = Transform::IDENTITY;
-        assert!(pose_third_body(&mut a, &mut root, pose, None, None, 1.0,
-            facing, life(pose), Some(&surface)).0);
+        assert!(pose_third_body(&mut a, &mut root, pose, None, None,
+            RiderView { facing, scale: 1.0 }, Some(&surface)).0);
         // Undo the independently built glTF root, not RidePose's body-check frame.
         let hip_world = root.transform_point(point(&a, 2));
         let mesh = Transform { translation: origin, rotation, scale: Vec3::splat(70.0) };
@@ -1891,9 +1870,7 @@ fn box_bike_pushes_low_rider_out_with_pelvis_up_and_knees_outside() {
                 pose,
                 None,
                 None,
-                1.0,
-                facing,
-                life(pose),
+                RiderView { facing, scale: 1.0 },
                 Some(&surface),
             );
             assert!(ok);
@@ -1979,7 +1956,7 @@ fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
         let off = Vec3::new(cx, cy, 0.0);
         match mesh.indices() {
             Some(bevy::mesh::Indices::U32(idx)) => {
-                for tri in idx.chunks_exact(3) {
+                for tri in idx.as_chunks::<3>().0 {
                     tris.push([
                         Vec3::from_array(pos[tri[0] as usize]) + off,
                         Vec3::from_array(pos[tri[1] as usize]) + off,
@@ -1988,7 +1965,7 @@ fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
                 }
             }
             Some(bevy::mesh::Indices::U16(idx)) => {
-                for tri in idx.chunks_exact(3) {
+                for tri in idx.as_chunks::<3>().0 {
                     tris.push([
                         Vec3::from_array(pos[tri[0] as usize]) + off,
                         Vec3::from_array(pos[tri[1] as usize]) + off,
@@ -1997,7 +1974,7 @@ fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
                 }
             }
             None => {
-                for tri in pos.chunks_exact(3) {
+                for tri in pos.as_chunks::<3>().0 {
                     tris.push([
                         Vec3::from_array(tri[0]) + off,
                         Vec3::from_array(tri[1]) + off,
@@ -2030,9 +2007,7 @@ fn rising_tank_pushes_belly_clear_and_keeps_pelvis_on_seat() {
         pose,
         None,
         None,
-        1.0,
-        Quat::IDENTITY,
-        life(pose),
+        RiderView { facing: Quat::IDENTITY, scale: 1.0 },
         Some(&surface),
     );
     assert!(ok);
@@ -2103,12 +2078,13 @@ fn weight_shift_bends_torso_forward_and_back_with_forward_tuck() {
             2,
             [[6, 7, 8], [9, 7, 8]],
             &bind,
+            RideFrame {
+                pose,
+                bike: Quat::IDENTITY,
+                motion: life(pose),
+            },
+            RiderView { facing: Quat::IDENTITY, scale: 1.0 },
             Quat::IDENTITY,
-            Quat::IDENTITY,
-            Quat::IDENTITY,
-            1.0,
-            pose,
-            life(pose),
         );
         pitch_from_bind(&a, 4, Quat::IDENTITY, Quat::IDENTITY).to_degrees()
     };

@@ -178,7 +178,7 @@ impl IblParams {
                 Self::Outdoors { zenith: z2, mid: m2, horizon: h2, ambient: a2, sun_color: sc2, sun_dir: sd2, flash: f2, clearness: c2, twilight: t2 },
             ) => {
                 let d = |x: Vec3, y: Vec3| (x - y).abs().max_element() > 0.008;
-                d(z1, z2) || d(m1, m2) || d(h1, h2) || d(a1, a2) || d(sc1, sc2) || d(f1, f2) || d(t1.horizon, t2.horizon) || d(t1.upper, t2.upper) || (c1 - c2).abs() > 0.02 || sd1.dot(sd2) < 0.9985
+                d(z1, z2) || d(m1, m2) || d(h1, h2) || d(a1, a2) || d(sc1, sc2) || d(f1, f2) || d(t1.horizon, t2.horizon) || d(t1.upper, t2.upper) || t1.gate_low != t2.gate_low || (c1 - c2).abs() > 0.02 || sd1.dot(sd2) < 0.9985
             }
             (
                 Self::Indoors { ambient: a1, dir_color: d1, dir_to_light: l1 },

@@ -243,6 +243,11 @@ struct PilotReload;
 pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
     let (engine, scripts) = load.into_parts();
     world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
+    // What the console still held for the game being left is dropped before the new one
+    // starts, so none of it can run against the loaded game (#8482).
+    if let Some(mut c) = world.get_resource_mut::<crate::console::Console>() {
+        c.clear_line();
+    }
     let mut sim = world.resource_mut::<SimState>();
     sim.world = fnv_sim::World::new(sim.forms, sim.refs, fnv_sim::SimConfig::default());
     world.insert_resource(engine);
@@ -1558,6 +1563,11 @@ fn apply_engine(world: &mut World) {
         return;
     }
     let Some(PendingEngine(e, path, order)) = world.remove_resource::<PendingEngine>() else { return };
+    // The game that was loaded is not the one a console line was entered in: whatever
+    // the console held across a change of state is dropped with the old game (#8482).
+    if let Some(mut c) = world.get_resource_mut::<crate::console::Console>() {
+        c.clear_line();
+    }
     replay_claims(world);
     // The player's tweak: a load turns god mode off [design: docs/design/tweaks.md].
     if world.get_resource::<crate::tweaks::TweakSettings>().is_some_and(|t| t.game.god_mode_off_on_load) && crate::combat::god_mode() {

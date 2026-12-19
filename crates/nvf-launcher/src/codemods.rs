@@ -1,6 +1,8 @@
 //! Repository catalogs and the launcher-owned code-mod install boundary.
 
+mod developer;
 mod install;
+pub(crate) use developer::launch_args;
 pub(crate) use install::{has_package_manifests, lock as lock_home};
 mod version;
 pub(crate) mod view;
@@ -21,9 +23,7 @@ const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 /// `capabilities::tokens`). The index schema lists the same ones: a test here compares these
 /// with it, and one in fnv-codemod compares it with the game.
 const APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
-/// The ones a script mod can use: the game's bundled script hosts stop before 0.4, which needs
-/// a compiled component (`fnv_codemod::Manifest::parse`). The same tests hold this list.
-const SCRIPT_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1"];
+const SCRIPT_APIS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
 
 const PERMISSIONS: &[(&str, &str)] = &[
     ("game.read", "Reads the game world"),
@@ -66,6 +66,10 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("physics.rig", "Drives characters' bodies with physics"),
     ("debug.draw", "Draws debug shapes (development only)"),
     ("anim.assets", "Reads its own animation files"),
+    ("audio.radio", "Adds Pip-Boy radio stations and adaptive music"),
+    ("combat.vats", "Adds custom VATS weakpoints"),
+    ("camera.cinematic", "Plays scripted camera cutscenes"),
+    ("world.destruct", "Makes props destructible with physics debris"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -436,6 +440,13 @@ impl Release {
                 self.info.api,
                 SCRIPT_APIS.join(", ")
             ));
+        }
+        if matches!(self.info.runtime.as_deref(), Some("luau" | "script-host"))
+            && self.info.permissions.union(&self.info.script_permissions).any(|p| {
+                matches!(p.as_str(), "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets")
+            })
+        {
+            return Some("Motion-tier permissions require a compiled Wasm component.".into());
         }
         let unknown: Vec<_> = self.unknown_permissions().collect();
         (!unknown.is_empty()).then(|| {

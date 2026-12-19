@@ -14,7 +14,7 @@
 //!   references it has made in its area; the host compares with its own, logs each one
 //!   that differs (`replication desync:`) and sends it whole again. That also takes
 //!   back what the guest's own save had changed there.
-//! - **Looks (phase 1).** For every actor the host draws: its base, the level and rolls of
+//! - **Looks (phase 1).** For each actor in the guest's area: its base, the level and rolls of
 //!   its leveled picks, and the items it wears and holds (`World::wear_as` on the guest).
 //!   Worn items come from the actor's inventory, rolled with the world's sequential
 //!   random numbers, so two games disagree on them; they are sent.
@@ -121,9 +121,8 @@ const DIGEST_EVERY: f32 = 3.0;
 const SETTLE: f32 = 2.0 * DIGEST_EVERY;
 /// How often each side writes its perf line.
 const PERF_EVERY: f32 = 5.0;
-/// A guest's area: its interior cell, or this far around it outdoors (game units). The
-/// leash keeps it within 6000 of the host.
-const REACH: f32 = 9000.0;
+/// A guest's area: its interior cell, or this far around it outdoors (game units).
+pub(super) const REACH: f32 = 9000.0;
 /// A standing actor's pose goes again this often, so the guest keeps it.
 const KEEP_ALIVE: f32 = 1.0;
 /// How often a guest sends the pose of what it carries (seconds).
@@ -148,6 +147,12 @@ impl Repl {
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
         self.last_digest = f32::MIN;
+    }
+
+    fn refresh_actor_area(&mut self, id: u8, place: Place, feet: [f32; 3]) {
+        if area_changed(self.actor_area.insert(id, (place, feet)), place, feet) {
+            self.poses.remove(&id);
+        }
     }
 }
 
@@ -243,7 +248,11 @@ pub(super) struct Repl {
     /// The NPCs `share_npcs` found this frame, for the actor stream.
     pub host_npcs: Vec<NpcState>,
     /// Each guest's poses as last sent: when, and the pose.
-    poses: HashMap<u8, HashMap<u32, (f32, ActorPose)>>,
+    poses: HashMap<u8, HashMap<u32, SentActor>>,
+    /// When the host last traced a sent pose for each reference.
+    pose_traced_at: HashMap<u32, f32>,
+    /// Where each guest stood at its last actor tick.
+    actor_area: HashMap<u8, (Place, [f32; 3])>,
     /// What each guest's area held at the last sweep.
     interest: HashMap<u8, usize>,
     changes_sent: HashMap<u8, u64>,
@@ -313,7 +322,13 @@ pub(super) struct Repl {
     perf: Perf,
 }
 
-#[derive(Default, Clone)]
+struct SentActor {
+    at: f32,
+    pose: ActorPose,
+    left: Option<f32>,
+}
+
+#[derive(Default)]
 struct Slow {
     base: u32,
     level: u16,
@@ -505,6 +520,20 @@ fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Chan
 /// host's Wild Wasteland items disabled (issue #7743).
 fn in_area_or_enabling(world: &fnv_sim::World, children: &HashMap<FormId, Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
     in_area(world, r, place, feet) || super::enables_near(children, r, |c| in_area(world, c, place, feet))
+}
+
+/// The walker may be in a different cell than its stored placement.
+fn actor_in_area(space: u32, pos: [f32; 3], place: Place, feet: [f32; 3]) -> bool {
+    space == super::space_of(place)
+        && (matches!(place, Place::Interior(_)) || (pos[0] - feet[0]).hypot(pos[1] - feet[1]) <= REACH)
+}
+
+fn area_changed(last: Option<(Place, [f32; 3])>, place: Place, feet: [f32; 3]) -> bool {
+    last.is_none_or(|(old, was)| {
+        old != place
+            || (matches!(place, Place::Exterior(_)) && fnv_world::cell_of(was[0], was[1]) != fnv_world::cell_of(feet[0], feet[1]))
+            || (0..3).map(|i| (was[i] - feet[i]).powi(2)).sum::<f32>() > HIT_LEAD_TELEPORT.powi(2)
+    })
 }
 
 /// One guest's changes this tick: each reference of `area` (on a sweep, the host's
@@ -796,6 +825,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let r = &mut coop.repl;
     let host_checks = &mut coop.checks;
     let guests: Vec<(u8, Place, [f32; 3], f32)> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet, s.yaw))).collect();
+    r.actor_area.retain(|id, _| guests.iter().any(|g| g.0 == *id));
     // For a script's move of the host: where each guest is, or is going.
     for g in &guests {
         if r.summoned.get(&g.0).is_some_and(|(_, summon)| has_arrived(summon, g.1, g.2)) {
@@ -1084,6 +1114,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     // at a sweep now, and then the answer.
                     for e in effects {
                         if let Effect::Sync { serial, done: false } = e {
+                            if serial == 0 {
+                                // A guest has finished travel without a syncing screen.
+                                r.poses.remove(&id);
+                                continue;
+                            }
                             info!("replication: player {} asks to be synced ({serial}): its whole area goes again", id + 1);
                             r.shadows.remove(&id);
                             r.sent_at.remove(&id);
@@ -1159,8 +1194,23 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
+        r.refresh_actor_area(id, place, feet);
         let shadow = r.shadows.entry(id).or_default();
-        let forced = r.forced.remove(&id).unwrap_or_default();
+        let mut forced = r.forced.remove(&id).unwrap_or_default();
+        let sent = r.poses.entry(id).or_default();
+        let mut scoped = Vec::new();
+        for n in &r.host_npcs {
+            if actor_in_area(n.space, n.feet, place, feet) {
+                if sent.get(&n.reference).is_none_or(|s| s.left.is_some()) {
+                    sent.remove(&n.reference);
+                    forced.insert(n.reference);
+                }
+                scoped.push((n, None));
+            } else if let Some(s) = sent.get(&n.reference) {
+                // Repeat a departure briefly so a dropped pose cannot leave it at the door.
+                scoped.push((n, Some(s.left.unwrap_or(now))));
+            }
+        }
         let area: Vec<FormId> = if sweep {
             let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect();
             r.interest.insert(id, refs.len());
@@ -1170,11 +1220,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf), |rf, v| is_authored(&sim.world, rf, v));
         changes.extend(destroyed_changes(shadow, &destroyed));
-        // The actors the host draws: Life and Anim each tick, Look on a sweep.
-        for n in &r.host_npcs {
+        // Life and Anim each tick, Look on a sweep or on entry.
+        for &(n, _) in &scoped {
             let rf = FormId(n.reference);
             let mut vals = vec![Value::Life { dead: n.has(npc_flag::DEAD) || dead(rf) }, Value::Anim { furniture: n.furniture, weapon: n.weapon, hostile: n.hostile, space: n.space }];
-            if sweep || shadow.of(n.reference).all(|s| s.comp() != comp::LOOK) {
+            if sweep || forced.contains(&n.reference) || shadow.of(n.reference).all(|s| s.comp() != comp::LOOK) {
                 let worn = sim.world.equipment(rf).unwrap_or_default().into_iter().map(|w| w.0).collect();
                 let level = aw.map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(n.reference));
                 vals.push(Value::Look { base: n.base, level: level.level, all_levels: level.all_levels, rolls: rolls.get(&n.reference).copied().unwrap_or(0).min(127) as u8, worn });
@@ -1184,7 +1234,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 vals.push(p.clone());
             }
             for v in vals {
-                if shadow.take(n.reference, &v) {
+                if shadow.take(n.reference, &v) || forced.contains(&n.reference) {
                     changes.push(Change { reference: n.reference, value: v });
                 }
             }
@@ -1213,26 +1263,29 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         // The compact actor stream.
-        let sent = r.poses.entry(id).or_default();
         let mut poses = Vec::new();
         let eye = [feet[0], feet[1], feet[2] + 120.0];
-        for n in &r.host_npcs {
+        for (n, left) in scoped {
             let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
             let d = (n.feet[0] - feet[0]).hypot(n.feet[1] - feet[1]);
             let hz = repl::pose_hz(d, repl::in_view(eye, yaw, n.feet));
             let go = match sent.get(&n.reference) {
                 None => true,
-                Some((at, last)) => {
-                    let age = now - at;
-                    (age + 1e-3 >= 1.0 / hz && *last != pose) || age >= KEEP_ALIVE
+                Some(s) => {
+                    let age = now - s.at;
+                    (left.is_some() && s.left.is_none()) || (age + 1e-3 >= 1.0 / hz && s.pose != pose) || age >= KEEP_ALIVE
                 }
             };
             if go {
-                sent.insert(n.reference, (now, pose));
+                sent.insert(n.reference, SentActor { at: now, pose, left });
                 poses.push(pose);
+                if super::traced(n.reference) && r.pose_traced_at.get(&n.reference).is_none_or(|at| now - at >= 1.0) {
+                    r.pose_traced_at.insert(n.reference, now);
+                    info!("co-op trace: {:08X} host sends to player {} at {now:.3}: ({:.0}, {:.0}, {:.0}) in {:08X}", n.reference, id + 1, n.feet[0], n.feet[1], n.feet[2], n.space);
+                }
             }
         }
-        sent.retain(|_, (at, _)| now - *at < 10.0);
+        sent.retain(|_, s| now - s.at < 10.0 && s.left.is_none_or(|at| now - at < NPC_LINGER));
         if !poses.is_empty() {
             link.send_actors(id, &poses);
         }
@@ -1475,7 +1528,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 r.lag.push(snapshot_lag(&mut r.lag_floor, here_ms, ms));
                 r.poses_heard += poses.len() as u64;
                 for p in poses {
-                    let s = r.slow.get(&p.reference).cloned().unwrap_or_default();
+                    if coop.host_disabled.contains(&p.reference) {
+                        continue;
+                    }
+                    let Some(s) = r.slow.get(&p.reference).filter(|s| s.space != 0) else { continue };
                     let flags = p.flags | if s.dead { npc_flag::DEAD } else { 0 };
                     let n = NpcState {
                         reference: p.reference,
@@ -1498,10 +1554,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         info!("co-op trace: {:08X} pose heard at {now:.3}: ({:.0}, {:.0}, {:.0})", p.reference, n.feet[0], n.feet[1], n.feet[2]);
                     }
                     let t = coop.npcs.entry(p.reference).or_default();
-                    t.samples.push_back((now, n));
-                    while t.samples.len() > 8 {
-                        t.samples.pop_front();
+                    if t.samples.back().is_some_and(|(at, was)| {
+                        was.space != n.space
+                            || (now - *at > NPC_GAP && Vec3::from_array(was.feet).distance(Vec3::from_array(n.feet)) > NPC_JUMP)
+                    }) {
+                        t.samples.clear();
+                        t.delay = 0.0;
                     }
+                    t.heard(now, n);
                 }
             }
             _ => {}
@@ -1664,6 +1724,10 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
         Value::Look { base, level, all_levels, rolls, worn } => {
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
+            // The body's inventory is this player's own loot, not the host's.
+            if s.dead {
+                return false;
+            }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).collect();
             let dressed = w.wear_as(rf, &items).unwrap_or(false);
             if dressed {
@@ -2631,6 +2695,35 @@ fn no_way(graph: &fnv_nav::NavGraph, world: &fnv_sim::World, from: fnv_nav::Plac
 mod tests {
     use super::*;
 
+    #[test]
+    fn an_actor_near_a_far_guest_is_in_its_area() {
+        let place = Place::Exterior(1);
+        let pos = [80_100.0, 0.0, 0.0];
+        assert!(actor_in_area(1, pos, place, [80_000.0, 0.0, 0.0]));
+        assert!(!actor_in_area(1, pos, place, [0.0; 3]));
+        assert!(!actor_in_area(1, pos, Place::Interior(2), pos));
+    }
+
+    #[test]
+    fn a_guest_that_teleports_gets_its_new_area_again() {
+        let mut r = Repl::default();
+        let place = Place::Exterior(1);
+        r.refresh_actor_area(1, place, [100.0, 100.0, 0.0]);
+        r.poses.entry(1).or_default().insert(9, SentActor {
+            at: 0.0,
+            pose: ActorPose { reference: 9, feet: [500.0, 100.0, 0.0], heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 },
+            left: None,
+        });
+        r.refresh_actor_area(1, place, [110.0, 100.0, 0.0]);
+        assert!(r.poses[&1].contains_key(&9));
+        r.refresh_actor_area(1, place, [800.0, 100.0, 0.0]);
+        assert!(!r.poses.contains_key(&1));
+        assert!(actor_in_area(1, [500.0, 100.0, 0.0], place, [800.0, 100.0, 0.0]));
+        let last = Some((place, [100.0, 100.0, 0.0]));
+        assert!(area_changed(last, Place::Interior(2), [100.0, 100.0, 0.0]));
+        assert!(area_changed(last, place, [100.0, -1.0, 0.0]));
+    }
+
     fn placed_in(id: u32, cell: u32, disabled: bool, parent: Option<u32>) -> fnv_sim::refs::PlacedRef {
         fnv_sim::refs::PlacedRef {
             id: FormId(id), sig: *b"REFR", edid: None, base: FormId(0x1F), cell: Some(FormId(cell)), stored_in: None, plugin: 0,
@@ -2719,7 +2812,7 @@ mod tests {
     fn two_worlds() -> (nvf_play::sim::SimState, nvf_play::sim::SimState) {
         use fnv_sim::forms::{BaseData, BaseForm, Item, ItemKind};
         let base = |id: u32, data: BaseData| BaseForm { id: FormId(id), sig: *b"MISC", edid: Some(format!("Edid{id:X}")), name: Some(format!("Name{id:X}")), script: None, prompt: None, voice_filter: false, data };
-        let item = BaseData::Item(Item { kind: ItemKind::Weapon, value: Some(1), money: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None });
+        let item = BaseData::Item(Item { kind: ItemKind::Weapon, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None });
         let mut forms = fnv_sim::FormStore::default();
         for b in [base(0x433C, item), base(0x4300, BaseData::Projectile { item: Some(FormId(0x433C)), can_be_disabled: true })] {
             forms.sigs.insert(b.id, b.sig);
@@ -2907,7 +3000,7 @@ mod tests {
     fn gun_world() -> nvf_play::sim::SimState {
         use fnv_sim::forms::{ActorBase, BaseData, BaseForm, Item, ItemKind, WeaponTraits};
         let item = |kind, traits| {
-            BaseData::Item(Item { kind, value: Some(100), money: None, weight: Some(3.0), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: traits })
+            BaseData::Item(Item { kind, value: Some(100), money: None, auto_worth: None, weight: Some(3.0), slots: None, projectile: None, health: None, non_playable: false, cant_drop: false, armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: traits })
         };
         let mut forms = fnv_sim::forms::FormStore::default();
         let traits = WeaponTraits { mods: [Some(FormId(GUN_MOD)), None, None], ..Default::default() };
@@ -3443,7 +3536,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let base = FormId(0x0001_3DEA);
         let item = Item {
-            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            kind: ItemKind::Weapon, value: None, money: None, auto_worth: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
             not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
         };
@@ -3514,7 +3607,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let (weapon, proj) = (FormId(0x0000_4001), FormId(0x0000_4002));
         let item = Item {
-            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            kind: ItemKind::Weapon, value: None, money: None, auto_worth: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
             not_for_npcs: false, thrown: true, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
         };
@@ -3577,7 +3670,7 @@ mod tests {
         let mut forms = fnv_sim::forms::FormStore::default();
         let base = FormId(0x0001_3DEA);
         let item = Item {
-            kind: ItemKind::Weapon, value: None, money: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
+            kind: ItemKind::Weapon, value: None, money: None, auto_worth: None, weight: None, slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
             armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
             not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
         };
@@ -3958,5 +4051,60 @@ mod tests {
         // The stream started again: nothing sent yet.
         sent = None;
         assert!(perks_due(&mut sent, std::iter::empty(), 18.0).is_some(), "a character with none says so");
+    }
+
+    /// A dead actor's inventory is this player's own loot: a `Value::Look` from the host
+    /// keeps its base/level/rolls in `slow` but must not re-add or equip looted gear. A
+    /// living actor's `Value::Look` still dresses it as the host's copy.
+    #[test]
+    fn a_hosts_look_does_not_redress_a_dead_actor() {
+        use fnv_sim::forms::{ActorBase, ArmorClass, BaseData, BaseForm, Entry, Item, ItemKind};
+        let (armor, npc_base, bare_base) = (FormId(0x0001_5001), FormId(0x0001_5002), FormId(0x0001_5003));
+        let mut forms = fnv_sim::forms::FormStore::default();
+        let armor_item = Item {
+            kind: ItemKind::Armor, value: Some(50), money: None, auto_worth: None, weight: Some(5.0), slots: Some(1 << 2), projectile: None, health: Some(100), non_playable: false, cant_drop: false,
+            armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: Some(6.0), weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
+            not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
+        };
+        for (id, sig, data) in [
+            (armor, *b"ARMO", BaseData::Item(armor_item)),
+            (npc_base, *b"NPC_", BaseData::Actor(ActorBase { entries: vec![Entry::new(armor, 1)], attributes: None })),
+            (bare_base, *b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
+        ] {
+            forms.bases.insert(id, BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+            forms.sigs.insert(id, sig);
+        }
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut guest = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        let (corpse, alive) = (FormId(0xFF00_0001), FormId(0xFF00_0002));
+        guest.world.place_as(corpse, npc_base, None, [0.0; 3], [0.0; 3]).unwrap();
+        guest.world.place_as(alive, bare_base, None, [10.0, 0.0, 0.0], [0.0; 3]).unwrap();
+        assert_eq!(guest.world.equipment(corpse), Some(vec![armor]), "starts wearing the armor");
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 1);
+
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        let mut slow = HashMap::new();
+
+        // The actor is dead; this guest loots its armor.
+        assert!(super::apply(&mut guest, &mut slow, &Change { reference: corpse.0, value: Value::Life { dead: true } }, None, &mut commands));
+        assert_eq!(guest.world.remove_item(corpse, armor, 1).unwrap(), 1);
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 0);
+
+        // The host's Look still lists the armor (on a rejoin, sweep, or resend): base/level/rolls
+        // are recorded, but the corpse's inventory is untouched.
+        let look = Change { reference: corpse.0, value: Value::Look { base: npc_base.0, level: 7, all_levels: true, rolls: 3, worn: vec![armor.0] } };
+        assert!(!super::apply(&mut guest, &mut slow, &look, None, &mut commands));
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 0, "looted armor must not come back");
+        let s = &slow[&corpse.0];
+        assert_eq!((s.base, s.level, s.all_levels, s.rolls), (npc_base.0, 7, true, 3));
+
+        // A living actor's Look still adds and equips the worn item.
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0);
+        let live_look = Change { reference: alive.0, value: Value::Look { base: bare_base.0, level: 5, all_levels: false, rolls: 1, worn: vec![armor.0] } };
+        assert!(super::apply(&mut guest, &mut slow, &live_look, None, &mut commands));
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 1);
+        assert_eq!(guest.world.equipment(alive), Some(vec![armor]));
     }
 }

@@ -1013,7 +1013,9 @@ fn the_parallax_jacobian_takes_camera_relative_derivatives() {
     for needle in ["world_position", "position_ndc_to_world", "position_view_to_world", "frag_coord_to_ndc", "view.viewport"] {
         assert!(!rebuild.contains(needle), "{why}: the rebuild takes no absolute position and reads the render size ({needle})");
     }
-    // Every pass takes the rebuild but a forward decal and a depth-clamping pass.
+    // Every pass takes the rebuild but a forward decal, a depth-clamping pass and (#8437: the
+    // Radeon 780M's driver lost the device with the rebuild beside the ray-traced lighting's code) a shader with
+    // the ray-traced lighting compiled in.
     let lines: Vec<&str> = frag.lines().map(str::trim).collect();
     let gate_of = |statement: &str| {
         let at = lines.iter().position(|l| *l == statement).unwrap_or_else(|| panic!("{statement}"));
@@ -1021,11 +1023,11 @@ fn the_parallax_jacobian_takes_camera_relative_derivatives() {
     };
     assert_eq!(
         gate_of("let parallax_p = parallax_camera_relative_position(in.position);"),
-        "@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && !FORWARD_DECAL && !UNCLIPPED_DEPTH_ORTHO_EMULATION)"
+        "@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && !FORWARD_DECAL && !UNCLIPPED_DEPTH_ORTHO_EMULATION && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME)"
     );
     assert_eq!(
         gate_of("let parallax_p = in.world_position.xyz;"),
-        "@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && (FORWARD_DECAL || UNCLIPPED_DEPTH_ORTHO_EMULATION))"
+        "@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && (FORWARD_DECAL || UNCLIPPED_DEPTH_ORTHO_EMULATION || NVF_RT_SHADOWS || NVF_RTGI_VOLUME))"
     );
     // Uniform control flow: the captures stay before the per-material branch.
     let capture = frag.find("let parallax_dp_dx = dpdx(parallax_p);").unwrap();

@@ -193,6 +193,15 @@ the bullet and note the ruling in the spec it links to.
   the order to survive short gaps only. Recommendation: the order ends with the finished
   searches, and survives everything shorter; then the two tests of 36771e3f5 change.
 
+- **Seamless doors: off by default, or on (#8574)?** [owner 2026-12-04, #5771; player report
+  R-ASKY3K9N, 0.10.0] The NVF Features row Seamless doors (World Interaction) is off by
+  default, so every load door shows its loading screen until a player turns it on. A player
+  on 0.10.0 took the release notes' "no loading screen through doors" to mean always and
+  reported the loading screens as a bug; the notes and README-release now name the row.
+  Choices: (a) keep it off, as now; (b) turn it on by default (every new player gets it;
+  fast travel, saves and co-op keep their loading screens either way).
+  ([seamless-doors](design/seamless-doors.md), [settings reference](settings-reference.md))
+
 ## Tier 2: movement and controls feel
 
 - **Sprint while over-encumbered with Run While Overencumbered on (#8286).** [design,

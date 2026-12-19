@@ -812,6 +812,22 @@ type Out<'w> = (
     MessageWriter<'w, crate::ui_sounds::UiSound>,
 );
 
+/// Whether a scripted HUD quick-loot mod is actively showing its own overlay [design].
+///
+/// Checks Just Assorted Mods' Just Loot Menu (`JustAssortedMods.esp` /
+/// `menus/prefabs/JLM/JLM.xml`, injected into `HUDMainMenu/JLM`; no DLL/source consulted):
+/// returns `true` when `HUDMainMenu/JLM/_JLMVisible > 0`, or when `Control::Rest` is
+/// script-blocked (`DisableKey`) while `HUDMainMenu/JLM/_JLMExists > 0` (closing the
+/// one-frame window between `JLMCrosshairEventHandler` calling `DisableKey` and
+/// `JLMMainLoopEventHandler` setting `_JLMVisible = 1`, while keeping NVForever Quick Loot
+/// working normally whenever JLM is absent or disabled in MCM).
+pub(crate) fn mod_quick_loot_active(ui: &fnv_ui::Ui, rest_blocked: bool) -> bool {
+    if ui.get_float("HUDMainMenu/JLM/_JLMVisible").is_some_and(|v| v > 0.0) {
+        return true;
+    }
+    rest_blocked && ui.get_float("HUDMainMenu/JLM/_JLMExists").is_some_and(|v| v > 0.0)
+}
+
 /// Follows the target, reads the keys: in `PlaySet::Activation`, after the target is found
 /// and before `crate::activate::activate` reads Activate.
 #[allow(clippy::too_many_arguments)]
@@ -827,6 +843,15 @@ pub(crate) fn follow(
     (mut taken, mut stolen, mut changed, mut sounds): Out,
 ) {
     let mut script = script;
+    let rest_binding = input.bindings.get(Control::Rest);
+    let rest_blocked = input.blocked.as_deref().is_some_and(|b| {
+        rest_binding.key.is_some_and(|k| b.keys.contains(&k))
+            || rest_binding.mouse.is_some_and(|m| b.mouse.contains(&m))
+    });
+    let mod_loot = script
+        .as_deref()
+        .and_then(|s| s.rt.as_ref())
+        .is_some_and(|rt| mod_quick_loot_active(&rt.game.ui_tree, rest_blocked));
     let busy = wheel.is_some_and(|w| w.holds_input())
         || vats.is_some_and(|v| v.holds_input() || v.selected().is_some() || v.playing_back())
         || creator.is_some_and(|c| c.is_open())
@@ -834,7 +859,8 @@ pub(crate) fn follow(
         || kill_cam.is_some_and(|k| k.active())
         || locks.is_some_and(|l| l.rollover || l.movement)
         // Not drawn, so not holding the keys either (module notes).
-        || hud_hidden.is_some_and(|h| h.on);
+        || hud_hidden.is_some_and(|h| h.on)
+        || mod_loot;
     let t = target.0.as_ref().filter(|_| ON.load(Ordering::Relaxed) && !busy);
     if ql.closed_on.is_some() && t.map(|t| t.form_id) != ql.closed_on {
         ql.closed_on = None;
@@ -859,6 +885,9 @@ pub(crate) fn follow(
     }
     let shown_now = ql.shown.is_some();
     HOLDS.store(shown_now, Ordering::Relaxed);
+    if !shown_now {
+        FULL.store(false, Ordering::Relaxed);
+    }
     let Some(s) = ql.shown.as_mut() else { return };
     // The frame a list opens, its keys are not read: the systems that read them before
     // `PlaySet::Activation` (Ready Item, the wheel) saw no list and may have used them.
@@ -1245,6 +1274,51 @@ mod tests {
         assert_eq!(scroll_of(Control::Activate), None);
         // With no list showing, the hotkeys keep them.
         assert!(!holds_hotkey(Control::Hotkey1, false));
+    }
+
+    fn jlm_hud(exists: Option<f64>, visible: Option<f64>) -> fnv_ui::Ui {
+        let mut ui = fnv_ui::Ui::default();
+        let exists_xml = exists.map_or_else(String::new, |v| format!("<_JLMExists>{v}</_JLMExists>"));
+        let visible_xml = visible.map_or_else(String::new, |v| format!("<_JLMVisible>{v}</_JLMVisible>"));
+        let xml = format!(r#"<menu name="HUDMainMenu"><rect name="JLM">{exists_xml}{visible_xml}</rect></menu>"#);
+        let src = fnv_ui::MemSource::default().with("hud.xml", &xml);
+        ui.load_menu(&src, "hud.xml").unwrap();
+        ui
+    }
+
+    #[test]
+    fn mod_quick_loot_active_suppresses_builtin_when_jlm_visible() {
+        let ui = jlm_hud(Some(1.0), Some(1.0));
+        assert!(mod_quick_loot_active(&ui, false));
+        assert!(mod_quick_loot_active(&ui, true));
+    }
+
+    #[test]
+    fn mod_quick_loot_active_stays_off_when_jlm_disabled_in_mcm() {
+        let ui = jlm_hud(Some(1.0), Some(0.0));
+        assert!(!mod_quick_loot_active(&ui, false));
+
+        let ui_missing_exists = jlm_hud(Some(0.0), Some(0.0));
+        assert!(!mod_quick_loot_active(&ui_missing_exists, false));
+        assert!(!mod_quick_loot_active(&ui_missing_exists, true));
+    }
+
+    #[test]
+    fn mod_quick_loot_active_catches_first_frame_disable_key() {
+        let ui = jlm_hud(Some(1.0), Some(0.0));
+        assert!(mod_quick_loot_active(&ui, true));
+    }
+
+    #[test]
+    fn mod_quick_loot_active_stays_off_without_jlm_even_when_rest_blocked() {
+        let mut vanilla_hud = fnv_ui::Ui::default();
+        let src = fnv_ui::MemSource::default().with("hud.xml", r#"<menu name="HUDMainMenu"/>"#);
+        vanilla_hud.load_menu(&src, "hud.xml").unwrap();
+        assert!(!mod_quick_loot_active(&vanilla_hud, false));
+        assert!(!mod_quick_loot_active(&vanilla_hud, true));
+
+        let empty_ui = fnv_ui::Ui::default();
+        assert!(!mod_quick_loot_active(&empty_ui, true));
     }
 
     fn row(name: &str, count: i32, selected: bool) -> RowSpec {

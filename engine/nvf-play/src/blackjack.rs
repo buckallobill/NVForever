@@ -1211,7 +1211,8 @@ fn schedule(s: &mut Session, events: Vec<Event>, mut t: f32, stats: &mut Blackja
                 if net != 0 {
                     s.sounds.push((t, UiEvent::RoundOver { won: net > 0 }));
                 }
-                if level >= 4 {
+                // No Casino Bans: never banned at the max winnings [design: docs/design/tweaks.md].
+                if rules::bans_at_max(&rt.game.tweaks, s.earnings, s.max_winnings) {
                     stats.banned += 1;
                     info!("blackjack: the earnings reached {} at {}: banned", s.max_winnings, s.def.name);
                     s.banned_at = Some(t);

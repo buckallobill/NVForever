@@ -799,6 +799,45 @@ fn an_npc_a_script_walks_is_measured_where_it_is_drawn() {
 }
 
 #[test]
+fn a_drawn_npc_is_in_the_host_players_space_whatever_cell_the_world_state_keeps() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let (space, at) = host.space_pos(clerk()).unwrap();
+    // The engine draws the host's space even when the world's state has no place for the host
+    // player and still keeps the clerk in a cell of another space (the AI walked it out of an
+    // interior and has not said so yet).
+    assert_eq!(host.space_pos(FormId::PLAYER_REF), None, "the world's state has no place for the host player");
+    host.world.get(clerk()).unwrap().cell = Some(FormId(0x0000_0201));
+    assert_ne!(host.space_pos(clerk()).map(|s| s.0), Some(space), "the world's state has it elsewhere");
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach), "by the world's state alone it is in another space");
+    host.party.talks.clear();
+    host.party.drawn_space = Some(space);
+    host.party.drawn.insert(clerk(), at);
+    let r = open(&mut host, guest, &[]);
+    assert!(matches!(r.then, Then::Choices { .. }), "drawn beside the guest in the host's drawn space: within reach: {:?}", r.then);
+}
+
+#[test]
+fn an_undrawn_follower_is_measured_where_it_is_simulated() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let (old, at) = host.space_pos(clerk()).unwrap();
+    let space = FormId(0x1234_5678);
+    host.party.spots.insert(1, (space, at));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (space, [at[0] + 100.0, at[1], at[2]]));
+    let r = open(&mut host, guest, &[]);
+    assert!(matches!(r.then, Then::Choices { .. }), "simulated beside the guest: {:?}", r.then);
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (space, [at[0] + 500.0, at[1], at[2]]));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (old, at));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+}
+
+#[test]
 fn a_guest_with_no_place_known_is_told_so_and_not_that_it_is_out_of_reach() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 50.0);

@@ -185,6 +185,8 @@ pub struct PhysState {
     /// landscape, and how far below them the body is drawn
     /// ([`PhysState::standing_drawn_feet`]).
     standing: HashMap<u32, ([f32; 3], bool, f32)>,
+    /// Actors drawn standing in the current place this frame ([`PhysState::standing_drawn`]).
+    standing_shown: HashSet<u32>,
     /// Named NVForever option `sneak-bounding-box` (off by default; #3845): shrink crouch
     /// collider height for the player and crouching human companions, synced live from
     /// `crate::player::SneakBoundingBox`.
@@ -309,6 +311,7 @@ impl PhysState {
             actor_heights: HashMap::new(),
             actor_block_radii: HashMap::new(),
             standing: HashMap::new(),
+            standing_shown: HashSet::new(),
             sneak_bounding_box_fix: false,
             left: HashMap::new(),
             stats: PhysStats::default(),
@@ -1034,6 +1037,19 @@ impl PhysState {
         let b = self.npcs.get(&id)?;
         let a = self.draw_alpha();
         Some(std::array::from_fn(|i| b.prev_feet[i] + (b.ch.feet[i] - b.prev_feet[i]) * a - if i == 2 { b.sink - b.lift.at(a) } else { 0.0 }))
+    }
+
+    /// Where each actor drawn standing without a character this frame is drawn
+    /// ([`PhysState::standing_drawn_feet`]'s feet less their sink, for actors marked by
+    /// [`PhysState::mark_standing_drawn`] since [`PhysState::begin_standing_drawn`]). Whoever
+    /// walks the actors (`nvforever`'s residents) keeps their places; the world's state still
+    /// has where the data placed them, so a resident that walked off and stopped is drawn here
+    /// and nowhere else.
+    pub fn standing_drawn(&self) -> impl Iterator<Item = (u32, [f32; 3])> + '_ {
+        self.standing_shown.iter().filter_map(|&id| {
+            let &(feet, _, sink) = self.standing.get(&id)?;
+            Some((id, [feet[0], feet[1], feet[2] - sink]))
+        })
     }
 
     /// How far below its character's feet actor `id`'s body is drawn ([`drawn_sink`]; the
@@ -2736,6 +2752,18 @@ impl PhysState {
         [feet[0], feet[1], feet[2] - sink]
     }
 
+    /// Start a new frame's set of actors drawn standing ([`PhysState::standing_drawn`]).
+    /// Keeps the cached sinks; only forgets who was drawn in the previous pass.
+    pub fn begin_standing_drawn(&mut self) {
+        self.standing_shown.clear();
+    }
+
+    /// Mark actor `id` as drawn standing in the current place this frame
+    /// ([`PhysState::standing_drawn`]).
+    pub fn mark_standing_drawn(&mut self, id: u32) {
+        self.standing_shown.insert(id);
+    }
+
     /// [`PhysState::standing_drawn_feet`]'s sink for feet that did not come from a
     /// character: on the drawn ground when they rest on the collision; else, when
     /// `on_landscape` (not at furniture), on a fixed surface just over feet that stand on
@@ -2781,6 +2809,7 @@ impl PhysState {
             self.remove_npc(id);
         }
         self.standing.clear();
+        self.standing_shown.clear();
         self.left.clear();
         self.loader.clear();
         let all: Vec<PhysCell> = self.cells.keys().copied().collect();
@@ -3065,6 +3094,8 @@ impl PhysState {
             staged.remove_npc(id);
         }
         staged.standing.clear();
+        staged.standing_shown.clear();
+        self.standing_shown.clear();
         staged.left.clear();
         for id in staged.world.actor_volumes().collect::<Vec<_>>() {
             staged.world.remove_actor_volume(id);

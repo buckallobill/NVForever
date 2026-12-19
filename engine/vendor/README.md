@@ -1489,7 +1489,9 @@ Jacobian derivatives`:
   `parallaxed_uv_from_shift`.
 - `pbr_fragment.wesl` captures `dpdx`/`dpdy` of the fragment's camera-relative position and of
   the transformed `uv` in uniform control flow before the `DEPTH_MAP_BIT` branch. The position
-  (#8261, `parallax_camera_relative_position`, marked `NVForever parallax Jacobian precision`) is
+  (#8261, `parallax_camera_relative_position`, marked `NVForever parallax Jacobian precision`; not
+  in a shader with `NVF_RT_SHADOWS` or `NVF_RTGI_VOLUME`, which keeps `in.world_position`, #8437:
+  [observed] a Radeon 780M lost the device with the rebuild beside the ray-traced lighting's code) is
   rebuilt from the frag coord (against `main_pass_viewport`) and its depth through
   `view_from_clip`, then turned to world axes by the linear part of `world_from_view` (w = 0, no
   translation: a rotation for an ordinary camera, a reflection for the mirrored water reflection
@@ -2119,6 +2121,9 @@ every material at once:
   (upstream: none), so one of the same descriptor is written into the previous texture, as
   an upload not deferred always was. Noop-device unit test
   `a_deferred_image_keeps_its_previous_gpu_image_until_the_new_one_is_prepared`.
+  Also exposes read-only `PrepareNextFrameAssets::len` and `is_empty` (marked `NVForever
+  loading drain (#8433)`) so `pipeline_gate::count` can report deferred mesh and image
+  uploads still queued behind `RenderAssetBytesPerFrame` to `world::AndroidLoadDrain`.
 - `src/material_bind_groups.rs`: `MaterialBindGroupAllocators::replace_texture_view(old,
   &new)` puts the new view into every slot of every bindless slab's texture binding arrays
   that holds the old view id, keeping each slot's reference count, re-keys the id-to-slot
@@ -2132,7 +2137,7 @@ every material at once:
   entry only when it points at the slot removed. GPU-free unit tests
   (`tests::slab_accounting::texture_view_swap`, the noop backend), run like the slab
   accounting ones. Nothing calls it unless the game reloads a texture in place: the texture
-  streaming system (nvforever `texture_streaming.rs`, off by default) and the test aid
+  streaming system (nvforever `texture_streaming.rs`, on by default since #8266) and the test aid
   `NVF_PLAY_TEST_TEXTURE_SWAP`. Drop both when upstream follows a
   changed image's view in material bind groups.
 

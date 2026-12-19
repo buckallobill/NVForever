@@ -366,6 +366,7 @@ fn set_base_untold(g: &mut Game, actor: FormId, code: u16, v: f64) -> Result<(),
         }
     }
     g.extra.entry(actor).or_default().actor_values.insert(code, v);
+    g.invalidate_aggression(actor, code);
     sync_carry(g, actor, code);
     Ok(())
 }
@@ -1844,6 +1845,15 @@ pub fn same_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     let Some(other) = a.opt_form(0) else { return yes(false) };
     let mine = factions_of(g, r);
     yes(factions_of(g, other).iter().any(|f| mine.contains(f)))
+}
+
+/// `actor.SameFactionAsPC`: 1 when the calling actor is in a faction the player is in too
+/// [documented: GECK wiki SameFactionAsPC, "Returns 1 if the calling actor is in the same
+/// faction as the player"]; as [`same_faction`] with the player as the other actor (#8788).
+pub fn same_faction_as_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    let mine = factions_of(g, r);
+    yes(factions_of(g, FormId::PLAYER_REF).iter().any(|f| mine.contains(f)))
 }
 
 /// `actor.SameSex other`: 1 when the calling actor is the same sex as `other`

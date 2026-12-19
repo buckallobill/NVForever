@@ -1306,7 +1306,7 @@ mod tests {
         let state = |id, phase| {
             let mut state = PlayerState::at(Place::Exterior(0xDA726), [0.0; 3], 0.0);
             state.emote = EmoteState { id, phase, ..EmoteState::default() };
-            nvf_coop::net::Msg::State { id: 1, seq: 1, state }
+            nvf_coop::net::Msg::State { id: 1, seq: 1, state: Box::new(state) }
         };
         let ctx = Ctx { from_id: Some(1), kind: nvf_coop::guard::Kind::State, now: Instant::now(), last: None, forms: None };
         let n = nvf_play::emotes::CATALOG.len() as u8;

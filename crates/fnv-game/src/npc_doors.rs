@@ -107,7 +107,7 @@ pub struct DoorRun {
 impl Game<'_> {
     /// Whether `door`'s script has an OnActivate block.
     pub fn door_has_activate_block(&self, door: FormId) -> bool {
-        self.ref_script(door).and_then(|s| self.data.script(s)).is_some_and(|u| u.has_block(event::ON_ACTIVATE))
+        self.ref_script(door).and_then(|s| self.data.enabled_script(s)).is_some_and(|u| u.has_block(event::ON_ACTIVATE))
     }
 
     /// `actor` (an NPC the AI walks) is about to go through `door`: unless it was asked
@@ -500,7 +500,7 @@ impl Game<'_> {
         if self.activation_refused(door) {
             return false;
         }
-        let Some(unit) = self.ref_script(door).and_then(|s| self.data.script(s)) else { return false };
+        let Some(unit) = self.ref_script(door).and_then(|s| self.data.enabled_script(s)) else { return false };
         let read = AdmitRead { game: self, unit, door, actor };
         unit.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE).any(|b| read.walk(&b.body, read.block_param(b)).0)
     }

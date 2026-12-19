@@ -553,6 +553,20 @@ fn remove_driving_aids(command: &mut std::process::Command, keys: impl IntoItera
     }
 }
 
+/// The new run's stderr (#8657). A run the launcher started writes its stderr into the
+/// launcher's pipe ([`fnv_install::LAUNCHER_STDERR_ENV`]), which the launcher reads only
+/// until this run's process ends; a new run that inherited it would write into a pipe nobody
+/// reads [observed: crash signature `panic-ee1695f37bd50b42`, 0.10.0: `failed printing to
+/// stderr: The pipe is being closed`]. It gets no stderr instead (its lines are all in its
+/// run log, crash.rs) and no mark, so its own handoff passes the same on. Any other stderr
+/// (a terminal, the smoke runner's log file) is inherited as before.
+#[cfg(not(target_os = "android"))]
+fn not_the_launchers_pipe(command: &mut std::process::Command, launcher_pipe: bool) {
+    if launcher_pipe {
+        command.env_remove(fnv_install::LAUNCHER_STDERR_ENV).stderr(std::process::Stdio::null());
+    }
+}
+
 /// Where the save starts, for the loading screen's picture.
 fn destination_of(r: &LoadRequest, here: nvf_play::Location) -> Option<fnv_world::loadscreen::Destination> {
     let f = fnv_save::read_header(&r.path).ok()?;
@@ -717,6 +731,7 @@ pub fn leave(
                         // The whole line, so a report shows what the new run was given (#1903).
                         info!("load: the new run's command line: {} {}", exe.display(), args.join(" "));
                         remove_driving_aids(&mut cmd, std::env::vars_os().map(|(key, _)| key));
+                        not_the_launchers_pipe(&mut cmd, std::env::var_os(fnv_install::LAUNCHER_STDERR_ENV).is_some());
                         cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))
                     })
             };
@@ -1396,6 +1411,8 @@ pub mod cover;
 
 #[cfg(test)]
 mod death_smoke_tests;
+#[cfg(all(test, not(target_os = "android")))]
+mod stderr_pipe_tests;
 
 #[cfg(test)]
 mod tests {

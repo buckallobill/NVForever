@@ -1017,17 +1017,17 @@ impl PhysWorld {
 
     /// Sweep a horizontally oriented box from `start` to `end` (game units) against registered
     /// actor hit volumes (`self.actors`), excluding `exclude_actor` (e.g. the rider).
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// `half_extents` is the box half size as `[forward, right, up]`.
     pub fn sweep_actors_box(
         &self,
         start: [f32; 3],
         end: [f32; 3],
         forward_xy: [f32; 2],
-        half_forward: f32,
-        half_right: f32,
-        half_up: f32,
+        half_extents: [f32; 3],
         exclude_actor: Option<u32>,
     ) -> Vec<SweptActorHit> {
+        let [half_forward, half_right, half_up] = half_extents;
         if !finite3(start) || !finite3(end) || self.actors.is_empty() {
             return Vec::new();
         }
@@ -3535,9 +3535,7 @@ mod tests {
             [0.0, 0.0, 30.0],
             [160.0, 0.0, 30.0],
             [1.0, 0.0],
-            45.0,
-            18.0,
-            35.0,
+            [45.0, 18.0, 35.0],
             Some(rider),
         );
         assert_eq!(hits.len(), 1);

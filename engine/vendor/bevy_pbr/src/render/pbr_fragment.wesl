@@ -167,9 +167,21 @@ pbr_input.material.uv_transform = uv_transform;
 // behind the decal's box, which the frag coord is not on) and a pass that clamps the
 // rasterized depth (UNCLIPPED_DEPTH_ORTHO_EMULATION, the directional shadow casters;
 // none reaches this function today).
-@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && !FORWARD_DECAL && !UNCLIPPED_DEPTH_ORTHO_EMULATION)
+// A third case (#8437): a shader with the ray-traced lighting compiled in (NVF_RT_SHADOWS, the
+// lamp shadows and contact rays; NVF_RTGI_VOLUME, the bounce light) keeps `in.world_position`
+// too. [observed, 16 December 2026] On a Radeon 780M under AMD's own Vulkan driver the game
+// lost the device seconds after a room loaded with the bounce light on, in 15 of 15 runs of
+// builds with the rebuild in those shaders (frames of about 1 s, then DeviceLost), in 0 of 6
+// runs of builds without it, and in 0 of 4 with this case. [hypothesis] the driver's compiler
+// fails on the material shader that holds both the rebuild and the ray-traced lighting's code
+// (the runs' shaders read the traced visibility and contact textures and the bounce light's
+// volume; with the Pronounced look's half-resolution contact they held no ray query); which part
+// is not known. The cost: with those rows on, the relief far from the origin has the
+// serration of #8233 again. The rebuild must not come back into these shaders without a run
+// on that driver.
+@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && !FORWARD_DECAL && !UNCLIPPED_DEPTH_ORTHO_EMULATION && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME)
     let parallax_p = parallax_camera_relative_position(in.position);
-@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && (FORWARD_DECAL || UNCLIPPED_DEPTH_ORTHO_EMULATION))
+@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && (FORWARD_DECAL || UNCLIPPED_DEPTH_ORTHO_EMULATION || NVF_RT_SHADOWS || NVF_RTGI_VOLUME))
     let parallax_p = in.world_position.xyz;
 @if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS)
     let parallax_dp_dx = dpdx(parallax_p);

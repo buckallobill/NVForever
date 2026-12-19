@@ -81,7 +81,14 @@ Russian install showed is in "Seen in a Russian install" below.
   letters there; 1251 is chosen when such plugins hold more of those bytes than the
   others [design; hypothesis: one Russian install looked at]. The UTF-8 check below
   runs first, followed by the simplified Chinese check when its plugins hold most
-  of the sampled non-ASCII text [design]. Windows-1250 is still set by hand. The start's log says when the
+  of the sampled non-ASCII text [design]. Windows-1250 (#8450) is chosen after these
+  when plugins holding most of the sampled non-ASCII bytes are Polish by their marks: a
+  byte right after a letter that 1250 reads as a letter and 1252 as a symbol (ł ą ż Ł Ą Ż
+  are ³ ¹ ¿ £ ¥ ¯ there) or as æ Ÿ Æ (ć ź Ć), at least a quarter of the plugin's
+  non-ASCII bytes and 30 or more [documented: WHATWG windows-1250/1252 indexes; design;
+  hypothesis: the strings of one Polish player report, no Polish plugin looked at].
+  Czech and Hungarian text has too few such bytes; their page comes from Steam's
+  language (`fnv_util::words::for_steam_language`) or the setting. The start's log says when the
   plugins chose it. The game's language plugins (`<master>_lang.esp`) are turned on in
   NVForever's plugin list when it first lists them (`fnv_install::plugins`).
   NVForever's own words (`lang/`) follow: a run whose code page is Windows-1251 starts
@@ -458,3 +465,25 @@ NVForever uses these defaults; it does not read the player's own INI for them ye
   baseline (`max(max_ascent_0x20_0x7e, font.size * 0.75)`, matching `interface::line_base`)
   for slots `>= 10` so taller extended fonts (such as MAPMO's 76.7-unit fonts) do not
   clip above their tile top. `line_pitch` uses `font.size` for slots `>= 10`.
+
+### 4.2 Caps-only bitmap fonts (`Glow_Futura_Caps_Large`, font 8)
+
+- [observed: `quest-messages.md §4` for font 8 having no small letters; direct
+  inspection of vanilla `Textures\Fonts\Glow_Futura_Caps_Large.fnt`] Font `8`
+  (`Glow_Futura_Caps_Large.fnt`) populates ASCII uppercase `A..=Z` (`65..=90`) and
+  upper-range uppercase slots above `0xC0`, while leaving ASCII lowercase `a..=z`
+  (`97..=122`) at `0 x 0` picture dimensions (`after = 2.0`).
+- [observed: MAPMO - Main and Pause Menus Overhaul (Nexus `#74365`, preset `MAPMOVER=621`),
+  `Main And Pause Menus Overhaul.ini` (`bFontDialogMenuNPCName=1`), and
+  `MAPMOCallbackMenuModeSCRIPT`] Mod setups can switch mixed-case tile `<string>` values
+  (such as `DialogMenu`'s `DM_SpeakerNameLabel`) to `<font>8</font>`; reading unpopulated
+  `a..=z` slots draws only the uppercase initials.
+- [design: `fnv_font::Font::caps_only` / `resolve_display_char`; hypothesis: whether the
+  original bitmap font renderer folds mixed-case strings globally on every caps-only `.fnt`
+  has not been captured directly] Globally across all bitmap `Font` instances whose
+  `A..=Z` glyphs have pictures and none of `a..=z` are drawn (including unmodded vanilla
+  UI if lowercase text reaches such a font), `glyph_of`, `width`, and `lines` fold
+  unpopulated lowercase characters to their uppercase glyph only when that uppercase
+  character maps to a drawn slot in the active code page (`Placed.code` /
+  `bitmap_glyph`), while leaving raw `Font::glyphs` untouched so
+  `nvf_play::interface::x_height` continues to detect caps-only fonts from `0x61..=0x7A`.

@@ -112,12 +112,16 @@ pub fn decode_paint_png(bytes: &[u8], limits: &CodeModAssetBudget) -> Result<Dec
     let rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => raw_slice.to_vec(),
         png::ColorType::Rgb => raw_slice
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect(),
         png::ColorType::Grayscale => raw_slice.iter().flat_map(|&g| [g, g, g, 255]).collect(),
         png::ColorType::GrayscaleAlpha => raw_slice
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[0], c[0], c[1]])
             .collect(),
         other => return Err(format!("unsupported paint png color type {other:?}")),
@@ -324,6 +328,22 @@ impl VehiclePaintState {
     }
 }
 
+/// A ridden vehicle mesh root with its asset name, handle and owning mod.
+pub type RideMeshData = (
+    Entity,
+    Option<&'static VehicleAssetName>,
+    Option<&'static VehicleHandleToken>,
+    Option<&'static VehicleOwnerMod>,
+);
+
+/// A vehicle model primitive's material name, material handles and paint state.
+pub type PaintPrimData = (
+    &'static GltfMaterialName,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
+    Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
+    Option<&'static mut PaintedPrimState>,
+);
+
 #[derive(SystemParam)]
 pub struct VehiclePaintInputs<'w, 's> {
     budget: Option<Res<'w, crate::codemod_gltf::budget::AssetBudget>>,
@@ -332,48 +352,41 @@ pub struct VehiclePaintInputs<'w, 's> {
     vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
     custom: Option<Res<'w, VehicleCustomState>>,
     ui_menus: Option<Res<'w, CodemodUiMenusState>>,
-    ride_meshes: Query<
-        'w,
-        's,
-        (
-            Entity,
-            Option<&'static VehicleAssetName>,
-            Option<&'static VehicleHandleToken>,
-            Option<&'static VehicleOwnerMod>,
-        ),
-        With<RideMesh>,
-    >,
+    ride_meshes: Query<'w, 's, RideMeshData, With<RideMesh>>,
 }
 
 #[derive(SystemParam)]
 pub struct VehiclePaintQueries<'w, 's> {
     children: Query<'w, 's, &'static Children>,
-    prims: Query<
-        'w,
-        's,
-        (
-            &'static GltfMaterialName,
-            Option<&'static MeshMaterial3d<StandardMaterial>>,
-            Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
-            Option<&'static mut PaintedPrimState>,
-        ),
-    >,
+    prims: Query<'w, 's, PaintPrimData>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_paint_to_hierarchy(
+/// Which vehicle (or preview model) to paint: its render root, the owning mod, and the paint
+/// to show (`None` restores the factory look).
+struct PaintTarget<'a> {
     root: Entity,
-    mod_id: &str,
-    desired: Option<&VehiclePaintSpec>,
+    mod_id: &'a str,
+    desired: Option<&'a VehiclePaintSpec>,
+}
+
+/// The asset stores `apply_paint_to_hierarchy` reads and adds painted materials and textures to.
+struct PaintAssets<'a> {
+    std_materials: &'a Assets<StandardMaterial>,
+    pbr_materials: &'a mut Assets<CodemodPbrMaterial>,
+    images: &'a mut Assets<Image>,
+}
+
+fn apply_paint_to_hierarchy(
+    target: PaintTarget,
     paint_state: &mut VehiclePaintState,
     bridge2a: &Phase2aBridge,
     limits: &CodeModAssetBudget,
     commands: &mut Commands,
     queries: &mut VehiclePaintQueries,
-    std_materials: &Assets<StandardMaterial>,
-    pbr_materials: &mut Assets<CodemodPbrMaterial>,
-    images: &mut Assets<Image>,
+    assets: PaintAssets,
 ) {
+    let PaintTarget { root, mod_id, desired } = target;
+    let PaintAssets { std_materials, pbr_materials, images } = assets;
     let mut entities = Vec::new();
     entities.push(root);
     for desc in queries.children.iter_descendants(root) {
@@ -506,7 +519,6 @@ fn apply_paint_to_hierarchy(
 
 /// Synchronize paint color + wear stage onto all spawned mod vehicles (Phase 2D cars and
 /// `RideMesh` motorcycles), live 3D mechanic showroom previews, and co-op host state.
-#[allow(clippy::too_many_arguments)]
 pub fn sync_vehicle_paint(
     mut commands: Commands,
     mut state: ResMut<VehiclePaintState>,
@@ -599,28 +611,19 @@ pub fn sync_vehicle_paint(
 
             let shown = live_preview_paint.get(&item.token.get()).cloned().or(desired);
             apply_paint_to_hierarchy(
-                rv.root,
-                &item.mod_id,
-                shown.as_ref(),
+                PaintTarget { root: rv.root, mod_id: &item.mod_id, desired: shown.as_ref() },
                 &mut state,
                 bridge2a,
                 &limits,
                 &mut commands,
                 &mut queries,
-                std_mats,
-                pbr_mats,
-                images,
+                PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats, images: &mut *images },
             );
         }
     }
 
     // 2. Motorcycles (`RideMesh`), sorted identically to `vehicle_lights`.
-    let mut bikes: Vec<(
-        Entity,
-        Option<&VehicleAssetName>,
-        Option<&VehicleHandleToken>,
-        Option<&VehicleOwnerMod>,
-    )> = inputs.ride_meshes.iter().collect();
+    let mut bikes: Vec<_> = inputs.ride_meshes.iter().collect();
     bikes.sort_by_key(|(e, _, _, _)| *e);
     for (root, asset_name, handle_tok, owner_mod) in bikes {
         let label = vehicle_label_from_asset(
@@ -689,17 +692,13 @@ pub fn sync_vehicle_paint(
             .and_then(|t| live_preview_paint.get(&t.0).cloned())
             .or(desired);
         apply_paint_to_hierarchy(
-            root,
-            mod_id,
-            shown.as_ref(),
+            PaintTarget { root, mod_id, desired: shown.as_ref() },
             &mut state,
             bridge2a,
             &limits,
             &mut commands,
             &mut queries,
-            std_mats,
-            pbr_mats,
-            images,
+            PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats, images: &mut *images },
         );
     }
 
@@ -712,17 +711,13 @@ pub fn sync_vehicle_paint(
         for ((panel_key, widget_id), paint_opt) in custom.preview_paints() {
             if let Some((mod_id, model_root)) = ui_menus.preview_model_root(panel_key, widget_id) {
                 apply_paint_to_hierarchy(
-                    model_root,
-                    &mod_id,
-                    paint_opt.as_ref(),
+                    PaintTarget { root: model_root, mod_id: &mod_id, desired: paint_opt.as_ref() },
                     &mut state,
                     bridge2a,
                     &limits,
                     &mut commands,
                     &mut queries,
-                    std_mats,
-                    pbr_mats,
-                    images,
+                    PaintAssets { std_materials: std_mats, pbr_materials: &mut *pbr_mats, images: &mut *images },
                 );
             }
         }

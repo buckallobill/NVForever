@@ -19,7 +19,7 @@ use crate::codemod_gltf::GltfMaterialName;
 use crate::codemod_gltf_pbr::CodemodPbrMaterial;
 use crate::codemod_vehicles::CodemodVehiclesRenderState;
 use crate::flashlight::{
-    vehicle_point_light, vehicle_spot_light, BRIGHTNESS, COLOUR_RGB, RANGE, UNITS_PER_METRE,
+    vehicle_spot_light, BRIGHTNESS, COLOUR_RGB, RANGE, UNITS_PER_METRE,
 };
 
 pub use nvf_play::codemod_ride::VehicleAssetName;
@@ -271,12 +271,6 @@ enum LightSpec {
         outer_deg: f32,
         shadows: bool,
     },
-    Point {
-        colour: [f32; 3],
-        range: f32,
-        brightness: f32,
-        shadows: bool,
-    },
 }
 
 /// Co-op + local state for all mod vehicle lights.
@@ -326,12 +320,9 @@ impl VehicleLightsState {
     }
 
     /// Effective light bitmask to render for `vehicle_id`.
-    /// On a co-op guest, the host's authoritative state wins; on host or solo,
-    /// the host/local state applies directly.
+    /// In co-op (host or guest) the host-authoritative state applies; solo, the local state.
     pub fn effective_mask(&self, vehicle_id: u32) -> u8 {
-        if self.coop_connected && !self.coop_is_host {
-            self.host_authoritative.get(&vehicle_id).copied().unwrap_or(0)
-        } else if self.coop_connected && self.coop_is_host {
+        if self.coop_connected {
             self.host_authoritative.get(&vehicle_id).copied().unwrap_or(0)
         } else {
             self.local_masks.get(&vehicle_id).copied().unwrap_or(0)
@@ -607,26 +598,24 @@ pub struct VehicleLightInputs<'w, 's> {
     ride_meshes: Query<'w, 's, (Entity, &'static RideMesh, Option<&'static VehicleAssetName>)>,
 }
 
+/// A vehicle model primitive's material name and material handles, for lighting its lenses.
+pub type LensPrimData = (
+    &'static GltfMaterialName,
+    Option<&'static MeshMaterial3d<StandardMaterial>>,
+    Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
+);
+
 #[derive(SystemParam)]
 pub struct VehicleLightRenderQueries<'w, 's> {
     globals: Query<'w, 's, &'static GlobalTransform>,
     children: Query<'w, 's, &'static Children>,
-    lens_prims: Query<
-        'w,
-        's,
-        (
-            &'static GltfMaterialName,
-            Option<&'static MeshMaterial3d<StandardMaterial>>,
-            Option<&'static MeshMaterial3d<CodemodPbrMaterial>>,
-        ),
-    >,
+    lens_prims: Query<'w, 's, LensPrimData>,
     light_entities: Query<
         'w,
         's,
         (
             &'static mut Transform,
             Option<&'static mut SpotLight>,
-            Option<&'static mut PointLight>,
         ),
         With<VehicleLightEntity>,
     >,
@@ -964,85 +953,31 @@ pub fn sync_vehicle_lights(
 
     for (key, (tf, spec)) in desired_lights {
         if let Some((entity, existing_spec)) = state.spawned_lights.get_mut(&key) {
-            let same_kind = matches!(
-                (*existing_spec, spec),
-                (LightSpec::Spot { .. }, LightSpec::Spot { .. })
-                    | (LightSpec::Point { .. }, LightSpec::Point { .. })
-            );
-            if same_kind {
-                if let Ok((mut t, spot, point)) = queries.light_entities.get_mut(*entity) {
-                    *t = tf;
-                    if *existing_spec != spec {
-                        *existing_spec = spec;
-                        match (spec, spot, point) {
-                            (
-                                LightSpec::Spot {
-                                    colour,
-                                    range,
-                                    brightness,
-                                    inner_deg,
-                                    outer_deg,
-                                    shadows,
-                                },
-                                Some(mut s),
-                                _,
-                            ) => {
-                                *s = vehicle_spot_light(
-                                    colour, range, brightness, inner_deg, outer_deg, shadows,
-                                );
-                            }
-                            (
-                                LightSpec::Point {
-                                    colour,
-                                    range,
-                                    brightness,
-                                    shadows,
-                                },
-                                _,
-                                Some(mut p),
-                            ) => {
-                                *p = vehicle_point_light(colour, range, brightness, shadows);
-                            }
-                            _ => {}
-                        }
+            if let Ok((mut t, spot)) = queries.light_entities.get_mut(*entity) {
+                *t = tf;
+                if *existing_spec != spec {
+                    *existing_spec = spec;
+                    if let Some(mut s) = spot {
+                        let LightSpec::Spot { colour, range, brightness, inner_deg, outer_deg, shadows } = spec;
+                        *s = vehicle_spot_light(colour, range, brightness, inner_deg, outer_deg, shadows);
                     }
-                    continue;
                 }
+                continue;
             }
-            // Kind changed or entity disappeared: despawn and respawn cleanly below.
+            // The entity disappeared: respawn it cleanly below.
             commands.entity(*entity).try_despawn();
             state.spawned_lights.remove(&key);
         }
 
         let (vehicle_id, slot) = key;
-        let mut e = commands.spawn((
+        let LightSpec::Spot { colour, range, brightness, inner_deg, outer_deg, shadows } = spec;
+        let e = commands.spawn((
             Name::new(format!("VehicleLight({vehicle_id:#x},{slot:?})")),
             VehicleLightEntity { vehicle_id, slot },
             tf,
             crate::place_layers::SlotAware,
+            vehicle_spot_light(colour, range, brightness, inner_deg, outer_deg, shadows),
         ));
-        match spec {
-            LightSpec::Spot {
-                colour,
-                range,
-                brightness,
-                inner_deg,
-                outer_deg,
-                shadows,
-            } => {
-                e.insert(vehicle_spot_light(
-                    colour, range, brightness, inner_deg, outer_deg, shadows,
-                ));
-            }
-            LightSpec::Point {
-                colour,
-                range,
-                brightness,
-                shadows,
-            } => {
-                e.insert(vehicle_point_light(colour, range, brightness, shadows));
-            }
-        }
         state.spawned_lights.insert(key, (e.id(), spec));
     }
 }
@@ -1051,11 +986,7 @@ fn apply_lens_emissive(
     root: Entity,
     mask: u8,
     children: &Query<&Children>,
-    lens_prims: &Query<(
-        &GltfMaterialName,
-        Option<&MeshMaterial3d<StandardMaterial>>,
-        Option<&MeshMaterial3d<CodemodPbrMaterial>>,
-    )>,
+    lens_prims: &Query<LensPrimData>,
     mut materials: Option<&mut Assets<StandardMaterial>>,
     mut pbr_materials: Option<&mut Assets<CodemodPbrMaterial>>,
 ) {
@@ -1127,7 +1058,7 @@ mod tests {
         assert!(matches!(reverse_spec(vehicle_light_mask::REVERSE), Some(LightSpec::Spot { .. })));
         assert!(tail_spec(0).is_none());
         // Aimed backwards and down.
-        assert!(REAR_PITCH_RAD < 0.0);
+        const { assert!(REAR_PITCH_RAD < 0.0) };
     }
 
     #[test]

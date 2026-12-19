@@ -72,15 +72,35 @@ pub mod bindings {
             "nvforever:api/world-sim@0.3.0": crate::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": crate::v03::events_v03,
             "nvforever:api/pad-input@0.3.0": crate::v03::pad_input,
+            "nvforever:api/input-camera-ext@0.3.1": crate::v031::input_camera_ext,
+            "nvforever:api/assets@0.3.1": crate::v031::assets,
+            "nvforever:api/world-builder-ext@0.3.1": crate::v031::world_builder_ext,
+            "nvforever:api/anim-ik-ext@0.3.1": crate::v031::anim_ik_ext,
+            "nvforever:api/events-v031@0.3.1": crate::v031::events_v031,
+            "nvforever:api/audio-3d-ext@0.3.1": crate::v031::audio_3d_ext,
+            "nvforever:api/spatial-query-ext@0.3.1": crate::v031::spatial_query_ext,
+            "nvforever:api/world-sim-ext@0.3.1": crate::v031::world_sim_ext,
+            "nvforever:api/audio-live@0.3.1": crate::v031::audio_live,
         },
     });
 }
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control,
+    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
+    motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
+    world_destruct,
 };
+pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
+pub use combat_vats::{VatsPartSpec, VatsTarget};
+pub use events_v04::{
+    CutsceneFinishedEvent, EventV04, EventV04Kind, PropFractureEvent, RadioQuestNewsEvent,
+    RadioTrackEvent, VatsPartHitEvent,
+};
+pub use radio_audio::{
+    MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
+};
+pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use motion_debug::Rgba;
 pub use motion_kernels::{FeatureMatrix, IndexKind, RowRange};
 pub use motion_types::{
@@ -94,6 +114,7 @@ pub use pose_control::{ClaimBones, ClaimSpec, PoseClaim};
 
 use crate::v02::{DamageDecision, DialogueChoiceEvent, DialogueResponse, EventV02, PreDamageEvent};
 use crate::v03::EventV03;
+use crate::v031::{AudioDecision, ExtensionEvent, SoundId, SoundStartItem};
 use crate::{CallCtx, Event, HookInput, HookOutput, Value};
 
 /// The minor API version expected in `codemod.toml` for this module.
@@ -204,6 +225,18 @@ pub trait CodeModV04 {
     fn on_pose_finalize(_dt: f32, _posts: Vec<ActorPost>) -> Vec<PoseOut> {
         Vec::new()
     }
+
+    fn on_event_v031(_event: ExtensionEvent) {}
+
+    fn on_sounds_start(items: Vec<SoundStartItem>) -> Vec<AudioDecision> {
+        items.into_iter().map(|i| i.built_in).collect()
+    }
+
+    fn on_audio_tick(_dt: f32) {}
+
+    fn on_sounds_stop(_ids: Vec<SoundId>) {}
+
+    fn on_event_v04(_event: EventV04) {}
 }
 
 /// Export one API 0.4 guest entry point from a `cdylib`. Keep the invocation
@@ -280,6 +313,23 @@ macro_rules! export_codemod_v04 {
                 posts: Vec<$crate::v04::ActorPost>,
             ) -> Vec<$crate::v04::PoseOut> {
                 <$guest as $crate::v04::CodeModV04>::on_pose_finalize(dt, posts)
+            }
+            fn on_event_v031(event: $crate::v031::ExtensionEvent) {
+                <$guest as $crate::v04::CodeModV04>::on_event_v031(event);
+            }
+            fn on_sounds_start(
+                items: Vec<$crate::v031::SoundStartItem>,
+            ) -> Vec<$crate::v031::AudioDecision> {
+                <$guest as $crate::v04::CodeModV04>::on_sounds_start(items)
+            }
+            fn on_audio_tick(dt: f32) {
+                <$guest as $crate::v04::CodeModV04>::on_audio_tick(dt);
+            }
+            fn on_sounds_stop(ids: Vec<$crate::v031::SoundId>) {
+                <$guest as $crate::v04::CodeModV04>::on_sounds_stop(ids);
+            }
+            fn on_event_v04(event: $crate::v04::EventV04) {
+                <$guest as $crate::v04::CodeModV04>::on_event_v04(event);
             }
         }
 

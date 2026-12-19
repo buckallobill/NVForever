@@ -62,7 +62,9 @@
 //! scalable dynamic height field rendering", I3D 2008] from the receiver texel's centre along
 //! L, up to the ray's reach: the nearer of the map's edge and the distance
 //! `(max − min) / tan(elevation)` past which nothing can rise above the map's lowest valid
-//! height. T0's image carries the max-height chain (`sun_heightfield::build_max_mip_pyramid`).
+//! height. T0's persistent `Rg32Float` GPU texture carries the max-height chain, rebuilt on
+//! the GPU by `sun_heightfield::update_heightfield_mips` before this pass runs
+//! (`sun_heightfield::build_max_mip_pyramid` is the CPU reference for tests).
 //! At level m the cell under the ray is skipped to its exit, one level up, when it has no
 //! valid texel or its maximum minus the fall at its entry cannot beat the best so far; else
 //! the walk goes one level down, and at level 0 scores the texel exactly as the CPU reference
@@ -1004,8 +1006,8 @@ struct Job {
 /// The near half of a [`Job`].
 #[derive(Clone, Debug)]
 enum NearJob {
-    /// March the near heightfield `heights` into rows `0..side` of the target.
-    March { heights: Handle<Image>, params: MarchParams },
+    /// March the near heightfield `heights` (at `heightfield_version`) into rows `0..side` of the target.
+    March { heights: Handle<Image>, heightfield_version: u64, params: MarchParams },
     /// Copy rows `0..side` of `from` (the published target) into the target.
     Copy { from: Handle<Image> },
 }
@@ -1013,8 +1015,8 @@ enum NearJob {
 /// The far half of a [`Job`].
 #[derive(Clone, Debug)]
 enum FarJob {
-    /// March the far heightfield `heights` into rows `part.out_row..` of the target.
-    March { heights: Handle<Image>, params: MarchParams, part: FarPart },
+    /// March the far heightfield `heights` (at `heightfield_version`) into rows `part.out_row..` of the target.
+    March { heights: Handle<Image>, heightfield_version: u64, params: MarchParams, part: FarPart },
     /// Copy rows `side..2·side` of `from` (the published target) into the target.
     Copy { from: Handle<Image> },
 }
@@ -1169,9 +1171,12 @@ impl Plugin for TerrainShadowsPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app.insert_resource(done).insert_resource(far_done).init_resource::<ProducerPipeline>().add_systems(
             RenderGraph,
-            // Before every view's passes, so a map published later is complete on the GPU
-            // before anything samples it.
-            produce_terrain_shadows.in_set(RenderGraphSystems::Begin).run_if(|job: Option<Res<ShadowJob>>| job.is_some_and(|j| j.0.is_some())),
+            // After T0's GPU mip-0 upload + max-mip compute pass and before every view's passes,
+            // so a map published later is complete on the GPU before anything samples it.
+            produce_terrain_shadows
+                .in_set(RenderGraphSystems::Begin)
+                .after(crate::sun_heightfield::update_heightfield_mips)
+                .run_if(|job: Option<Res<ShadowJob>>| job.is_some_and(|j| j.0.is_some())),
         );
     }
 }
@@ -1359,7 +1364,7 @@ fn update_terrain_shadows(
                             part,
                         });
                         p.far_reason = Some(Reason::NearMoved.to_string());
-                        far = Some(FarJob::March { heights: ff.image.clone().unwrap_or_default(), params: far_params, part });
+                        far = Some(FarJob::March { heights: ff.image.clone().unwrap_or_default(), heightfield_version: ff.version, params: far_params, part });
                         producer.last_far_request = Some(now);
                     }
                     _ => {
@@ -1370,7 +1375,7 @@ fn update_terrain_shadows(
                 }
             }
             if let Some(targets) = producer.targets.as_ref() {
-                job.0 = Some(Job { id: p.id, near: NearJob::March { heights, params }, target: targets[p.target].clone(), side, far });
+                job.0 = Some(Job { id: p.id, near: NearJob::March { heights, heightfield_version: field.version, params }, target: targets[p.target].clone(), side, far });
             }
         }
         return;
@@ -1411,7 +1416,7 @@ fn update_terrain_shadows(
         && out.origin == field.origin;
     let (near_job, near_copied) = match (can_copy_near, producer.front) {
         (true, Some(front)) => (NearJob::Copy { from: targets[front].clone() }, true),
-        _ => (NearJob::March { heights, params }, false),
+        _ => (NearJob::March { heights, heightfield_version: field.version, params }, false),
     };
     // The far half: marched when due, else the published one's rows copied while it is still
     // valid for this near window, else none.
@@ -1430,7 +1435,7 @@ fn update_terrain_shadows(
             };
             let heights = ff.image.clone().unwrap_or_default();
             producer.last_far_request = Some(now);
-            (Some(FarJob::March { heights, params: far_params, part }), Some(basis), Some(reason.to_string()))
+            (Some(FarJob::March { heights, heightfield_version: ff.version, params: far_params, part }), Some(basis), Some(reason.to_string()))
         }
         _ => match (producer.front, producer.far_basis.filter(|b| out.far.is_some() && b.near_origin == field.origin && rows == 2 * side)) {
             (Some(front), Some(basis)) => (Some(FarJob::Copy { from: targets[front].clone() }), Some(basis), None),
@@ -1577,6 +1582,7 @@ fn layout_descriptor() -> BindGroupLayoutDescriptor {
 fn produce_terrain_shadows(
     job: Res<ShadowJob>,
     (done, far_done): (Res<JobsDone>, Option<Res<FarJobsDone>>),
+    mip_state: Option<Res<crate::sun_heightfield::HeightfieldMipState>>,
     mut pipe: ResMut<ProducerPipeline>,
     cache: Res<PipelineCache>,
     gpu_images: Res<RenderAssets<GpuImage>>,
@@ -1607,10 +1613,12 @@ fn produce_terrain_shadows(
     };
     let (Some(pipeline), Some(layout_desc)) = (cache.get_compute_pipeline(id), pipe.layout.as_ref()) else { return };
     let Some(target) = gpu_images.get(&job.target) else { return };
-    // Wait for every heightfield / source image this job reads to be uploaded.
+    // Wait for every heightfield / source image this job reads to be uploaded AND have its
+    // GPU max-height mip pyramid built (`HeightfieldMipState`).
+    let mips_ready = |h: &Handle<Image>, v: u64| mip_state.as_ref().is_none_or(|s| s.is_ready(h.id(), v));
     match &job.near {
-        NearJob::March { heights, .. } => {
-            if gpu_images.get(heights).is_none() {
+        NearJob::March { heights, heightfield_version, .. } => {
+            if gpu_images.get(heights).is_none() || !mips_ready(heights, *heightfield_version) {
                 return;
             }
         }
@@ -1620,8 +1628,8 @@ fn produce_terrain_shadows(
             }
         }
     }
-    if let Some(FarJob::March { heights: far_heights, .. }) = &job.far {
-        if gpu_images.get(far_heights).is_none() {
+    if let Some(FarJob::March { heights: far_heights, heightfield_version, .. }) = &job.far {
+        if gpu_images.get(far_heights).is_none() || !mips_ready(far_heights, *heightfield_version) {
             return;
         }
     }
@@ -1630,7 +1638,7 @@ fn produce_terrain_shadows(
         && (target.texture.height() == side || target.texture.height() == 2 * side)
         && target.texture.format() == OUTPUT_FORMAT;
     let near_fits = match &job.near {
-        NearJob::March { heights, params } => gpu_images.get(heights).is_some_and(|h| {
+        NearJob::March { heights, params, .. } => gpu_images.get(heights).is_some_and(|h| {
             target_ok
                 && params.side == side
                 && h.texture.width() == side
@@ -1662,7 +1670,7 @@ fn produce_terrain_shadows(
     let layout = cache.get_bind_group_layout(layout_desc);
     let pipe = &mut *pipe;
     let (near_group, near_copy) = match &job.near {
-        NearJob::March { heights, params } => {
+        NearJob::March { heights, params, .. } => {
             let h = gpu_images.get(heights).expect("checked above");
             let max_mip = crate::sun_heightfield::max_mip_level(side as usize).min(h.texture.mip_level_count().saturating_sub(1));
             let buf = pipe.params_buf.get_or_insert_with(|| {
@@ -1684,7 +1692,7 @@ fn produce_terrain_shadows(
     // target's far rows copied after the pass. Either only where the textures fit; a far half
     // not recorded is not published (`FarJobsDone`).
     let far_group = match &job.far {
-        Some(FarJob::March { heights: far_heights, params: far_params, part }) => gpu_images.get(far_heights).filter(|h| far_fits(h, target, far_params, part)).map(|h| {
+        Some(FarJob::March { heights: far_heights, params: far_params, part, .. }) => gpu_images.get(far_heights).filter(|h| far_fits(h, target, far_params, part)).map(|h| {
             let far_max_mip = crate::sun_heightfield::max_mip_level(far_params.side as usize).min(h.texture.mip_level_count().saturating_sub(1));
             let far_buf = pipe.far_params_buf.get_or_insert_with(|| {
                 device.create_buffer(&BufferDescriptor {

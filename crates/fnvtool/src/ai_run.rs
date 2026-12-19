@@ -38,7 +38,7 @@ pub struct RunArgs {
 /// The facts for [`RunArgs::furniture_facts`], from the archives of the load order and
 /// the NIF schema beside `--schema`: the same as the game builds.
 pub fn furniture_facts(lo: &LoadOrder, schema: &Schema, w: &crate::WorldArgs) -> Option<Arc<fnv_actor::furniture_facts::AssetFacts>> {
-    let vfs = fnv_vfs::Vfs::open_for_plugins(&w.lo.data_dir, &w.lo.plugins).ok()?;
+    let vfs = fnv_vfs::Vfs::open_for_plugins(&w.lo.data_dir, &w.lo.resolved().ok()?).ok()?;
     let nif = fnv_nif::Schema::load_dir(&w.schema.parent()?.join("nif")).ok()?;
     let mut issues = fnv_sim::extract::Issues::default();
     let bases = fnv_actor::furniture::furniture(lo, schema, &mut issues);

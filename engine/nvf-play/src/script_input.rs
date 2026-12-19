@@ -46,11 +46,37 @@ impl Plugin for ScriptInputPlugin {
     }
 }
 
-/// The keys and mouse buttons scripts disabled (DisableKey, DisableControl).
+/// The keys and mouse buttons scripts disabled (DisableKey, DisableControl), and on a
+/// controller the controls DisableControl disabled and the buttons DisableButton did
+/// (#8723): DisableControl, with JIP, "also covers a controller" [documented:
+/// DisableControl; EnableControl; docs/spec-notes/ext-input.md §3], DisableButton takes
+/// the controller button bits [documented: DisableButton; ext-input.md §3a].
 #[derive(Resource, Default)]
 pub struct ScriptBlocked {
     pub keys: Vec<KeyCode>,
     pub mouse: Vec<MouseButton>,
+    /// The controls DisableControl disabled, closed on the controller too.
+    pub controls: Vec<Control>,
+    /// The controller buttons DisableButton disabled, as the extender's bits.
+    pub pad_buttons: u32,
+    /// Controls whose controller press began, or went on, while scripts closed them: closed
+    /// until the button is let go, the frame it comes up included [design, #8723]. As a
+    /// disabled key's press never acts once the key is enabled again, a press acted on at
+    /// its release (a press sharing a hold, `crate::pad::resolver`) does not act when the
+    /// script's block was lifted before the release.
+    pub pad_latched: Vec<Control>,
+}
+
+impl ScriptBlocked {
+    /// Whether controller button `b` is closed by DisableButton.
+    pub fn pad_button(&self, b: GamepadButton) -> bool {
+        pad_bit(b) & self.pad_buttons != 0
+    }
+}
+
+/// The extender's bit of a controller button ([`PAD_BITS`]); 0 for one it has none for.
+pub(crate) fn pad_bit(b: GamepadButton) -> u32 {
+    PAD_BITS.iter().find(|(p, _)| *p == b).map_or(0, |(_, m)| *m)
 }
 
 /// The actual non-key movement view used by IsControlPressed, without inventing
@@ -288,6 +314,20 @@ fn script_input(
     let codes = input.blocked();
     blocked.keys = codes.iter().filter(|&&c| c < MOUSE_BASE).filter_map(|&c| dik_key(c as u8)).collect();
     blocked.mouse = codes.iter().filter_map(|&c| mouse_of(c)).collect();
+    // On a controller DisableControl closes the control itself, DisableButton its buttons
+    // (`ControlInput`'s pad path reads them) [documented: ext-input.md §3, §3a; #8723].
+    blocked.controls = input.disabled_controls.iter().filter_map(|&c| GAME_CONTROLS[..GAME_INI_CONTROLS].get(usize::from(c)).map(|(c, _, _)| *c)).collect();
+    blocked.pad_buttons = rt.game.jip2.told.pad.disabled_buttons;
+    if let Some(b) = bindings.as_deref() {
+        let down = |x: GamepadButton| pads.iter().any(|g| g.pressed(x) || g.just_released(x));
+        let latched = std::mem::take(&mut blocked.pad_latched);
+        blocked.pad_latched = GAME_CONTROLS.iter().map(|(c, _, _)| *c).filter(|&c| {
+            let (_, buttons) = crate::bindings::pad_buttons_of(b, c);
+            buttons.iter().any(|&x| down(x)) && (latched.contains(&c) || crate::bindings::script_closes_pad(b, &blocked, c))
+        }).collect();
+    } else {
+        blocked.pad_latched.clear();
+    }
     for c in std::mem::take(&mut input.taps).into_iter().chain(input.script_held.iter().copied()) {
         // Down already (the player's hold, or a script's): this tap is no press of its own
         // and so has nothing to let go of next frame [design, #7548].
@@ -637,6 +677,9 @@ mod wheel_tests;
 #[cfg(test)]
 #[path = "script_input_tap_hold_tests.rs"]
 mod tap_hold_tests;
+#[cfg(test)]
+#[path = "script_input_pad_block_tests.rs"]
+mod pad_block_tests;
 
 #[cfg(test)]
 #[path = "script_input_mcm_page_tests.rs"]

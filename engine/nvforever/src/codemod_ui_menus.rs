@@ -253,6 +253,70 @@ pub struct CodemodUiMenusState {
 }
 
 impl CodemodUiMenusState {
+    /// One visible panel with a focused text input.
+    #[cfg(test)]
+    pub(crate) fn focus_text_input_for_test(&mut self) {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch};
+        let owner = OwnerScope {
+            mod_id: "alpha".into(),
+            tier: fnv_codemod::modifiers::TierKind::Gameplay,
+            session: SessionEpoch(1),
+            generation: InstanceGeneration(1),
+            worker: 0,
+        };
+        let token = HandleToken::new(1).expect("a token");
+        let white = fnv_codemod::phase2b1::Rgba::new(1.0, 1.0, 1.0, 1.0);
+        let mut panel = LivePanel::new(fnv_codemod::phase3f::UiPanelSpec {
+            panel_key: "panel".into(),
+            title: String::new(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            modal: false,
+            layout: fnv_codemod::phase3f::UiLayoutMode::Grid,
+            grid_columns: 1,
+            bg_color: white,
+            border_color: white,
+            accent_color: white,
+            visible: true,
+        });
+        panel.widgets.insert(
+            "text".into(),
+            UiWidgetSpec {
+                widget_id: "text".into(),
+                kind: UiWidgetKind::TextInput(fnv_codemod::phase3f::UiTextInputSpec {
+                    label: String::new(),
+                    placeholder: String::new(),
+                    text: String::new(),
+                    max_len: 8,
+                }),
+                parent_tab: None,
+                order: 0,
+                grid_span: 1,
+            },
+        );
+        self.panels.insert((owner.clone(), token), panel);
+        self.focused = Some(FocusTarget { owner, token, widget_id: "text".into(), grid_slot: 0 });
+    }
+
+    /// A mod panel's text input has the focus: typed characters go into it.
+    pub(crate) fn text_input_focused(&self) -> bool {
+        self.focused.as_ref().is_some_and(|f| {
+            self.panels
+                .get(&(f.owner.clone(), f.token))
+                .is_some_and(|p| {
+                    p.visible
+                        && p.widgets.get(&f.widget_id).is_some_and(|w| {
+                            p.is_widget_visible_in_tab(w)
+                                && matches!(w.kind, UiWidgetKind::TextInput(_))
+                        })
+                })
+        })
+    }
+}
+
+impl CodemodUiMenusState {
     /// Whether any visible modal codemod UI panel is currently open.
     pub fn has_modal_open(&self) -> bool {
         self.panels.values().any(|p| p.spec.modal && p.visible)
@@ -535,6 +599,19 @@ pub fn resolve_preview_framing(
     (focus, eye)
 }
 
+/// Where a framed preview looks, in stage space: the focus point and first-person eye (each
+/// `None` when the framing names no such node) and the normalization scale that turns the
+/// framing's metre distances into stage units.
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewStageFocus {
+    /// The point the camera looks at; `None` looks at the stage origin.
+    pub focus_stage: Option<Vec3>,
+    /// The first-person eye position; `None` for an orbiting camera.
+    pub eye_stage: Option<Vec3>,
+    /// Normalization scale applied to the framing's distance.
+    pub scale: f32,
+}
+
 /// Camera for a framed preview. With no focus point, no first-person eye and no explicit
 /// distance this is bit-for-bit `preview_camera_transform`.
 ///
@@ -542,17 +619,15 @@ pub fn resolve_preview_framing(
 ///   (or the stage origin when there is no focus); no turntable.
 /// * Focused/close-up: orbit `focus_stage` (or the stage origin when only `distance` is set) at
 ///   `framing.distance * scale` normalized units, else the zoom-derived distance.
-#[allow(clippy::too_many_arguments)]
 pub fn preview_camera_transform_framed(
     stage_origin: Vec3,
     yaw_deg: f32,
     pitch_deg: f32,
     zoom: f32,
     framing: &PreviewFraming,
-    focus_stage: Option<Vec3>,
-    eye_stage: Option<Vec3>,
-    scale: f32,
+    stage: PreviewStageFocus,
 ) -> Transform {
+    let PreviewStageFocus { focus_stage, eye_stage, scale } = stage;
     if let Some(eye) = eye_stage {
         let target = focus_stage.unwrap_or(stage_origin);
         if (target - eye).length_squared() < 1e-8 {
@@ -899,9 +974,7 @@ fn spawn_preview_stage(
         spec.pitch_deg,
         spec.zoom,
         &framing,
-        focus_stage,
-        eye_stage,
-        norm_scale,
+        PreviewStageFocus { focus_stage, eye_stage, scale: norm_scale },
     );
     let (cam_fov, cam_near) = preview_projection_params(&framing);
     let camera_entity = commands
@@ -1096,7 +1169,6 @@ fn label_text<'a>(panel: &'a LivePanel, wid: &str) -> &'a str {
 }
 
 /// Full-screen 3D carousel showcase layout (`layout:carousel`).
-#[allow(clippy::too_many_arguments)]
 fn rebuild_carousel_ui(
     commands: &mut Commands,
     ui_root: Entity,
@@ -1485,7 +1557,6 @@ fn rebuild_carousel_side_preview_ui(
 }
 
 /// Two-column split list + live 3D preview layout (`layout:split_work`).
-#[allow(clippy::too_many_arguments)]
 fn rebuild_split_work_ui(
     commands: &mut Commands,
     ui_root: Entity,
@@ -3550,18 +3621,7 @@ fn ui_menus_keyboard_gamepad_system(
     }
 
     // Check if focused widget is a visible TextInput for printable character editing.
-    let focused_is_text = state.focused.as_ref().is_some_and(|f| {
-        state
-            .panels
-            .get(&(f.owner.clone(), f.token))
-            .is_some_and(|p| {
-                p.visible
-                    && p.widgets.get(&f.widget_id).is_some_and(|w| {
-                        p.is_widget_visible_in_tab(w)
-                            && matches!(w.kind, UiWidgetKind::TextInput(_))
-                    })
-            })
-    });
+    let focused_is_text = state.text_input_focused();
 
     if focused_is_text {
         let focus = state.focused.clone().unwrap();
@@ -3918,7 +3978,6 @@ fn ui_menus_keyboard_gamepad_system(
                 let active_tab = panel.active_tab;
                 let panel_visible = panel.visible;
                 let panel_key_str = panel.spec.panel_key.clone();
-                let is_specialized_layout = PanelLayoutKind::from_spec(&panel.spec).is_specialized();
                 if panel_visible {
                     if let Some(w) = panel.widgets.get_mut(&focus.widget_id) {
                         if w.parent_tab.is_none_or(|t| t == active_tab) {
@@ -4077,9 +4136,11 @@ fn tick_preview_3d_system(
                     preview.pitch_deg,
                     preview.zoom,
                     &preview.framing,
-                    preview.focus_stage,
-                    preview.eye_stage,
-                    preview.norm_scale,
+                    PreviewStageFocus {
+                        focus_stage: preview.focus_stage,
+                        eye_stage: preview.eye_stage,
+                        scale: preview.norm_scale,
+                    },
                 );
             }
             let (fov, near) = preview_projection_params(&preview.framing);
@@ -4194,7 +4255,7 @@ mod tests {
         let origin = Vec3::new(0.0, 0.0, -50_000.0);
         let f = PreviewFraming::default();
         let old = preview_camera_transform(origin, 35.0, 15.0, 1.2);
-        let new = preview_camera_transform_framed(origin, 35.0, 15.0, 1.2, &f, None, None, 0.4);
+        let new = preview_camera_transform_framed(origin, 35.0, 15.0, 1.2, &f, PreviewStageFocus { focus_stage: None, eye_stage: None, scale: 0.4 });
         assert_eq!(old, new);
         assert_eq!(preview_effective_yaw(35.0, &f, 18.0, 1.0), 35.0);
         let (fov, near) = preview_projection_params(&f);
@@ -4218,7 +4279,7 @@ mod tests {
         let focus = focus.expect("trunk resolved");
         let expect = origin + (Vec3::new(0.0, 0.6, 2.0) - center) * scale;
         assert!((focus - expect).length() < 1e-5);
-        let tf = preview_camera_transform_framed(origin, 180.0, 0.0, 1.0, &f, Some(focus), None, scale);
+        let tf = preview_camera_transform_framed(origin, 180.0, 0.0, 1.0, &f, PreviewStageFocus { focus_stage: Some(focus), eye_stage: None, scale });
         // Orbits the focus (not the bounds centre) at distance * scale, behind (yaw 180 => -Z side).
         assert!(((tf.translation - focus).length() - 1.0).abs() < 1e-4);
         assert!(tf.translation.z < focus.z);
@@ -4233,7 +4294,7 @@ mod tests {
         let (focus, eye) = resolve_preview_framing(&f, &framing_nodes(), origin, Vec3::ZERO, 1.0);
         assert!(focus.is_none() && eye.is_none());
         let old = preview_camera_transform(origin, 10.0, 5.0, 1.0);
-        assert_eq!(preview_camera_transform_framed(origin, 10.0, 5.0, 1.0, &f, focus, eye, 1.0), old);
+        assert_eq!(preview_camera_transform_framed(origin, 10.0, 5.0, 1.0, &f, PreviewStageFocus { focus_stage: focus, eye_stage: eye, scale: 1.0 }), old);
     }
 
     #[test]
@@ -4252,7 +4313,7 @@ mod tests {
         let (focus, eye) = (focus.unwrap(), eye.unwrap());
         let expect_eye = origin + (Vec3::new(0.4, 0.95, 0.2) - center) * scale;
         assert!((eye - expect_eye).length() < 1e-5);
-        let tf = preview_camera_transform_framed(origin, 77.0, 30.0, 3.0, &f, Some(focus), Some(eye), scale);
+        let tf = preview_camera_transform_framed(origin, 77.0, 30.0, 3.0, &f, PreviewStageFocus { focus_stage: Some(focus), eye_stage: Some(eye), scale });
         assert_eq!(tf.translation, eye);
         let fwd = tf.forward().as_vec3();
         assert!((fwd - (focus - eye).normalize()).length() < 1e-4);

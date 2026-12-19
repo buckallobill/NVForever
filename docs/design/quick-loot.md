@@ -44,6 +44,14 @@ so the full menu opens it, lid first. A perk's activate choices on a body (Canni
 not offered by E or R; T's full menu path offers them as before. Not under the weapon wheel, VATS, the character
 creator, a kill camera, an idle that holds the camera, or a script's DisablePlayerControls
 (movement or rollover text). Not while the HUD is hidden (its keys then do what they always do).
+Not while a scripted HUD quick-loot mod is active (`quick_loot::mod_quick_loot_active` [design]):
+for Just Assorted Mods' Just Loot Menu (`JustAssortedMods.esp` / `menus/prefabs/JLM/JLM.xml`,
+injected into `HUDMainMenu/JLM`; no DLL or source consulted), NVForever suppresses its own list
+when `HUDMainMenu/JLM/_JLMVisible > 0`, or when `Control::Rest`'s binding is script-blocked
+(`DisableKey`) while `HUDMainMenu/JLM/_JLMExists > 0` ([hypothesis]: `JLMCrosshairEventHandler`
+calls `DisableKey` one frame before `JLMMainLoopEventHandler` sets `_JLMVisible = 1`, so this
+closes the first-frame window while keeping NVForever's list active when JLM is absent or
+disabled in MCM).
 The list stays on a reference only while it stays what it was: a pocket whose owner stands up,
 dies or turns hostile, a knocked-out body that wakes, or a change of theft makes the list anew
 (or none). The frame a list appears it takes no keys (the systems that read Ready Item and the

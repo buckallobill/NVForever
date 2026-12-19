@@ -19,6 +19,7 @@
 //! the ray from a focus inside it hit at once and pulled the camera into the bike).
 
 use bevy::camera::primitives::Aabb;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use nvf_play::codemod_p2a::fnv_codemod;
 use fnv_codemod::phase3f::PreviewFraming;
@@ -64,11 +65,11 @@ impl VehicleFrame {
         }
     }
 
-    pub fn to_world(&self, local: Vec3) -> Vec3 {
+    pub fn to_world(self, local: Vec3) -> Vec3 {
         self.translation + self.rotation * (local * self.scale)
     }
 
-    pub fn to_local(&self, world: Vec3) -> Vec3 {
+    pub fn to_local(self, world: Vec3) -> Vec3 {
         (self.rotation.conjugate() * (world - self.translation)) / self.scale
     }
 
@@ -108,6 +109,18 @@ pub fn live_sway_yaw(base_yaw: f32, framing: &PreviewFraming, auto_spin: f32, sw
     }
 }
 
+/// Where the named nodes and the bounding sphere sit in a live vehicle's local space, as
+/// `live_camera_target` needs them (offsets not applied).
+#[derive(Debug, Clone, Copy)]
+pub struct LiveShotNodes {
+    /// The focus node's local position; `None` when the node is missing.
+    pub focus_node_local: Option<Vec3>,
+    /// The first-person eye node's local position; `None` when missing.
+    pub eye_node_local: Option<Vec3>,
+    /// The vehicle's local bounding sphere `(centre, radius)`.
+    pub bounds_local: (Vec3, f32),
+}
+
 /// The camera for a live-vehicle shot. `focus_node_local` / `eye_node_local` are the named
 /// nodes' positions in the vehicle's local space (offsets not applied; `None` when the node is
 /// missing), `bounds_local` the vehicle's local bounding sphere `(centre, radius)`.
@@ -117,17 +130,15 @@ pub fn live_sway_yaw(base_yaw: f32, framing: &PreviewFraming, auto_spin: f32, sw
 /// * Otherwise orbit the focus (+ `focus_offset`, or the bounds centre without a focus node)
 ///   at `distance` metres, or the boxed preview's zoom-derived distance scaled by the radius,
 ///   from `(yaw_deg, pitch_deg)` measured in the vehicle's local axes.
-#[allow(clippy::too_many_arguments)]
 pub fn live_camera_target(
     framing: &PreviewFraming,
     yaw_deg: f32,
     pitch_deg: f32,
     zoom: f32,
     frame: VehicleFrame,
-    focus_node_local: Option<Vec3>,
-    eye_node_local: Option<Vec3>,
-    bounds_local: (Vec3, f32),
+    nodes: LiveShotNodes,
 ) -> LiveCameraTarget {
+    let LiveShotNodes { focus_node_local, eye_node_local, bounds_local } = nodes;
     let per_m = frame.metres_to_local(1.0);
     let (fov, _) = preview_projection_params(framing);
     let focus_local = match focus_node_local {
@@ -303,25 +314,38 @@ fn local_bounds(
     Some(((min + max) * 0.5, ((max - min).length() * 0.5).max(1e-3)))
 }
 
+/// The read-only resources `live_vehicle_camera_system` looks at.
+#[derive(SystemParam)]
+pub struct LiveCameraInputs<'w> {
+    /// Real time: a modal menu may pause the game clock, the camera still has to move.
+    time: Option<Res<'w, Time<Real>>>,
+    menus: Option<Res<'w, CodemodUiMenusState>>,
+    vehicles2d: Option<Res<'w, CodemodVehiclesRenderState>>,
+    ride: Option<Res<'w, RideToggle>>,
+}
+
+/// The scene queries `live_vehicle_camera_system` uses to find the framed vehicle and measure it.
+#[derive(SystemParam)]
+pub struct LiveCameraQueries<'w, 's> {
+    bikes: Query<'w, 's, (Entity, &'static VehicleHandleToken), With<RideMesh>>,
+    children: Query<'w, 's, &'static Children>,
+    names: Query<'w, 's, &'static Name>,
+    globals: Query<'w, 's, &'static GlobalTransform>,
+    aabbs: Query<'w, 's, (&'static GlobalTransform, &'static Aabb)>,
+}
+
 /// Frame the live vehicle a visible `preview-3d` widget names, easing the game camera in and
 /// back out. Runs after `control::place_camera` so its pose wins.
-#[allow(clippy::too_many_arguments)]
 pub fn live_vehicle_camera_system(
-    // Real time: a modal menu may pause the game clock, the camera still has to move.
-    time: Option<Res<Time<Real>>>,
-    menus: Option<Res<CodemodUiMenusState>>,
-    vehicles2d: Option<Res<CodemodVehiclesRenderState>>,
+    inputs: LiveCameraInputs,
     mut cam_state: ResMut<LiveVehicleCamera>,
     mut layers: Option<ResMut<CameraLayerState>>,
     mut phys: Option<ResMut<PhysState>>,
-    ride: Option<Res<RideToggle>>,
-    bikes: Query<(Entity, &VehicleHandleToken), With<RideMesh>>,
-    children: Query<&Children>,
-    names: Query<&Name>,
-    globals: Query<&GlobalTransform>,
-    aabbs: Query<(&GlobalTransform, &Aabb)>,
+    queries: LiveCameraQueries,
     mut cams: Query<(&mut Transform, &Projection), With<PlayerCamera>>,
 ) {
+    let LiveCameraInputs { time, menus, vehicles2d, ride } = inputs;
+    let LiveCameraQueries { bikes, children, names, globals, aabbs } = queries;
     let shot = menus.as_deref().and_then(CodemodUiMenusState::live_vehicle_preview);
     if shot.is_none() {
         // Panel closed or no live shot on this page: the next shot logs again.
@@ -403,9 +427,7 @@ pub fn live_vehicle_camera_system(
                 shot.pitch_deg,
                 shot.zoom,
                 frame,
-                focus_local,
-                eye_local,
-                bounds,
+                LiveShotNodes { focus_node_local: focus_local, eye_node_local: eye_local, bounds_local: bounds },
             );
             let mut tf = target.transform;
             if !target.first_person {
@@ -531,7 +553,7 @@ mod tests {
             ..Default::default()
         };
         let trunk = Vec3::new(-2.0, 0.5, 0.0);
-        let t = live_camera_target(&framing, 0.0, 0.0, 1.0, f, Some(trunk), None, (Vec3::ZERO, 2.0));
+        let t = live_camera_target(&framing, 0.0, 0.0, 1.0, f, LiveShotNodes { focus_node_local: Some(trunk), eye_node_local: None, bounds_local: (Vec3::ZERO, 2.0) });
         assert!(!t.first_person);
         let focus = f.to_world(trunk + Vec3::new(0.0, 0.75, 0.0));
         assert!(close(t.focus, focus, 1e-3));
@@ -550,7 +572,7 @@ mod tests {
         let f = car_frame();
         let framing = PreviewFraming { vehicle: Some(9), ..Default::default() };
         let centre = Vec3::new(0.1, 0.8, 0.0);
-        let t = live_camera_target(&framing, 32.0, 12.0, 0.92, f, None, None, (centre, 2.5));
+        let t = live_camera_target(&framing, 32.0, 12.0, 0.92, f, LiveShotNodes { focus_node_local: None, eye_node_local: None, bounds_local: (centre, 2.5) });
         let focus = f.to_world(centre);
         assert!(close(t.focus, focus, 1e-3));
         let want = (2.6 / 0.92) * 2.5 * 70.0;
@@ -572,7 +594,7 @@ mod tests {
         };
         let seat = Vec3::new(0.1, 0.3, -0.4);
         let dash = Vec3::new(0.8, 0.9, -0.4);
-        let t = live_camera_target(&framing, 77.0, 30.0, 3.0, f, Some(dash), Some(seat), (Vec3::ZERO, 2.0));
+        let t = live_camera_target(&framing, 77.0, 30.0, 3.0, f, LiveShotNodes { focus_node_local: Some(dash), eye_node_local: Some(seat), bounds_local: (Vec3::ZERO, 2.0) });
         assert!(t.first_person);
         let eye = f.to_world(seat + Vec3::new(0.0, 0.65, 0.0));
         assert!(close(t.transform.translation, eye, 1e-3));
@@ -580,7 +602,7 @@ mod tests {
         assert!(close(fwd, (f.to_world(dash) - eye).normalize(), 1e-4));
         assert!((t.fov - 70f32.to_radians()).abs() < 1e-6);
         // Missing eye node: falls back to the exterior orbit.
-        let t2 = live_camera_target(&framing, 0.0, 0.0, 1.0, f, Some(dash), None, (Vec3::ZERO, 2.0));
+        let t2 = live_camera_target(&framing, 0.0, 0.0, 1.0, f, LiveShotNodes { focus_node_local: Some(dash), eye_node_local: None, bounds_local: (Vec3::ZERO, 2.0) });
         assert!(!t2.first_person);
     }
 
@@ -636,7 +658,7 @@ mod tests {
             vehicle: Some(5),
             ..Default::default()
         };
-        let t = live_camera_target(&engine, 40.0, 10.0, 1.0, f, Some(Vec3::ZERO), None, (Vec3::ZERO, 1.0));
+        let t = live_camera_target(&engine, 40.0, 10.0, 1.0, f, LiveShotNodes { focus_node_local: Some(Vec3::ZERO), eye_node_local: None, bounds_local: (Vec3::ZERO, 1.0) });
         let focus_m = f.to_local(t.focus);
         assert!(close(focus_m, Vec3::new(0.3, 0.35, 0.0), 1e-3), "{focus_m}");
         let cam_m = f.to_local(t.transform.translation);
@@ -653,7 +675,7 @@ mod tests {
             vehicle: Some(5),
             ..Default::default()
         };
-        let t = live_camera_target(&storage, 245.0, 14.0, 1.0, f, Some(rider), None, (Vec3::ZERO, 1.0));
+        let t = live_camera_target(&storage, 245.0, 14.0, 1.0, f, LiveShotNodes { focus_node_local: Some(rider), eye_node_local: None, bounds_local: (Vec3::ZERO, 1.0) });
         let cam_m = f.to_local(t.transform.translation);
         assert!(outside_bike_body(cam_m), "storage camera inside the bike: {cam_m}");
         assert!(cam_m.x < -0.9, "behind the bike: {cam_m}");
@@ -668,7 +690,7 @@ mod tests {
             vehicle: Some(5),
             ..Default::default()
         };
-        let t = live_camera_target(&bobble, 0.0, 0.0, 1.0, f, Some(steer), Some(rider), (Vec3::ZERO, 1.0));
+        let t = live_camera_target(&bobble, 0.0, 0.0, 1.0, f, LiveShotNodes { focus_node_local: Some(steer), eye_node_local: Some(rider), bounds_local: (Vec3::ZERO, 1.0) });
         assert!(t.first_person);
         let eye_m = f.to_local(t.transform.translation);
         assert!(close(eye_m, rider + Vec3::new(0.0, 0.5, 0.0), 1e-3));

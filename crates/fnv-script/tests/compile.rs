@@ -1875,6 +1875,12 @@ fn a_mods_source_survives_an_enum_name_the_table_lacks() {
     // The code nothing has, not group 0 (Idle).
     assert!(c.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == u16::MAX.to_le_bytes()), "{:02X?}", c.bytes);
     assert_eq!(compile(src, &table(), &World, None).errors().map(|d| d.kind).collect::<Vec<_>>(), ["unknown_enum_name"]);
+
+    // A known group in mod source must retain its operand (scripts.md section 2.4).
+    let (play, _) = mod_source("begin GameMode\nplayer.PlayGroup DynamicIdle 1\nend");
+    assert_eq!(play.errors().count(), 0, "{:?}", play.diags);
+    assert!(warnings(&play, "unknown_enum_name").is_empty());
+    assert!(play.bytes.windows(8).any(|w| w[..2] == 0x1013u16.to_le_bytes() && w[6..8] == 1u16.to_le_bytes()));
 }
 
 /// How many arguments the call named `name` got, anywhere in the unit's first block.
@@ -3160,10 +3166,10 @@ end
 }
 
 #[test]
-fn pipboy_anim_group_names_compile_with_xedit_codes() {
-    // [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum]
+fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
+    // DynamicIdle: see scripts.md section 2.4. PipBoy groups [documented: xEdit wbDefinitionsCommon.pas wbAttackAnimationEnum].
     let t = table();
-    for (group, code) in [("PipBoy", 167u16), ("PipBoyChild", 178u16)] {
+    for (group, code) in [("DynamicIdle", 1u16), ("Idle", 0), ("SpecialIdle", 2), ("PipBoy", 167u16), ("PipBoyChild", 178u16)] {
         let play = compile(&format!("begin GameMode\nPlayGroup {group} 1\nend"), &t, &World, None);
         assert_eq!(play.errors().count(), 0, "{group}: {:?}", play.diags);
         assert!(warnings(&play, "unknown_enum_name").is_empty(), "{group}: {:?}", play.diags);

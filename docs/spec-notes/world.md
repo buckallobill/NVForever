@@ -1661,7 +1661,15 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   measured Trans Delta values, each within 0.0001 game hours; hypothesis: a straight line
   between them, untested at 87, 122, 176 and 178]. `transition_seconds` is the same at
   timescale 30. SetWeatherTransitionTimeOverride gives real seconds and is turned into game
-  hours at timescale 30, as before.
+  hours at timescale 30, as before. That is the length of the game's fade, the one scripts and
+  Code Mods see, whatever the graphics settings. While NVForever's volumetric clouds are drawn
+  the picture's fade takes 90 real seconds more (the 90 s turned into game hours at the
+  timescale in force; skipped time moves it at the record's rate), a script's override
+  excepted; the drawn rain begins at the precipitation's begin-fade-in share of that longer
+  fade, while IsRaining keeps the game fade's end [design, decided from stills 13 Dec 2026,
+  #5492; a graphics setting does not change what scripts see, the maintainer's decision of
+  15 Dec 2026; docs/design/graphics-enhanced.md §3.23, "The length of a weather fade with the
+  volume drawn"].
 - **Sun Glare** (byte 4): every New Vegas weather 54; others 0, 127, 176, 255
   [observed]. The glare's strength was fitted on New Vegas skies, so it is scaled by
   Sun Glare ÷ 54 [hypothesis], blended across a weather fade.
@@ -1874,6 +1882,18 @@ Code: `engine/nvforever/src/sky.rs` `dawn_glow_share`, `SkyState::twilight_colou
   take the same colours, they follow. Ours after, the same views: 05:50 45° up (39, 33, 35),
   over the eastern hills (69, 56, 50), what is left the scattering integral's own light
   with the sun 3° down; 06:02, 06:32 and 20:02 as before.
+- **Since #8403** [design]: after sunrise begin the glow comes in with the sun's height (a
+  smoothstep over an elevation sine of 0.06, 06:00 to about 06:16 in the Mojave), not over
+  three minutes of the clock, which put the whole glow in while its gate was already open
+  and measured as a step in the dawn sky starting at 06:00; the hold before sunrise begin is
+  unchanged in effect (it now runs from the sun path's lowest point, 01:00 in the Mojave,
+  where the gate is 0). The peak is weaker than before (0.647 of the full glow against 1.0,
+  41 % less over the dawn), the price of no step. In the evening the glow's gate now ends at
+  an elevation sine of −0.15 (about 20:29) instead of −0.11 (20:21); in the morning it keeps
+  −0.11, so the gate of the air's lean before sunrise is as it was before #8403 (the colour
+  the air leans toward takes the horizon colour's night floor blend over 05:44-05:54 and,
+  from 06:00, the dawn hold's glow). docs/design/graphics-enhanced.md ("The glow's timing at
+  dawn and dusk") has the measurements and the developer aid that puts the old terms back.
 
 ### Sunlight Dimmer (Old World Blues comparison F1, 2026-10-23)
 

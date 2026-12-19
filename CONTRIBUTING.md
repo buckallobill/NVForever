@@ -111,6 +111,11 @@ people building the same thing:
 - **Open your pull request early, as a draft**, once you have a first commit, and mark it
   ready for review when it is done. If you stop, say so on the issue so someone else can
   pick it up.
+- **Graphics work has a board**: the
+  [graphics board](https://github.com/users/LootJunkieAzza/projects/2) shows which rendering
+  issues are free (Ready), taken (In progress) or waiting on something. Anyone can read it.
+  Take one by commenting on the issue, after checking that nobody else has: a card can lag
+  behind. Without write access, say in the comment that the card needs moving.
 
 ## Making a change
 

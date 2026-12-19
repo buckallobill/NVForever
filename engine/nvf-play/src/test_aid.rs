@@ -992,11 +992,7 @@ fn keys_and_controls(
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
     (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
-    (phase2d, ride, mut vehicle_toggle): (
-        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
-        Option<Res<crate::codemod_ride::RideToggle>>,
-        Option<ResMut<crate::flashlight::VehicleLightToggle>>,
-    ),
+    (phase2d, ride, mut vehicle_toggle): crate::flashlight::VehicleLightParams,
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {

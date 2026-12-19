@@ -1363,3 +1363,143 @@ declare audio_live: {
     set_lowpass: (id: number, hz: number, ease_ms: number?) -> (boolean?, HostError?),
     clear: (id: number) -> (boolean?, HostError?),
 }
+
+-- ============================================================================
+-- Code Mods API 0.4 — Cut 4A (Pillars 1–3: radio-audio, combat-vats,
+-- camera-cinematic, world-destruct, events-v04)
+-- ============================================================================
+
+export type RadioTrack = {
+    id: string,
+    asset: string,
+    title: string,
+    artist: string?,
+    duration_secs: number?,
+}
+
+export type RadioTransmitter = {
+    world_id: number,
+    position: Vec3,
+    radius: number,
+    static_falloff: number,
+}
+
+export type RadioStationSpec = {
+    key: string,
+    name: string,
+    transmitter: RadioTransmitter?,
+    tracks: { RadioTrack },
+    shuffle: boolean,
+    loop_playlist: boolean,
+    initial_enabled: boolean,
+}
+
+export type MusicStem = {
+    name: string,
+    asset: string,
+    weight: number,
+}
+
+export type MusicStemsSpec = {
+    key: string,
+    stems: { MusicStem },
+    crossfade_ms: number,
+    volume: number,
+}
+
+export type VatsPartSpec = {
+    part_id: string,
+    display_name: string,
+    bone_or_node: string,
+    local_offset: Vec3,
+    hit_radius: number,
+    hit_chance_mod: number,
+    damage_mult: number,
+    max_hp: number,
+    destructible: boolean,
+}
+
+export type CameraKeyframe = {
+    time_secs: number,
+    position: Vec3,
+    look_at: Vec3,
+    fov_deg: number,
+    roll_deg: number,
+}
+
+export type CutsceneSpec = {
+    key: string,
+    duration_secs: number,
+    camera_track: { CameraKeyframe },
+    letterbox: boolean,
+    body_visibility: "inherit" | "hide-third-person" | "hide-all",
+    skippable: boolean,
+    lock_movement: boolean,
+    priority: number,
+}
+
+export type CutsceneState = "playing" | "completed" | "skipped" | "cancelled"
+
+export type FractureStage = {
+    hp_threshold: number,
+    replacement_asset: string?,
+    sound_asset: string?,
+    vfx_id: string?,
+}
+
+export type DebrisSpec = {
+    chunk_count: number,
+    chunk_asset: string?,
+    impulse_scale: number,
+    lifetime_secs: number,
+}
+
+export type DestructibleSpec = {
+    max_hp: number,
+    stages: { FractureStage },
+    debris: DebrisSpec?,
+    invalidate_navmesh: boolean,
+    disable_collision_on_breach: boolean,
+}
+
+export type EventV04Kind =
+    | "radio-track-finished"
+    | "radio-quest-news"
+    | "vats-part-hit"
+    | "vats-part-destroyed"
+    | "cutscene-finished"
+    | "prop-stage-changed"
+    | "prop-fractured"
+
+declare radio_audio: {
+    register_radio_station: (spec: RadioStationSpec) -> number,
+    unregister_radio_station: (handle: number) -> boolean,
+    queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean) -> (),
+    set_music_stems: (spec: MusicStemsSpec) -> number,
+    update_music_stem_weights: (handle: number, weights: { { any } }, crossfade_ms: number) -> (),
+    clear_music_stems: (handle: number, fade_ms: number) -> boolean,
+}
+
+declare combat_vats: {
+    register_vats_part: (target: { kind: "actor-ref" | "vehicle" | "rig", id: number }, spec: VatsPartSpec) -> number,
+    unregister_vats_part: (handle: number) -> boolean,
+    get_vats_part_hp: (handle: number) -> number,
+}
+
+declare camera_cinematic: {
+    play_cutscene: (spec: CutsceneSpec) -> number,
+    stop_cutscene: (handle: number) -> boolean,
+    cutscene_status: (handle: number) -> CutsceneState,
+}
+
+declare world_destruct: {
+    register_destructible: (target: { kind: "world-ref" | "prop-handle", id: number }, spec: DestructibleSpec) -> number,
+    unregister_destructible: (handle: number) -> boolean,
+    fracture_prop: (handle: number, impact_point: Vec3, impulse: Vec3, damage: number) -> boolean,
+    get_destructible_hp: (handle: number) -> number,
+}
+
+declare events_v04: {
+    subscribe_v04: (kind: EventV04Kind) -> (),
+    unsubscribe_v04: (kind: EventV04Kind) -> (),
+}

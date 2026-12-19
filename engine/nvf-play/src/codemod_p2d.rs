@@ -174,6 +174,18 @@ impl CoopVehicle {
     }
 }
 
+/// What a vehicle's owner has done to it: who owns it, its upgrade tiers and its dashboard
+/// bobblehead. Paint is separate ([`Phase2dBridge::set_vehicle_paint`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleCustomization {
+    pub owner: crate::vehicle_custom::VehicleOwner,
+    pub engine_stage: u8,
+    pub armor_tier: u8,
+    pub storage_tier: u8,
+    pub bobble_asset: Option<String>,
+    pub bobble_marker: Option<String>,
+}
+
 /// What a co-op guest did with a host vehicle ([`Phase2dBridge::coop_apply_host_vehicle`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoopBind {
@@ -191,7 +203,6 @@ pub enum CoopBind {
 
 impl LiveVehicle {
     /// A vehicle as a spawn makes it, nothing restored.
-    #[allow(clippy::too_many_arguments)]
     fn fresh(
         owner: OwnerScope,
         token: HandleToken,
@@ -199,8 +210,7 @@ impl LiveVehicle {
         trunk_base: Option<u32>,
         vehicle_key: String,
         spec: VehicleSpec,
-        pos: [f32; 3],
-        rot: [f32; 4],
+        (pos, rot): ([f32; 3], [f32; 4]),
     ) -> Self {
         let seat_count = spec.seats.len();
         let wheel_count = spec.wheels.len();
@@ -762,6 +772,13 @@ impl Phase2dState {
     }
 }
 
+/// `(seat_index, veh_pos, veh_rot, exit_offset)` from [`Phase2dBridge::engine_dismount_actor`].
+pub type EngineDismount = (usize, [f32; 3], [f32; 4], [f32; 3]);
+
+/// One 2 Hz driving telemetry sample: `(speed_mps, gear, rpm, slip_f, slip_r, roll_deg,
+/// pitch_deg, handbrake)`.
+type CarLogSample = (f32, i8, f32, f32, f32, f32, f32, bool);
+
 #[derive(Resource, Clone, Default)]
 pub struct Phase2dBridge {
     inner: Arc<Mutex<Phase2dState>>,
@@ -865,7 +882,7 @@ impl Phase2dBridge {
         let token = st.alloc_proxy_token();
         let phys_id = st.alloc_phys_id();
         let trunk_base = spec.trunk_capacity.map(|_| st.alloc_trunk_id());
-        let mut v = LiveVehicle::fresh(owner, token, phys_id, trunk_base, rec.vehicle_key.clone(), spec, rec.pos, rec.rot);
+        let mut v = LiveVehicle::fresh(owner, token, phys_id, trunk_base, rec.vehicle_key.clone(), spec, (rec.pos, rec.rot));
         v.coop_net = Some(rec.net);
         v.coop_proxy = true;
         v.apply_host_look(rec);
@@ -886,9 +903,7 @@ impl Phase2dBridge {
         } else if let Some(v) = st.vehicles.get_mut(&tok) {
             v.coop_net = None;
             v.remote_pose_override = None;
-            for s in &mut v.seats {
-                *s = None;
-            }
+            v.seats.fill(None);
         }
         true
     }
@@ -1090,11 +1105,7 @@ impl Phase2dBridge {
 
     /// Engine-internal dismount returning `(seat_index, veh_pos, veh_rot, exit_offset)` if
     /// `actor` was seated in `token`.
-    pub fn engine_dismount_actor(
-        &self,
-        token: HandleToken,
-        actor: u32,
-    ) -> Option<(usize, [f32; 3], [f32; 4], [f32; 3])> {
+    pub fn engine_dismount_actor(&self, token: HandleToken, actor: u32) -> Option<EngineDismount> {
         let mut st = self.lock();
         let v = st.vehicles.get_mut(&token)?;
         let mut found = None;
@@ -1164,7 +1175,7 @@ impl Phase2dBridge {
         st.holding_player_seat = st
             .vehicles
             .values()
-            .any(|v| v.seats.iter().any(|s| *s == Some(PLAYER_REF)));
+            .any(|v| v.seats.contains(&Some(PLAYER_REF)));
     }
 
     /// Whether `actor` is currently seated in any live Phase 2D vehicle.
@@ -1172,7 +1183,7 @@ impl Phase2dBridge {
         self.lock()
             .vehicles
             .values()
-            .any(|v| v.seats.iter().any(|s| *s == Some(actor)))
+            .any(|v| v.seats.contains(&Some(actor)))
     }
 
     /// Return `(vehicle_token, seat_index)` if the player is currently seated in a live vehicle.
@@ -1228,17 +1239,8 @@ impl Phase2dBridge {
     }
 
     /// Update ownership, engine/armor/storage tiers, and dashboard bobblehead attachment for one live vehicle.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_vehicle_customization(
-        &self,
-        token: HandleToken,
-        owner: crate::vehicle_custom::VehicleOwner,
-        engine_stage: u8,
-        armor_tier: u8,
-        storage_tier: u8,
-        bobble_asset: Option<String>,
-        bobble_marker: Option<String>,
-    ) {
+    pub fn set_vehicle_customization(&self, token: HandleToken, custom: VehicleCustomization) {
+        let VehicleCustomization { owner, engine_stage, armor_tier, storage_tier, bobble_asset, bobble_marker } = custom;
         let mut st = self.lock();
         if let Some(v) = st.vehicles.get_mut(&token) {
             let clamped_eng = engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
@@ -1257,17 +1259,8 @@ impl Phase2dBridge {
     }
 
     /// Update ownership, engine/armor/storage tiers, and bobblehead attachment for live vehicles matching `vehicle_key`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn set_vehicle_customization_by_key(
-        &self,
-        vehicle_key: &str,
-        owner: crate::vehicle_custom::VehicleOwner,
-        engine_stage: u8,
-        armor_tier: u8,
-        storage_tier: u8,
-        bobble_asset: Option<String>,
-        bobble_marker: Option<String>,
-    ) {
+    pub fn set_vehicle_customization_by_key(&self, vehicle_key: &str, custom: VehicleCustomization) {
+        let VehicleCustomization { owner, engine_stage, armor_tier, storage_tier, bobble_asset, bobble_marker } = custom;
         let mut st = self.lock();
         let clamped_eng = engine_stage.min(crate::vehicle_custom::ENGINE_STAGE_MAX);
         let clamped_arm = armor_tier.min(crate::vehicle_custom::ARMOR_TIER_MAX);
@@ -2226,7 +2219,7 @@ pub(crate) fn post_physics_vehicles(
     let Some(bridge) = bridge else { return };
     let mut impacts_to_dispatch: Vec<EventV02> = Vec::new();
     let mut seated_player_tick: Option<([f32; 3], [f32; 3], bool)> = None;
-    let mut car_log_sample: Option<(f32, i8, f32, f32, f32, f32, f32, bool)> = None;
+    let mut car_log_sample: Option<CarLogSample> = None;
     let mut trunks_to_open: Vec<(OwnerScope, HandleToken)> = Vec::new();
     let trunks_to_cleanup: Vec<(u32, Option<u32>, Option<u64>)>;
     let mut npc_seat_updates: Vec<(u32, [f32; 3])> = Vec::new();
@@ -2649,7 +2642,7 @@ mod tests {
             use fnv_sim::forms::{Item, ItemKind};
             sim.forms.upsert_runtime_base(BaseForm {
                 id: FormId(0x1234), sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false,
-                data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, weight: Some(0.5),
+                data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5),
                     slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
                     armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
                     weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,
@@ -2727,7 +2720,7 @@ mod tests {
         let mut sim = world.resource_mut::<crate::sim::SimState>();
         sim.forms.upsert_runtime_base(BaseForm {
             id: item_id, sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false,
-            data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, weight: Some(0.5),
+            data: BaseData::Item(Item { kind: ItemKind::Misc, value: Some(1), money: None, auto_worth: None, weight: Some(0.5),
                 slots: None, projectile: None, health: None, non_playable: false, cant_drop: false,
                 armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
                 weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,

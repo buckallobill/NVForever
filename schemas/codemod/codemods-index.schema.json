@@ -138,7 +138,11 @@
               "anim.movement",
               "physics.rig",
               "debug.draw",
-              "anim.assets"
+              "anim.assets",
+              "audio.radio",
+              "combat.vats",
+              "camera.cinematic",
+              "world.destruct"
             ]
           }
         },
@@ -206,7 +210,11 @@
               "anim.movement",
               "physics.rig",
               "debug.draw",
-              "anim.assets"
+              "anim.assets",
+              "audio.radio",
+              "combat.vats",
+              "camera.cinematic",
+              "world.destruct"
             ]
           },
           "uniqueItems": true
@@ -308,7 +316,9 @@
             "required": ["runtime"],
             "properties": {
               "runtime": { "enum": ["luau", "script-host"] },
-              "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1"] }
+              "api": { "enum": ["0.1", "0.2", "0.3", "0.3.1", "0.4"] },
+              "permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } },
+              "script-permissions": { "items": { "not": { "enum": ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"] } } }
             }
           }
         },

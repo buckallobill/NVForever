@@ -131,7 +131,12 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::SimAgent
             | H::PoseClaim
             | H::MovementClaim
-            | H::PhysicalRig => {
+            | H::PhysicalRig
+            | H::RadioStation
+            | H::MusicStems
+            | H::VatsPart
+            | H::Cutscene
+            | H::Destructible => {
                 unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
             }
         }

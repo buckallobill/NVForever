@@ -1,7 +1,8 @@
 //! #8261: the parallax UV Jacobian's position derivatives come from the camera-relative
 //! rebuild (`pbr_fragment.wesl` `parallax_camera_relative_position`) in the forward pass and
 //! the prepass alike, called at the top level of `pbr_input_from_standard_material` (uniform
-//! control flow); a forward decal and a depth-clamping pass keep `in.world_position`. Composed
+//! control flow); a forward decal, a depth-clamping pass and (#8437) a shader with the ray-traced
+//! lighting compiled in keep `in.world_position` (that last gate: nvf-assets authored/tests.rs). Composed
 //! through Bevy's cache and validated with Naga (support/mod.rs).
 //!
 //! The rebuild's numbers: a line-by-line f32 mirror of the WESL (pinned to the WESL text by

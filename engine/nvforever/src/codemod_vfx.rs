@@ -128,6 +128,23 @@ impl CodemodVfxState {
         self.meshes.get(&(owner.clone(), token)).map(|e| e.entity)
     }
 
+    pub fn mesh_root_by_token(&self, token: HandleToken) -> Option<Entity> {
+        self.meshes
+            .iter()
+            .find(|((_, tok), _)| *tok == token)
+            .map(|(_, entry)| entry.entity)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_mesh_root(
+        &mut self,
+        owner: OwnerScope,
+        token: HandleToken,
+        entity: Entity,
+    ) {
+        self.meshes.insert((owner, token), MeshEntry { entity });
+    }
+
     fn shadow_light_count(&self) -> usize {
         self.lights.values().filter(|l| l.casts_shadows).count()
     }

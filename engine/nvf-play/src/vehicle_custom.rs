@@ -818,12 +818,14 @@ fn sync_vehicle_custom_cmds(
                     if let (Some(b2d), Some(tok)) = (bridge2d.as_deref(), HandleToken::new(tok_u64)) {
                         b2d.set_vehicle_customization(
                             tok,
-                            owner,
-                            stage,
-                            armor_tier,
-                            storage_tier,
-                            bobble_asset,
-                            bobble_marker,
+                            crate::codemod_p2d::VehicleCustomization {
+                                owner,
+                                engine_stage: stage,
+                                armor_tier,
+                                storage_tier,
+                                bobble_asset,
+                                bobble_marker,
+                            },
                         );
                     }
                 }
@@ -844,12 +846,14 @@ fn sync_vehicle_custom_cmds(
                     if let Some(b2d) = bridge2d.as_deref() {
                         b2d.set_vehicle_customization_by_key(
                             &k,
-                            owner,
-                            stage,
-                            armor_tier,
-                            storage_tier,
-                            bobble_asset,
-                            bobble_marker,
+                            crate::codemod_p2d::VehicleCustomization {
+                                owner,
+                                engine_stage: stage,
+                                armor_tier,
+                                storage_tier,
+                                bobble_asset,
+                                bobble_marker,
+                            },
                         );
                     }
                 }

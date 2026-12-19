@@ -141,6 +141,7 @@ pub const BUILT_IN: &[Entry] = &[
     ("sPressStart", "Press any key to begin", "setting name + start_menu.xml: the start screen's line"),
     ("sPrevious", "Previous", "setting name + tutorial_menu.xml: the second button of the right column"),
     ("sQuit", "Quit", "setting name + main_menu.xml (sQuit), pause_menu.xml (squit): a list entry"),
+    ("sRadsPerSecond", "RAD/SEC", "setting name + MAPMO (Nexus #74365, MAPMOVER=621) rads_counter.xml [hypothesis; HUD wording \"RAD/SEC\" observed in hud.md and radiation.md]"),
     ("sRaiseText", "Raise", "setting name + caravan_bet_menu.xml: a button"),
     ("sRecipes", "Recipes", "setting name + recipe_menu.xml: the list's title"),
     ("sRedeemCode", "Redeem Code", "setting name + start_menu.xml: a button"),

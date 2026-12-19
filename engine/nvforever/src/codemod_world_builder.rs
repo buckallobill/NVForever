@@ -334,6 +334,7 @@ pub(crate) fn sync_runtime_navmesh_regions(
     nav: Option<ResMut<NavState>>,
     world: Option<Res<WorldData>>,
     location: Option<Res<Location>>,
+    mut destruct_assets: Option<ResMut<crate::codemod_destruct::CodemodDestructAssets>>,
 ) {
     let (Some(p3b), Some(mut nav)) = (p3b, nav) else {
         return;
@@ -391,6 +392,16 @@ pub(crate) fn sync_runtime_navmesh_regions(
                     space,
                     triangles,
                 });
+                if accepted > 0 {
+                    if let Some(ref mut da) = destruct_assets {
+                        da.register_runtime_nav_region_bounds(
+                            form_id,
+                            space,
+                            spec.bounds_min,
+                            spec.bounds_max,
+                        );
+                    }
+                }
                 info!(
                     "world-builder: baked navmesh region {:?} (0x{:08X}, {} walkable tris)",
                     spec.region_key, form_id, accepted
@@ -398,6 +409,9 @@ pub(crate) fn sync_runtime_navmesh_regions(
             }
             NavmeshPatchOp::Remove { form_id } => {
                 if graph.remove_runtime_region(form_id) {
+                    if let Some(ref mut da) = destruct_assets {
+                        da.unregister_runtime_nav_region_bounds(form_id);
+                    }
                     info!("world-builder: removed navmesh region 0x{:08X}", form_id);
                 }
             }
@@ -419,6 +433,7 @@ fn sync_world_builder_visuals(
     (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     prep_pool: Option<Res<crate::codemod_gltf_prep::CodemodAssetPrepPool>>,
     mut pcm_assets: Option<ResMut<Assets<PcmSound>>>,
+    mut destruct_assets: Option<ResMut<crate::codemod_destruct::CodemodDestructAssets>>,
 ) {
     let (Some(p3b), Some(p2a)) = (p3b, p2a) else {
         return;
@@ -448,6 +463,11 @@ fn sync_world_builder_visuals(
         current_interior,
         active_cell_and_shell.as_ref(),
     );
+    if state.spawned_interior_collider.is_none() {
+        if let Some(ref mut da) = destruct_assets {
+            da.unregister_collider_id_value(INTERIOR_SHELL_COLLIDER_FORM_ID);
+        }
+    }
     if let Some(audio_e) = state.spawned_interior_audio.take() {
         stop_sound(&mut commands, audio_e, StopReason::Script);
     }
@@ -510,6 +530,12 @@ fn sync_world_builder_visuals(
                                                 Some(INTERIOR_SHELL_COLLIDER_FORM_ID);
                                             state.spawned_interior_collider_key =
                                                 Some((int_id, shell.clone()));
+                                            if let Some(ref mut da) = destruct_assets {
+                                                da.register_target_collider_id(
+                                                    nvf_play::codemod_p2a::fnv_codemod::phase4b::DestructTarget::PropHandle(cell.token),
+                                                    INTERIOR_SHELL_COLLIDER_FORM_ID,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -570,6 +596,12 @@ fn sync_world_builder_visuals(
                                         Some(INTERIOR_SHELL_COLLIDER_FORM_ID);
                                     state.spawned_interior_collider_key =
                                         Some((int_id, shell.clone()));
+                                    if let Some(ref mut da) = destruct_assets {
+                                        da.register_target_collider_id(
+                                            nvf_play::codemod_p2a::fnv_codemod::phase4b::DestructTarget::PropHandle(cell.token),
+                                            INTERIOR_SHELL_COLLIDER_FORM_ID,
+                                        );
+                                    }
                                 }
                             }
                             spawn_parsed_gltf_named_pbr(

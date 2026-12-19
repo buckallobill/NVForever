@@ -47,6 +47,14 @@ pub fn hold_seconds(gmst: Option<f32>) -> f32 {
 
 /// Pending vehicle headlight toggle presses triggered by the flashlight key while the
 /// local player is seated as driver of a mod vehicle (`codemod_p2d` or `codemod_ride`).
+/// The resources the light key reads to switch a ridden vehicle's lights instead of the
+/// flashlight: the vehicle bridge, the ride state, and the toggle request it writes.
+pub(crate) type VehicleLightParams<'w> = (
+    Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
+    Option<Res<'w, crate::codemod_ride::RideToggle>>,
+    Option<ResMut<'w, VehicleLightToggle>>,
+);
+
 #[derive(Resource, Debug, Default, Clone, Copy)]
 pub struct VehicleLightToggle {
     pub pending: u32,
@@ -182,11 +190,7 @@ pub(crate) fn menu_key(
         Option<Res<crate::codemod_p3f::Phase3fBridge>>,
         Option<Res<crate::codemod_p3g::Phase3gBridge>>,
     ),
-    (phase2d, ride, mut vehicle_toggle): (
-        Option<Res<crate::codemod_p2d::Phase2dBridge>>,
-        Option<Res<crate::codemod_ride::RideToggle>>,
-        Option<ResMut<VehicleLightToggle>>,
-    ),
+    (phase2d, ride, mut vehicle_toggle): VehicleLightParams,
 ) {
     // The player's Night Vision Toggle tweak: with a night-vision scope up, the light's
     // key switches its night vision instead [design: docs/design/tweaks.md].
