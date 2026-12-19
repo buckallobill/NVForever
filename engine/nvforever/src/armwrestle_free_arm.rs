@@ -173,8 +173,9 @@ fn hand_rotation(a: Vec3, p: Vec3, along: Vec3, palm: Vec3) -> Quat {
 pub(crate) const SPLAY: f32 = 20.0 * std::f32::consts::PI / 180.0;
 /// The spread thumb's first segment, radians from the fingers' direction towards the thumb's
 /// side [design: the owner's drawing: leaving the palm's side diagonally, about 45 degrees up
-/// and out, towards the fingers rather than straight sideways].
-pub(crate) const THUMB_BASE: f32 = 45.0 * std::f32::consts::PI / 180.0;
+/// and out on the screen, towards the fingers rather than straight sideways; seen from the
+/// low camera that takes 30 here, the 45 degrees rendered 60 on the screen].
+pub(crate) const THUMB_BASE: f32 = 30.0 * std::f32::consts::PI / 180.0;
 /// The thumb's middle and tip joints bend it by these, radians [design: the owner: "lain
 /// straight, not curled": none, all three segments run along the one 45 degree line].
 const THUMB_BEND: [f32; 2] = [0.0, 0.0];
@@ -279,7 +280,7 @@ pub(crate) fn fillet_hands(
     let along = (across - handle * across.dot(handle)).try_normalize()?;
     let normal = handle.cross(along);
     let right = lay_hand(root, rig, &RIGHT, HandPose::Grip(normal), grip - normal * PALM_DEPTH, along,
-        -left - Vec3::Y * 0.9 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
+        -left * 2.0 - Vec3::Y * 0.9 - forward * 0.2, |_| 1.0, parents, transforms, globals).ok()?;
     let hand = *rig.nodes.get(*rig.skel.by_name.get(RIGHT.hand)?)?;
     Some((hand, world_of(hand, root, parents, transforms, globals)?, right.reached - right.wrist))
 }
@@ -668,13 +669,14 @@ mod tests {
     }
 
     #[test]
-    fn spread_thumb_lies_straight_along_one_45_degree_line() {
+    fn spread_thumb_lies_straight_along_one_line_out_from_the_fingers() {
         let (a, side, p) = (Vec3::Y, Vec3::X, Vec3::Z);
         let thumb = digit_dirs(a, side, p, 4, false);
         // The angle of each segment from the fingers' direction, towards the thumb's side.
         let at = |d: Vec3| d.dot(side).atan2(d.dot(a)).to_degrees();
         for d in thumb {
-            assert!((at(d) - 45.0).abs() < 0.01, "{}", at(d));
+            assert!((at(d) - THUMB_BASE.to_degrees()).abs() < 0.01, "{}", at(d));
+            assert!((25.0..=35.0).contains(&at(d)));
         }
         // No bend at the middle and the tip joint (the slope to the wood alone, a few degrees).
         for pair in thumb.windows(2) {

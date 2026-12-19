@@ -45,8 +45,9 @@ const HANDLE_MID: f32 = 0.18;
 const LEAN: f32 = 30.0 * std::f32::consts::PI / 180.0;
 
 /// Table-local (x right, y away) where the fist leans towards, level: right of the hands and
-/// a little behind the gap row, in the upper right of the view.
-const FIST_SIDE: Vec2 = Vec2::new(6.0, -8.0);
+/// level with the gap row, so the fist stands up and away from the camera (behind the row it
+/// is a giant fist in the camera's lap), in the upper right of the view.
+const FIST_SIDE: Vec2 = Vec2::new(14.0, -2.0);
 
 // [design] In game units, +Y away from the player. Lower the standing idle
 // to put the shoulders about 20 above the surface, 32 behind the gap row.
