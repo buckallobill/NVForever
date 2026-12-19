@@ -622,6 +622,67 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// The topics the player could pick after the line `def` said under `topic`, as
+    /// [`Game::build_choices`] lists them (unsorted, no Goodbye added): the line's choices
+    /// and links, or, for a line without choices, those and the top-level topics and the
+    /// topics in `known` (the topics the player knows by then).
+    pub(crate) fn player_links_known(&self, topic: FormId, def: &InfoDef, known: &[FormId]) -> Vec<Link> {
+        let mut links = self.player_links(topic, def);
+        if def.choices.is_empty() {
+            let dv = self.dialogue_view();
+            for &t in dv.top_level().iter().chain(known) {
+                if !links.iter().any(|l| l.topic == t) {
+                    links.push(Link { topic: t, from: None });
+                }
+            }
+        }
+        links
+    }
+
+    /// The lines `speaker` may answer the player with for `link` now, with no random
+    /// draw: every line of the group [`Game::select_choice_line`] picks among (`choice`;
+    /// for a greeting, [`Game::select_line`]'s), then each line of the topic `speaker`
+    /// said before that is held back only by Say Once, its conditions holding still (a
+    /// conversation already walked to there, `mark_said`).
+    pub(crate) fn player_link_lines(&mut self, speaker: FormId, link: Link, choice: bool) -> Vec<FormId> {
+        let data = self.data;
+        let dv = self.dialogue_view();
+        let listener = Some(FormId::PLAYER_REF);
+        let lines = data.lines_tried(link.topic);
+        let kept = |i: &FormId| dv.info(i).is_some_and(|d| link.takes_for_player(d));
+        let lead = choice && link.from.is_none() && lines.iter().any(|i| dv.is_follow_up(i));
+        let mut out: Vec<FormId> = Vec::new();
+        'passes: for lead_only in [true, false] {
+            if lead_only && !lead {
+                continue;
+            }
+            let mut at = 0;
+            while at < lines.len() {
+                let end = group_end(&dv, &lines, at);
+                let group: Vec<FormId> = lines[at..end]
+                    .iter()
+                    .copied()
+                    .filter(|i| kept(i) && !(lead_only && dv.is_follow_up(i)) && self.can_say_as(speaker, listener, *i, Says::Actor))
+                    .collect();
+                if !group.is_empty() {
+                    out = group;
+                    break 'passes;
+                }
+                at = end;
+            }
+        }
+        for &i in &lines {
+            if out.contains(&i) || !kept(&i) || !self.said.contains(&(speaker, i)) {
+                continue;
+            }
+            let Some(def) = dv.info(&i) else { continue };
+            if self.conditions_pass(&def.conditions, Some(speaker), listener, "a co-op hire's way") {
+                out.push(i);
+            }
+        }
+        out
+    }
+
     /// The speaker said the line: Say Once and Say Once a Day remember it per actor
     /// [documented: Category:Dialogue]; [`Game::can_say_as`] holds a Say Once line back
     /// from every actor once any has said it. `always` remembers every line

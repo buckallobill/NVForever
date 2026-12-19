@@ -48,6 +48,7 @@ const T_FAREWELL: u32 = 0x939;
 const I_FAREWELL: u32 = 0xA0A;
 const T_HIRE: u32 = 0x93A;
 const I_HIRE: u32 = 0xA0B;
+const I_INTRO: u32 = 0xA0C;
 
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
@@ -136,10 +137,16 @@ struct Opts {
     farewell: bool,
     /// The clerk is a companion: a hire line whose result is `ClerkREF.SetPlayerTeammate 1`.
     companion: bool,
+    /// The hire topic is no top-level topic: only the clerk's introduction offers it, a
+    /// Say Once greeting whose result sets the quest's stage 10 (as Veronica's sets her
+    /// quit check's thresholds, #8570).
+    intro_hire: bool,
+    /// The introduction is said only to whoever carries the key.
+    intro_needs_key: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -166,11 +173,22 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         Vec::new()
     };
     let hire = unit(0, &[le16(0x1C), le16(1), st(SET_PLAYER_TEAMMATE, &[le16(1), vec![b'n'], 1i32.to_le_bytes().to_vec()].concat())].concat(), &[], &[CLERK_REF]);
-    let hire_topic = if companion { topic(T_HIRE, "TestHire", topic_type::TOPIC, 2, info(I_HIRE, 0, "Come with me", vec![], hire)) } else { Vec::new() };
+    let hire_flags = if intro_hire { 0 } else { 2 };
+    let hire_topic = if companion { topic(T_HIRE, "TestHire", topic_type::TOPIC, hire_flags, info(I_HIRE, 0, "Come with me", vec![], hire)) } else { Vec::new() };
+    // The introduction: said once, it offers the hire and moves the quest on.
+    let intro = if intro_hire {
+        let mut conds = vec![sub(b"TCLT", u32b(T_HIRE))];
+        if intro_needs_key {
+            conds.push(carries(KEY));
+        }
+        info(I_INTRO, info_flag::SAY_ONCE, "Haven't seen you before", conds, unit(0, &set_stage(1, 10), &[], &[QC]))
+    } else {
+        Vec::new()
+    };
     let top_level = 2u8;
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
     let dial = [
-        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", if hello_needs_key { vec![carries(KEY)] } else { vec![] }, unit(0, &[], &[], &[]))),
+        topic(GREETING, "GREETING", topic_type::TOPIC, 0, [intro, info(I_HELLO, hello_flags, "Welcome", if hello_needs_key { vec![carries(KEY)] } else { vec![] }, unit(0, &[], &[], &[]))].concat()),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
@@ -1253,4 +1271,60 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+// ---- a companion whose first hire only its introduction offers (#8570) ---------------------
+
+fn intro_fixture(intro_needs_key: bool) -> Fixture {
+    fixture_opts(Opts { companion: true, intro_hire: true, intro_needs_key, ..Opts::default() })
+}
+
+fn stage(g: &Game) -> i32 {
+    g.quests.get(&FormId(QC)).map(|q| q.stage()).unwrap_or(0) as i32
+}
+
+#[test]
+fn a_first_hire_over_the_companions_wire_runs_the_introduction_that_leads_to_it_first() {
+    let f = intro_fixture(false);
+    let (mut host, _hirer, _other) = host_with_two_guests(&f);
+    // Offered: the clerk's introduction leads to it (the hire is one of its choices).
+    assert_eq!(host.coop_offers_for(HIRER, clerk()), vec![FormId(I_HIRE)]);
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), Some(vec![FormId(I_INTRO)]));
+    assert_eq!(stage(&host), 0);
+    // Taken over the wire without the talk: the introduction runs first in the host's
+    // world, as the original runs it before its player can hire, then the hire.
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
+    assert_eq!(stage(&host), 10, "the introduction's result ran");
+    assert!(host.said.contains(&(clerk(), FormId(I_INTRO))), "and it is said (Say Once)");
+    assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn a_first_hire_after_a_party_talk_walked_to_it_runs_nothing_again() {
+    let f = intro_fixture(false);
+    let (mut host, hirer, _other) = host_with_two_guests(&f);
+    // The guest's Party-mode talk on the host: the introduction is said there, its choice
+    // is the hire.
+    let r = open(&mut host, hirer, &[]);
+    assert!(choices(&r).contains(&FormId(I_HIRE)), "{:?}", r.then);
+    assert!(host.said.contains(&(clerk(), FormId(I_INTRO))));
+    // Its pick comes over the companions' wire (Party mode sends it there): the way is
+    // the said introduction, which Say Once holds back now but which was walked.
+    assert_eq!(host.coop_offers_for(HIRER, clerk()), vec![FormId(I_HIRE)]);
+    let events = host.events.len();
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
+    let results = host.events[events..].iter().filter(|e| matches!(e.kind, EventKind::ResultScript { .. })).count();
+    assert_eq!(results, 1, "only the hire's result ran: {:?}", &host.events[events..]);
+}
+
+#[test]
+fn a_first_hire_no_talk_leads_to_now_is_neither_offered_nor_run() {
+    // The introduction is for whoever carries the key; the host's player does not.
+    let f = intro_fixture(true);
+    let (mut host, _hirer, _other) = host_with_two_guests(&f);
+    assert_eq!(host.coop_hire_way(clerk(), FormId(I_HIRE)), None);
+    assert!(host.coop_offers_for(HIRER, clerk()).is_empty());
+    assert!(matches!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Err(fnv_game::coop_companions::Refusal::Conditions(_))));
+    assert!(!host.is_teammate(clerk()), "not hired");
+    assert_eq!(stage(&host), 0, "nothing of the introduction ran");
 }
