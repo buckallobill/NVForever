@@ -371,6 +371,7 @@ pub(super) fn classify(
     // rejection's log line.
     let mut biggest = (0usize, 0.0f32, false, false);
     let mut regions = 0usize;
+    let mut found = Vec::new();
     for start in 0..points.len() {
         if visited[start] || !is_loose(start) {
             continue;
@@ -407,12 +408,27 @@ pub(super) fn classify(
         if panel.len() > biggest.0 {
             biggest = (panel.len(), top - bottom, supported || strip, hem);
         }
-        if panel.len() >= MIN_PANEL && top - bottom >= DRAPE.min_len && (supported || strip) && hem {
+        found.push((panel, top - bottom, supported || strip, hem));
+    }
+    // A coat's skirt breaks into several regions where it touches the legs, and only the
+    // pieces holding the free hem would pass on their own. Once the shape has a hem, the
+    // rest that hang from above and reach as deep take part too.
+    let has_hem = found.iter().any(|(panel, depth, supported, hem)| panel.len() >= MIN_PANEL && *depth >= DRAPE.min_len && *supported && *hem);
+    let mut kept = [0usize; 4];
+    for (panel, depth, supported, hem) in found {
+        let big = panel.len() >= MIN_PANEL;
+        let deep = depth >= DRAPE.min_len;
+        kept[0] += usize::from(!big);
+        kept[1] += usize::from(big && !deep);
+        kept[2] += usize::from(big && deep && !supported);
+        if big && deep && supported && (hem || has_hem) {
+            kept[3] += 1;
             for i in panel {
                 accepted[i] = true;
             }
         }
     }
+    info!("cloth: regions too small {}, too shallow {}, unsupported {}, accepted {}", kept[0], kept[1], kept[2], kept[3]);
     if !accepted.contains(&true) {
         let eligible_count = (0..points.len()).filter(|&i| used[i] && is_loose(i)).count();
         let leg_samples = radii.map(|r| r.map(|r| (r * 10.0).round() / 10.0));
