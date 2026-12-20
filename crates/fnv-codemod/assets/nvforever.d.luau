@@ -668,7 +668,16 @@ declare status_effects: {
     clear_effect: (actor: FormId, effect_key: string) -> (boolean?, HostError?),
 }
 
+export type VehiclePropTransform = {
+    translation: Vec3?,
+    rotation: { x: number, y: number, z: number, w: number }?,
+    scale: (number | Vec3)?,
+}
+
 declare vehicles: {
+    attach_prop: (vehicle: OwnedHandle, spec: { asset: string, part: string?, local_transform: VehiclePropTransform, visible: boolean?, tint: Rgb? }) -> (OwnedHandle?, HostError?),
+    update_prop: (handle: OwnedHandle, local_transform: VehiclePropTransform, visible: boolean) -> (boolean?, HostError?),
+    detach_prop: (handle: OwnedHandle) -> (boolean?, HostError?),
     define_vehicle: (spec: {
         vehicle_key: string,
         name: string,

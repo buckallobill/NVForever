@@ -500,6 +500,18 @@ and Luau (`vehicles`) strictly when `api = "0.2"`:
   - Named child nodes inside sandboxed `.glb`/`.gltf` vehicle models are tracked per vehicle
     so `set-part-transform` animates spinning wheels, steering wheels, rotors, and turrets in
     real time atop upright `view_rotation` chassis poses.
+  - [documented] `vehicles.control` also gates `vehicles.attach_prop(vehicle, spec)`,
+    `vehicles.update_prop(handle, local_transform, visible)` and `vehicles.detach_prop(handle)`
+    (schemas/codemod/wit-v02/world.wit, crates/fnv-codemod/assets/nvforever.d.luau).
+    Supply an `assets/` GLB or glTF path in `asset`, an optional named `part` (default chassis),
+    `local_transform`, optional `visible` (default true) and optional RGB `tint`.
+    The transform replaces the entire offset in the parent's glTF axes and units.
+    Omitted translation, XYZW rotation and scalar or XYZ scale default to identity.
+    Each scale component must be in 0.001..100. Each car allows 128 props.
+  - [documented] The returned mesh instance belongs to the vehicle. Release or detach removes
+    it. Recreate visuals on each peer from replicated mod state. Missing nodes or load errors
+    are logged at render time and require a new attachment to retry
+    (engine/nvforever/src/codemod_vehicles.rs, engine/nvf-play/src/codemod_p2d.rs).
 - **Persistent Vehicle Trunk & Bounded `.nvfsave` Persistence:**
   - Vehicles declaring `trunk-capacity` allocate a persistent container in `[0xFE7F_7000, 0xFE7F_8000)`
     opened via `open-vehicle-trunk` (closing cleanly on unload) and persisted with vehicle pose

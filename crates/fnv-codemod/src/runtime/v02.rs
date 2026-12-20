@@ -911,7 +911,7 @@ impl vfx_render::Host for Data {
         self.v02_stage("vfx-render", "vfx.draw", true)?;
         let transform = from_wit_transform(transform);
         phase2a::validate_transform(transform).map_err(invalid_arg)?;
-        let token = self.check_handle(handle, owned_handles::HandleKind::MeshInstance)?;
+        let token = self.check_handle_with_subkind(handle, owned_handles::HandleKind::MeshInstance, 0)?;
         let owner = self.scope.owner.clone();
         self.scope.state().record_command(
             &owner,
@@ -4192,7 +4192,100 @@ fn to_wit_quat(q: [f32; 4]) -> vehicles::Quat {
     }
 }
 
+impl Data {
+    // Keep the 0.2 handle enum ABI stable. World meshes have backend zero,
+    // attached meshes carry their nonzero parent token.
+    fn vehicle_prop(&self, handle: modifier_types::OwnedHandle) -> Result<(HandleToken, HandleToken), types::Error> {
+        let kind = owned_handles::HandleKind::MeshInstance;
+        let token = self.check_handle(handle, kind)?;
+        let state = self.scope.state();
+        let entry = state.handles().get(&self.scope.owner, token, kind)
+            .map_err(|e| scope_err(ScopeError::Handle(e)))?;
+        let vehicle = HandleToken::new(entry.resource.backend)
+            .ok_or_else(|| invalid_arg("expected an attached vehicle prop".into()))?;
+        Ok((token, vehicle))
+    }
+}
+
+fn prop_transform(
+    part: Option<&str>,
+    local: vehicles::PropTransform,
+) -> Result<crate::phase2d::PropTransform, types::Error> {
+    let (translation, rotation, scale) = crate::phase2d::validate_part_transform(
+        part.unwrap_or("chassis"),
+        from_wit_vec3(local.translation),
+        from_wit_quat(local.rotation),
+        from_wit_vec3(local.scale),
+    )
+    .map_err(invalid_arg)?;
+    Ok(crate::phase2d::PropTransform { translation, rotation, scale })
+}
+
 impl vehicles::Host for Data {
+    fn attach_prop(
+        &mut self,
+        vehicle: modifier_types::OwnedHandle,
+        spec: vehicles::PropSpec,
+    ) -> Result<modifier_types::OwnedHandle, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let vehicle = self.check_handle(vehicle, owned_handles::HandleKind::Vehicle)?;
+        phase2a::validate_asset_path(&spec.asset, &[".glb", ".gltf"], false, "asset")
+            .map_err(invalid_arg)?;
+        let tint = spec.tint.map(from_wit_rgb);
+        if let Some(rgb) = tint {
+            phase2a::validate_rgb(rgb, "tint").map_err(invalid_arg)?;
+        }
+        let prop = crate::phase2d::VehicleProp {
+            local: prop_transform(spec.part.as_deref(), spec.local_transform)?,
+            asset: spec.asset,
+            part: spec.part,
+            visible: spec.visible,
+            tint,
+        };
+        let owner = &self.scope.owner;
+        let mut state = self.scope.state();
+        let kind = owned_handles::HandleKind::MeshInstance;
+        if state.handles().owner_kind_backends(owner, kind).iter()
+            .filter(|(_, parent)| *parent == vehicle.get()).count() >= 128
+        {
+            return Err(invalid_arg("vehicle already has 128 props".into()));
+        }
+        // The registry counts staged attachments too, and releases children first.
+        let token = state.insert_handle(
+            owner, OwnedResource::new(kind, vehicle.get()), BTreeSet::from([vehicle]),
+        ).map_err(scope_err)?;
+        state.record_phase2d_command(owner, crate::phase2d::Phase2dCommand::AttachProp {
+            vehicle, token, prop,
+        });
+        Ok(modifier_types::OwnedHandle { token: token.get(), kind: kind.into() })
+    }
+
+    fn update_prop(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        local_transform: vehicles::PropTransform,
+        visible: bool,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let (token, vehicle) = self.vehicle_prop(handle)?;
+        let local = prop_transform(None, local_transform)?;
+        let owner = &self.scope.owner;
+        let mut state = self.scope.state();
+        state.record_phase2d_command(owner, crate::phase2d::Phase2dCommand::UpdateProp {
+            vehicle, token, local, visible,
+        });
+        Ok(())
+    }
+
+    fn detach_prop(&mut self, handle: modifier_types::OwnedHandle) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let kind = owned_handles::HandleKind::MeshInstance;
+        let (token, _) = self.vehicle_prop(handle)?;
+        self.scope.state().release_handle(&self.scope.owner, token, kind)
+            .map_err(|e| scope_err(ScopeError::Handle(e)))?;
+        Ok(())
+    }
+
     fn define_vehicle(&mut self, spec: vehicles::VehicleSpec) -> Result<(), types::Error> {
         self.v02_stage("vehicles", "vehicles.control", true)?;
         let domain = crate::phase2d::VehicleSpec {

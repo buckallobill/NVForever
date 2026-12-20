@@ -89,7 +89,7 @@ pub use rpg_economy::{
 };
 pub use status_effects::{EffectAvMod, EffectCategory, StatusEffectSpec};
 pub use vehicles::{
-    AiDriveSpec, DriveKind, Quat, SeatRole, SeatSpec, VehicleControls, VehicleJointKind,
+    AiDriveSpec, DriveKind, PropSpec, PropTransform, Quat, SeatRole, SeatSpec, VehicleControls, VehicleJointKind,
     VehicleJointSpec, VehicleJointTarget, VehicleSpec, VehicleState, VehicleTuning, WheelSpec,
     WheelState,
 };

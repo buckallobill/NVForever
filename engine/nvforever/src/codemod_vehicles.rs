@@ -31,7 +31,15 @@ struct LiveBobblehead {
 /// object targeting maps `FormId -> HandleToken` without aliasing raw tokens.
 const VEHICLE_VATS_REF_BASE: u32 = 0x7E90_0000;
 
+struct RenderedProp {
+    root: Entity,
+    local: Transform,
+    visibility: Visibility,
+}
+
 struct RenderedVehicle {
+    // Remember failed loads until detach so a bad asset cannot trigger disk I/O every frame.
+    props: BTreeMap<HandleToken, Option<RenderedProp>>,
     root: Entity,
     asset: String,
     parts: BTreeMap<String, (Entity, Transform)>,
@@ -358,6 +366,7 @@ pub fn drive_vehicles(
             state.vehicles.insert(
                 item.token,
                 RenderedVehicle {
+                    props: BTreeMap::new(),
                     root,
                     asset: item.asset,
                     parts,
@@ -395,6 +404,55 @@ pub fn drive_vehicles(
                 if let Some(ov) = item.part_transforms.get(part_name) {
                     if let Ok(mut part_tf) = transforms.get_mut(*entity) {
                         *part_tf = apply_part_override(*base_tf, *ov, rv.model_rot, rv.model_scale);
+                    }
+                }
+            }
+
+            rv.props.retain(|token, rendered| {
+                if item.props.contains_key(token) {
+                    return true;
+                }
+                if let Some(prop) = rendered {
+                    commands.entity(prop.root).try_despawn();
+                }
+                false
+            });
+            if let Some(bridge) = bridge2a.as_deref() {
+                for (&token, prop) in item.props.iter() {
+                    // Both assets use glTF coordinates. ChildOf inherits model correction,
+                    // animated node transforms and despawn through Bevy's hierarchy.
+                    let local = Transform {
+                        translation: Vec3::from_array(prop.local.translation),
+                        rotation: Quat::from_array(prop.local.rotation),
+                        scale: Vec3::from_array(prop.local.scale),
+                    };
+                    let visibility = if prop.visible { Visibility::Inherited } else { Visibility::Hidden };
+                    let rendered = rv.props.entry(token).or_insert_with(|| {
+                        let parent = match &prop.part {
+                            None => rv.root,
+                            Some(name) => match rv.parts.get(name) {
+                                Some(&(entity, _)) => entity,
+                                None => {
+                                    warn!("vehicle prop {}: missing node {name}", prop.asset);
+                                    return None;
+                                }
+                            },
+                        };
+                        let (root, _) = crate::codemod_gltf::load_and_spawn_gltf(
+                            &mut commands, bridge, &item.mod_id, &prop.asset, prop.tint,
+                            local, visibility, asset_cache.as_deref_mut(), &mut meshes,
+                            &mut materials, pbr_materials.as_deref_mut(), &mut images,
+                            inverse_bindposes.as_deref_mut(),
+                        ).map_err(|err| warn!("vehicle prop {}: {err}", prop.asset)).ok()?;
+                        commands.entity(root).insert(ChildOf(parent));
+                        Some(RenderedProp { root, local, visibility })
+                    });
+                    if let Some(rendered) = rendered {
+                        if rendered.local != local || rendered.visibility != visibility {
+                            commands.entity(rendered.root).insert((local, visibility));
+                            rendered.local = local;
+                            rendered.visibility = visibility;
+                        }
                     }
                 }
             }
@@ -579,6 +637,103 @@ mod tests {
             "expected +0.2m Bevy Y wheel travel, got {:?}",
             out.translation
         );
+    }
+
+    #[test]
+    fn props_follow_remote_chassis_and_moving_node_and_release_with_parent() {
+        use crate::codemod_gltf_pbr::{CodemodAssetCache, CodemodPbrMaterial};
+        use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
+        use nvf_play::codemod_p2a::fnv_codemod::phase2d::{PropTransform, VehicleProp};
+
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir(&assets).unwrap();
+        let triangle = r#"{
+            "asset":{"version":"2.0"}, "scene":0, "scenes":[{"nodes":[0]}],
+            "nodes":[{"name":"door","mesh":0,"translation":[1,0,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                         {"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}],
+            "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":6}],
+            "buffers":[{"uri":"tri.bin","byteLength":42}]
+        }"#;
+        let mut data: Vec<_> = [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.]
+            .into_iter().flat_map(f32::to_le_bytes).collect();
+        data.extend([0, 0, 1, 0, 2, 0]);
+        std::fs::write(assets.join("tri.bin"), data).unwrap();
+        std::fs::write(assets.join("car.gltf"), triangle).unwrap();
+        std::fs::write(assets.join("plate.gltf"), triangle).unwrap();
+        let loader = Phase2aBridge::default();
+        loader.register_package_root("prop-test", dir.path().canonicalize().unwrap());
+        let bridge = Phase2dBridge::new();
+        let owner = OwnerScope::new(SessionEpoch(1), "prop-test", InstanceGeneration(1), TierKind::Gameplay);
+        let command = |command| Phase2dAction::Command { owner: owner.clone(), command };
+        let vehicle = HandleToken::new(1).unwrap();
+        let fixed = HandleToken::new(2).unwrap();
+        let moving = HandleToken::new(3).unwrap();
+        let local = PropTransform {
+            translation: [0., 2., 0.], rotation: [0., 0., 0., 1.], scale: [1.; 3],
+        };
+        let attach = |token, part| command(Phase2dCommand::AttachProp {
+            vehicle, token, prop: VehicleProp {
+                asset: "assets/plate.gltf".into(), part, local, visible: true, tint: None,
+            },
+        });
+        bridge.apply_actions(&[
+            command(Phase2dCommand::DefineVehicle { spec: VehicleSpec {
+                vehicle_key: "car".into(), name: "Car".into(), asset: "assets/car.gltf".into(),
+                drive_kind: DriveKind::Wheeled, mass: 900., half_extents: [20.; 3],
+                com_offset: [0.; 3], wheels: vec![], seats: vec![], trunk_capacity: None, tuning: None,
+            }}),
+            command(Phase2dCommand::SpawnVehicle {
+                token: vehicle, vehicle_key: "car".into(), pos: [0.; 3], rot: local.rotation,
+            }),
+            attach(fixed, None), attach(moving, Some("door".into())),
+        ]);
+        let mut app = App::new();
+        app.add_plugins(TransformPlugin)
+            .insert_resource(bridge.clone()).insert_resource(loader)
+            .init_resource::<CodemodVehiclesRenderState>().init_resource::<Time>()
+            .init_resource::<Assets<Mesh>>().init_resource::<Assets<Image>>()
+            .init_resource::<Assets<StandardMaterial>>().init_resource::<Assets<CodemodPbrMaterial>>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>().init_resource::<CodemodAssetCache>()
+            .add_systems(Update, drive_vehicles);
+        app.update();
+        let rv = &app.world().resource::<CodemodVehiclesRenderState>().vehicles[&vehicle];
+        let a = rv.props[&fixed].as_ref().unwrap().root;
+        let b = rv.props[&moving].as_ref().unwrap().root;
+        let pos = |app: &App, e| app.world().get::<GlobalTransform>(e).unwrap().translation();
+        assert_eq!(pos(&app, a), Vec3::new(0., 2., 0.));
+        assert_eq!(pos(&app, b), Vec3::new(1., 2., 0.));
+        assert_eq!(app.world().resource::<CodemodAssetCache>().cache_hits, 1);
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), 2);
+
+        bridge.set_remote_vehicle_pose(vehicle, [10., 0., 0.], local.rotation, 0.);
+        bridge.apply_actions(&[command(Phase2dCommand::SetPartTransform {
+            token: vehicle, part_name: "door".into(), local_pos: [3., 0., 0.],
+            local_rot: local.rotation, local_scale: [1.; 3],
+        })]);
+        app.update();
+        assert!(pos(&app, a).abs_diff_eq(Vec3::new(10., 2., 0.), 1e-4));
+        assert!(pos(&app, b).abs_diff_eq(Vec3::new(14., 2., 0.), 1e-4));
+        bridge.apply_actions(&[command(Phase2dCommand::UpdateProp {
+            vehicle, token: moving, visible: false,
+            local: PropTransform { translation: [0., 3., 0.], ..local },
+        })]);
+        app.update();
+        assert!(pos(&app, b).abs_diff_eq(Vec3::new(14., 3., 0.), 1e-4));
+        assert_eq!(app.world().get::<Visibility>(b), Some(&Visibility::Hidden));
+        let release = |token, kind, backend| Phase2dAction::Scope(ScopeEvent::HandlesReleased {
+            owner: owner.clone(), released: vec![(token, OwnedResource::new(kind, backend))],
+        });
+        bridge.apply_actions(&[release(fixed, HandleKind::MeshInstance, vehicle.get())]);
+        app.update();
+        assert!(app.world().get_entity(a).is_err());
+        assert!(app.world().get_entity(b).is_ok());
+        bridge.apply_actions(&[release(vehicle, HandleKind::Vehicle, 0)]);
+        app.update();
+        assert!(app.world().get_entity(b).is_err());
+        assert!(bridge.render_snapshot().is_empty());
     }
 
     #[test]

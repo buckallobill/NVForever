@@ -1089,6 +1089,20 @@ interface vehicles {
     use nvforever:api/types@0.1.0.{ref-id, vec3, error};
     use modifier-types.{owned-handle};
 
+    use weather-sky.{rgb};
+
+    record prop-transform { translation: vec3, rotation: quat, scale: vec3 }
+    record prop-spec {
+        asset: string,
+        part: option<string>,
+        local-transform: prop-transform,
+        visible: bool,
+        tint: option<rgb>,
+    }
+    attach-prop: func(vehicle: owned-handle, spec: prop-spec) -> result<owned-handle, error>;
+    update-prop: func(handle: owned-handle, local-transform: prop-transform, visible: bool) -> result<_, error>;
+    detach-prop: func(handle: owned-handle) -> result<_, error>;
+
     enum drive-kind { wheeled, bike, hover-boat, vtol-aircraft }
     enum seat-role { driver, passenger, gunner }
 

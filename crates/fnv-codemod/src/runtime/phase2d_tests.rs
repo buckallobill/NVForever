@@ -143,6 +143,8 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::ApplyTorque { torque, .. } => {
                     format!("torque:{:.0},{:.0},{:.0}", torque[0], torque[1], torque[2])
                 }
+                Phase2dCommand::AttachProp { prop, .. } => format!("attach:{}", prop.asset),
+                Phase2dCommand::UpdateProp { visible, .. } => format!("update:{visible}"),
                 Phase2dCommand::SetPartTransform { part_name, local_pos, .. } => {
                     format!("part:{}:{:.0},{:.0},{:.0}", part_name, local_pos[0], local_pos[1], local_pos[2])
                 }
@@ -542,6 +544,24 @@ function on_init()
     local winch = assert(vehicles.attach_vehicle_joint({ kind = "winch", vehicle_a = a, vehicle_b = b, rest_length = 120 }))
     assert(vehicles.set_winch_length(winch, 60))
     assert(vehicles.detach_vehicle_joint(winch))
+
+    local spec = { asset = "assets/plate.glb", part = "door", local_transform = { scale = 2 },
+        tint = { r = 1, g = 0, b = 0 } }
+    local plate = assert(vehicles.attach_prop(a, spec))
+    assert(vehicles.update_prop(plate, { translation = { x = 1, y = 0, z = 0 },
+        scale = { x = 1, y = 2, z = 3 } }, false))
+    assert(not vehicles.update_prop(plate, { scale = 0 }, true))
+    assert(not vehicles.detach_prop(a))
+    assert(vehicles.detach_prop(plate))
+    assert(not vehicles.update_prop(plate, {}, true))
+    assert(not vehicles.attach_prop(a, { asset = "assets/../x.glb", local_transform = {} }))
+    local first = assert(vehicles.attach_prop(a, spec))
+    for i = 2, 128 do assert(vehicles.attach_prop(a, spec)) end
+    assert(not vehicles.attach_prop(a, spec))
+    local other = assert(vehicles.attach_prop(b, spec))
+    assert(mod_scope.release_handle(a))
+    assert(not vehicles.detach_prop(first))
+    assert(vehicles.detach_prop(other))
 end
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -571,6 +591,8 @@ function-prefix = "P2d1_"
     h.load_package_in_game(&pkg, dir.path(), None, &mut game)
         .unwrap_or_else(|e| panic!("same-turn subkind/ambiguous test failed for luau: {e:#}"));
     let cmds = normalize_commands(&rec.snapshot());
+    assert!(cmds.iter().any(|c| c == "attach:assets/plate.glb"));
+    assert!(cmds.iter().any(|c| c == "update:false"));
     assert!(
         cmds.iter().any(|c| c == "attach-joint:Winch:120:0:64"),
         "expected omitted winch_speed to default to 64 for luau, got {cmds:?}"

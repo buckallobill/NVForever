@@ -11,7 +11,7 @@ use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
 use fnv_codemod::phase2d::{
     AiDriveSpec, DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleControls,
-    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleSpec, VehicleState, WheelState,
+    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleProp, VehicleSpec, VehicleState, WheelState,
     CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
@@ -93,6 +93,7 @@ pub struct VehicleRenderItem {
     pub rot: [f32; 4],
     pub linear_vel: [f32; 3],
     pub part_transforms: BTreeMap<String, PartTransform>,
+    pub props: Arc<BTreeMap<HandleToken, VehicleProp>>,
     pub driver_is_player: bool,
     pub has_driver: bool,
     pub braking: bool,
@@ -126,6 +127,7 @@ struct LiveVehicle {
     pending_torques: Vec<[f32; 3]>,
     seats: Vec<Option<u32>>,
     part_transforms: BTreeMap<String, PartTransform>,
+    props: Arc<BTreeMap<HandleToken, VehicleProp>>,
     last_state: VehicleState,
     last_gear: i8,
     vehicle_owner: crate::vehicle_custom::VehicleOwner,
@@ -237,6 +239,7 @@ impl LiveVehicle {
             pending_torques: Vec::new(),
             seats: vec![None; seat_count],
             part_transforms: BTreeMap::new(),
+            props: Arc::default(),
             last_state: VehicleState {
                 pos,
                 rot,
@@ -560,6 +563,7 @@ impl Phase2dState {
                         pending_torques: Vec::new(),
                         seats: vec![None; seat_count],
                         part_transforms: BTreeMap::new(),
+                        props: Arc::default(),
                         last_state: VehicleState {
                             pos: spawn_pos,
                             rot: spawn_rot,
@@ -612,6 +616,20 @@ impl Phase2dState {
                     if v.pending_torques.len() < 16 {
                         v.pending_torques.push(torque);
                     }
+                }
+            }
+            Phase2dCommand::AttachProp { vehicle, token, prop } => {
+                if let Some(v) = self.vehicles.get_mut(&vehicle).filter(|v| v.owner == owner) {
+                    Arc::make_mut(&mut v.props).insert(token, prop);
+                }
+            }
+            Phase2dCommand::UpdateProp { vehicle, token, local, visible } => {
+                if let Some(prop) = self.vehicles.get_mut(&vehicle)
+                    .filter(|v| v.owner == owner)
+                    .and_then(|v| Arc::make_mut(&mut v.props).get_mut(&token))
+                {
+                    prop.local = local;
+                    prop.visible = visible;
                 }
             }
             Phase2dCommand::SetPartTransform {
@@ -737,7 +755,15 @@ impl Phase2dState {
     fn apply_scope(&mut self, event: ScopeEvent) {
         match event {
             ScopeEvent::HandlesReleased { released, .. } => {
-                for (tok, _) in released {
+                for (tok, resource) in released {
+                    if resource.kind == fnv_codemod::owned_handles::HandleKind::MeshInstance {
+                        if let Some(v) = HandleToken::new(resource.backend)
+                            .and_then(|parent| self.vehicles.get_mut(&parent))
+                        {
+                            Arc::make_mut(&mut v.props).remove(&tok);
+                        }
+                        continue;
+                    }
                     self.retire_joint(tok, None);
                     self.retire_vehicle(tok);
                 }
@@ -1355,6 +1381,7 @@ impl Phase2dBridge {
                     rot: v.last_state.rot,
                     linear_vel: v.last_state.linear_vel,
                     part_transforms: v.part_transforms.clone(),
+                    props: Arc::clone(&v.props),
                     driver_is_player,
                     has_driver,
                     braking,
@@ -3258,6 +3285,45 @@ mod tests {
             },
         ]);
         token
+    }
+
+    #[test]
+    fn guest_props_follow_local_vehicle_binding_and_owner_retirement() {
+        let bridge = Phase2dBridge::new();
+        let own = owner("prop-mod");
+        let vehicle = spawn_dent_test_vehicle(&bridge, &own);
+        let token = HandleToken::new(2).unwrap();
+        let (host, _) = bridge.coop_host_vehicles().pop().unwrap();
+        bridge.set_coop_guest_mode(true);
+        bridge.apply_actions(&[Phase2dAction::Command {
+            owner: own.clone(),
+            command: Phase2dCommand::AttachProp {
+                vehicle,
+                token,
+                prop: VehicleProp {
+                    asset: "assets/plate.glb".into(),
+                    part: None,
+                    local: fnv_codemod::phase2d::PropTransform {
+                        translation: [0.; 3],
+                        rotation: [0., 0., 0., 1.],
+                        scale: [1.; 3],
+                    },
+                    visible: true,
+                    tint: None,
+                },
+            },
+        }]);
+        assert!(bridge.render_snapshot().is_empty());
+        assert_eq!(bridge.coop_apply_host_vehicle(&host), CoopBind::Bound(vehicle));
+        assert!(bridge.render_snapshot()[0].props.contains_key(&token));
+        assert!(bridge.coop_remove_host_vehicle(host.net));
+        assert!(bridge.render_snapshot().is_empty());
+        bridge.set_coop_guest_mode(false);
+        assert!(bridge.render_snapshot()[0].props.contains_key(&token));
+        bridge.apply_actions(&[Phase2dAction::Scope(ScopeEvent::OwnerRetired {
+            owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
+        })]);
+        assert!(bridge.render_snapshot().is_empty());
     }
 
     #[test]

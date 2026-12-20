@@ -3111,6 +3111,22 @@ fn quat_to_table(lua: &Lua, q: vehicles::Quat) -> Result<Table> {
     Ok(t)
 }
 
+fn prop_transform(t: Table) -> Result<vehicles::PropTransform> {
+    let scale = match t.get::<Value>("scale")? {
+        Value::Nil => Vec3 { x: 1.0, y: 1.0, z: 1.0 },
+        v @ Value::Table(_) => parse_vec3_value(&v, "scale")?,
+        v => {
+            let s = num(&v, "scale")?;
+            Vec3 { x: s, y: s, z: s }
+        }
+    };
+    Ok(vehicles::PropTransform {
+        translation: opt_vec3(&t, "translation")?.unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 }),
+        rotation: parse_quat_luau(&t.get::<Value>("rotation")?, "rotation")?,
+        scale,
+    })
+}
+
 fn install_vehicles(lua: &Lua) -> Result<()> {
     let lib = lua.create_table()?;
     lib.set(
@@ -3253,6 +3269,38 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                 Ok(()) => multi_ok_unit(),
                 Err(e) => multi_err(lua, e),
             }
+        })?,
+    )?;
+    lib.set(
+        "attach_prop",
+        lua.create_function(|lua, (vehicle, t): (Value, Table)| {
+            let spec = vehicles::PropSpec {
+                asset: req_str(&t, "asset")?,
+                part: opt_str(&t, "part")?,
+                local_transform: prop_transform(t.get("local_transform")?)?,
+                visible: opt_bool(&t, "visible")?.unwrap_or(true),
+                tint: opt_rgb(&t, "tint")?,
+            };
+            match vehicles::attach_prop(handle(&vehicle)?, &spec) {
+                Ok(h) => wrap_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "update_prop",
+        lua.create_function(|lua, (h, t, visible): (Value, Table, bool)| {
+            match vehicles::update_prop(handle(&h)?, prop_transform(t)?, visible) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "detach_prop",
+        lua.create_function(|lua, h: Value| match vehicles::detach_prop(handle(&h)?) {
+            Ok(()) => multi_ok_unit(),
+            Err(e) => multi_err(lua, e),
         })?,
     )?;
     lib.set(

@@ -200,8 +200,36 @@ pub struct VehicleJointSpec {
     pub winch_speed: f32,
 }
 
+/// Model-space offset, relative to the chassis or the selected glTF node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PropTransform {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 4],
+    pub scale: [f32; 3],
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VehicleProp {
+    pub asset: String,
+    pub part: Option<String>,
+    pub local: PropTransform,
+    pub visible: bool,
+    pub tint: Option<crate::phase2a::Rgb>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2dCommand {
+    AttachProp {
+        vehicle: HandleToken,
+        token: HandleToken,
+        prop: VehicleProp,
+    },
+    UpdateProp {
+        vehicle: HandleToken,
+        token: HandleToken,
+        local: PropTransform,
+        visible: bool,
+    },
     DefineVehicle {
         spec: VehicleSpec,
     },

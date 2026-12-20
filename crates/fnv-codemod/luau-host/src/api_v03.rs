@@ -388,8 +388,7 @@ fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
 
 pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
-        Value::Integer(n) => i32::try_from(*n)
-            .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
+        Value::Integer(n) => Ok(*n),
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
                 return Err(Error::runtime(format!("{field} must be an i32 integer")));
@@ -760,7 +759,7 @@ pub fn invoke_interop_call(
     let payload_str = lua.create_string(payload).map_err(|e| e.to_string())?;
     match func.call::<MultiValue>((caller_str, fn_str, payload_str)) {
         Ok(values) => {
-            let first = values.get(0).cloned().unwrap_or(Value::Nil);
+            let first = values.front().cloned().unwrap_or(Value::Nil);
             if matches!(first, Value::Nil) {
                 let err_msg = match values.get(1) {
                     Some(Value::String(s)) => s.to_string_lossy(),
