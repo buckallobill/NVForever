@@ -1287,6 +1287,7 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
 pub(super) enum EventCallback {
     Standard(events_v02::EventV02),
     VehicleHit(events_v02::VehicleHitInfo),
+    VehicleActorHit(events_v02::VehicleActorHitInfo),
 }
 
 pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
@@ -1496,6 +1497,16 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
                 phase2b::EffectEndReason::Retired => events_v02::EffectEndReason::Retired,
             },
         }),
+        E::VehicleActorHit { vehicle, actor, point, speed, energy, damage, outcome, .. } =>
+            return EventCallback::VehicleActorHit(events_v02::VehicleActorHitInfo {
+                vehicle: *vehicle,
+                actor: *actor,
+                point: to_wit_vec3(*point),
+                speed: *speed,
+                energy: *energy,
+                damage: *damage,
+                outcome: outcome.clone(),
+            }),
         E::VehicleImpact {
             handle_token,
             hit_ref,
@@ -2387,6 +2398,10 @@ impl spatial_query::Host for Data {
 impl events_v02::Host for Data {
     fn set_vehicle_hit_subscription(&mut self, enabled: bool) -> Result<(), types::Error> {
         self.set_event_subscription(phase2b::EventKindV02::VehicleHit, enabled)
+    }
+
+    fn subscribe_vehicle_actor_hit(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.set_event_subscription(phase2b::EventKindV02::VehicleActorHit, enabled)
     }
 
     fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {

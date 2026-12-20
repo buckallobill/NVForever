@@ -425,6 +425,7 @@ export type EventKindV02 =
     | "vehicle-ai-arrived"
     | "vehicle-joint-broken"
     | "vehicle-hit"
+    | "vehicle-actor-hit"
 
 export type VehicleHitInfo = {
     vehicle: number,
@@ -435,6 +436,16 @@ export type VehicleHitInfo = {
     projectile: FormId,
     shooter: FormId,
     kind: "hitscan" | "projectile",
+}
+
+export type VehicleActorHitInfo = {
+    vehicle: number,
+    actor: FormId,
+    point: Vec3,
+    speed: number,
+    energy: number,
+    damage: number,
+    outcome: "shove" | "knockdown" | "lethal",
 }
 
 export type SweepHit = {

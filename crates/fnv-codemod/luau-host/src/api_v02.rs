@@ -1424,6 +1424,8 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
             let k = text(&kind_s)?;
             let result = if k == "vehicle-hit" {
                 events_v02::set_vehicle_hit_subscription(true)
+            } else if k == "vehicle-actor-hit" {
+                events_v02::subscribe_vehicle_actor_hit(true)
             } else {
                 let kind = EventKindV02::from_name(&k)
                     .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
@@ -1441,6 +1443,8 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
             let k = text(&kind_s)?;
             let result = if k == "vehicle-hit" {
                 events_v02::set_vehicle_hit_subscription(false)
+            } else if k == "vehicle-actor-hit" {
+                events_v02::subscribe_vehicle_actor_hit(false)
             } else {
                 let kind = EventKindV02::from_name(&k)
                     .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
@@ -1468,6 +1472,21 @@ pub fn vehicle_hit_args(lua: &Lua, i: events_v02::VehicleHitInfo) -> Result<Mult
     data.set("kind", if i.hitscan { "hitscan" } else { "projectile" })?;
     Ok(MultiValue::from_iter([
         Value::String(lua.create_string("vehicle-hit")?),
+        Value::Table(data),
+    ]))
+}
+
+pub fn vehicle_actor_hit_args(lua: &Lua, i: events_v02::VehicleActorHitInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("vehicle", i.vehicle as f64)?;
+    data.set("actor", i.actor)?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("speed", i.speed)?;
+    data.set("energy", i.energy)?;
+    data.set("damage", i.damage)?;
+    data.set("outcome", i.outcome)?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("vehicle-actor-hit")?),
         Value::Table(data),
     ]))
 }

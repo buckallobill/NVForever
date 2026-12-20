@@ -281,6 +281,11 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (hit,)).await?;
                 }
             }
+            Self::EventV02(super::v02::EventCallback::VehicleActorHit(hit)) => {
+                if let Some(f) = tier.on_vehicle_actor_hit {
+                    f.call_async(&mut tier.store, (hit,)).await?;
+                }
+            }
             Self::EventV02(super::v02::EventCallback::Standard(event)) => {
                 if let Some(f) = tier.on_event_v02 {
                     f.call_async(&mut tier.store, (event,)).await?;

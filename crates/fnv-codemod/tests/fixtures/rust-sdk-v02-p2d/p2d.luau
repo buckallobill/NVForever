@@ -2,6 +2,7 @@ local veh = nil
 
 function on_init()
     events_v02.subscribe("vehicle-impact")
+    assert(events_v02.subscribe("vehicle-actor-hit"))
     events_v02.subscribe("vehicle-ai-arrived")
     events_v02.subscribe("vehicle-joint-broken")
     local function mk_wheel(x, y, steerable, driven)
@@ -88,7 +89,11 @@ function on_init()
 end
 
 function on_event_v02(kind, data)
-    if kind == "vehicle-impact" then
+    if kind == "vehicle-actor-hit" then
+        assert(data.vehicle == 1 and data.actor == 42 and data.point.z == 3)
+        assert(data.speed == 5 and data.energy == 20000 and data.damage == 52 and data.outcome == "knockdown")
+        vehicles.set_controls(veh, { throttle = 0, steer = 0, brake = 0.75, handbrake = false })
+    elseif kind == "vehicle-impact" then
         log.info("impact:" .. tostring(math.floor(data.impulse)))
         if veh ~= nil then
             vehicles.set_controls(veh, { throttle = 0, steer = 0, brake = 1, handbrake = true })

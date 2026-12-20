@@ -1713,6 +1713,10 @@ impl Host {
             .get_func(&mut store, "on-vehicle-hit")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_vehicle_actor_hit = instance
+            .get_func(&mut store, "on-vehicle-actor-hit")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v02 = instance
             .get_func(&mut store, "on-event-v02")
             .map(|f| f.typed(&store))
@@ -1832,6 +1836,7 @@ impl Host {
             on_visual_tick,
             call_function,
             on_event,
+            on_vehicle_actor_hit,
             on_event_v02,
             on_vehicle_hit,
             on_event_v03,
@@ -2296,6 +2301,7 @@ impl Host {
             | crate::phase2b::EventV02::TerminalChoice { owner_mod_id, .. }
             | crate::phase2b::EventV02::EffectTick { owner_mod_id, .. }
             | crate::phase2b::EventV02::EffectEnd { owner_mod_id, .. }
+            | crate::phase2b::EventV02::VehicleActorHit { owner_mod_id, .. }
             | crate::phase2b::EventV02::VehicleImpact { owner_mod_id, .. }
             | crate::phase2b::EventV02::VehicleAiArrived { owner_mod_id, .. }
             | crate::phase2b::EventV02::VehicleJointBroken { owner_mod_id, .. } => owner_mod_id.clone(),
@@ -2310,6 +2316,7 @@ impl Host {
             if match &wit_event {
                 v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
                 v02::EventCallback::VehicleHit(_) => tier.on_vehicle_hit.is_none(),
+                v02::EventCallback::VehicleActorHit(_) => tier.on_vehicle_actor_hit.is_none(),
             } {
                 continue;
             }
@@ -3443,6 +3450,7 @@ struct Tier {
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
     on_vehicle_hit: Option<TypedFunc<(v02::events_v02::VehicleHitInfo,), ()>>,
+    on_vehicle_actor_hit: Option<TypedFunc<(v02::events_v02::VehicleActorHitInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,

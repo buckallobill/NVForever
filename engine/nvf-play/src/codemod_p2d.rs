@@ -1247,6 +1247,12 @@ impl Phase2dBridge {
         false
     }
 
+    pub(crate) fn impact_owner(&self, phys_id: u32) -> Option<(String, u64)> {
+        let st = self.lock();
+        let tok = *st.phys_to_token.get(&phys_id)?;
+        Some((st.vehicles.get(&tok)?.owner.mod_id.to_string(), tok.get()))
+    }
+
     /// Return `(vehicle_name, mass_kg, driver_actor_id)` for a live `PhysWorld` vehicle.
     pub(crate) fn vehicle_hit_info(&self, phys_id: u32) -> Option<(String, f32, Option<u32>)> {
         let st = self.lock();
@@ -1257,9 +1263,7 @@ impl Phase2dBridge {
             .seats
             .iter()
             .position(|s| matches!(s.role, fnv_codemod::phase2d::SeatRole::Driver))
-            .and_then(|idx| v.seats.get(idx).copied().flatten())
-            .or_else(|| v.seats.first().copied().flatten())
-            .or_else(|| v.seats.iter().copied().flatten().next());
+            .and_then(|idx| v.seats.get(idx).copied().flatten());
         let name = if v.spec.name.trim().is_empty() {
             v.vehicle_key.clone()
         } else {
@@ -3327,6 +3331,21 @@ mod tests {
             owner: own, reason: fnv_codemod::RetireReason::Unload, targets: vec![], released: vec![],
         })]);
         assert!(bridge.render_snapshot().is_empty());
+    }
+
+    #[test]
+    fn impact_attribution_never_promotes_a_passenger_to_driver() {
+        let bridge = Phase2dBridge::new();
+        let token = spawn_dent_test_vehicle(&bridge, &owner("traffic"));
+        let id = {
+            let mut st = bridge.lock();
+            let v = st.vehicles.get_mut(&token).unwrap();
+            v.seats.push(Some(42));
+            v.phys_id
+        };
+        assert_eq!(bridge.vehicle_hit_info(id).unwrap().2, None);
+        bridge.lock().vehicles.get_mut(&token).unwrap().seats[0] = Some(PLAYER_REF);
+        assert_eq!(bridge.vehicle_hit_info(id).unwrap().2, Some(PLAYER_REF));
     }
 
     #[test]
