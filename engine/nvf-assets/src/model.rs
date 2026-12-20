@@ -141,6 +141,9 @@ const PLACED: &[(&str, PlacedCloth)] = &[
     (r"meshes\architecture\wasteland\tents\tentdoor02altnv.nif", PlacedCloth::Tent),
     (r"meshes\architecture\wasteland\tents\tentdoor03altnv.nif", PlacedCloth::Tent),
     (r"meshes\architecture\bittersprings\nv_bs-refugee-tent.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\generic\nvgreatkhantent01.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\generic\nvgreatkhantent02.nif", PlacedCloth::Tent),
+    (r"meshes\architecture\generic\nvgreatkhantent03.nif", PlacedCloth::Tent),
     (r"meshes\clutter\hiddenvalley\bosbanner.nif", PlacedCloth::Banner),
     (r"meshes\clutter\flags\nv_ncr_flag_static.nif", PlacedCloth::Flag),
 ];
@@ -2305,8 +2308,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     let listed = PLACED.iter().find(|(reviewed, _)| *reviewed == path);
     let from_base = listed.is_some() && base_mesh(&game, path);
     let static_source = listed.is_some() && {
-        let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| {
-            !dec.blocks[o.block].as_ref().is_ok_and(|s| s.block_ref("skin_instance").is_none())
+        // A null skin reference decodes as -1, so only a non-negative one means skin.
+        let has_skin = objects.iter().filter(|o| !o.is_node).any(|o| match dec.blocks[o.block].as_ref() {
+            Ok(s) => s.block_ref("skin_instance").is_some_and(|r| r >= 0),
+            Err(_) => true,
         });
         static_cloth_source(file.blocks.iter().map(|b| b.type_name.as_str()), has_skin)
     };
