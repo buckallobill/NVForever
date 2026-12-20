@@ -427,6 +427,25 @@ pub(super) fn classify(
         );
         return Err("no supported loose region with a free hem");
     }
+    {
+        let accepted_count = (0..points.len()).filter(|&i| used[i] && accepted[welded[i]]).count();
+        let eligible_count = (0..points.len()).filter(|&i| used[i] && is_loose(i)).count();
+        let mut clearance = [0usize; 5];
+        for p in points.iter().enumerate().filter(|&(i, p)| used[i] && p.z < top && weight_on(&weights[i], lower) >= 0.85).map(|(_, p)| p) {
+            let least = legs.iter().zip(radii).map(|(l, r)| l.radius(*p) - r.unwrap_or_default()).fold(f32::INFINITY, f32::min);
+            clearance[match least {
+                c if c <= 0.0 => 0,
+                c if c <= LEG_MARGIN => 1,
+                c if c <= 5.0 => 2,
+                c if c <= 10.0 => 3,
+                _ => 4,
+            }] += 1;
+        }
+        info!(
+            "cloth: loose region accepted: {accepted_count} of {} drawn vertices move ({eligible_count} eligible), {regions} region(s), top {top:.1}, hip {hip:.1}, clearance histogram {clearance:?}",
+            used.iter().filter(|&&u| u).count(),
+        );
+    }
     Ok(Panel {
         looseness: welded.iter().zip(used).map(|(&i, used)| if used && accepted[i] { 1.0 } else { 0.0 }).collect(),
         top,
