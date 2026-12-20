@@ -985,12 +985,22 @@ impl Game<'_> {
     /// the inventory the menu shows to the list. The guest's own game never holds the real
     /// items of a companion it does not run, so this is a picture of the host's.
     pub fn coop_inventory_show(&mut self, actor: FormId, items: &[(FormId, i32)], open: bool) {
-        let have: Vec<(FormId, i32)> = self.world.peek(actor).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().collect()).unwrap_or_default();
+        // Removing whole stacks clears equipment, and an unchanged Look won't be sent again.
+        let (have, equipped) = self.world.peek(actor).and_then(|s| s.inventory.as_ref())
+            .map(|inv| (inv.iter().collect::<Vec<_>>(), inv.equipped()))
+            .unwrap_or_default();
         for (item, n) in have {
             let _ = self.world.remove_item(actor, item, n);
         }
         for &(item, n) in items {
             let _ = self.world.add_item(actor, item, n);
+        }
+        if let Ok(inv) = self.world.inventory_mut(actor) {
+            for item in equipped {
+                if inv.count(item) > 0 {
+                    inv.set_equipped(item);
+                }
+            }
         }
         if open && !self.teammate_containers.contains(&actor) {
             self.teammate_containers.push(actor);

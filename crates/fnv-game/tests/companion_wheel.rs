@@ -22,6 +22,8 @@ const ROBOT_CREA: u32 = 0x921;
 const SCRIPT: u32 = 0x930;
 const STIMPAK: u32 = 0x940;
 const SCRAP_METAL: u32 = 0x941;
+const ARMOUR: FormId = FormId(0x942);
+const WEAPON: FormId = FormId(0x943);
 const FOLLOW: u32 = 0x950;
 const CELL: u32 = 0x200;
 const REF: u32 = 0x320;
@@ -155,6 +157,8 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"CREA", &robot),
         top(b"ALCH", &stim),
         top(b"MISC", &scrap),
+        top(b"ARMO", &record(b"ARMO", 0, ARMOUR.0, &[sub(b"DATA", vec![0; 12])])),
+        top(b"WEAP", &record(b"WEAP", 0, WEAPON.0, &[sub(b"DATA", vec![0; 15])])),
         top(b"PACK", &pack),
         top(b"QUST", &quest),
         top(b"DIAL", &dial),
@@ -501,6 +505,27 @@ fn guests(f: &Fixture) -> Game<'_> {
     g.extra.entry(companion()).or_default().teammate = true;
     g.coop_party.claim(companion(), GUEST).unwrap();
     g
+}
+
+#[test]
+fn coop_inventory_show_preserves_only_equipment_still_present() {
+    let f = fixture();
+    let mut g = guests(&f);
+    let actor = companion();
+    g.world.wear_as(actor, &[ARMOUR, WEAPON]).unwrap();
+    let inv = g.world.inventory_mut(actor).unwrap();
+    assert!(inv.is_equipped(ARMOUR) && inv.is_equipped(WEAPON));
+
+    for open in [true, false] {
+        g.coop_inventory_show(actor, &[(ARMOUR, 1), (WEAPON, 1)], open);
+        let inv = g.world.inventory_mut(actor).unwrap();
+        assert!(inv.is_equipped(ARMOUR));
+        assert!(inv.is_equipped(WEAPON));
+    }
+    g.coop_inventory_show(actor, &[(ARMOUR, 1)], false);
+    let inv = g.world.inventory_mut(actor).unwrap();
+    assert!(inv.is_equipped(ARMOUR));
+    assert!(!inv.is_equipped(WEAPON));
 }
 
 #[test]
