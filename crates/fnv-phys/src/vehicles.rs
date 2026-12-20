@@ -3731,4 +3731,81 @@ mod tests {
         assert!((boxed[2] - bare[2]).abs() < 2.0, "the box lifted the car: {:.1} vs {:.1}", boxed[2], bare[2]);
         assert!((boxed[0] - bare[0]).abs() < 2.0 && (boxed[1] - bare[1]).abs() < 2.0, "the box shoved the car");
     }
+
+    /// A ground box tilted `deg` degrees about the x axis (the ground rises toward +y).
+    fn slope_world(deg: f32) -> PhysWorld {
+        let mut w = PhysWorld::new(PhysParams::default());
+        let (s, c) = deg.to_radians().sin_cos();
+        let floor = static_box([5000.0, 5000.0, 20.0], layers::GROUND);
+        w.add_ref(
+            &RefPose {
+                form_id: 1,
+                position: [0.0, 0.0, -20.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c],
+                scale: 1.0,
+            },
+            &[floor],
+        );
+        w.update_queries();
+        w
+    }
+
+    /// Run a car `steps` physics steps, optionally with a VATS-style target box that follows
+    /// it the way the renderer re-places it (every 4 units); returns its last telemetry.
+    fn run_car(mut w: PhysWorld, vid: u32, boxed: bool, occupied: bool, steps: usize) -> VehicleTelemetry {
+        let box_ref = 0x7E90_0002;
+        if occupied {
+            assert!(w.set_vehicle_occupants(vid, [0x14]));
+        }
+        let mut at = w.vehicle_state(vid).expect("car").pos;
+        if boxed {
+            let (v, f) = box_mesh(at, [48.0, 90.0, 28.0]);
+            assert!(w.add_query_trimesh(box_ref, &v, &f));
+            assert!(w.set_vehicle_own_refs(vid, [box_ref]));
+            w.update_queries();
+        }
+        for _ in 0..steps {
+            w.step();
+            let pos = w.vehicle_state(vid).expect("car").pos;
+            let d = [pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]];
+            if boxed && d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > 16.0 {
+                w.remove_ref(box_ref);
+                let (v, f) = box_mesh(pos, [48.0, 90.0, 28.0]);
+                w.add_query_trimesh(box_ref, &v, &f);
+                w.update_queries();
+                at = pos;
+            }
+        }
+        w.vehicle_state(vid).expect("car")
+    }
+
+    #[test]
+    fn a_vats_box_does_not_change_how_a_car_rests_or_rolls_on_a_slope() {
+        // The co-op e2e run parks the Highwayman on a slope by a wall, driver aboard (so no
+        // parking brake), no throttle. Its own VATS box must not change where it ends up,
+        // how it sits, or how fast it rolls.
+        for (deg, occupied) in [(8.0, true), (8.0, false), (14.0, true)] {
+            let vid = VEHICLE_PHYS_ID_BASE + 67;
+            let spawn = |deg: f32| {
+                let mut w = slope_world(deg);
+                w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 40.0])).expect("spawn highwayman");
+                w
+            };
+            let bare = run_car(spawn(deg), vid, false, occupied, 600);
+            let boxed = run_car(spawn(deg), vid, true, occupied, 600);
+            let dpos: Vec<f32> = (0..3).map(|i| (boxed.pos[i] - bare.pos[i]).abs()).collect();
+            let drot = (0..4).map(|i| (boxed.rot[i] - bare.rot[i]).abs()).fold(0.0_f32, f32::max);
+            let dspeed = (speed_mps(&boxed) - speed_mps(&bare)).abs();
+            eprintln!(
+                "slope {deg} occupied {occupied}: bare pos {:?} {:.2} m/s, boxed pos {:?} {:.2} m/s, drot {drot:.4}",
+                bare.pos,
+                speed_mps(&bare),
+                boxed.pos,
+                speed_mps(&boxed)
+            );
+            assert!(dpos.iter().all(|d| *d < 4.0), "slope {deg}: the box moved the car: {dpos:?}");
+            assert!(drot < 0.01, "slope {deg}: the box tilted the car: {drot}");
+            assert!(dspeed < 0.05, "slope {deg}: the box changed its speed by {dspeed} m/s");
+        }
+    }
 }
