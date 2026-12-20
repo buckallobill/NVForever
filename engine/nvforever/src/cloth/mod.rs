@@ -44,6 +44,7 @@ const ALLOW: &[&str] = &[
     r"meshes\armor\mysteriousstranger\outfitm.nif",
     r"meshes\armor\caesar\caesar.nif",
     r"meshes\armor\legion\legionveteran.nif",
+    r"meshes\armor\lucassimms\m\outfitm.nif",
 ];
 const DENY: &[&str] = &[];
 
