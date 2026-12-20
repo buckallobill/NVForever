@@ -1749,8 +1749,11 @@ impl PhysWorld {
                         let anti_f = (diff * tuning.anti_roll).clamp(-mass * gravity_mps2, mass * gravity_mps2);
                         let arm_l = rot * Vector::new(wheels[i].mount[0] * k, wheels[i].mount[1] * k, 0.0);
                         let arm_r = rot * Vector::new(wheels[j].mount[0] * k, wheels[j].mount[1] * k, 0.0);
-                        total_torque_impulse += arm_l.cross(-up_w * (anti_f * dt));
-                        total_torque_impulse += arm_r.cross(up_w * (anti_f * dt));
+                        // The more compressed side is the low side: the bar lifts it and
+                        // pulls the other side down, resisting the roll (it used to push the
+                        // low side further down, which made cars tip easily).
+                        total_torque_impulse += arm_l.cross(up_w * (anti_f * dt));
+                        total_torque_impulse += arm_r.cross(-up_w * (anti_f * dt));
                     }
                 }
             }
@@ -3943,5 +3946,70 @@ mod tests {
         assert!(!idle_brake_holds(true, false, false, &brake, 0.5), "the driver brakes for himself");
         assert!(!idle_brake_holds(true, false, false, &idle, 1.5), "coasting is left alone");
         assert!(!idle_brake_holds(true, false, false, &idle, f32::NAN));
+    }
+
+    /// Roll (degrees, right side down positive) and total tilt from upright of a car.
+    fn roll_and_tilt_deg(st: &VehicleTelemetry) -> (f32, f32) {
+        let [x, y, z, w] = st.rot;
+        let right_z = 2.0 * (x * z - w * y);
+        let up_z = 1.0 - 2.0 * (x * x + y * y);
+        (right_z.clamp(-1.0, 1.0).asin().to_degrees(), up_z.clamp(-1.0, 1.0).acos().to_degrees())
+    }
+
+    #[test]
+    fn one_side_riding_up_a_curb_lifts_a_little_but_does_not_flip() {
+        // A 16-unit (23 cm) kerb under the right-hand wheels only, met head on at 15 m/s.
+        let mut w = flat_ground_world();
+        let curb = static_box([200.0, 400.0, 8.0], layers::STATIC);
+        w.add_ref(
+            &RefPose {
+                form_id: 907,
+                position: [250.0, 900.0, 8.0],
+                rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+                scale: 1.0,
+            },
+            &[curb],
+        );
+        w.update_queries();
+        let vid = VEHICLE_PHYS_ID_BASE + 73;
+        w.add_vehicle(vid, highwayman_spec([0.0, -600.0, 8.0])).expect("spawn highwayman");
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        for _ in 0..90 {
+            w.step();
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        let mut max_tilt = 0.0_f32;
+        for _ in 0..240 {
+            w.step();
+            let st = w.vehicle_state(vid).expect("car");
+            max_tilt = max_tilt.max(roll_and_tilt_deg(&st).1);
+            if speed_mps(&st) > 15.0 {
+                assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 0.2, ..Default::default() }));
+            }
+        }
+        let end = w.vehicle_state(vid).expect("car");
+        let (_, end_tilt) = roll_and_tilt_deg(&end);
+        eprintln!("curb: max tilt {max_tilt:.1}, end tilt {end_tilt:.1}, end y {:.0}", end.pos[1]);
+        assert!(max_tilt < 25.0, "a kerb under one side must not flip the car: tilt {max_tilt:.1}");
+        assert!(end_tilt < 20.0, "the car must end on its wheels: tilt {end_tilt:.1}");
+    }
+
+    #[test]
+    fn straight_line_acceleration_still_reaches_highway_speed() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 74;
+        w.add_vehicle(vid, highwayman_spec([0.0, 0.0, 8.0])).expect("spawn highwayman");
+        assert!(w.set_vehicle_occupants(vid, [0x14]));
+        for _ in 0..90 {
+            w.step();
+        }
+        assert!(w.set_vehicle_controls(vid, VehicleControls { throttle: 1.0, ..Default::default() }));
+        for _ in 0..270 {
+            w.step();
+        }
+        let st = w.vehicle_state(vid).expect("car");
+        let (_, tilt) = roll_and_tilt_deg(&st);
+        eprintln!("4.5 s full throttle: {:.2} m/s, tilt {tilt:.1}", speed_mps(&st));
+        assert!(speed_mps(&st) > 20.0, "full throttle must still reach highway speed: {:.2}", speed_mps(&st));
     }
 }
