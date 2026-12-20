@@ -633,6 +633,9 @@ fn rig_candidates(
             in_view(root.translation.into(), root.matrix3.x_axis.length(), camera.map(|c| c.0), camera.and_then(|c| c.1), range)
         });
         if !seen {
+            if rig.is_none() {
+                cache.note_placed(if !visible { "outfit: skipped: draw hidden" } else { "outfit: skipped: outside range or view" });
+            }
             if let Some(rig) = rig {
                 restore(&mut commands, entity, rig, mesh, skin);
             }
@@ -641,6 +644,9 @@ fn rig_candidates(
         let Some(root) = root else { continue };
         let distance = camera.map_or(0.0, |c| c.0.distance(root.translation.into()));
         let priority = if rig.is_some() { distance - RANGE_HYSTERESIS } else { distance };
+        if rig.is_none() {
+            cache.note_placed("outfit: offered for rigging");
+        }
         ranked.push((priority, entity, Some(cand), None, mesh, skin, rig, base_draw, root));
     }
     ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -660,6 +666,9 @@ fn rig_candidates(
             continue;
         }
         if active == MAX_RIGS || prepared == MAX_PREPARATIONS {
+            if cand.is_some() {
+                cache.note_placed(if active == MAX_RIGS { "outfit: skipped: all rig slots in use" } else { "outfit: skipped: preparation budget" });
+            }
             continue;
         }
         if let Some((candidate, bounds)) = placed {
