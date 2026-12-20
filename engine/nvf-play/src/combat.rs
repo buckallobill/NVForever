@@ -1199,7 +1199,7 @@ pub struct HitFeedback {
 
 /// Queues `knock` for the ride, the oldest dropped past `RIDE_KNOCKS_KEPT`; only hits
 /// strong enough to throw a rider off are kept.
-fn queue_ride_knock(feedback: &mut HitFeedback, knock: crate::codemod_ride::RideKnock) {
+pub(crate) fn queue_ride_knock(feedback: &mut HitFeedback, knock: crate::codemod_ride::RideKnock) {
     if !knock.knocks_off() {
         return;
     }
@@ -1327,6 +1327,9 @@ impl RelayedHit {
 /// [`RelayedHit::location`] of a shot on a placed object that is not an actor (a hit
 /// location is -1 or a body part's index): its hit blocks run on the host.
 pub const OBJECT_LOCATION: i32 = -1000;
+/// Host-to-player combat relay only. Restore torso location before running scripts.
+/// The receiving player knows their own health, armour and difficulty.
+pub(crate) const LETHAL_VEHICLE_LOCATION: i32 = -1001;
 
 /// A hit from another game (a co-op guest's, [`RelayedHit`]) to apply here as `by`'s.
 #[derive(Message, Debug, Clone, Copy)]
@@ -6229,6 +6232,14 @@ fn remote_hits(
                     guard_broken = broken;
                     info.blocking = !broken;
                 }
+            }
+        }
+        if !from_guest && hit.target == FormId::PLAYER_REF && hit.location == LETHAL_VEHICLE_LOCATION {
+            info.location = 0;
+            if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                dealt = with_world(rt, &mut sim, |rt| {
+                    crate::vehicle_hits::lethal_damage(&mut rt.game, info.attacker, hit.target, dealt)
+                });
             }
         }
         let r = apply_hit(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &items, guard_broken, crit);

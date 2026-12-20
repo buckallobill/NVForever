@@ -1709,6 +1709,10 @@ impl Host {
             .get_func(&mut store, "on-event")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_vehicle_actor_hit = instance
+            .get_func(&mut store, "on-vehicle-actor-hit")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v02 = instance
             .get_func(&mut store, "on-event-v02")
             .map(|f| f.typed(&store))
@@ -1828,6 +1832,7 @@ impl Host {
             on_visual_tick,
             call_function,
             on_event,
+            on_vehicle_actor_hit,
             on_event_v02,
             on_event_v03,
             on_event_v031,
@@ -2291,18 +2296,19 @@ impl Host {
             | crate::phase2b::EventV02::TerminalChoice { owner_mod_id, .. }
             | crate::phase2b::EventV02::EffectTick { owner_mod_id, .. }
             | crate::phase2b::EventV02::EffectEnd { owner_mod_id, .. }
+            | crate::phase2b::EventV02::VehicleActorHit { owner_mod_id, .. }
             | crate::phase2b::EventV02::VehicleImpact { owner_mod_id, .. }
             | crate::phase2b::EventV02::VehicleAiArrived { owner_mod_id, .. }
             | crate::phase2b::EventV02::VehicleJointBroken { owner_mod_id, .. } => owner_mod_id.clone(),
             _ => None,
         };
-        let wit_event = v02::to_wit_event_v02(&event);
+        let actor_hit = matches!(event, crate::phase2b::EventV02::VehicleActorHit { .. });
         let mut game = game;
         for index in 0..self.mods.len() {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
                 continue;
             };
-            if tier.on_event_v02.is_none() {
+            if (actor_hit && tier.on_vehicle_actor_hit.is_none()) || (!actor_hit && tier.on_event_v02.is_none()) {
                 continue;
             }
             let data = tier.store.data();
@@ -2320,7 +2326,7 @@ impl Host {
             let _ = self.run_gameplay(
                 index,
                 game.as_deref_mut(),
-                GuestCall::EventV02(wit_event.clone()),
+                v02::event_call(&event),
             );
         }
     }
@@ -3155,6 +3161,7 @@ impl Host {
             && matches!(
                 call,
                 GuestCall::Event(_)
+                    | GuestCall::VehicleActorHit(_)
                     | GuestCall::EventV02(_)
                     | GuestCall::EventV03(_)
                     | GuestCall::EventV031(_)
@@ -3434,6 +3441,7 @@ struct Tier {
     bindings: CodeModHost,
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
+    on_vehicle_actor_hit: Option<TypedFunc<(v02::events_v02::VehicleActorHitInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,

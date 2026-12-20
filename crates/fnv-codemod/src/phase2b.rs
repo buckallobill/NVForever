@@ -243,6 +243,7 @@ pub enum EventKindV02 {
     VehicleImpact = 1 << 17,
     VehicleAiArrived = 1 << 18,
     VehicleJointBroken = 1 << 19,
+    VehicleActorHit = 1 << 20,
 }
 
 impl EventKindV02 {
@@ -430,6 +431,16 @@ pub enum EventV02 {
         effect_key: String,
         reason: EffectEndReason,
     },
+    VehicleActorHit {
+        owner_mod_id: Option<String>,
+        vehicle: u64,
+        actor: u32,
+        point: [f32; 3],
+        speed: f32,
+        energy: f32,
+        damage: f32,
+        outcome: String,
+    },
     VehicleImpact {
         /// Owning mod ID for the vehicle handle.
         owner_mod_id: Option<String>,
@@ -473,6 +484,7 @@ impl EventV02 {
             Self::TerminalChoice { .. } => EventKindV02::TerminalChoice,
             Self::EffectTick { .. } => EventKindV02::EffectTick,
             Self::EffectEnd { .. } => EventKindV02::EffectEnd,
+            Self::VehicleActorHit { .. } => EventKindV02::VehicleActorHit,
             Self::VehicleImpact { .. } => EventKindV02::VehicleImpact,
             Self::VehicleAiArrived { .. } => EventKindV02::VehicleAiArrived,
             Self::VehicleJointBroken { .. } => EventKindV02::VehicleJointBroken,

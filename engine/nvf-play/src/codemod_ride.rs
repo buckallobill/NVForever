@@ -2708,6 +2708,7 @@ enum CrashKind {
 /// What knocked the rider off: a melee blow or an explosion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KnockKind {
+    Collision,
     Melee,
     Explosion,
 }
@@ -2715,6 +2716,7 @@ pub enum KnockKind {
 impl KnockKind {
     fn name(self) -> &'static str {
         match self {
+            KnockKind::Collision => "collision",
             KnockKind::Melee => "melee",
             KnockKind::Explosion => "explosion",
         }
@@ -2764,6 +2766,7 @@ impl RideKnock {
     /// Whether this hit throws a mounted rider off.
     pub fn knocks_off(&self) -> bool {
         match self.kind {
+            KnockKind::Collision => self.knockdown,
             KnockKind::Melee => melee_knocks_off(self.force, self.heavy),
             KnockKind::Explosion => self.knockdown && self.force.is_finite(),
         }
@@ -2785,7 +2788,7 @@ fn knock_impulse(knock: &RideKnock, fallback: Vec3) -> Vec3 {
     let dir = knock.push_dir().unwrap_or(fallback);
     let force = if knock.force.is_finite() { knock.force.max(0.0) } else { 0.0 };
     let (h, up) = match knock.kind {
-        KnockKind::Melee => (
+        KnockKind::Collision | KnockKind::Melee => (
             (KNOCK_MELEE_BASE + KNOCK_MELEE_PER_FORCE * force).min(KNOCK_MELEE_MAX),
             KNOCK_MELEE_UP + KNOCK_MELEE_UP_PER_FORCE * force,
         ),
@@ -4287,7 +4290,7 @@ fn drive(
                 &mut m.slip,
             );
             // Sweep the motorcycle hull against NPCs/creatures along the step (excluding rider).
-            if m.speed.abs()
+            if incoming
                 >= crate::vehicle_hits::MIN_IMPACT_SPEED_MPS
                     * crate::vehicle_hits::UNITS_PER_METRE
             {
@@ -4303,6 +4306,9 @@ fn drive(
                     );
                     let vel_mps = (pre_linvel / crate::vehicle_hits::UNITS_PER_METRE).to_array();
                     for hit in swept {
+                        if Some(hit.actor_id) == pillion_occ {
+                            continue;
+                        }
                         hits_q.pending.push(crate::vehicle_hits::PendingVehicleHit {
                             source: crate::vehicle_hits::VehicleHitSource::Motorcycle,
                             vehicle_label: "motorcycle".to_owned(),

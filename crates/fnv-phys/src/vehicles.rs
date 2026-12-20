@@ -1143,11 +1143,10 @@ impl PhysWorld {
                 let pr = dx * right[0] + dy * right[1];
                 if pf.abs() <= half_forward + r && pr.abs() <= half_right + r {
                     let pz = bz.clamp(a_z0, a_z1);
-                    let d_len = dx.hypot(dy);
-                    let normal = if d_len > 1e-3 {
-                        [-dx / d_len, -dy / d_len, 0.0]
+                    let normal = if half_right - pr.abs() < half_forward - pf.abs() {
+                        [-right[0] * pr.signum(), -right[1] * pr.signum(), 0.0]
                     } else {
-                        [-fwd[0], -fwd[1], 0.0]
+                        [-fwd[0] * pf.signum(), -fwd[1] * pf.signum(), 0.0]
                     };
                     hits.push(SweptActorHit {
                         actor_id,
@@ -2265,12 +2264,15 @@ impl PhysWorld {
                     });
                 }
                 if let Some(aid) = actor_id_hit {
-                    if speed_mps >= 0.75 && seen_actors.insert((vid, aid)) {
+                    // A zero-impulse manifold has no selected normal or point.
+                    // Let the volume pass below find that actor instead.
+                    if best_imp > 0.0 && speed_mps >= 0.75 && seen_actors.insert((vid, aid)) {
                         actor_hits.push(VehicleActorHit {
                             vehicle_id: vid,
                             actor_id: aid,
                             point: best_point,
-                            normal: best_normal,
+                            // Actor-hit normals point back towards the chassis, as in the sweep.
+                            normal: best_normal.map(|x| -x),
                             vehicle_vel_mps: [linvel.x, linvel.y, linvel.z],
                             vehicle_mass_kg: v.spec.mass,
                         });
@@ -2316,10 +2318,20 @@ impl PhysWorld {
                             continue;
                         }
                         seen_actors.insert((vid, aid));
-                        let n = if d_len > 1e-4 {
-                            -d / d_len
+                        // Closest box feature, not the centre ray: a glancing side
+                        // contact must not inherit the car's forward speed.
+                        let offset = right_w * (lx.clamp(-hx, hx) - lx)
+                            + fwd_w * (ly.clamp(-hy, hy) - ly)
+                            + up_w * (lz.clamp(-hz, hz) - lz);
+                        if offset.length_squared() > r_m * r_m {
+                            continue;
+                        }
+                        let n = if offset.length_squared() > 1e-8 {
+                            offset.normalize()
+                        } else if hx - lx.abs() < hy - ly.abs() {
+                            -right_w * lx.signum()
                         } else {
-                            -linvel / speed_mps
+                            -fwd_w * ly.signum()
                         };
                         let point = [p_m.x / k, p_m.y / k, p_m.z / k];
                         let normal = [n.x, n.y, n.z];
@@ -3649,6 +3661,7 @@ mod tests {
         assert!(found_impact, "actor hit should also emit VehicleImpact");
         assert!(hit.vehicle_vel_mps[1] > 15.0);
         assert_eq!(hit.vehicle_mass_kg, 1900.0);
+        assert!(hit.normal[1] < -0.5, "normal points back to the truck");
 
         let before = w.vehicle_state(vid).expect("before response").speed_kmh / 3.6;
         let slowed_v = [hit.vehicle_vel_mps[0], hit.vehicle_vel_mps[1] * 0.94, hit.vehicle_vel_mps[2]];
@@ -3680,6 +3693,7 @@ mod tests {
         );
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].actor_id, npc);
+        assert_eq!(hits[0].normal, [-1.0, 0.0, 0.0]);
         assert!(hits[0].t > 0.0 && hits[0].t < 1.0);
     }
 

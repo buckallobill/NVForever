@@ -1282,9 +1282,9 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
     }
 }
 
-pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV02 {
+pub(super) fn event_call(event: &phase2b::EventV02) -> super::GuestCall<'static> {
     use phase2b::EventV02 as E;
-    match event {
+    super::GuestCall::EventV02(match event {
         E::WeaponFire {
             shooter,
             weapon,
@@ -1477,6 +1477,16 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
                 phase2b::EffectEndReason::Retired => events_v02::EffectEndReason::Retired,
             },
         }),
+        E::VehicleActorHit { vehicle, actor, point, speed, energy, damage, outcome, .. } =>
+            return super::GuestCall::VehicleActorHit(events_v02::VehicleActorHitInfo {
+                vehicle: *vehicle,
+                actor: *actor,
+                point: to_wit_vec3(*point),
+                speed: *speed,
+                energy: *energy,
+                damage: *damage,
+                outcome: outcome.clone(),
+            }),
         E::VehicleImpact {
             handle_token,
             hit_ref,
@@ -1511,7 +1521,7 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             vehicle_a_token: *vehicle_a_token,
             reason: reason.clone(),
         }),
-    }
+    })
 }
 
 pub(super) fn p2b_host_err(msg: String) -> types::Error {
@@ -2366,6 +2376,21 @@ impl spatial_query::Host for Data {
 }
 
 impl events_v02::Host for Data {
+    fn subscribe_vehicle_actor_hit(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
+        let kind = phase2b::EventKindV02::VehicleActorHit;
+        let owner = self.scope.owner.clone();
+        let command = if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+            Phase2bCommand::SubscribeEventV02 { owner: owner.clone(), kind }
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
+            Phase2bCommand::UnsubscribeEventV02 { owner: owner.clone(), kind }
+        };
+        self.scope.state().record_phase2b_command(&owner, command);
+        Ok(())
+    }
+
     fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
         self.v02_stage("events-v02", "events", true)?;
         let k = from_wit_event_kind_v02(kind);

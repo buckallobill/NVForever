@@ -424,6 +424,17 @@ export type EventKindV02 =
     | "vehicle-impact"
     | "vehicle-ai-arrived"
     | "vehicle-joint-broken"
+    | "vehicle-actor-hit"
+
+export type VehicleActorHitInfo = {
+    vehicle: number,
+    actor: FormId,
+    point: Vec3,
+    speed: number,
+    energy: number,
+    damage: number,
+    outcome: "shove" | "knockdown" | "lethal",
+}
 
 export type SweepHit = {
     point: Vec3,

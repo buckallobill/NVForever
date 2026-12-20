@@ -227,6 +227,27 @@ fn run_guest(guest: Guest) -> Vec<String> {
 }
 
 #[test]
+fn vehicle_actor_hit_reaches_only_the_owner_with_the_resolved_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = p2d_package(dir.path(), ID, Guest::Luau, r#""vehicles.control", "events""#);
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost { mounted: true, ..Default::default() });
+    h.set_phase2d_host(Arc::clone(&rec) as Arc<dyn Phase2dHost>).unwrap();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let before = rec.snapshot().len();
+    for owner in ["someone-else", ID] {
+        h.dispatch_event_v02(Some(&mut game), EventV02::VehicleActorHit {
+            owner_mod_id: Some(owner.into()), vehicle: 1, actor: 42, point: [1.0, 2.0, 3.0],
+            speed: 5.0, energy: 20000.0, damage: 52.0, outcome: "knockdown".into(),
+        });
+    }
+    let actions = rec.snapshot();
+    assert_eq!(normalize_commands(&actions[before..]), ["controls:0.00,0.00,0.75,false"]);
+}
+
+#[test]
 fn phase2d_two_way_rust_luau_parity() {
     let rust = run_guest(Guest::Rust);
     let luau = run_guest(Guest::Luau);

@@ -67,6 +67,8 @@ const VIEW_OPEN_WAIT: f32 = 3.0;
 /// The messages of [`game::VEHICLES`].
 #[derive(Clone, Debug, PartialEq)]
 pub enum Msg {
+    /// Host-only presentation. Health travels exclusively through combat.
+    ActorMotion { actor: u32, point: [f32; 3], dv: [f32; 3], fallen: bool },
     /// Host -> everyone, or one joining guest: a live vehicle of the host's, whole.
     Vehicle(CoopVehicle),
     /// Host -> everyone: the host's vehicle `net` is gone.
@@ -96,6 +98,7 @@ const TAG_GONE: u8 = 2;
 const TAG_DENTS: u8 = 3;
 const TAG_TRUNK: u8 = 4;
 const TAG_GRANTED: u8 = 5;
+const TAG_MOTION: u8 = 6;
 const TAG_OPEN: u8 = 10;
 const TAG_CLOSE: u8 = 11;
 const TAG_TAKE: u8 = 12;
@@ -162,12 +165,18 @@ fn owner_of(kind: u8, id: u32) -> Option<VehicleOwner> {
 impl Msg {
     /// Whether only the host sends it.
     pub fn from_host(&self) -> bool {
-        matches!(self, Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
+        matches!(self, Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. })
     }
 
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
         match self {
+            Msg::ActorMotion { actor, point, dv, fallen } => {
+                w.u8(TAG_MOTION).u32(*actor).u8(u8::from(*fallen));
+                for &c in point.iter().chain(dv) {
+                    w.f32(c);
+                }
+            }
             Msg::Vehicle(v) => {
                 w.u8(TAG_VEHICLE);
                 w_u64(&mut w, v.net);
@@ -243,6 +252,16 @@ impl Msg {
     pub fn decode(blob: &[u8]) -> Option<Msg> {
         let mut r = R(blob);
         let msg = match r.u8()? {
+            TAG_MOTION => {
+                let actor = r.u32()?;
+                let fallen = match r.u8()? { 0 => false, 1 => true, _ => return None };
+                let point = [r.f32()?, r.f32()?, r.f32()?];
+                let dv = [r.f32()?, r.f32()?, r.f32()?];
+                if actor == 0 || !valid_pos(point) || !dv.iter().all(|v| v.abs() <= 2000.0) {
+                    return None;
+                }
+                Msg::ActorMotion { actor, point, dv, fallen }
+            }
             TAG_VEHICLE => {
                 let net = r_net(&mut r)?;
                 let mod_id = r_key(&mut r)?;
@@ -605,6 +624,7 @@ struct View {
 /// The co-op side of the shared vehicles (module notes).
 #[derive(Resource, Default)]
 pub struct CoopVehicles {
+    pub(crate) motions: Vec<Msg>,
     role: Role,
     since: f32,
     // Host.
@@ -685,6 +705,19 @@ impl GuestInventory for PlayerInventory<'_> {
 
 fn send_to(tables: &mut Tables, peer: u8, msg: &Msg) {
     tables.send(u32::from(peer), game::VEHICLES, msg.encode());
+}
+
+pub(crate) fn send_motion(tables: &mut Tables, actor: u32, point: [f32; 3], dv: [f32; 3], fallen: bool) {
+    // Player references are local to a machine. Only that player may receive
+    // PLAYER_REF. NPCs use the same reference as the actor snapshot stream.
+    if actor == FormId::PLAYER_REF.0 {
+        return;
+    }
+    if let Some((&peer, _)) = tables.actors.iter().find(|(_, id)| **id == actor) {
+        send_to(tables, peer, &Msg::ActorMotion { actor: FormId::PLAYER_REF.0, point, dv, fallen });
+    } else {
+        send_all(tables, &Msg::ActorMotion { actor, point, dv, fallen });
+    }
 }
 
 fn send_all(tables: &mut Tables, msg: &Msg) {
@@ -878,7 +911,7 @@ fn host_tick(
                     }
                 }
                 // The host's own kinds; the guard drops them from a guest.
-                Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
+                Msg::ActorMotion { .. } | Msg::Vehicle(_) | Msg::Gone { .. } | Msg::Dents { .. } | Msg::Trunk { .. } | Msg::Granted { .. } => {}
             }
         }
         // Every viewer sees each trunk as it is now (the host's own moves included).
@@ -1066,6 +1099,7 @@ fn guest_tick(
         }
         let Some(msg) = Msg::decode(&blob) else { continue };
         match msg {
+            Msg::ActorMotion { .. } => share.motions.push(msg),
             Msg::Vehicle(rec) => {
                 let rec = for_me(rec, me);
                 apply_host_vehicle(share, bridge, &rec);
@@ -1268,6 +1302,7 @@ mod tests {
             Msg::Vehicle(vehicle.clone()),
             Msg::Vehicle(CoopVehicle { paint: None, bobble_asset: None, bobble_marker: None, owner: VehicleOwner::CoopPlayer(0), ..vehicle.clone() }),
             Msg::Gone { net: NET },
+            Msg::ActorMotion { actor: 42, point: [0.0; 3], dv: [300.0, 0.0, 120.0], fallen: true },
             Msg::Dents { net: NET, dents: vec![Dent { local_pos: [0.0, 84.0, 0.0], normal_local: [0.0, 1.0, 0.0], radius: 30.0, depth: 3.0 }] },
             Msg::Trunk { net: NET, items: vec![(STIMPAK, 5), (0x0000_000F, 250)] },
             Msg::Granted { req: 7, count: 0 },

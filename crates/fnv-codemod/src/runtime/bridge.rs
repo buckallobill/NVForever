@@ -223,6 +223,7 @@ pub(super) enum GuestCall<'a> {
     Tick,
     Config(&'a str),
     Event(events::Event),
+    VehicleActorHit(super::v02::events_v02::VehicleActorHitInfo),
     EventV02(super::v02::events_v02::EventV02),
     EventV03(super::v03::events_v03::EventV03),
     EventV031(super::v031::events_v031::ExtensionEvent),
@@ -274,6 +275,11 @@ impl GuestCall<'_> {
             Self::Event(event) => {
                 if let Some(f) = tier.on_event {
                     f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
+            Self::VehicleActorHit(hit) => {
+                if let Some(f) = tier.on_vehicle_actor_hit {
+                    f.call_async(&mut tier.store, (hit,)).await?;
                 }
             }
             Self::EventV02(event) => {

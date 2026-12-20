@@ -62,7 +62,7 @@ pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
     EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,
     InputActionInfo, JumpInfo, LockpickInfo, MovementTickInfo, ProjectileHitInfo,
-    RadialSelectInfo, ReloadInfo, TerminalChoiceInfo, VehicleAiArrivedInfo, VehicleImpactInfo,
+    RadialSelectInfo, ReloadInfo, TerminalChoiceInfo, VehicleActorHitInfo, VehicleAiArrivedInfo, VehicleImpactInfo,
     VehicleJointBrokenInfo, WeaponFireInfo, WeatherTickInfo,
 };
 pub use hud_overlay::{
@@ -459,6 +459,7 @@ pub trait CodeModV02 {
 
     fn on_event(_event: Event) {}
 
+    fn on_vehicle_actor_hit(_hit: crate::v02::VehicleActorHitInfo) {}
     fn on_event_v02(_event: EventV02) {}
 
     fn on_pre_damage(_event: PreDamageEvent) -> DamageDecision {
@@ -511,6 +512,10 @@ macro_rules! export_codemod_v02 {
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v02::CodeModV02>::on_event(event);
             }
+            fn on_vehicle_actor_hit(hit: $crate::v02::VehicleActorHitInfo) {
+                <$guest as $crate::v02::CodeModV02>::on_vehicle_actor_hit(hit);
+            }
+
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v02::CodeModV02>::on_event_v02(event);
             }

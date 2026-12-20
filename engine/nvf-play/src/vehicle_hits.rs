@@ -1,12 +1,7 @@
 //! Vehicle-vs-actor impact resolution (cars, trucks, and the kinematic motorcycle).
 //!
-//! Computes impact kinetic energy `E = 0.5 * m_vehicle * v_rel^2`, scales effective
-//! energy by creature mass class so heavy creatures (e.g. deathclaws) shrug off hits
-//! that kill light creatures (e.g. geckos), classifies into low / medium / high / top
-//! bands, applies damage + vanilla assault/crime via [`crate::combat::apply_hit`],
-//! triggers knockback/stagger, knockdown/ragdoll launch, and seeded dismemberment/gore
-//! through [`crate::dismember::Dismemberment`], and applies momentum exchange + jolt
-//! back to the striking vehicle.
+//! [hypothesis] Closing speed along the actor-to-chassis normal determines the
+//! impulse and energy. See docs/spec-notes/vehicle-actor-hits.md.
 
 use std::collections::HashMap;
 
@@ -58,6 +53,7 @@ const HIGH_BAND_MIN_SPEED_MPS: f32 = 8.0;
 
 /// Maximum gore probability even at extreme top-band energies (chance, not certainty) [design].
 pub const MAX_GORE_CHANCE: f32 = 0.88;
+const VEHICLE_DISMEMBERMENT_ENABLED: bool = false;
 
 /// Maximum fraction of speed lost in a single momentum exchange (never an instant stop) [design].
 pub const MAX_MOMENTUM_LOSS_FRAC: f32 = 0.65;
@@ -189,7 +185,7 @@ impl ActorMassClass {
 /// Severity band of a vehicle-vs-actor impact [design].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImpactBand {
-    /// `< ~3 m/s` or low effective energy: shove + stagger, small damage.
+    /// `< ~3 m/s` or low effective energy: horizontal shove only.
     Low,
     /// Moderate energy: knockdown / ragdoll thrown along vehicle velocity + up, E-scaled damage.
     Medium,
@@ -233,7 +229,7 @@ impl GoreOutcome {
 /// Full evaluated physical and combat outcome of one vehicle-vs-actor impact.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ImpactOutcome {
-    /// Relative speed magnitude `|v_vehicle - v_actor|` in m/s.
+    /// Closing speed along the contact normal in m/s.
     pub rel_speed_mps: f32,
     /// Raw impact kinetic energy `E = 0.5 * m_vehicle * v_rel^2` in Joules.
     pub energy_j: f32,
@@ -315,7 +311,12 @@ pub fn gore_probabilities(band: ImpactBand, effective_energy_j: f32) -> (f32, f3
 }
 
 /// Roll a [`GoreOutcome`] from two uniform rolls in `[0, 1)`.
-pub fn roll_gore(band: ImpactBand, effective_energy_j: f32, r_gore: f32, r_gib: f32) -> GoreOutcome {
+pub fn roll_gore(
+    band: ImpactBand,
+    effective_energy_j: f32,
+    r_gore: f32,
+    r_gib: f32,
+) -> GoreOutcome {
     let (gore_chance, gib_share) = gore_probabilities(band, effective_energy_j);
     if gore_chance <= 0.0 || r_gore >= gore_chance {
         return GoreOutcome::None;
@@ -337,26 +338,44 @@ pub fn evaluate_impact(
     target_mass_kg: f32,
     rng: &mut SplitMix,
 ) -> Option<ImpactOutcome> {
-    let rel = [
-        vehicle_vel_mps[0] - actor_vel_mps[0],
-        vehicle_vel_mps[1] - actor_vel_mps[1],
-        vehicle_vel_mps[2] - actor_vel_mps[2],
-    ];
-    let rel_speed_mps = (rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt();
-    if !rel_speed_mps.is_finite() || rel_speed_mps < MIN_IMPACT_SPEED_MPS {
+    let normal = -Vec3::from_array(vehicle_vel_mps).try_normalize()?;
+    evaluate_contact(
+        vehicle_mass_kg,
+        vehicle_vel_mps,
+        actor_vel_mps,
+        target_mass_kg,
+        normal,
+        rng,
+    )
+}
+
+fn evaluate_contact(
+    vehicle_mass_kg: f32,
+    vehicle_vel_mps: [f32; 3],
+    actor_vel_mps: [f32; 3],
+    target_mass_kg: f32,
+    normal: Vec3,
+    rng: &mut SplitMix,
+) -> Option<ImpactOutcome> {
+    let vehicle = Vec3::from_array(vehicle_vel_mps);
+    let rel_speed_mps = (Vec3::from_array(actor_vel_mps) - vehicle).dot(normal);
+    if !rel_speed_mps.is_finite()
+        || rel_speed_mps < MIN_IMPACT_SPEED_MPS
+        || -vehicle.dot(normal) < MIN_IMPACT_SPEED_MPS
+    {
         return None;
     }
-
     let energy_j = impact_energy_j(vehicle_mass_kg, rel_speed_mps);
     let m_t = target_mass_kg.max(10.0);
     let effective_energy_j = energy_j * (HUMAN_MASS_KG / m_t);
-    let band = select_band(vehicle_mass_kg, rel_speed_mps, m_t);
+    let band = if -vehicle.dot(normal) < LOW_BAND_SPEED_MPS {
+        ImpactBand::Low
+    } else {
+        select_band(vehicle_mass_kg, rel_speed_mps, m_t)
+    };
 
     let damage = match band {
-        ImpactBand::Low => {
-            let t = (effective_energy_j / MEDIUM_BAND_ENERGY_J).clamp(0.0, 1.0);
-            2.0 + 10.0 * t
-        }
+        ImpactBand::Low => 0.0,
         ImpactBand::Medium => {
             let t = ((effective_energy_j - MEDIUM_BAND_ENERGY_J).max(0.0)
                 / (HIGH_BAND_ENERGY_J - MEDIUM_BAND_ENERGY_J))
@@ -375,43 +394,49 @@ pub fn evaluate_impact(
         }
     };
 
-    // Horizontal unit direction along vehicle relative motion.
-    let horiz_len = rel[0].hypot(rel[1]);
-    let dir_xy = if horiz_len > 1e-3 {
-        [rel[0] / horiz_len, rel[1] / horiz_len]
-    } else {
-        [0.0, 1.0]
-    };
+    let dir_xy = Vec3::from_array(vehicle_vel_mps)
+        .truncate()
+        .normalize_or_zero();
 
     // Lighter targets fly farther; massive targets resist launch.
     let mass_throw_scale = (HUMAN_MASS_KG / m_t).sqrt().clamp(0.35, 1.5);
     let (shove_speed_u, launch_vel_u) = match band {
         ImpactBand::Low => {
-            let shove = (rel_speed_mps * UNITS_PER_METRE * 0.65 * mass_throw_scale).clamp(60.0, 220.0);
-            let gentle = [dir_xy[0] * shove, dir_xy[1] * shove, 65.0 * mass_throw_scale];
+            let shove =
+                (rel_speed_mps * UNITS_PER_METRE * 0.65 * mass_throw_scale).clamp(60.0, 220.0);
+            let gentle = (-normal.with_z(0.0).normalize_or_zero() * shove).to_array();
             (shove, gentle)
         }
         ImpactBand::Medium => {
-            let horiz = (rel_speed_mps * UNITS_PER_METRE * 0.95 * mass_throw_scale).clamp(220.0, 950.0);
+            let horiz =
+                (rel_speed_mps * UNITS_PER_METRE * 0.95 * mass_throw_scale).clamp(220.0, 950.0);
             let up = (horiz * 0.35).clamp(110.0, 360.0);
             (horiz, [dir_xy[0] * horiz, dir_xy[1] * horiz, up])
         }
         ImpactBand::High => {
-            let horiz = (rel_speed_mps * UNITS_PER_METRE * 1.15 * mass_throw_scale).clamp(520.0, 1500.0);
+            let horiz =
+                (rel_speed_mps * UNITS_PER_METRE * 1.15 * mass_throw_scale).clamp(520.0, 1500.0);
             let up = (horiz * 0.40).clamp(200.0, 520.0);
             (horiz, [dir_xy[0] * horiz, dir_xy[1] * horiz, up])
         }
         ImpactBand::Top => {
-            let horiz = (rel_speed_mps * UNITS_PER_METRE * 1.25 * mass_throw_scale).clamp(700.0, 1900.0);
+            let horiz =
+                (rel_speed_mps * UNITS_PER_METRE * 1.25 * mass_throw_scale).clamp(700.0, 1900.0);
             let up = (horiz * 0.45).clamp(260.0, 640.0);
             (horiz, [dir_xy[0] * horiz, dir_xy[1] * horiz, up])
         }
     };
 
-    let (gore_chance, gib_share) = gore_probabilities(band, effective_energy_j);
-    let r_gore = rng.next_f32();
-    let r_gib = rng.next_f32();
-    let gore = roll_gore(band, effective_energy_j, r_gore, r_gib);
+    let (gore_chance, gib_share, gore) = if VEHICLE_DISMEMBERMENT_ENABLED {
+        let (chance, share) = gore_probabilities(band, effective_energy_j);
+        (
+            chance,
+            share,
+            roll_gore(band, effective_energy_j, rng.next_f32(), rng.next_f32()),
+        )
+    } else {
+        (0.0, 0.0, GoreOutcome::None)
+    };
 
     Some(ImpactOutcome {
         rel_speed_mps,
@@ -451,10 +476,9 @@ pub fn compute_momentum_exchange(
         vehicle_vel_mps[1] - rel[1] * loss_frac,
         vehicle_vel_mps[2] - rel[2] * loss_frac,
     ];
-    let v_before = (vehicle_vel_mps[0].powi(2)
-        + vehicle_vel_mps[1].powi(2)
-        + vehicle_vel_mps[2].powi(2))
-    .sqrt();
+    let v_before =
+        (vehicle_vel_mps[0].powi(2) + vehicle_vel_mps[1].powi(2) + vehicle_vel_mps[2].powi(2))
+            .sqrt();
     let v_after = (new_vel_mps[0].powi(2) + new_vel_mps[1].powi(2) + new_vel_mps[2].powi(2)).sqrt();
     let speed_retention = if v_before > 1e-4 {
         (v_after / v_before).clamp(1.0 - MAX_MOMENTUM_LOSS_FRAC, 1.0)
@@ -613,6 +637,8 @@ impl Default for VehicleHitState {
 }
 
 type VehicleSources<'w> = (
+    Option<ResMut<'w, crate::coop_tables::Tables>>,
+    Option<ResMut<'w, crate::coop_vehicles::CoopVehicles>>,
     Option<Res<'w, crate::codemod_p2d::Phase2dBridge>>,
     Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
     Option<ResMut<'w, crate::codemod_ride::RideToggle>>,
@@ -648,6 +674,43 @@ type HitMessages<'w> = (
     MessageWriter<'w, ForcedHitReaction>,
 );
 
+const BIKE_THROW_ENERGY_J: f32 = 25_000.0;
+
+fn contact_allowed(
+    guest: bool,
+    driver: Option<FormId>,
+    target: FormId,
+    allies: bool,
+    friendly_fire: bool,
+) -> bool {
+    !guest && driver != Some(target) && (!allies || friendly_fire)
+}
+
+pub(crate) fn lethal_damage(
+    game: &mut fnv_game::Game<'_>,
+    by: Option<FormId>,
+    target: FormId,
+    damage: f32,
+) -> f32 {
+    let mult = game.damage_mult(by, target);
+    if mult <= 0.0 {
+        return damage;
+    }
+    let (now, _) = game.health_now_and_full(target);
+    damage.max(((now + 1.0) / mult) as f32)
+}
+
+fn impact_info(hit: &PendingVehicleHit, dir: [f32; 3], damage: f32) -> HitInfo {
+    HitInfo {
+        attacker: hit.attacker,
+        location: 0,
+        base_weapon_damage: f64::from(damage),
+        hit_pos: Some(hit.point),
+        hit_dir: Some(dir),
+        ..HitInfo::default()
+    }
+}
+
 /// Resolve vehicle-vs-actor impacts from both Phase 2D dynamic vehicles and the motorcycle.
 ///
 /// Runs inside [`crate::combat::CombatSteps`] right before [`crate::dismember::resolve`]
@@ -655,7 +718,7 @@ type HitMessages<'w> = (
 pub(crate) fn apply_vehicle_hits(
     (time, combat, mut state, mut queue): HitBookkeeping,
     (mut phys, mut sim, mut script): HitWorld,
-    (p2d, p2c, mut ride): VehicleSources,
+    (mut tables, mut shared, p2d, p2c, mut ride): VehicleSources,
     (mut stats, mut feedback, mut hud, parts, mut dm): HitCombatIo,
     (mut actor_hits, mut actor_pushes, mut knockbacks, mut forced): HitMessages,
 ) {
@@ -697,16 +760,98 @@ pub(crate) fn apply_vehicle_hits(
         }
     }
 
-    if pending.is_empty() {
+    let session = tables.as_deref().filter(|t| t.on);
+    let guest = session.is_some_and(|t| !t.host)
+        || script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.coop_guest);
+    let motions = shared
+        .as_deref_mut()
+        .map(|s| std::mem::take(&mut s.motions))
+        .unwrap_or_default();
+    // Both peers use the same presentation and stagger fallback. This closure
+    // cannot inflict damage or send another hit.
+    let mut react = |script: Option<&mut ScriptState>,
+                     sim: &mut SimState,
+                     actor: u32,
+                     by: Option<FormId>,
+                     point: [f32; 3],
+                     dv: [f32; 3],
+                     fallen: bool| {
+        if fallen {
+            if dv[2] > 0.0 {
+                actor_pushes.write(ActorPush {
+                    form_id: actor,
+                    point,
+                    dv,
+                });
+            }
+            return;
+        }
+        let knockdown = dv[2] > 0.0;
+        if knockdown {
+            let knocked = script.and_then(|s| s.rt.as_mut()).is_some_and(|rt| {
+                with_world(rt, sim, |rt| rt.game.knock_down(FormId(actor), by, dv))
+            });
+            if knocked {
+                return;
+            }
+            forced.write(ForcedHitReaction {
+                form_id: actor,
+                location: 0,
+                by: "vehicle impact",
+            });
+        }
+        let duration = if knockdown { 0.45 } else { 0.35 };
+        if let Some(kb) = Knockback::of(actor, dv, dv[0].hypot(dv[1]), duration) {
+            knockbacks.write(kb);
+        }
+    };
+    if guest {
+        // Local contacts were drained above. Only the host's impulse is replayed,
+        // never its damage, crime, vehicle response or mod event.
+        for msg in motions {
+            let crate::coop_vehicles::Msg::ActorMotion {
+                actor,
+                point,
+                dv,
+                fallen,
+            } = msg
+            else {
+                continue;
+            };
+            react(
+                script.as_deref_mut(),
+                &mut sim,
+                actor,
+                None,
+                point,
+                dv,
+                fallen,
+            );
+        }
         return;
     }
 
     for hit in pending {
         let target = FormId(hit.actor_id);
-        if target == FormId::PLAYER_REF || !sim.is_actor(hit.actor_id) {
+        let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else {
             continue;
-        }
-        if hit.attacker == Some(target) {
+        };
+        let game = &rt.game;
+        let remote = game.is_coop_actor(target);
+        let party = |id| id == FormId::PLAYER_REF || game.is_coop_actor(id) || game.is_teammate(id);
+        let friendly_fire = !stats.coop_friendly_fire_off
+            && (tables.as_deref().is_some_and(|t| t.on) || !game.coop_actors.is_empty());
+        if !contact_allowed(
+            guest,
+            hit.attacker,
+            target,
+            hit.attacker.is_some_and(party) && party(target),
+            friendly_fire,
+        ) || (!remote && target != FormId::PLAYER_REF && !sim.is_actor(hit.actor_id))
+        {
             continue;
         }
 
@@ -732,12 +877,20 @@ pub(crate) fn apply_vehicle_hits(
             ActorMassClass::classify(is_creature, edid.as_deref(), base_name.as_deref(), scale);
         let target_mass_kg = mass_class.scaled_mass_kg(scale);
 
-        let actor_vel_mps = [0.0f32; 3];
-        let Some(outcome) = evaluate_impact(
+        let actor_vel_mps = phys
+            .as_deref()
+            .and_then(|p| p.codemod_get_velocity(hit.actor_id))
+            .unwrap_or_default()
+            .map(|v| v / UNITS_PER_METRE);
+        let Some(normal) = Vec3::from_array(hit.normal).try_normalize() else {
+            continue;
+        };
+        let Some(mut outcome) = evaluate_contact(
             hit.vehicle_mass_kg,
             hit.vehicle_vel_mps,
             actor_vel_mps,
             target_mass_kg,
+            normal,
             &mut state.rng,
         ) else {
             continue;
@@ -746,10 +899,13 @@ pub(crate) fn apply_vehicle_hits(
         state.cooldowns.insert(key, now);
 
         // Apply momentum exchange + small jolt back to the striking vehicle.
+        // Exchange only normal momentum. Preserve tangential velocity.
+        let projected_actor =
+            Vec3::from_array(hit.vehicle_vel_mps) + normal * outcome.rel_speed_mps;
         let response = compute_momentum_exchange(
             hit.vehicle_mass_kg,
             hit.vehicle_vel_mps,
-            actor_vel_mps,
+            projected_actor.to_array(),
             target_mass_kg,
         );
         match hit.source {
@@ -787,91 +943,70 @@ pub(crate) fn apply_vehicle_hits(
             [0.0, 1.0, 0.0]
         };
 
-        let was_dead = script
-            .as_deref()
-            .and_then(|s| s.rt.as_ref())
-            .is_some_and(|rt| rt.game.is_dead(target));
-
-        // Apply health damage & vanilla assault/crime via the engine's standard combat path.
-        let info = HitInfo {
-            attacker: hit.attacker,
-            location: 0,
-            base_weapon_damage: f64::from(outcome.damage),
-            hit_pos: Some(hit.point),
-            hit_dir: Some(hit_dir),
-            ..HitInfo::default()
-        };
-        let hit_res = apply_hit(
-            script.as_deref_mut(),
-            &mut sim,
-            target,
-            outcome.damage,
-            info,
-            &mut stats,
-            &mut feedback,
-            hud.as_deref_mut(),
-            &mut actor_hits,
-            &[],
-            outcome.band == ImpactBand::Low,
-            None,
-        );
+        if hit.source == VehicleHitSource::Motorcycle
+            && outcome.effective_energy_j >= BIKE_THROW_ENERGY_J
+            && outcome.band >= ImpactBand::Medium
+        {
+            crate::combat::queue_ride_knock(
+                &mut feedback,
+                crate::codemod_ride::RideKnock {
+                    kind: crate::codemod_ride::KnockKind::Collision,
+                    dir: hit_dir,
+                    force: outcome.rel_speed_mps,
+                    heavy: true,
+                    knockdown: true,
+                },
+            );
+        }
+        let was_dead = game.is_dead(target);
+        let lethal = outcome.band >= ImpactBand::High;
+        if lethal && !remote {
+            if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                outcome.damage = with_world(rt, &mut sim, |rt| {
+                    lethal_damage(&mut rt.game, hit.attacker, target, outcome.damage)
+                });
+            }
+        }
+        let mut info = impact_info(&hit, hit_dir, outcome.damage);
+        if remote && lethal {
+            info.location = crate::combat::LETHAL_VEHICLE_LOCATION;
+        }
+        let hit_res = (outcome.damage > 0.0)
+            .then(|| {
+                apply_hit(
+                    script.as_deref_mut(),
+                    &mut sim,
+                    target,
+                    outcome.damage,
+                    info,
+                    &mut stats,
+                    &mut feedback,
+                    hud.as_deref_mut(),
+                    &mut actor_hits,
+                    &[],
+                    false,
+                    None,
+                )
+            })
+            .flatten();
 
         let died_now = hit_res.as_ref().is_some_and(|r| r.died);
         let is_corpse = was_dead || died_now || hit_res.as_ref().is_some_and(|r| r.corpse);
 
-        // Apply band physical reaction (stagger/shove vs knockdown/ragdoll launch).
-        match outcome.band {
-            ImpactBand::Low => {
-                if !is_corpse {
-                    if let Some(kb) =
-                        Knockback::of(hit.actor_id, hit_dir, outcome.shove_speed_u, 0.35)
-                    {
-                        knockbacks.write(kb);
-                    }
-                    forced.write(ForcedHitReaction {
-                        form_id: hit.actor_id,
-                        location: 0,
-                        by: "vehicle impact",
-                    });
-                } else {
-                    actor_pushes.write(ActorPush {
-                        form_id: hit.actor_id,
-                        point: hit.point,
-                        dv: outcome.launch_vel_u,
-                    });
-                }
-            }
-            ImpactBand::Medium | ImpactBand::High | ImpactBand::Top => {
-                if !is_corpse {
-                    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-                        let knocked = with_world(rt, &mut sim, |rt| {
-                            rt.game.knock_down(target, hit.attacker, outcome.launch_vel_u)
-                        });
-                        if !knocked {
-                            if let Some(kb) = Knockback::of(
-                                hit.actor_id,
-                                hit_dir,
-                                outcome.shove_speed_u,
-                                0.45,
-                            ) {
-                                knockbacks.write(kb);
-                            }
-                            forced.write(ForcedHitReaction {
-                                form_id: hit.actor_id,
-                                location: 0,
-                                by: "vehicle impact",
-                            });
-                        }
-                    }
-                }
-                if is_corpse {
-                    actor_pushes.write(ActorPush {
-                        form_id: hit.actor_id,
-                        point: hit.point,
-                        dv: outcome.launch_vel_u,
-                    });
-                }
-            }
+        let dv = outcome.launch_vel_u;
+        if let Some(t) = tables.as_deref_mut().filter(|t| t.on && t.host) {
+            crate::coop_vehicles::send_motion(t, hit.actor_id, hit.point, dv, is_corpse);
+        }
+        if !remote {
+            react(
+                script.as_deref_mut(),
+                &mut sim,
+                hit.actor_id,
+                hit.attacker,
+                hit.point,
+                dv,
+                is_corpse,
+            );
         }
 
         // Apply gore / dismemberment on fatal high-energy impacts or corpse impacts.
@@ -884,7 +1019,8 @@ pub(crate) fn apply_vehicle_hits(
                 {
                     let descs = BodyPartDesc::from_data(bptd);
                     let pick_roll = state.rng.next_f32();
-                    if let Some((part_idx, fate)) = select_gore_part(&descs, outcome.gore, pick_roll)
+                    if let Some((part_idx, fate)) =
+                        select_gore_part(&descs, outcome.gore, pick_roll)
                     {
                         let (overkill, max_health) = hit_res
                             .as_ref()
@@ -910,6 +1046,35 @@ pub(crate) fn apply_vehicle_hits(
             }
         }
 
+        let owner = match hit.source {
+            VehicleHitSource::PhysVehicle(id) => p2d.as_deref().and_then(|b| b.impact_owner(id)),
+            VehicleHitSource::Motorcycle => None,
+        };
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            let (owner_mod_id, vehicle) = owner.map_or((None, 0), |(id, token)| (Some(id), token));
+            crate::codemods::dispatch_event_v02(
+                rt,
+                &mut sim,
+                fnv_codemod::phase2b::EventV02::VehicleActorHit {
+                    owner_mod_id,
+                    vehicle,
+                    actor: hit.actor_id,
+                    point: hit.point,
+                    speed: outcome.rel_speed_mps,
+                    energy: outcome.energy_j,
+                    damage: hit_res.as_ref().map_or(0.0, |r| r.dealt as f32),
+                    outcome: if is_corpse || (remote && lethal) {
+                        "lethal"
+                    } else if outcome.band == ImpactBand::Low {
+                        "shove"
+                    } else {
+                        "knockdown"
+                    }
+                    .into(),
+                },
+            );
+        }
+
         info!(
             "{}",
             format_hit_log(
@@ -932,6 +1097,120 @@ mod tests {
     const TRUCK_MASS: f32 = 1900.0;
 
     #[test]
+    fn closing_speed_ignores_tangents_and_separation() {
+        let mut rng = SplitMix(4);
+        let mut contact = |v, a| evaluate_contact(1600.0, v, a, 80.0, Vec3::NEG_Y, &mut rng);
+        assert!(contact([20.0, 0.0, 0.0], [0.0; 3]).is_none());
+        assert!(contact([0.0; 3], [0.0, -6.0, 0.0]).is_none());
+        assert!(contact([0.0, 8.0, 0.0], [0.0, 9.0, 0.0]).is_none());
+        let slow = contact([20.0, 2.9, 0.0], [0.0, -5.0, 0.0]).unwrap();
+        assert_eq!(slow.damage, 0.0);
+        assert_eq!(slow.launch_vel_u[2], 0.0);
+        let hit = contact([12.0, 8.0, 0.0], [0.0, 5.0, 0.0]).unwrap();
+        assert_eq!(hit.rel_speed_mps, 3.0);
+        assert_eq!(hit.band, ImpactBand::Medium);
+        assert!(hit.launch_vel_u[0] > hit.launch_vel_u[1] && hit.launch_vel_u[2] > 0.0);
+        assert_eq!(select_band(1600.0, 15.0, 80.0), ImpactBand::High);
+    }
+
+    #[test]
+    fn crime_hit_credits_the_driver_and_never_invents_one() {
+        for attacker in [Some(FormId::PLAYER_REF), Some(FormId(61)), None] {
+            let hit = PendingVehicleHit {
+                source: VehicleHitSource::PhysVehicle(5),
+                vehicle_label: String::new(),
+                vehicle_mass_kg: TRUCK_MASS,
+                vehicle_vel_mps: [0.0, 9.0, 0.0],
+                actor_id: 42,
+                attacker,
+                point: [1.0; 3],
+                normal: [0.0, -1.0, 0.0],
+            };
+            let info = impact_info(&hit, [0.0, 1.0, 0.0], 40.0);
+            assert_eq!(info.attacker, attacker);
+            assert_eq!(info.base_weapon_damage, 40.0);
+        }
+    }
+
+    #[test]
+    fn only_host_can_apply_damage_and_friendly_fire_never_includes_driver() {
+        let driver = Some(FormId::PLAYER_REF);
+        let target = FormId(42);
+        assert!(!contact_allowed(false, driver, target, true, false));
+        assert!(contact_allowed(false, driver, target, true, true));
+        assert!(!contact_allowed(
+            false,
+            driver,
+            FormId::PLAYER_REF,
+            true,
+            true
+        ));
+        let applications = [false, true]
+            .into_iter()
+            .filter(|&guest| contact_allowed(guest, driver, target, false, false))
+            .count();
+        assert_eq!(applications, 1);
+    }
+
+    #[test]
+    fn remote_player_damage_is_relayed_once_by_host_only() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut app = App::new();
+        let mut script = ScriptState::over_no_plugins();
+        script
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .coop_actors
+            .insert(FormId(42), "guest".into());
+        app.insert_resource(script)
+            .insert_resource(crate::codemods::m3b_tests::sim())
+            .insert_resource(Combat::from_forms(Default::default()))
+            .init_resource::<Time>()
+            .init_resource::<VehicleHitState>()
+            .init_resource::<VehicleHitQueue>()
+            .init_resource::<CombatStats>()
+            .init_resource::<HitFeedback>()
+            .add_message::<ActorHit>()
+            .add_message::<ActorPush>()
+            .add_message::<Knockback>()
+            .add_message::<ForcedHitReaction>();
+        let world = app.world_mut();
+        let hit = PendingVehicleHit {
+            source: VehicleHitSource::PhysVehicle(7),
+            vehicle_label: "car".into(),
+            vehicle_mass_kg: HIGHWAYMAN_MASS,
+            vehicle_vel_mps: [0.0, 8.0, 0.0],
+            actor_id: 42,
+            attacker: Some(FormId::PLAYER_REF),
+            point: [1.0; 3],
+            normal: [0.0, -1.0, 0.0],
+        };
+        for (guest, off, count) in [(true, false, 0), (false, true, 0), (false, false, 1)] {
+            world
+                .resource_mut::<ScriptState>()
+                .rt
+                .as_mut()
+                .unwrap()
+                .game
+                .coop_guest = guest;
+            world.resource_mut::<CombatStats>().coop_friendly_fire_off = off;
+            world
+                .resource_mut::<VehicleHitQueue>()
+                .pending
+                .extend([hit.clone(), hit.clone()]);
+            world.run_system_once(apply_vehicle_hits).unwrap();
+            assert!(world.resource::<VehicleHitQueue>().pending.is_empty());
+            assert_eq!(world.resource::<CombatStats>().coop_hits.len(), count);
+        }
+        let (by, relayed) = world.resource::<CombatStats>().coop_hits[0];
+        assert_eq!(by, hit.attacker);
+        assert_eq!(relayed.target, FormId(42));
+        assert!(relayed.dealt > 0.0);
+    }
+
+    #[test]
     fn band_selection_scales_with_mass_and_speed() {
         let human = ActorMassClass::Human.mass_kg();
         // Low speed (< 3 m/s) stays in Low band even for a heavy car.
@@ -951,11 +1230,22 @@ mod tests {
         let deathclaw = ActorMassClass::Massive.mass_kg();
         let mut rng_g = SplitMix(0x1234);
         let mut rng_d = SplitMix(0x1234);
-        let gecko_hit = evaluate_impact(HIGHWAYMAN_MASS, [0.0, 6.0, 0.0], [0.0; 3], gecko, &mut rng_g)
-            .expect("gecko hit");
-        let deathclaw_hit =
-            evaluate_impact(HIGHWAYMAN_MASS, [0.0, 6.0, 0.0], [0.0; 3], deathclaw, &mut rng_d)
-                .expect("deathclaw hit");
+        let gecko_hit = evaluate_impact(
+            HIGHWAYMAN_MASS,
+            [0.0, 6.0, 0.0],
+            [0.0; 3],
+            gecko,
+            &mut rng_g,
+        )
+        .expect("gecko hit");
+        let deathclaw_hit = evaluate_impact(
+            HIGHWAYMAN_MASS,
+            [0.0, 6.0, 0.0],
+            [0.0; 3],
+            deathclaw,
+            &mut rng_d,
+        )
+        .expect("deathclaw hit");
         assert!(
             gecko_hit.band > deathclaw_hit.band,
             "gecko band {:?} should exceed deathclaw band {:?}",
@@ -973,52 +1263,14 @@ mod tests {
     }
 
     #[test]
-    fn truck_at_20_mps_picks_gore_more_often_than_car_at_5_mps_seeded() {
-        let human = ActorMassClass::Human.mass_kg();
-        let trials = 200;
-        let mut truck_rng = SplitMix(0x5EED_CAFE);
-        let mut car_rng = SplitMix(0x5EED_CAFE);
-
-        let mut truck_gore = 0u32;
-        let mut truck_gibs = 0u32;
-        let mut car_gore = 0u32;
-
-        for _ in 0..trials {
-            let t = evaluate_impact(TRUCK_MASS, [0.0, 20.0, 0.0], [0.0; 3], human, &mut truck_rng)
-                .expect("truck hit");
-            assert_eq!(t.band, ImpactBand::Top);
-            if t.gore != GoreOutcome::None {
-                truck_gore += 1;
-            }
-            if t.gore == GoreOutcome::Gib {
-                truck_gibs += 1;
-            }
-
-            let c =
-                evaluate_impact(HIGHWAYMAN_MASS, [0.0, 5.0, 0.0], [0.0; 3], human, &mut car_rng)
-                    .expect("car hit");
-            assert_eq!(c.band, ImpactBand::Medium);
-            if c.gore != GoreOutcome::None {
-                car_gore += 1;
-            }
-        }
-
-        assert!(
-            truck_gore > car_gore,
-            "truck @ 20 m/s gore ({truck_gore}) must exceed car @ 5 m/s gore ({car_gore})"
-        );
-        assert_eq!(car_gore, 0, "car @ 5 m/s should knock down without gore");
-        assert!(
-            truck_gore > trials / 2,
-            "truck @ 20 m/s should trigger gore frequently (got {truck_gore}/{trials})"
-        );
-        assert!(
-            truck_gore < trials,
-            "gore is a chance, not certainty (got {truck_gore}/{trials})"
-        );
-        assert!(
-            truck_gibs > 0,
-            "truck @ 20 m/s in top band should trigger body-split gibs sometimes"
+    fn dismemberment_hook_defaults_off() {
+        let mut rng = SplitMix(1);
+        let hit = evaluate_impact(TRUCK_MASS, [0.0, 25.0, 0.0], [0.0; 3], 80.0, &mut rng).unwrap();
+        assert_eq!(hit.gore, GoreOutcome::None);
+        assert_eq!(hit.gore_chance, 0.0);
+        assert_eq!(
+            roll_gore(hit.band, hit.effective_energy_j, 0.0, 0.0),
+            GoreOutcome::Gib
         );
     }
 
@@ -1048,7 +1300,8 @@ mod tests {
             "lighter bike loses a bigger share of speed than a heavy truck"
         );
 
-        let vs_gecko = compute_momentum_exchange(HIGHWAYMAN_MASS, [0.0, 15.0, 0.0], [0.0; 3], gecko);
+        let vs_gecko =
+            compute_momentum_exchange(HIGHWAYMAN_MASS, [0.0, 15.0, 0.0], [0.0; 3], gecko);
         let vs_dc =
             compute_momentum_exchange(HIGHWAYMAN_MASS, [0.0, 15.0, 0.0], [0.0; 3], deathclaw);
         assert!(
@@ -1080,19 +1333,50 @@ mod tests {
     #[test]
     fn gore_part_selection_uses_torso_explode_for_gib_and_limb_for_limb() {
         let humanoid = [
-            BodyPartDesc { index: 0, location: 0, severable: false, explodable: true },
-            BodyPartDesc { index: 1, location: 1, severable: true, explodable: true },
-            BodyPartDesc { index: 2, location: 3, severable: true, explodable: false },
+            BodyPartDesc {
+                index: 0,
+                location: 0,
+                severable: false,
+                explodable: true,
+            },
+            BodyPartDesc {
+                index: 1,
+                location: 1,
+                severable: true,
+                explodable: true,
+            },
+            BodyPartDesc {
+                index: 2,
+                location: 3,
+                severable: true,
+                explodable: false,
+            },
         ];
-        assert_eq!(select_gore_part(&humanoid, GoreOutcome::Gib, 0.2), Some((0, Fate::Explode)));
-        assert_eq!(select_gore_part(&humanoid, GoreOutcome::Limb, 0.0), Some((1, Fate::Sever)));
-        assert_eq!(select_gore_part(&humanoid, GoreOutcome::Limb, 0.9), Some((2, Fate::Sever)));
+        assert_eq!(
+            select_gore_part(&humanoid, GoreOutcome::Gib, 0.2),
+            Some((0, Fate::Explode))
+        );
+        assert_eq!(
+            select_gore_part(&humanoid, GoreOutcome::Limb, 0.0),
+            Some((1, Fate::Sever))
+        );
+        assert_eq!(
+            select_gore_part(&humanoid, GoreOutcome::Limb, 0.9),
+            Some((2, Fate::Sever))
+        );
         assert_eq!(select_gore_part(&humanoid, GoreOutcome::None, 0.5), None);
     }
 
     #[test]
     fn hit_log_matches_expected_format() {
-        let line = format_hit_log("Truck", 0x0010_4E87, 20.0, 380_000.0, ImpactBand::Top, GoreOutcome::Gib);
+        let line = format_hit_log(
+            "Truck",
+            0x0010_4E87,
+            20.0,
+            380_000.0,
+            ImpactBand::Top,
+            GoreOutcome::Gib,
+        );
         assert_eq!(
             line,
             "mod vehicle hit: Truck -> 00104E87 speed=20.00 E=380000 band=top gore=gib"
